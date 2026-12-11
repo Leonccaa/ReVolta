@@ -362,7 +362,9 @@ def test_mtp_local_argmax_preserves_explicit_choice(explicit):
     [
         ({}, True),
         ({"dtype": torch.bfloat16}, False),
-        ({"tp": 2}, False),
+        ({"tp": 1}, False),
+        ({"tp": 2}, True),
+        ({"tp": 8}, True),
         ({"greedy": False}, False),
         ({"sm70": False}, False),
         ({"architecture": "OtherMTP"}, False),

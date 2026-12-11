@@ -69,8 +69,9 @@ class Hy4FlashProfile(RevoltaModelProfile):
     def _apply_env_defaults(cls, model_config: Any, ctx: RevoltaProfileContext):
         from vllm import revolta_profile
 
+        defaults: dict[str, str] = {}
         if ctx.serving:
-            defaults = dict(cls.SERVING_ENV_DEFAULTS)
+            defaults.update(cls.SERVING_ENV_DEFAULTS)
             switch = (
                 "VLLM_SM70_NVFP4_TURBOMIND"
                 if revolta_profile.has_nvfp4_weights(model_config)
@@ -78,9 +79,12 @@ class Hy4FlashProfile(RevoltaModelProfile):
             )
             if switch in os.environ:
                 del defaults["VLLM_SM70_QUANT_BACKEND"]
-            revolta_profile._apply_profile_defaults(defaults)
-        if ctx.interconnect_mode != "no_p2p":
-            revolta_profile._apply_profile_defaults(revolta_profile.CUSTOM_AR_DEFAULTS)
+        if ctx.interconnect_mode == "no_p2p":
+            revolta_profile.drop_custom_ar_graph_reserve(defaults)
+            revolta_profile.withdraw_custom_ar_defaults()
+        else:
+            defaults.update(revolta_profile.CUSTOM_AR_DEFAULTS)
+        revolta_profile._apply_profile_defaults(defaults)
 
     @classmethod
     def apply_engine_defaults(

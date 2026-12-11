@@ -25,12 +25,13 @@ class RevoltaProfileContext:
     """
 
     is_sm70: bool
-    # The common gate: SM70, TP4, FP16 and the model's QSA metadata.
+    # The common gate: SM70, a TP the model class admits, FP16 and QSA metadata.
     admitted: bool
     interconnect_mode: "InterconnectMode"
     # EngineArgs: the OpenAI API server. VllmConfig only knows serving from
     # the flags EngineArgs passes, which already include admission.
     serving: bool
+    tensor_parallel_size: int
 
 
 def revolta_profile_context(
@@ -40,25 +41,32 @@ def revolta_profile_context(
     disable_custom_all_reduce: bool,
     serving: bool,
     device_ids: tuple[int, ...] = (),
+    decode_context_parallel_size: int = 1,
 ) -> RevoltaProfileContext:
     import torch
 
     from vllm import revolta_profile
+    from vllm.revolta_profiles import get_revolta_model_profile
 
     is_sm70 = revolta_profile.all_visible_devices_sm70()
+    model_profile = get_revolta_model_profile(model_config) or RevoltaModelProfile
     return RevoltaProfileContext(
         is_sm70=is_sm70,
         admitted=(
             is_sm70
-            and tensor_parallel_size == 4
+            and model_profile.admits_parallel(
+                tensor_parallel_size, decode_context_parallel_size
+            )
             and revolta_profile.has_qsa_capability(model_config)
             and getattr(model_config, "dtype", None) == torch.float16
         ),
         interconnect_mode=revolta_profile.frontend_interconnect_mode(
+            tensor_parallel_size=tensor_parallel_size,
             disable_custom_all_reduce=disable_custom_all_reduce,
             device_ids=device_ids,
         ),
         serving=serving,
+        tensor_parallel_size=tensor_parallel_size,
     )
 
 
@@ -72,6 +80,20 @@ class RevoltaModelProfile:
     # Takes the Qwen QSA serving policy that EngineArgs and VllmConfig apply
     # (hybrid serving, kernel config and NVLink defaults) and its hooks below.
     QWEN_QSA_POLICY = False
+    # Video frames to sample unless --media-io-kwargs sets num_frames; None
+    # keeps the video loader's default.
+    MM_VIDEO_NUM_FRAMES: int | None = None
+    # Keep encoder outputs in an ECCPUConnector host region (ec_both, no
+    # NIXL) unless --ec-transfer-config is given; see _apply_default_ec_cache.
+    EC_CPU_CACHE_DEFAULT = False
+
+    @classmethod
+    def admits_parallel(
+        cls, tensor_parallel_size: int, decode_context_parallel_size: int
+    ) -> bool:
+        """The TP part of the common gate; a model class that supports
+        another TP size overrides it."""
+        return tensor_parallel_size == 4
 
     @classmethod
     def has_qsa_capability(cls, model_config: Any) -> bool:
@@ -109,9 +131,24 @@ class RevoltaModelProfile:
         return False
 
     @classmethod
+    def hc_sp_default(cls, model_config: Any, mode: "InterconnectMode | None") -> bool:
+        """parallel_config.enable_hc_sp when unset, for MTP or DFlash serving.
+        mode is None when the frontend does not see the placement."""
+        return mode is not None and cls.nvlink_auto_profile(model_config, mode)
+
+    @classmethod
     def skinny_moe_default(cls, vllm_config: "VllmConfig") -> bool:
         """kernel_config.sm70_skinny_moe for NVFP4 experts on the auto backend."""
         return False
+
+    @classmethod
+    def prefill_lane_defaults(cls, ctx: RevoltaProfileContext) -> dict[str, Any]:
+        """PrefillLaneConfig fields the profile fills when unset, by
+        ctx.interconnect_mode (min_prompt_tokens, sm_tiers,
+        chunk_tokens, chunk_tokens_full, post_kv_reserve_mib, hang_timeout_s,
+        main_reserved_sms, main_coresident_sms, gil_switch_interval_s,
+        peer_copy_staging_mib, cuda_graphs)."""
+        return {}
 
     @classmethod
     def kernel_config_defaults(cls, vllm_config: "VllmConfig") -> dict[str, Any]:

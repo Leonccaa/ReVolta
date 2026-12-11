@@ -141,6 +141,8 @@ class ArbiterConfig:
     overlap the forward pass)."""
     w_ttft: float = 1.0
     """Step times of TTFT each index refetch transaction costs (placeholder)."""
+    fixed_index_cache_target: int | None = None
+    """T_idx before the capacity clamp, overriding value feedback."""
 
     def __post_init__(self) -> None:
         if (
@@ -175,10 +177,17 @@ class ArbiterConfig:
             "w_ttft": float,
             "one_sided": str,
             "busy_time": bool,
+            "fixed_index_cache_target": int,
         }
         settings = dict(settings or {})
         if "busy_time" in settings and type(settings["busy_time"]) is not bool:
             raise ValueError("busy_time must be a boolean")
+        if "fixed_index_cache_target" in settings:
+            target = settings["fixed_index_cache_target"]
+            if type(target) is not int or target < 0:
+                raise ValueError(
+                    "fixed_index_cache_target must be a non-negative integer"
+                )
         unknown = set(settings) - set(kinds)
         if unknown:
             raise ValueError(f"Unknown value arbiter settings: {sorted(unknown)}")
@@ -361,9 +370,10 @@ class ValueArbiter:
         self.pool = pool
         self.q = config.quantum(snap.num_ids)
         self.default_target = default_target
-        self.target = default_target
+        fixed_target = config.fixed_index_cache_target
+        self.target = default_target if fixed_target is None else fixed_target
         """Value target; the applied T_idx is min(target, upper)."""
-        self.t_idx = min(default_target, snap.upper)
+        self.t_idx = min(self.target, snap.upper)
         self.slot_bytes = slot_bytes * hot_layers
         """Bytes of one hot slot across layers (layer-0 counts scale up)."""
         self.index_block_bytes = index_block_bytes * num_ranks
@@ -534,6 +544,8 @@ class ValueArbiter:
         direction, reason = 0, "dead_band"
         if not c.enabled:
             reason = "disabled"
+        elif c.fixed_index_cache_target is not None:
+            reason = "fixed"
         elif not stats.complete:
             reason = "counters_missing" if stats.steps else "no_steps"
         elif hot is None and idx is None:

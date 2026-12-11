@@ -78,7 +78,8 @@ async def serve_http(
 
     loop = asyncio.get_running_loop()
 
-    watchdog_task = loop.create_task(watchdog_loop(server, app.state.engine_client))
+    engine_client = app.state.engine_client
+    watchdog_task = loop.create_task(watchdog_loop(server, engine_client))
     server_task = loop.create_task(server.serve(sockets=[sock] if sock else None))
 
     ssl_cert_refresher = (
@@ -97,21 +98,36 @@ async def serve_http(
     def signal_handler() -> None:
         shutdown_event.set()
 
-    async def dummy_shutdown() -> None:
-        pass
+    async def finish_shutdown(interrupted: bool = False) -> None:
+        if interrupted:
+            await server.shutdown()
+        if (
+            server.started
+            and engine_client is not None
+            and not envs.VLLM_KEEP_ALIVE_ON_ENGINE_DEATH
+            and (reason := engine_client.engine_core_failure)
+        ):
+            logger.error("%s", reason)
+            raise SystemExit(1)
 
     loop.add_signal_handler(signal.SIGINT, signal_handler)
     loop.add_signal_handler(signal.SIGTERM, signal_handler)
 
-    async def handle_shutdown() -> None:
-        await shutdown_event.wait()
-
-        engine_client = app.state.engine_client
-        timeout = engine_client.vllm_config.shutdown_timeout
+    async def shutdown_engine(use_engine_grace: bool) -> None:
+        config = engine_client.vllm_config
+        timeout = float(config.shutdown_timeout)
+        if use_engine_grace:
+            timeout += config.shutdown_engine_grace
 
         await loop.run_in_executor(
             None, partial(engine_client.shutdown, timeout=timeout)
         )
+
+    async def handle_shutdown() -> None:
+        await shutdown_event.wait()
+
+        if engine_client is not None:
+            await shutdown_engine(server.started and not engine_client.errored)
 
         server.should_exit = True
         server_task.cancel()
@@ -123,7 +139,10 @@ async def serve_http(
 
     try:
         await server_task
-        return dummy_shutdown()
+        if not server.started and engine_client is not None:
+            # Uvicorn can return after a lifespan startup failure without raising.
+            await shutdown_engine(False)
+        return finish_shutdown()
     except asyncio.CancelledError:
         port = uvicorn_kwargs["port"]
         process = find_process_using_port(port)
@@ -135,7 +154,7 @@ async def serve_http(
                 " ".join(process.cmdline()),
             )
         logger.info("Shutting down FastAPI HTTP server.")
-        return server.shutdown()
+        return finish_shutdown(interrupted=True)
     finally:
         shutdown_task.cancel()
         watchdog_task.cancel()

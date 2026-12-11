@@ -128,6 +128,7 @@ def test_traced_gdn_projection_keeps_native_norm(projection):
     [
         (128, 8, True, 1, 2),
         (1024, 8, True, 1, 4),
+        (1024, 16, True, 1, 4),
         (1024, 12, False, 1, 2),
         (1024, 8, True, 0, 0),
         (1024, 8, False, 1, 2),
@@ -158,8 +159,10 @@ def test_qwen4_prefill_sigmoid_norm_dispatch(
     torch.testing.assert_close(out, torch.full_like(out, expected))
 
 
-@pytest.mark.parametrize("tokens", [128, 1024, 1536, 4096, 8192])
-def test_sm70_prefill_sigmoid_norm_cuda(tokens):
+@pytest.mark.parametrize(
+    "tokens,heads", [(t, 8) for t in (128, 1024, 1536, 4096, 8192)] + [(1024, 16)]
+)
+def test_sm70_prefill_sigmoid_norm_cuda(tokens, heads):
     from vllm.platforms import current_platform
 
     if not (
@@ -168,8 +171,10 @@ def test_sm70_prefill_sigmoid_norm_cuda(tokens):
         and gdn.flashnext_prefill_ops.has_sm70_flashnext_prefill_ops()
     ):
         pytest.skip("Requires the SM70 prefill extension")
-    x = torch.randn(tokens, 8, 128, device="cuda", dtype=torch.float16)
-    z = torch.randn(tokens, 9, 128, device="cuda", dtype=torch.float16)[:, :8]
+    x = torch.randn(tokens, heads, 128, device="cuda", dtype=torch.float16)
+    z = torch.randn(tokens, heads + 1, 128, device="cuda", dtype=torch.float16)[
+        :, :heads
+    ]
     weight_dtype = torch.float32 if tokens == 1024 else torch.float16
     weight = torch.randn(128, device="cuda", dtype=weight_dtype)
     out = torch.empty_like(x)

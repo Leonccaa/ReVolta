@@ -23,6 +23,11 @@ from vllm.distributed.ec_transfer.ec_connector.cpu.ec_shared_region import (
     _wait_for_file_size,
 )
 
+_CLEAR_LAST_ERROR = (
+    "vllm.distributed.ec_transfer.ec_connector.cpu.ec_shared_region."
+    "clear_torch_cuda_last_error"
+)
+
 
 def _make_region(num_blocks: int = 8, block_size_bytes: int = 64) -> ECSharedRegion:
     return ECSharedRegion(
@@ -355,17 +360,21 @@ def test_pin_memory_success_sets_flag(region):
     with (
         patch("torch.cuda.is_available", return_value=True),
         patch("torch.cuda.cudart", return_value=fake_cudart),
+        patch(_CLEAR_LAST_ERROR) as clear,
     ):
         region.pin_memory()
         assert region._is_pinned is True
         # cleanup must pair with cudaHostUnregister exactly once.
         region.cleanup()
         fake_cudart.cudaHostUnregister.assert_called_once()
+        clear.assert_not_called()
 
 
 def test_pin_memory_failure_leaves_flag_false():
     """If cudaHostRegister fails (non-zero), don't pretend it succeeded —
-    cleanup must NOT call cudaHostUnregister on memory we never registered."""
+    cleanup must NOT call cudaHostUnregister on memory we never registered.
+    The failure is also CUDA's last error: it must be cleared, or the next
+    kernel launch check (the first torch.zeros on the device) raises it."""
     r = _make_region()
     try:
         fake_cudart = MagicMock()
@@ -376,14 +385,48 @@ def test_pin_memory_failure_leaves_flag_false():
         with (
             patch("torch.cuda.is_available", return_value=True),
             patch("torch.cuda.cudart", return_value=fake_cudart),
+            patch(_CLEAR_LAST_ERROR) as clear,
         ):
             r.pin_memory()
             assert r._is_pinned is False
+            clear.assert_called_once_with()
             # Now run cleanup and verify cudaHostUnregister was NOT called.
             r.cleanup()
             fake_cudart.cudaHostUnregister.assert_not_called()
     finally:
         r.cleanup()
+
+
+def test_failed_unpin_clears_cuda_last_error(region):
+    """A failed cudaHostUnregister clears CUDA's last error the same way."""
+    fake_cudart = MagicMock()
+    fake_cudart.cudaHostRegister.return_value = MagicMock(value=0)
+    fake_cudart.cudaHostUnregister.return_value = MagicMock(value=1)
+
+    with (
+        patch("torch.cuda.is_available", return_value=True),
+        patch("torch.cuda.cudart", return_value=fake_cudart),
+        patch(_CLEAR_LAST_ERROR) as clear,
+    ):
+        region.pin_memory()
+        region.cleanup()
+        clear.assert_called_once_with()
+        assert region._is_pinned is False
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a CUDA device")
+def test_failed_registration_does_not_fail_the_next_kernel():
+    """On a device: a failed cudaHostRegister (size 0, invalid value) is
+    cleared, so the next kernel launch does not raise it as its own."""
+    from vllm.distributed.device_communicators.cuda_wrapper import (
+        clear_torch_cuda_last_error,
+    )
+
+    host = torch.empty(4096, dtype=torch.uint8)
+    assert torch.cuda.cudart().cudaHostRegister(host.data_ptr(), 0, 0).value != 0
+    clear_torch_cuda_last_error()
+    torch.zeros(8, device="cuda")
+    torch.accelerator.synchronize()
 
 
 def test_pin_memory_noop_without_cuda(region):
@@ -485,3 +528,37 @@ def test_parallel_scans_of_one_orphan_do_not_signal_each_other():
             proc.kill()
         with contextlib.suppress(FileNotFoundError):
             os.unlink(path)
+
+
+@pytest.mark.parametrize(
+    ("mode", "available", "fails"),
+    [
+        ("error", 511, True),
+        ("error", 512, False),
+        ("warn", 511, False),
+        ("off", 511, False),
+    ],
+)
+def test_preflight_checks_the_region_once_against_available_memory(
+    monkeypatch, mode, available, fails
+):
+    """The creator checks the region against the available host memory that
+    preflight_host_memory reports, once, and VLLM_HOST_MEMORY_PREFLIGHT
+    decides whether a shortage stops startup."""
+    from vllm.distributed.ec_transfer.ec_connector.cpu import ec_shared_region
+    from vllm.models.qwen4_exp.common import ple
+
+    calls = []
+
+    def preflight_host_memory():
+        calls.append(())
+        return 1 << 40, available, "test"
+
+    monkeypatch.setattr(ple, "preflight_host_memory", preflight_host_memory)
+    monkeypatch.setattr(ec_shared_region.envs, "VLLM_HOST_MEMORY_PREFLIGHT", mode)
+    if fails:
+        with pytest.raises(RuntimeError, match="EC host region"):
+            _make_region(num_blocks=8, block_size_bytes=64)
+    else:
+        _make_region(num_blocks=8, block_size_bytes=64).cleanup()
+    assert len(calls) == (0 if mode == "off" else 1)

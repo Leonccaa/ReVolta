@@ -7,6 +7,7 @@ from types import MethodType, SimpleNamespace
 import pytest
 import torch
 
+from vllm.config.kernel import Sm70GdnTuningConfig
 from vllm.model_executor.layers.mamba.gdn import qwen_gdn_linear_attn as mod
 from vllm.v1.attention.backends.gdn_attn import GDNAttentionMetadata
 
@@ -81,6 +82,7 @@ def test_standard_mtp_core_keeps_output_conv_and_ssm_bits(
     common = dict(
         prefix="test",
         tp_size=4,
+        sm70_gdn_tuning=Sm70GdnTuningConfig(),
         num_k_heads=16,
         num_v_heads=48,
         key_dim=2048,

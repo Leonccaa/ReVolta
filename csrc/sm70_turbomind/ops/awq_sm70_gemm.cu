@@ -7420,7 +7420,13 @@ int64_t sm70_gemm_export_cache(torch::Tensor device_hint,
               " for writing.");
 
   auto& gemm = vllm::awq_sm70::get_gemm(device);
-  return gemm.Export(ofs);
+  const int64_t exported = gemm.Export(ofs);
+  // A write or flush can fail after a good open (for example ENOSPC); report it
+  // instead of handing back a partial file with the full record count.
+  ofs.close();
+  TORCH_CHECK(!ofs.fail(), "sm70_gemm_export_cache: failed to write ", path,
+              ".");
+  return exported;
 }
 
 // ---------------------------------------------------------------------------

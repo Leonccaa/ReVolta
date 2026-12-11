@@ -1111,6 +1111,19 @@ class AsyncLLM(EngineClient):
     def dead_error(self) -> BaseException:
         return EngineDeadError()
 
+    @property
+    def engine_core_failure(self) -> str | None:
+        # With multiple API workers, their parent reports the Core exit codes.
+        if self._client_count > 1:
+            return None
+        resources = self.engine_core.resources
+        manager = resources.engine_manager
+        if manager is not None and (reason := manager.failure_reason):
+            return reason
+        if resources.received_engine_dead:
+            return "EngineCore reported a fatal error."
+        return None
+
     async def init_weight_transfer_engine(
         self, request: WeightTransferInitRequest
     ) -> None:

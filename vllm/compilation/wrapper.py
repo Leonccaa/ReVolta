@@ -3,6 +3,7 @@
 
 import os
 import sys
+import threading
 from abc import abstractmethod
 from collections.abc import Callable, Generator
 from contextlib import contextmanager, nullcontext
@@ -75,6 +76,9 @@ class TorchCompileWithNoGuardsWrapper:
         is_encoder: bool = False,
     ) -> None:
         self.compiled = False
+        # The forward's own code: dispatch swaps the class's code object for
+        # the compiled one while a call runs, so read it before any call.
+        self._original_code = self.__class__.forward.__code__
         self._compile_prefix = compile_prefix
         self._is_encoder = is_encoder
 
@@ -205,7 +209,7 @@ class TorchCompileWithNoGuardsWrapper:
 
     def original_code_object(self) -> CodeType:
         """Return the original code object of the forward method."""
-        return self.__class__.forward.__code__
+        return self._original_code
 
     def bytecode_hook(self, old_code: CodeType, new_code: CodeType) -> None:
         """Hook to save the compiled bytecode for direct execution."""
@@ -282,13 +286,35 @@ class TorchCompileWithNoGuardsWrapper:
 
         See https://dev-discuss.pytorch.org/t/what-is-the-relationship-requirement-among-original-bytecode-transformed-bytecode-and-bytecode-returned-by-hooks-in-dynamo/1693/7 for more details.
         """  # noqa: E501 line too long
-        original = self.original_code_object()
-        assert self._compiled_bytecode is not None
-        self.__class__.forward.__code__ = self._compiled_bytecode
+        compiled = self._compiled_bytecode
+        assert compiled is not None
+        cls = self.__class__
+        # Two threads may run the same module at once (the main runner and a
+        # prefill lane share the model): the first swaps the compiled code in
+        # and the last one out restores the original, so neither runs the
+        # other's restored code nor saves the compiled code as the original.
+        with _DISPATCH_LOCK:
+            depth = _DISPATCH_DEPTH.get(cls, 0)
+            if depth == 0:
+                cls.forward.__code__ = compiled
+            else:
+                assert cls.forward.__code__ is compiled, (
+                    f"{cls.__name__} runs two different compiled forwards at once"
+                )
+            _DISPATCH_DEPTH[cls] = depth + 1
         try:
             yield
         finally:
-            self.__class__.forward.__code__ = original
+            with _DISPATCH_LOCK:
+                _DISPATCH_DEPTH[cls] -= 1
+                if _DISPATCH_DEPTH[cls] == 0:
+                    del _DISPATCH_DEPTH[cls]
+                    cls.forward.__code__ = self._original_code
+
+
+# Calls inside _dispatch_to_compiled_code, per class whose forward is swapped.
+_DISPATCH_LOCK = threading.Lock()
+_DISPATCH_DEPTH: dict[type, int] = {}
 
 
 def reset_compile_wrapper(model: torch.nn.Module) -> None:

@@ -218,3 +218,48 @@ def test_grouped_route_matches_triton_lse_route(e4m3, packed, monkeypatch):
         torch.testing.assert_close(
             out[:rows], expected_out[:rows], rtol=1e-2, atol=3e-3
         )
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or not current_platform.is_device_capability(70),
+    reason="SM70 grouped page4 route",
+)
+def test_fp16_h8_grouped_prefill_matches_triton():
+    generator = torch.Generator().manual_seed(816)
+    rows = 256
+    page, pages, heads, dim = 4, 768, 8, 256
+    positions = torch.arange(4096, 4096 + rows)
+    indices = _selection(positions, generator).cuda()
+    local = torch.empty_like(indices)
+    qsa_localize_dcp_indices(
+        indices,
+        local,
+        dcp_world_size=WORLD,
+        dcp_rank=1,
+        interleave_size=INTERLEAVE,
+        local_block_size=page,
+    )
+    requests = torch.zeros(rows, dtype=torch.int32, device="cuda")
+    table = (
+        (torch.randperm(pages, generator=generator) + 1).to(torch.int32)[None].cuda()
+    )
+    q = (torch.randn((rows, heads, dim), generator=generator) * 0.3).half().cuda()
+    cache = torch.randn((pages + 1, 2, page, 1, dim), generator=generator) * 0.5
+    k_cache, v_cache = cache.half().cuda().unbind(1)
+    args = (q, k_cache, v_cache, local, table, requests)
+
+    expected_out = torch.empty_like(q, dtype=torch.float32)
+    expected_lse = torch.empty((rows, heads), dtype=torch.float32, device=q.device)
+    qsa_sparse_paged_attention(
+        *args, expected_out, kv_cache_dtype="float16", lse=expected_lse
+    )
+    out = torch.full_like(expected_out, torch.nan)
+    lse = torch.full_like(expected_lse, torch.nan)
+    local_width = qsa_dcp_local_selection_width(TOPK, RATIO, WORLD, INTERLEAVE, WIDTH)
+    written = qsa_dcp_sparse_paged_attention_sm70_grouped_page4(
+        *args, out, lse, "float16", 1.0, 1.0, local_width=local_width
+    )
+    assert written == rows
+    torch.testing.assert_close(out, expected_out, atol=2e-3, rtol=1e-2)
+    # The grouped wrapper already converts the kernel's natural-log LSE to base 2.
+    torch.testing.assert_close(lse, expected_lse, atol=1e-3, rtol=0)

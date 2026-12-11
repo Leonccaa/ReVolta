@@ -26,6 +26,7 @@ from dataclasses import dataclass
 import torch
 
 from vllm.models.qwen4_exp.nvidia.ops.qsa_index_codec import load_index_int8_scale
+from vllm.models.qwen4_exp.nvidia.ops.sm70_qsa_tuning import sm70_qsa_tuning
 from vllm.triton_utils import tl, triton
 
 # Rows per segment: four rows fill the 16 dot lanes; eight (two query blocks) spill on
@@ -102,7 +103,7 @@ def _build_segments(
     tl.store(visible + row, vis, row < num_rows)
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["num_columns", "num_pages", "num_requests"])
 def _segment_scores(
     q,
     cache,
@@ -411,12 +412,14 @@ def request_segments_unsupported(
 
     if page_table.ndim != 2 or page_table.shape[0] < 2:
         return "single_request"
+    # The request-segment scorer's launcher takes at most 256 rows.
     if not 0 < q.shape[0] <= 256:
         return "rows"
+    tuning = sm70_qsa_tuning()
     # Fewer than two rows per request on average (MTP drafting steps, including
     # CUDA-graph padding): one-row segments read the keys as often as the paged
     # scorer with a quarter of its programs, which measured 0-15% slower.
-    if q.shape[0] < 2 * page_table.shape[0]:
+    if q.shape[0] < tuning.request_segments_min_rows_per_request * page_table.shape[0]:
         return "one_row_per_request"
     if q.dtype != torch.float16 or k_cache.dtype not in (torch.float16, torch.int8):
         return "dtype"

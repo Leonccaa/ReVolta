@@ -51,6 +51,33 @@ class ncclUniqueId(ctypes.Structure):
     _fields_ = [("internal", ctypes.c_byte * 128)]
 
 
+NCCL_CONFIG_UNDEF_INT = -(2**31)
+
+
+class ncclConfig_t(ctypes.Structure):
+    """ncclConfig_t as of NCCL 2.17 (the fields up to netName). NCCL starts
+    from its defaults, copies ``size`` bytes and reads the fields ``version``
+    has, so later libraries accept it."""
+
+    _fields_ = [
+        ("size", ctypes.c_size_t),
+        ("magic", ctypes.c_uint),
+        ("version", ctypes.c_uint),
+        ("blocking", ctypes.c_int),
+        ("cgaClusterSize", ctypes.c_int),
+        ("minCTAs", ctypes.c_int),
+        ("maxCTAs", ctypes.c_int),
+        ("netName", ctypes.c_char_p),
+    ]
+
+    @classmethod
+    def create(cls, max_ctas: int) -> "ncclConfig_t":
+        undef = NCCL_CONFIG_UNDEF_INT
+        return cls(
+            ctypes.sizeof(cls), 0xCAFEBEEF, 21700, undef, undef, undef, max_ctas, None
+        )
+
+
 cudaStream_t = ctypes.c_void_p
 buffer_type = ctypes.c_void_p
 
@@ -160,6 +187,20 @@ class NCCLLibrary:
             "ncclCommInitRank",
             ncclResult_t,
             [ctypes.POINTER(ncclComm_t), ctypes.c_int, ncclUniqueId, ctypes.c_int],
+        ),
+        # ncclResult_t  ncclCommInitRankConfig(
+        #   ncclComm_t* comm, int nranks, ncclUniqueId commId, int rank,
+        #   ncclConfig_t* config);
+        Function(
+            "ncclCommInitRankConfig",
+            ncclResult_t,
+            [
+                ctypes.POINTER(ncclComm_t),
+                ctypes.c_int,
+                ncclUniqueId,
+                ctypes.c_int,
+                ctypes.POINTER(ncclConfig_t),
+            ],
         ),
         # ncclResult_t  ncclAllReduce(
         #   const void* sendbuff, void* recvbuff, size_t count,
@@ -358,6 +399,8 @@ class NCCLLibrary:
                     f.argtypes = func.argtypes
                     _funcs[func.name] = f
                 except AttributeError:
+                    if func.name == "ncclCommInitRankConfig":
+                        continue  # NCCL < 2.14; only asked for with max_ctas
                     if func.name in [
                         "ncclCommWindowRegister",
                         "ncclCommWindowDeregister",
@@ -422,6 +465,21 @@ class NCCLLibrary:
         self.NCCL_CHECK(
             self._funcs["ncclCommInitRank"](
                 ctypes.byref(comm), world_size, unique_id, rank
+            )
+        )
+        return comm
+
+    def ncclCommInitRankConfig(
+        self, world_size: int, unique_id: ncclUniqueId, rank: int, max_ctas: int
+    ) -> ncclComm_t:
+        """Like ncclCommInitRank, with at most ``max_ctas`` CTAs per kernel."""
+        if "ncclCommInitRankConfig" not in self._funcs:
+            raise RuntimeError("NCCL >= 2.17 is needed to cap a communicator's CTAs")
+        comm = ncclComm_t()
+        config = ncclConfig_t.create(max_ctas)
+        self.NCCL_CHECK(
+            self._funcs["ncclCommInitRankConfig"](
+                ctypes.byref(comm), world_size, unique_id, rank, ctypes.byref(config)
             )
         )
         return comm

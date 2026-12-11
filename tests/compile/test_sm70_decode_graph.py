@@ -301,7 +301,7 @@ def test_qwen38_hybrid_ple_decode_uses_local_module(monkeypatch) -> None:
 
 
 def test_qwen38_hybrid_ple_skips_decode_offload_request(monkeypatch) -> None:
-    from vllm.v1.ple_offload.connector import PleOffloadConnector
+    from vllm.v1.ple_offload.connector import _Channel
 
     set_lazy_env(monkeypatch, "VLLM_SM70_QWEN38_HYBRID_PLE", "1")
     launches: list[tuple[int, int]] = []
@@ -309,12 +309,8 @@ def test_qwen38_hybrid_ple_skips_decode_offload_request(monkeypatch) -> None:
         _launch=lambda num_reqs, num_tokens: launches.append((num_reqs, num_tokens))
     )
 
-    PleOffloadConnector.prepare_forward(
-        connector, 1, 1, dummy_run=False, use_local_model=True
-    )
-    PleOffloadConnector.prepare_forward(
-        connector, 1, 8192, dummy_run=False, use_local_model=False
-    )
+    _Channel.prepare_forward(connector, 1, 1, dummy_run=False, use_local_model=True)
+    _Channel.prepare_forward(connector, 1, 8192, dummy_run=False, use_local_model=False)
 
     assert launches == [(1, 8192)]
 
@@ -377,14 +373,14 @@ def test_qwen38_shared_defaults_match_operator_admission(
 
 @pytest.mark.parametrize("tokens", [1, 5])
 def test_hybrid_ple_admits_target_decode_widths(monkeypatch, tokens):
-    from vllm.v1.ple_offload.connector import PleOffloadConnector
+    from vllm.v1.ple_offload.connector import _Channel
 
     monkeypatch.setenv("VLLM_SM70_QWEN38_HYBRID_PLE", "1")
     launches = []
     connector = SimpleNamespace(_launch=lambda *args: launches.append(args))
-    PleOffloadConnector.prepare_forward(connector, 1, tokens, False, True)
+    _Channel.prepare_forward(connector, 1, tokens, False, True)
     assert launches == []
-    PleOffloadConnector.prepare_forward(connector, 1, tokens, False, False)
+    _Channel.prepare_forward(connector, 1, tokens, False, False)
     assert launches == [(1, tokens)]
 
 
@@ -423,7 +419,7 @@ def test_shared_capture_context_reaches_target_and_draft(
     monkeypatch.setattr(cg, "graph_capture", lambda **kwargs: nullcontext())
     monkeypatch.setattr(cg, "is_global_first_rank", lambda: False)
     monkeypatch.setattr(torch.cuda, "CUDAGraph", object)
-    monkeypatch.setattr(torch.cuda, "graph", lambda *args: nullcontext())
+    monkeypatch.setattr(torch.cuda, "graph", lambda *args, **kwargs: nullcontext())
     monkeypatch.setattr(
         cg,
         "get_offloader",
@@ -434,6 +430,7 @@ def test_shared_capture_context_reaches_target_and_draft(
     manager = object.__new__(cg.CudaGraphManager)
     manager.device = torch.device("cpu")
     manager.pool = None
+    manager.capture_context = SimpleNamespace(stream=None)
     manager.graphs = {}
     manager._capture_descs = {
         mode: [
@@ -502,6 +499,9 @@ def test_v2_capture_compilation_time_includes_specialized_models(monkeypatch, hc
     target.vllm_config = config
     target.scheduler_config = config.scheduler_config
     target.model = torch.nn.Identity()
+    # Not the HC prefill shape, so preparing the HC SP model skips the TP peer
+    # setup and only builds the compiled view this test times.
+    target.config = SimpleNamespace(hidden_size=64, hc_count=0)
     target._sm70_decode_graph_model = None
     draft = draft_module.Qwen4ExpMTP.__new__(draft_module.Qwen4ExpMTP)
     torch.nn.Module.__init__(draft)
@@ -514,6 +514,7 @@ def test_v2_capture_compilation_time_includes_specialized_models(monkeypatch, hc
     )
     torch.nn.Module.__init__(wrapped)
     wrapped.language_model = target
+    wrapped.encoder_only = False
 
     starts = []
     entries = []

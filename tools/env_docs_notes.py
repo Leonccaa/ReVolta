@@ -104,6 +104,30 @@ NOTES: dict[str, dict[str, str]] = {
         ),
         metrics="",
     ),
+    "VLLM_SM70_HOST_KV_COMPARE_REPLICAS": dict(
+        section="developer",
+        tradeoff=(
+            "Set 1 to log mismatches between encoded K/V and scale rows from "
+            "same-head DCP1 Host KV replicas. Works with either host layout. "
+            "The readback adds latency."
+        ),
+    ),
+    "VLLM_SM70_HOST_KV_HOT_MODE": dict(
+        section="developer",
+        tradeoff=(
+            "`lend` or `shared`: overrides "
+            "`kernel_config.long_context_kv.host_hot_mode`, the prefill lane's "
+            "hot map with the shared GPU region."
+        ),
+    ),
+    "VLLM_SM70_HOST_KV_SHARED_CHECK": dict(
+        section="developer",
+        tradeoff=(
+            "Set 1 with `host_hot_mode=shared` to check the shared hot map's "
+            "invariants at every main step head and log violations (the lane "
+            "side is not checked). Adds one synchronization per step."
+        ),
+    ),
     "VLLM_SM70_MTP_KV_ONLY_PREFILL": dict(
         section="promoted",
         since="0.2.0",
@@ -155,6 +179,43 @@ NOTES: dict[str, dict[str, str]] = {
         tradeoff=(
             "How long startup waits for the PLE offload worker. Raise it on slow "
             "storage; the reference deployment uses 1200."
+        ),
+        metrics="",
+    ),
+    "VLLM_HOST_MEMORY_PREFLIGHT": dict(
+        section="deployment",
+        since="0.2.2",
+        range="error, warn, off",
+        tradeoff=(
+            "Checks the CPU KV pool, explicit PLE host budget, and reserves "
+            "before workers start. `error` stops startup on shortage, `warn` "
+            "logs it, and `off` skips the combined check. The separate "
+            "automatic full-table PLE check still applies."
+        ),
+        metrics="",
+    ),
+    "VLLM_HOST_MEMORY_WORKER_RESERVE_GIB": dict(
+        section="deployment",
+        since="0.2.2",
+        range="non-negative GiB per local worker",
+        tradeoff=(
+            "Adds host-memory headroom for each local worker's runtime growth "
+            "in the combined startup check. The default 0 adds no reserve."
+        ),
+        metrics="",
+    ),
+    "VLLM_WORKER_MALLOC_MMAP_THRESHOLD": dict(
+        section="deployment",
+        since="0.3.0",
+        range="bytes, up to 2147483647; 0 = glibc default",
+        tradeoff=(
+            "Host allocations of at least this size in a multiprocessing GPU "
+            "worker get their own mapping, returned to the system when "
+            "freed; each such allocation pays its page faults again. Over 40 "
+            "turns of a 300-image dialogue (Qwen3.8 Flash-Next, TP4) the TP "
+            "rank 0 worker's RSS grew by 477 MiB at 1 MiB against 1,513 MiB "
+            "with glibc's default. The Qwen QSA profiles set 1 MiB; set 0 for "
+            "glibc's behaviour."
         ),
         metrics="",
     ),
@@ -396,6 +457,24 @@ NOTES: dict[str, dict[str, str]] = {
         tradeoff=(
             "Faster GDN projection plans for some batch sizes; needs "
             "`VLLM_SM70_QWEN38_GDN_NO_PACK`."
+        ),
+        metrics="",
+    ),
+    "VLLM_SM70_MOE_GEMM_LAUNCHES": dict(
+        section="profile",
+        since="0.2.2",
+        range=(
+            "`;`-separated `desc|cta_m x cta_n x cta_k:splits:swizzle:mgroup` entries"
+        ),
+        tradeoff=(
+            "Fixes the TurboMind launch of the listed grouped (MoE) GEMM descriptors "
+            "instead of measuring them at startup; dense GEMMs keep their own "
+            "selection. An explicit value replaces the whole "
+            "table, so copy the entries you want to keep. Set `TM_GEMM_TRACE=1` "
+            "to see each descriptor string and the chosen launch. The fused "
+            "Qwen4 FP8 MoE W13 decode goes through TurboMind up to 16 rows and "
+            "launches 17 to 64 rows directly; its indexed prefill uses a usable "
+            "entry when it is dispatched with more than one group."
         ),
         metrics="",
     ),

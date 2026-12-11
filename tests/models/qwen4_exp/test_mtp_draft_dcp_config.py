@@ -43,6 +43,7 @@ def _config(*, method="mtp", m5=True, long_context=True, dcp=2, block_size=1664)
         ),
         speculative_config=SimpleNamespace(method=method) if method else None,
         scheduler_config=SimpleNamespace(max_num_batched_tokens=16),
+        main_step_max_tokens=lambda: 16,
         num_speculative_tokens=3,
     )
 

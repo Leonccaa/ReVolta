@@ -832,7 +832,6 @@ def _dflash2_compact_target_row(
     TOP_K: tl.constexpr,
     BLOCK_K: tl.constexpr,
     LIMIT_K: tl.constexpr,
-    KEEP_CUTOFF_TIES: tl.constexpr = False,
 ):
     offsets = tl.arange(0, BLOCK_K)
     mask = offsets < TOP_K
@@ -847,22 +846,18 @@ def _dflash2_compact_target_row(
         other=float("-inf"),
     ).to(tl.float32)
     # Candidates are score-descending, with ascending vocabulary IDs at ties.
-    # Cutoff-tie policy follows 1Cat v1.5.4 (1fa9c438bc). DFlash2 keeps
-    # its existing exact-prefix contract via the default control value.
-    if KEEP_CUTOFF_TIES and LIMIT_K < TOP_K:
-        cutoff = tl.load(target_logits_ptr + row * target_stride + LIMIT_K - 1)
-        mask &= logits >= cutoff
-    else:
-        mask &= offsets < LIMIT_K
+    mask &= (offsets < LIMIT_K) & (logits > -float("inf"))
     logits = tl.where(mask, logits, float("-inf"))
 
-    # Apply nucleus filtering within the retained top-k support.
-    row_max = tl.max(logits, axis=0)
-    unnormalized = tl.where(mask, tl.exp(logits - row_max), 0.0)
-    normalizer = tl.sum(unnormalized, axis=0)
-    probs = unnormalized / normalizer
-    cumulative_before = tl.cumsum(probs, axis=0) - probs
-    keep = mask & ((top_p >= 1.0) | (cumulative_before < top_p))
+    # Accumulate weights directly so FP32 normalization cannot leave the
+    # cumulative mass below p after the last nonzero weight.
+    keep = mask
+    if top_p < 1.0:
+        row_max = tl.max(logits, axis=0)
+        weights = tl.where(mask, tl.exp(logits - row_max), 0.0).to(tl.float64)
+        threshold = top_p.to(tl.float64) * tl.sum(weights, axis=0)
+        cumulative_before = tl.cumsum(weights, axis=0) - weights
+        keep &= cumulative_before < threshold
     logits = tl.where(keep, logits, float("-inf"))
 
     kept_max = tl.max(logits, axis=0)
@@ -1221,7 +1216,6 @@ def _greedy_draft_sparse_topk_rejection_kernel(
                 TOP_K=TOP_K,
                 BLOCK_K=BLOCK_K,
                 LIMIT_K=LIMIT_K,
-                KEEP_CUTOFF_TIES=True,
             )
             proposed = tl.load(draft_sampled_ptr + row + 1)
             proposed_logit = tl.max(
@@ -1246,7 +1240,6 @@ def _greedy_draft_sparse_topk_rejection_kernel(
         TOP_K=TOP_K,
         BLOCK_K=BLOCK_K,
         LIMIT_K=LIMIT_K,
-        KEEP_CUTOFF_TIES=True,
     )
     if row < end - 1:
         # Residual for a one-hot draft: remove the rejected token, but keep
@@ -1292,8 +1285,8 @@ def greedy_draft_sparse_topk_rejection_sample(
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Sample an FP32 T=1 shortlist with score/ID tie order.
 
-    With target_top_k, include cutoff ties within the supplied shortlist
-    before applying top-p. Otherwise the shortlist is already truncated.
+    With target_top_k, keep exactly that prefix before applying top-p.
+    Otherwise the shortlist is already truncated.
     ID and score rows must share a stride and follow the verifier row order.
     """
     num_reqs = cu_num_logits.shape[0] - 1

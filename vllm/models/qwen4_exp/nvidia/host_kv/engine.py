@@ -17,6 +17,7 @@ from typing import Any
 
 import torch
 
+from vllm import envs
 from vllm.config import VllmConfig
 from vllm.logger import init_logger
 from vllm.v1.kv_cache_interface import (
@@ -26,7 +27,13 @@ from vllm.v1.kv_cache_interface import (
     UniformTypeKVCacheSpecs,
 )
 
-from .history import TAIL_GROUPS, HostHistoryShape, HostHistoryStore, hot_alias_view
+from .history import (
+    TAIL_GROUPS,
+    HostHistoryRunnerView,
+    HostHistoryShape,
+    HostHistoryStore,
+    hot_alias_view,
+)
 
 logger = init_logger(__name__)
 
@@ -160,7 +167,8 @@ def build_host_history_store(
         slots_per_block=plan.hot_slots_per_block,
         max_requests=vllm_config.scheduler_config.max_num_seqs,
         selection_width=selection_width,
-        max_write_rows=vllm_config.scheduler_config.max_num_batched_tokens,
+        # The main path's largest step, as the plan bills it.
+        max_write_rows=plan.geometry.hot_max_write_rows,
         row_groups=plan.geometry.hot_row_groups,
         tail_groups=plan.geometry.hot_tail_groups if mla else TAIL_GROUPS,
         dcp_world_size=dcp_world,
@@ -175,6 +183,7 @@ def build_host_history_store(
         staged_writethrough=getattr(long_context, "staged_writethrough", True),
         prefill_gather=getattr(long_context, "prefill_gather", "union"),
         prefill_insert_age=getattr(long_context, "prefill_insert_age", "old"),
+        hot_mode=plan.host_hot_mode,
     )
     # Check before allocating (and again before publishing layer bindings).
     fixed_bytes = sum(shape.fixed_device_memory_bytes().values())
@@ -211,6 +220,22 @@ def build_host_history_store(
         raise ValueError(
             "Host history fixed allocation accounting differs from its shape"
         )
+    if (
+        envs.VLLM_SM70_HOST_KV_COMPARE_REPLICAS
+        and not mla
+        and parallel.decode_context_parallel_size == 1
+        and parallel.tensor_parallel_size
+        == 2 * vllm_config.model_config.get_total_num_kv_heads()
+    ):
+        from .replica_debug import ReplicaWriteDebug
+
+        speculative = vllm_config.speculative_config
+        draft_steps = (speculative.num_speculative_tokens or 0) if speculative else 0
+        store.replica_debug = ReplicaWriteDebug(shape, names, device, draft_steps)
+    if plan.lane_view:
+        # The prefill lane's runner state, billed by the plan: its writes are
+        # one lane chunk at most.
+        store.lane_view = HostHistoryRunnerView(store, plan.lane_view_rows)
     for name, layer in zip(names, layers):
         layer.host_history = store.layer(name)
     logger.info(
@@ -222,7 +247,7 @@ def build_host_history_store(
         shape.num_blocks,
         shape.num_layers,
         layout.num_pages * layout.worker_bytes / (1 << 30),
-        layout.num_pages * layout.worker_bytes * layout.num_workers / (1 << 30),
+        layout.num_pages * layout.row_bytes / (1 << 30),
         shape.hot_slots,
         shape.rows_per_pass,
         shape.prefill_gather,

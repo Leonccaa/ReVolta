@@ -10,7 +10,10 @@ from typing import TYPE_CHECKING, Any
 
 from vllm.logger import init_logger
 from vllm.revolta_profiles import qwen_qsa
-from vllm.revolta_profiles.base import RevoltaModelProfile, RevoltaProfileContext
+from vllm.revolta_profiles.base import (
+    RevoltaModelProfile,
+    RevoltaProfileContext,
+)
 
 if TYPE_CHECKING:
     from vllm.config.vllm import VllmConfig
@@ -48,10 +51,50 @@ class Qwen38FlashNextProfile(RevoltaModelProfile):
     # when the target is 0). The serving profile resolves the target to 0, so
     # this tier applies only when a positive target is set explicitly.
     AWQ_DFLASH_PLANAR_KV_MIXED_PREFILL_DEFAULTS = {"VLLM_V2_CUDAGRAPH_MEM_MIB": "1150"}
-    # Images default to 1 MP each (see the ProcessingInfo).
-    MM_LIMITS = {"image": 16, "video": 1}
+    # Images default to 1 MP each (see the ProcessingInfo). A chat that resends
+    # its earlier images counts them again; the context bounds a request first.
+    MM_LIMITS = {"image": 128, "video": 1}
+    # Eight frames, so a video keeps four temporal positions (the encoder
+    # pairs frames), each about 0.5 MP by the video pixel default (see the
+    # ProcessingInfo): a video still takes at most about 2,048 tokens.
+    MM_VIDEO_NUM_FRAMES = 8
+    # Multimodal encoder outputs are cached in an ECCPUConnector host region.
+    EC_CPU_CACHE_DEFAULT = True
     # Dynamic DFlash2 schedule with seven drafts.
     DFLASH2_K7_SCHEDULE = [(1, 3, 7), (4, 4, 3), (5, 8, 4)]
+
+    @classmethod
+    def prefill_lane_defaults(cls, ctx: RevoltaProfileContext) -> dict[str, Any]:
+        # The largest main-path kernels that need all their CTAs at once, on
+        # V100 (cuobjdump of csrc): the cooperative HC kernels (MTP draft HC at
+        # 10 rows: 160 CTAs, 8 per SM; M = 1 up/mix push: 160 CTAs, 8 per SM)
+        # take 20 SMs; the NVLink HC LL up kernels take at most 13.
+        # Restricted-tier chunks of 8192 tokens (planned as five 1632-token
+        # state blocks), as on Qwen4-35B. Against three (4896), on four PCIe V100s
+        # (TP4/DCP2 host KV, MTP, two long prefills and four decodes): long
+        # prefill 13% faster, a third fewer collectives per job, the worst
+        # request's time per output token 16% lower but the median 6%
+        # (1.5 ms) higher, memory the same.
+        return {
+            "enabled": True,
+            "main_coresident_sms": 20,
+            "chunk_tokens": 8192,
+            # Long prompts take turns in the lane (capped at max_num_seqs).
+            # Four PCIe V100s, TP4/DCP2 host KV with MTP, sixteen: 69 lane
+            # jobs ran with none failed, and every concurrent long prompt
+            # retrieved its own code. No limit of the lane's own (max_jobs).
+            # Images and video take the lane too.
+            "multimodal": True,
+            # Only block tables and attention metadata are left after the KV
+            # cache (4 MiB per rank at 16 requests of 524288 tokens); see the
+            # Qwen4-35B profile.
+            "post_kv_reserve_mib": 64,
+            # The main path's step: one 1632-token state block beside 16
+            # decodes, with room for 7 draft tokens each; see the Qwen4-35B
+            # profile.
+            "main_step_tokens": 1632 + 16 * 8,
+            "min_prompt_tokens": 2 * 1632,
+        }
 
     @classmethod
     def has_qsa_capability(cls, model_config: Any) -> bool:
@@ -105,6 +148,14 @@ class Qwen38FlashNextProfile(RevoltaModelProfile):
                 getattr(model_config, "quantization", None) == "awq"
                 or revolta_profile.has_nvfp4_weights(model_config)
             )
+        )
+
+    @classmethod
+    def hc_sp_default(cls, model_config: Any, mode: "InterconnectMode | None") -> bool:
+        """Also on PCIe, with or without P2P (without P2P it was not
+        measured). Figures in docs/getting-started.md (Launch)."""
+        return mode in ("pex_p2p", "no_p2p") or super().hc_sp_default(
+            model_config, mode
         )
 
     @classmethod
@@ -190,6 +241,8 @@ class Qwen38FlashNextProfile(RevoltaModelProfile):
     def apply_env_defaults(cls, model_config: Any, *args: Any, **kwargs: Any) -> None:
         from vllm import revolta_profile
 
+        if kwargs.get("interconnect_mode") == "no_p2p":
+            revolta_profile.withdraw_custom_ar_defaults()
         revolta_profile._apply_profile_defaults(
             cls.env_defaults(model_config, *args, **kwargs)
         )
@@ -290,6 +343,20 @@ class Qwen38FlashNextProfile(RevoltaModelProfile):
 
         revolta_profile._apply_profile_defaults(cls.AWQ_MTP_WIDE_VERIFY_DEFAULTS)
         return True
+
+    @classmethod
+    def kernel_config_defaults(cls, vllm_config: "VllmConfig") -> dict[str, Any]:
+        from vllm.config.kernel import Sm70GdnTuningConfig, Sm70PleTuningConfig
+
+        defaults: dict[str, Any] = {
+            "sm70_ple_tuning": Sm70PleTuningConfig(),
+            "sm70_gdn_tuning": Sm70GdnTuningConfig(),
+            **qwen_qsa.sm70_qsa_tuning_defaults(),
+        }
+        # The paged H6 reader still checks six-head, one-KV-head geometry.
+        if vllm_config.parallel_config.decode_context_parallel_size == 1:
+            defaults["sm70_qsa_paged_h6_dcp1"] = True
+        return defaults
 
     @classmethod
     def mm_limits_default(cls) -> dict[str, int] | None:

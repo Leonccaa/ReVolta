@@ -1346,11 +1346,28 @@ def test_sparse_target_rejection_accepts_official_sampling_contract(num_reqs):
     assert _supports_sparse_sampling_contract(rejection_sampler, input_batch)
 
 
-def test_sparse_target_rejection_rejects_mixed_prefill_batch():
+def test_sparse_target_rejection_keeps_mixed_prefill_batch_dense(monkeypatch):
+    # The sampling contract admits a request in prefill (MTP compact sampling
+    # takes it as a one-row request); DFlash2 still samples such batches densely.
     rejection_sampler, input_batch = _sparse_sampling_contract_fixture(4)
     input_batch.is_prefilling_np[2] = True
+    assert _supports_sparse_sampling_contract(rejection_sampler, input_batch)
 
-    assert not _supports_sparse_sampling_contract(rejection_sampler, input_batch)
+    input_batch.has_structured_output_reqs = False
+    speculator = SimpleNamespace(get_sparse_draft_logits=Mock())
+    monkeypatch.setattr(sparse_rejection, "DFlash2Speculator", SimpleNamespace)
+    monkeypatch.setattr(sparse_rejection, "sm70_dflash2_enabled", lambda *_: True)
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _: (7, 0))
+    out = sparse_rejection.try_dflash2_sparse_target_rejection(
+        SimpleNamespace(get_topk_tokens_and_logits=Mock()),
+        speculator,
+        rejection_sampler,
+        SimpleNamespace(device=torch.device("cuda")),
+        input_batch,
+        None,
+    )
+    assert out is None
+    speculator.get_sparse_draft_logits.assert_not_called()
 
 
 @pytest.mark.parametrize(
@@ -1395,33 +1412,23 @@ def test_sparse_target_rejection_falls_back_for_unsupported_sampling(
 @pytest.mark.skipif(
     os.environ.get("TRITON_INTERPRET") != "1", reason="CPU Triton interpreter required"
 )
-@pytest.mark.parametrize("single_row", [False, True], ids=["top20-tie", "single-row"])
+@pytest.mark.parametrize(
+    "single_row", [False, True], ids=["uniform-rows", "single-row"]
+)
 def test_sparse_target_rejection_preserves_dense_filter_input(monkeypatch, single_row):
     rejection, batch = _sparse_sampling_contract_fixture(2)
     rejection.sampler.reasoning_eos = None
     states = rejection.sampler.sampling_states
     states.vocab_size = 32768
-    if single_row:
-        # At temperature 1.34 the top-20 nucleus boundary is close enough to
-        # 0.95 to trigger the existing reference check, even without strict k.
-        states.temperature.np[0] = 1.34
-        batch.cu_num_logits_np = np.array([0, 1, 3])
-        logits = torch.full((3, states.vocab_size), -20.0)
-        ids = torch.randperm(
-            states.vocab_size, generator=torch.Generator().manual_seed(425)
-        )[:24]
-        logits[0, ids[:18]] = 2.0
-        logits[0, ids[18:]] = 1.0
-        logits[1:, :64] = torch.linspace(4.0, -8.0, 64)
-    else:
-        # All ties fit in the top-64 probe. The dense full-vocabulary search
-        # can retain 24 tokens at p=0.99, not just the first 20.
-        states.top_p.np[:] = 0.99
-        batch.cu_num_logits_np = np.array([0, 2, 4])
-        logits = torch.arange(states.vocab_size).remainder(257) / 16 - 16
-        logits = logits.repeat(4, 1)
-        logits[:, :18] = torch.tensor(1.4, dtype=torch.float16).float()
-        logits[:, 18:24] = 1.0
+    rejection.compact_window = 64
+    # FP32 temperature scaling can make an unseen low-ID score tie with
+    # every boundary candidate returned by the raw-score window.
+    states.temperature.np[:] = 1.6
+    batch.cu_num_logits_np = np.array([0, 1, 3] if single_row else [0, 2, 4])
+    logits = torch.full((batch.cu_num_logits_np[-1], states.vocab_size), -20.0)
+    logits[:, :65] = 1.600000262260437
+    logits[:, 0] = 1.6000001430511475
+    logits[:, 65:83] = 2.0
     batch.has_structured_output_reqs = False
     batch.logits_indices = torch.arange(logits.shape[0])
     batch.expanded_idx_mapping = torch.from_numpy(
@@ -1437,8 +1444,8 @@ def test_sparse_target_rejection_preserves_dense_filter_input(monkeypatch, singl
     )
 
     def probe(_, width):
-        values, ids = logits.topk(width, dim=-1)
-        return ids, values, fallback
+        ids = logits.argsort(dim=-1, descending=True, stable=True)[:, :width]
+        return ids, logits.gather(-1, ids), fallback
 
     model = SimpleNamespace(
         get_topk_tokens_and_logits=Mock(),

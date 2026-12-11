@@ -12,6 +12,7 @@ upstream.
 
 import json
 import os
+from dataclasses import asdict
 from typing import TYPE_CHECKING, Any, Literal
 
 from vllm import envs
@@ -32,9 +33,44 @@ InterconnectMode = Literal["pex_p2p", "no_p2p", "nvlink"]
 
 CUSTOM_AR_DEFAULTS = {"VLLM_SM70_CAR_VMM_SAFE": "1"}
 
+
+def drop_custom_ar_graph_reserve(defaults: dict[str, str]) -> None:
+    """The reserve tiers assume the custom all-reduce; see the profile
+    INVENTORY.md. Without it, leave the reserve to profiling."""
+    defaults.pop("VLLM_V2_CUDAGRAPH_MEM_MIB", None)
+
+
+def withdraw_custom_ar_defaults() -> None:
+    """Under no_p2p, take back the custom all-reduce defaults and the graph
+    reserve that an earlier stage wrote: EngineArgs applies the defaults
+    before the placement is known, under the PCIe fallback. Explicit values
+    stay, recorded as such. The caller then applies its defaults, which
+    exports the provenance."""
+    for name in (*CUSTOM_AR_DEFAULTS, "VLLM_V2_CUDAGRAPH_MEM_MIB"):
+        value = os.environ.get(name)
+        if value is None:
+            continue
+        if _PROFILE_VALUES.get(name) == value:
+            del os.environ[name], _PROFILE_VALUES[name]
+        elif name not in _PROFILE_VALUES and name not in _INHERITED_PROVENANCE:
+            _INITIAL_ENV.setdefault(name, value)
+
+
 # Config defaults have their own audit namespace; never add them to the W9
 # environment inventory or use environment provenance to resolve them.
 KERNEL_DEFAULTS = {"ple_disk_cascade": False}
+
+
+def sm70_tp4_push_defaults(interconnect: str) -> tuple[int, int]:
+    """Return the ordinary and sum2 caps for an admitted SM70 TP4 group."""
+    if interconnect == "pex_p2p":
+        # Four PCIe V100s crossed over between 240 and 260 KiB on 12-06.
+        return 240 * 1024, 240 * 1024
+    # Four NVLink V100s (all six pairs NV2) on 12-06: push beat custom pull
+    # and NCCL, and fused sum2 beat a local add plus push, at every size up
+    # to the 320 KiB slot. The limit is the slot, not a measured crossover.
+    return 320 * 1024, 320 * 1024
+
 
 # Include the entire deployment inventory in the audit, even entries whose
 # defaults remain upstream. In particular, never write the three FP16 flags.
@@ -180,13 +216,18 @@ def all_visible_devices_sm70() -> bool:
 
 
 def frontend_interconnect_mode(
-    *, disable_custom_all_reduce: bool = False, device_ids: tuple[int, ...] = ()
+    *,
+    tensor_parallel_size: int,
+    disable_custom_all_reduce: bool = False,
+    device_ids: tuple[int, ...] = (),
 ) -> InterconnectMode:
     """Select frontend defaults from topology before worker P2P admission."""
     if disable_custom_all_reduce:
         return "no_p2p"
     requested = os.environ.get("VLLM_SM70_INTERCONNECT", "auto").strip().lower()
-    if requested == "nccl":
+    if requested == "nccl" and tensor_parallel_size == 4:
+        # Workers honor the override on TP4 only; elsewhere they still use the
+        # custom all-reduce where the topology allows it.
         return "no_p2p"
     if requested == "nvlink":
         return "nvlink"
@@ -210,6 +251,10 @@ def frontend_interconnect_mode(
             "was intended.",
             device_ids,
         )
+        if decision.mode == "no_p2p":
+            # Workers make the same choice and only ever narrow pex_p2p to
+            # no_p2p, so this one is final.
+            return "no_p2p"
     return "pex_p2p"
 
 
@@ -396,6 +441,13 @@ def apply_revolta_skinny_moe_profile(
     return {"value": True, "source": "upstream_default"}
 
 
+def _profile_filled(kernel: Any, name: str, value: Any) -> bool:
+    if name not in kernel._profile_values:
+        return False
+    filled = kernel._profile_values[name]
+    return type(filled) is type(value) and filled == value
+
+
 def apply_kernel_defaults(
     kernel: Any, defaults: dict[str, Any]
 ) -> dict[str, dict[str, Any]]:
@@ -403,14 +455,13 @@ def apply_kernel_defaults(
     applied = set(kernel._profile_applied)
     for name, default in defaults.items():
         value = getattr(kernel, name)
-        # A set value also covers assignment after construction, unless an
-        # earlier resolution of this config put it there.
-        explicit = name in kernel._profile_fields or (
-            bool(value) and name not in applied
-        )
+        # None means not set. A value an earlier resolution of this config
+        # filled in, and nobody changed since, is not the user's either.
+        explicit = value is not None and not _profile_filled(kernel, name, value)
         if not explicit:
             setattr(kernel, name, default)
             applied.add(name)
+            kernel._profile_values[name] = default
         values[name] = {
             "value": value if explicit else default,
             "source": (
@@ -421,15 +472,52 @@ def apply_kernel_defaults(
     return values
 
 
+PROFILE_KERNEL_FIELDS = (
+    "sm70_hc_ll_async",
+    "sm70_sparse_target_sampling",
+    "sm70_qsa_device_history",
+    "sm70_qsa_input_batch",
+    "sm70_hc_down_fixed_order",
+    "sm70_hc_single_copy",
+    "sm70_qsa_paged_h6_dcp1",
+)
+"""Tri-state kernel fields that profiles fill through apply_kernel_defaults."""
+
+
+def resolve_unset_kernel_fields(kernel: Any) -> None:
+    """Turn the profile kernel fields that no profile set to False.
+
+    A field whose value differs from what an earlier resolution filled in now
+    holds the user's value: drop that record, so a later assignment that
+    happens to equal the old filled value is still the user's."""
+    applied = set(kernel._profile_applied)
+    for name in PROFILE_KERNEL_FIELDS:
+        value = getattr(kernel, name)
+        if value is None:
+            setattr(kernel, name, False)
+            applied.add(name)
+            kernel._profile_values[name] = False
+        elif name in kernel._profile_values and not _profile_filled(
+            kernel, name, value
+        ):
+            del kernel._profile_values[name]
+            applied.discard(name)
+    kernel._profile_applied = tuple(sorted(applied))
+
+
 def apply_revolta_nvlink_kernel_profile(
     config: "VllmConfig",
 ) -> dict[str, dict[str, Any]]:
-    spec = config.speculative_config
-    assert spec is not None
-    defaults: dict[str, Any] = {"sm70_hc_ll_async": True}
-    if spec.method == "mtp":
-        defaults["sm70_sparse_target_sampling"] = "device_top64"
-    return apply_kernel_defaults(config.kernel_config, defaults)
+    return apply_kernel_defaults(config.kernel_config, {"sm70_hc_ll_async": True})
+
+
+def apply_revolta_mtp_kernel_profile(
+    config: "VllmConfig",
+) -> dict[str, dict[str, Any]]:
+    """Compact MTP target sampling, on every interconnect."""
+    return apply_kernel_defaults(
+        config.kernel_config, {"sm70_sparse_target_sampling": "device_top64"}
+    )
 
 
 def profile_audit(
@@ -489,5 +577,6 @@ def profile_audit(
             ),
             **({"config_values": config_values} if config_values else {}),
         },
+        default=asdict,
         sort_keys=True,
     )

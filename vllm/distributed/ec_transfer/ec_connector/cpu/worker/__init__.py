@@ -32,10 +32,7 @@ from vllm.distributed.parallel_state import (
 from vllm.logger import init_logger
 from vllm.platforms import current_platform
 from vllm.utils.platform_utils import is_pin_memory_available
-from vllm.v1.worker.gpu.mm.encoder_cache import (
-    HostEncoderOutput,
-    uses_host_encoder_cache,
-)
+from vllm.v1.worker.gpu.mm.encoder_cache import HostEncoderOutput
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
@@ -93,15 +90,11 @@ class ECCPUWorker:
       for each entry in `metadata.saves`. Descriptor buffers are filled
       directly in `save_caches`; the actual DMA is issued as a single
       batched call in `flush_saves`.
-    - Consumer-only role: makes `mmap[block_ids]` the
-      `encoder_cache[mm_hash]` entry for each of `metadata.loads`; the
+    - Consumer role (consumer-only and ec_both): makes `mmap[block_ids]`
+      the `encoder_cache[mm_hash]` entry for each of `metadata.loads`; the
       encoder runner copies each step's rows to the GPU. A release is
       reported once an event recorded on the compute stream after those
       copies has fired.
-    - `ec_both` role: copies `mmap[block_ids]` → `encoder_cache[mm_hash]`
-      for all entries in `metadata.loads` via a single `swap_blocks_batch`
-      call on a dedicated stream. Both paths run back-to-back in a single
-      step.
 
     Every batched copy runs on a stream drawn from a pool so it overlaps the
     compute stream, bracketed by a start/end event pair. The stream, events,
@@ -119,7 +112,6 @@ class ECCPUWorker:
         self._region = create_ec_shared_region(vllm_config)
         # Model dtype; used to reinterpret raw int8 blocks on load.
         self._dtype = vllm_config.model_config.dtype
-        self._host_resident = uses_host_encoder_cache(vllm_config)
 
         if is_pin_memory_available():
             self._region.pin_memory()
@@ -145,12 +137,10 @@ class ECCPUWorker:
         # the buffer opens so `save_caches` can register its sources against it.
         self._save_stream: torch.Stream | None = None
 
-        # Batched copies whose end event has not yet fired. Buffers and stream
+        # Batched saves whose end event has not yet fired. Buffers and stream
         # stay held until the event fires; the completions are reported to the
-        # scheduler only then. Separate per direction because saves and loads
-        # can be in flight concurrently.
+        # scheduler only then.
         self._inflight_saves: deque[Transfer] = deque()
-        self._inflight_loads: deque[Transfer] = deque()
         # Released load transfer ids, reported once their event fires.
         self._inflight_releases: deque[tuple[torch.Event, list[int]]] = deque()
 
@@ -205,6 +195,7 @@ class ECCPUWorker:
         encoder_cache: dict[str, torch.Tensor],
         mm_hash: str,
         connector_metadata: ECCPUConnectorMetadata,
+        record_stream: bool = True,
     ) -> None:
         """Fill descriptor buffers directly for batched flush.
 
@@ -212,7 +203,8 @@ class ECCPUWorker:
         on, so the caching allocator will not hand that memory to another
         allocation before the copy has read it. The descriptor buffers hold raw
         addresses, and the caller is free to evict the entry as soon as this
-        step's saves are dispatched.
+        step's saves are dispatched. Without ``record_stream`` the caller
+        keeps the entry until the copy has ended (save_batch's event).
         """
         if not self._is_save_rank:
             return
@@ -241,7 +233,8 @@ class ECCPUWorker:
 
         bufs = self._save_bufs
         assert self._save_stream is not None
-        src.record_stream(self._save_stream)
+        if record_stream:
+            src.record_stream(self._save_stream)
         # Device addresses are unsigned and can have the high bit set (XPU USM),
         # so they are added up in uint64; signed arithmetic rejects them.
         src_base = np.uint64(src.view(-1).view(torch.uint8).data_ptr())
@@ -263,6 +256,45 @@ class ECCPUWorker:
 
         self._save_bytes += total_bytes
         self._save_mm_hashes.append(mm_hash)
+
+    def save_batch(
+        self,
+        encoder_cache: dict[str, torch.Tensor],
+        mm_hashes: list[str],
+        connector_metadata: ECCPUConnectorMetadata,
+        record_stream: bool = True,
+    ) -> torch.Event | None:
+        """Save and flush ``mm_hashes`` in a batch of their own (the prefill
+        lane's, from its thread), leaving the batch a step may have open as
+        it is: that one is sized for the step's saves and flushed behind its
+        compute stream. The completions reach the scheduler with the main
+        runner's next worker metadata. Returns the event the batch's copy
+        ends with, None when this rank copies nothing; without
+        ``record_stream`` (save_caches) the caller keeps the sources until
+        it has fired."""
+        step_batch = (
+            self._save_bufs,
+            self._save_stream,
+            self._save_count,
+            self._save_bytes,
+            self._save_mm_hashes,
+        )
+        self._save_bufs = self._save_stream = None
+        self._save_count = self._save_bytes = 0
+        self._save_mm_hashes = []
+        for mm_hash in mm_hashes:
+            self.save_caches(encoder_cache, mm_hash, connector_metadata, record_stream)
+        copies = self._save_count
+        self.flush_saves()
+        end_event = self._inflight_saves[-1].end_event if copies else None
+        (
+            self._save_bufs,
+            self._save_stream,
+            self._save_count,
+            self._save_bytes,
+            self._save_mm_hashes,
+        ) = step_batch
+        return end_event
 
     def flush_saves(self) -> None:
         """Flush all accumulated saves in a single swap_blocks_batch call.
@@ -311,100 +343,19 @@ class ECCPUWorker:
         self._save_bytes = 0
         self._save_mm_hashes = []
 
-    def _copy_loads(
-        self,
-        encoder_cache: dict[str, torch.Tensor | HostEncoderOutput],
-        connector_metadata: ECCPUConnectorMetadata,
-    ) -> None:
-        """ec_both path: single batched copy of all loads from mmap→GPU.
-
-        The destination is registered against the compute stream that consumes
-        it, so the caching allocator will not hand that memory to a later load
-        while reads of it are still queued there.
-        """
-        if not connector_metadata.loads:
-            return
-
-        block_size = self._region.block_size_bytes
-        blocks = self._region.blocks
-        dtype = self._dtype
-        device_type = current_platform.device_type
-        src_base = blocks.data_ptr()
-
-        # Copy every dispatched load. The scheduler routes an input here only
-        # after missing the GPU encoder cache, so a resident hit is not expected;
-        # copying unconditionally means every participating rank reports each
-        # transfer exactly once, which is what the scheduler counts to release
-        # the pin.
-        load_items = list(connector_metadata.loads.items())
-        total_blocks = sum(len(block_ids) for _, (_, block_ids, _) in load_items)
-
-        stream = self._acquire_stream()
-        compute_stream = current_platform.current_stream()
-        start_event = self._acquire_event()
-        end_event = self._acquire_event()
-        with current_platform.stream(stream):
-            bufs = self._buf_pool.acquire(total_blocks)
-            op_idx = 0
-            # One destination per entry: the scheduler evicts and accounts for
-            # entries one by one, so an entry must not keep the memory of
-            # others loaded in the same step alive. Runs therefore coalesce
-            # only within an entry.
-            for mm_hash, (_, block_ids, shape) in load_items:
-                dst = torch.empty(
-                    len(block_ids), block_size, dtype=torch.int8, device=device_type
-                )
-                dst.record_stream(compute_stream)
-                # See save_caches: device addresses are added up in uint64.
-                dst_base = np.uint64(dst.data_ptr())
-                slots, first_blocks, num_blocks = _coalesce_runs(block_ids)
-                bufs.add_copies(
-                    op_idx,
-                    src_base + first_blocks * block_size,
-                    dst_base + slots.astype(np.uint64) * np.uint64(block_size),
-                    num_blocks * block_size,
-                )
-                op_idx += slots.size
-                flat = dst.view(dtype).reshape(-1)
-                encoder_cache[mm_hash] = flat[: shape[0] * shape[1]].view(shape)
-
-            src_ptrs = bufs.src_ptrs[:op_idx]
-            dst_ptrs = bufs.dst_ptrs[:op_idx]
-            sizes = bufs.sizes[:op_idx]
-
-            start_event.record(stream)
-            swap_blocks_batch(src_ptrs, dst_ptrs, sizes, is_src_access_order_any=True)
-            end_event.record(stream)
-            self._inflight_loads.append(
-                Transfer(
-                    start_event=start_event,
-                    end_event=end_event,
-                    completions=[tid for _, (tid, _, _) in load_items],
-                    bufs=bufs,
-                    stream=stream,
-                    num_bytes=total_blocks * block_size,
-                )
-            )
-
-        current_platform.current_stream().wait_stream(stream)
-
     def start_load_caches(
         self,
         encoder_cache: dict[str, torch.Tensor | HostEncoderOutput],
         connector_metadata: ECCPUConnectorMetadata,
     ) -> None:
         """Consumer path: make loaded blocks host-resident cache entries, and
-        start tracking the copies from released ones. An ec_both instance
-        copies the loads to the GPU instead.
+        start tracking the copies from released ones.
 
         Freed entries left the cache before this step's gather. Every copy
         from their blocks, including the previous step's drafter gather, is
         already queued on the compute stream, so an event recorded there now
         fires after the last one.
         """
-        if not self._host_resident:
-            self._copy_loads(encoder_cache, connector_metadata)
-            return
         block_size = self._region.block_size_bytes
         src_base = self._region.blocks.data_ptr()
         for mm_hash, (_, block_ids, shape) in connector_metadata.loads.items():
@@ -424,12 +375,12 @@ class ECCPUWorker:
 
     def build_connector_worker_meta(self) -> ECCPUWorkerMetadata | None:
         """Report the GPU copies that completed on this rank this step: saved
-        mm_hashes, and loaded or released load transfer ids.
+        mm_hashes, and released load transfer ids.
 
         Returns None when nothing finished, so the scheduler sees no payload.
         """
         completed_saves = self._collect_finished(self._inflight_saves, "save")
-        completed_loads = self._collect_finished(self._inflight_loads, "load")
+        completed_loads: list[int] = []
         while self._inflight_releases and self._inflight_releases[0][0].query():
             event, transfer_ids = self._inflight_releases.popleft()
             completed_loads.extend(transfer_ids)
@@ -442,7 +393,7 @@ class ECCPUWorker:
         )
 
     def shutdown(self) -> None:
-        for transfer in (*self._inflight_saves, *self._inflight_loads):
+        for transfer in self._inflight_saves:
             transfer.end_event.synchronize()
         self._save_bufs = None
         self._save_stream = None
@@ -450,7 +401,6 @@ class ECCPUWorker:
         self._save_bytes = 0
         self._save_mm_hashes = []
         self._inflight_saves.clear()
-        self._inflight_loads.clear()
         self._inflight_releases.clear()
         self._stream_pool.clear()
         self._event_pool.clear()

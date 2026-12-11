@@ -5,12 +5,52 @@ import mmap
 import os
 import shutil
 import time
+from pathlib import Path
 
 import torch
 
+from vllm.distributed.device_communicators.cuda_wrapper import (
+    clear_torch_cuda_last_error,
+)
 from vllm.logger import init_logger
 
 logger = init_logger(__name__)
+_SHM_DIR = Path("/dev/shm")
+
+
+def warn_existing_offload_backings(instance_id: str) -> None:
+    """Report occupied backing files whose owners may be in other namespaces.
+
+    A name survives when its process is killed before the scheduler unlinks
+    it, for example by SIGKILL or OOM during warmup.
+    """
+    current = f"vllm_offload_{instance_id}"
+    names = []
+    used_bytes = 0
+    for path in _SHM_DIR.glob("vllm_offload_*.mmap"):
+        if path.stem == current or path.name.startswith(
+            (f"{current}_g", "vllm_offload_host_v2_")
+        ):
+            continue
+        try:
+            size = path.stat().st_blocks * 512
+        except (FileNotFoundError, PermissionError):
+            # Another instance can unlink its backing during this scan, or own
+            # it as another user. This is only a hint; never block startup.
+            continue
+        if size:
+            used_bytes += size
+            names.append(path.name)
+    if used_bytes:
+        logger.warning(
+            "Existing CPU KV offload files in %s occupy %s bytes (%s). "
+            "They may belong to a running instance. After confirming that "
+            "no instance sharing this directory uses a file, remove it with "
+            "rm -- <path>.",
+            _SHM_DIR,
+            f"{used_bytes:,}",
+            ", ".join(names),
+        )
 
 
 def _wait_for_file_size(fd: int, expected_size: int, timeout: float = 30.0) -> None:
@@ -29,10 +69,10 @@ def _wait_for_file_size(fd: int, expected_size: int, timeout: float = 30.0) -> N
 class SharedOffloadRegion:
     """
     Single mmap-backed memory region shared across all workers for a
-    vLLM instance.  Workers coordinate via the filesystem: the first worker
-    to open the file with O_EXCL becomes the creator and calls ftruncate;
-    the rest open the existing file and wait until it reaches the expected
-    size.  Each worker then mmap()s the full file.
+    vLLM instance. For active Host KV, the engine creates the file before
+    any worker opens it. Otherwise, the first opener creates and sizes the
+    file and the rest wait for it to reach the expected size. Each worker
+    then mmap()s the full file.
 
     File path: /dev/shm/vllm_offload_{instance_id}.mmap
     """
@@ -47,24 +87,27 @@ class SharedOffloadRegion:
         cpu_page_size: int,
         *,
         scheduler_only_unlink: bool = False,
+        replicas: int = 1,
     ) -> None:
         self.page_size = mmap.PAGESIZE
 
         self.total_size_bytes = total_size_bytes
-        self.mmap_path = f"/dev/shm/vllm_offload_{instance_id}.mmap"
+        self.mmap_path = str(_SHM_DIR / f"vllm_offload_{instance_id}.mmap")
         self._creator = False  # set True only if this worker creates the file
         self.num_blocks = num_blocks
         self.rank = rank
         self._scheduler_unlink = rank is None
         self._scheduler_only_unlink = scheduler_only_unlink
+        self.replicas = replicas
         # interleaved-layout stride: one row = all workers' data for one block
         self.worker_bytes = cpu_page_size
-        self._row_stride = cpu_page_size * num_workers
+        self._row_stride = cpu_page_size * num_workers // replicas
         if rank is not None:
             # byte offset to this worker's first slot within each block row
-            self._worker_offset = rank * cpu_page_size
+            slot = rank // replicas
+            self._worker_offset = slot * cpu_page_size
             # exclusive upper bound for this worker's area within each row
-            self._worker_area_end = (rank + 1) * cpu_page_size
+            self._worker_area_end = (slot + 1) * cpu_page_size
         self.fd: int | None = None
         self.mmap_obj: mmap.mmap | None = None
         self._base: torch.Tensor | None = None
@@ -78,11 +121,11 @@ class SharedOffloadRegion:
             self.cleanup()
             # A full tmpfs can surface as EFAULT while prefaulting pages.
             if isinstance(exc, OSError) and exc.errno in (errno.ENOSPC, errno.EFAULT):
-                free = shutil.disk_usage("/dev/shm").free
+                free = shutil.disk_usage(_SHM_DIR).free
                 raise OSError(
                     exc.errno,
                     f"CPU KV offload needs {total_size_bytes:,} bytes in "
-                    f"/dev/shm. {free:,} bytes free. "
+                    f"{_SHM_DIR}. {free:,} bytes free. "
                     "Remove stale vllm_offload_*.mmap files that no process "
                     "has open and set a positive --shutdown-timeout.",
                     self.mmap_path,
@@ -90,20 +133,26 @@ class SharedOffloadRegion:
             raise
 
     def _open_mapping(self, rank: int | None, num_blocks: int, cpu_page_size: int):
-        try:
-            # Exclusive create — only one worker succeeds
-            self.fd = os.open(self.mmap_path, os.O_CREAT | os.O_EXCL | os.O_RDWR, 0o600)
-            self._creator = True
-            os.ftruncate(self.fd, self.total_size_bytes)
-            logger.info(
-                "Created mmap file %s (%.2f GB)",
-                self.mmap_path,
-                self.total_size_bytes / 1e9,
-            )
-        except FileExistsError:
+        if self._scheduler_only_unlink:
             self.fd = os.open(self.mmap_path, os.O_RDWR)
-            _wait_for_file_size(self.fd, self.total_size_bytes)
             logger.info("Opened existing mmap file %s", self.mmap_path)
+        else:
+            try:
+                # Exclusive create — only one worker succeeds
+                self.fd = os.open(
+                    self.mmap_path, os.O_CREAT | os.O_EXCL | os.O_RDWR, 0o600
+                )
+                self._creator = True
+                os.ftruncate(self.fd, self.total_size_bytes)
+                logger.info(
+                    "Created mmap file %s (%.2f GB)",
+                    self.mmap_path,
+                    self.total_size_bytes / 1e9,
+                )
+            except FileExistsError:
+                self.fd = os.open(self.mmap_path, os.O_RDWR)
+                _wait_for_file_size(self.fd, self.total_size_bytes)
+                logger.info("Opened existing mmap file %s", self.mmap_path)
 
         self.mmap_obj = mmap.mmap(
             self.fd,
@@ -115,11 +164,12 @@ class SharedOffloadRegion:
         # MADV_POPULATE_WRITE was added in Linux 5.14 (value 23).
         _MADV_POPULATE_WRITE = getattr(mmap, "MADV_POPULATE_WRITE", 23)
         if rank is not None:
-            # Populate only this worker's pages (one slot per block row).
+            # Populate this worker's component slot in every full row. Taken
+            # over all ranks, these slots also populate all MAIN half rows.
             worker_offset = rank * cpu_page_size
             _t0 = time.perf_counter()
             page_size = self.page_size
-            for block in range(num_blocks):
+            for block in range(0, num_blocks, self.replicas):
                 raw_offset = block * self._row_stride + worker_offset
                 aligned_offset = (raw_offset // page_size) * page_size
                 end = raw_offset + cpu_page_size
@@ -186,18 +236,17 @@ class SharedOffloadRegion:
         """Overlapping kind view at an explicit offset in this rank's frame.
 
         Does not advance the MAIN/index view cursor and owns no registration.
-        Every component ID indexes the same physical row on every rank.
+        Component IDs are aligned to full rows. With half-row MAIN addresses,
+        only even indices are used and the last half row belongs to its pair.
         """
         if self.rank is None or self._base is None:
             raise ValueError("Kind views require a worker mapping")
-        # _worker_area_end is fixed even after create_next_view advanced the
-        # cursor. Derive the frame width from rank, not that cursor.
         worker_bytes = self.worker_bytes
         if offset < 0 or length <= 0 or offset + length > worker_bytes:
             raise ValueError("Kind view exceeds its unified frame")
         view = torch.as_strided(
             self._base,
-            size=(self.num_blocks, length),
+            size=(self.num_blocks - self.replicas + 1, length),
             stride=(self._row_stride, 1),
             storage_offset=self.rank * worker_bytes + offset,
         )
@@ -224,8 +273,13 @@ class SharedOffloadRegion:
             base_ptr = self._base.data_ptr()
             result = torch.cuda.cudart().cudaHostUnregister(base_ptr)
             if result.value != 0:
+                # Clear CUDA's last error: a later kernel launch check would
+                # raise it as its own.
+                clear_torch_cuda_last_error()
                 logger.warning(
-                    "cudaHostUnregister failed for rank=%d (code=%d)", self.rank, result
+                    "cudaHostUnregister failed for rank=%d (code=%d)",
+                    self.rank,
+                    result.value,
                 )
             self.is_pinned = False
         # Release views before _base: each view holds a _base reference and a

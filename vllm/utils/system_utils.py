@@ -181,6 +181,33 @@ def get_mp_context():
     return multiprocessing.get_context(mp_method)
 
 
+# glibc mallopt parameter (malloc.h); MALLOC_MMAP_THRESHOLD_ is its
+# environment form.
+_M_MMAP_THRESHOLD = -3
+
+
+def set_malloc_mmap_threshold(nbytes: int) -> bool:
+    """Serve allocations of at least ``nbytes`` from their own mmap, returned
+    to the system when freed, instead of from the brk heap, where freed
+    blocks stay resident until the heap top is free. Also stops glibc from
+    raising the threshold after each such free. ``nbytes`` 0 keeps glibc's
+    behaviour, and an operator's MALLOC_MMAP_THRESHOLD_ is kept. Returns
+    whether the threshold was set (glibc only)."""
+    if nbytes <= 0 or "MALLOC_MMAP_THRESHOLD_" in os.environ:
+        return False
+    if nbytes > 2**31 - 1:  # mallopt takes a C int; ctypes would truncate
+        raise ValueError(
+            f"VLLM_WORKER_MALLOC_MMAP_THRESHOLD must be at most {2**31 - 1}; "
+            f"got {nbytes}."
+        )
+    import ctypes
+
+    mallopt = getattr(ctypes.CDLL(None), "mallopt", None)
+    if mallopt is None:
+        return False
+    return mallopt(_M_MMAP_THRESHOLD, nbytes) == 1
+
+
 def set_process_title(
     name: str,
     suffix: str = "",

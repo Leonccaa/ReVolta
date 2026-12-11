@@ -6,8 +6,11 @@ from dataclasses import replace
 from itertools import product
 
 import pytest
+import torch
 
+from tests.v1.core.long_context_kv_utils import SPAN, mtp_config, mtp_specs
 from tests.v1.core.test_long_context_kv_capacity import geometry
+from vllm.config.kernel import LongContextKVConfig
 from vllm.models.qwen4_exp.nvidia.host_kv.planning import (
     history_groups,
     max_local_tokens,
@@ -15,8 +18,39 @@ from vllm.models.qwen4_exp.nvidia.host_kv.planning import (
     plan_passes,
     validate_graph_capacity,
 )
+from vllm.v1.core.kv_cache_utils import get_kv_cache_groups, get_long_context_geometry
+from vllm.v1.kv_cache_interface import FullAttentionSpec, KVQuantMode
 
 pytestmark = pytest.mark.cpu_test
+
+
+def test_qwen4_tp4_dcp1_planar_int8_host_geometry():
+    config = mtp_config(
+        long_context=LongContextKVConfig(
+            enabled=True, main_kv_placement="host", draft_main_placement="host"
+        )
+    )
+    config.parallel_config.decode_context_parallel_size = 1
+    config.speculative_config.num_speculative_tokens = 3
+    config.model_config.get_num_attention_heads = lambda _: 4
+    config.model_config.get_total_num_hidden_layers = lambda: 40
+    specs = {}
+    for name, spec in mtp_specs(shard_draft=True).items():
+        if name.startswith("model.") and int(name.split(".")[2]) >= 40:
+            continue
+        if type(spec) is FullAttentionSpec:
+            spec = replace(
+                spec,
+                block_size=SPAN,
+                dtype=torch.int8,
+                kv_quant_mode=KVQuantMode.INT8_PLANAR,
+            )
+        specs[name.replace("mtp.layers.48.", "mtp.layers.40.")] = spec
+    geo = get_long_context_geometry(config, get_kv_cache_groups(config, specs))
+    assert geo.main_kv_bytes_per_block == 11 * SPAN * (2 * 256 + 2 * 4)
+    assert geo.hot_layers == 11
+    assert geo.hot_query_heads == 4
+    assert geo.decode_rows_per_request == 4
 
 
 def _check(rows, groups, avail, cap):
@@ -151,7 +185,8 @@ def test_for_each_pass_consumes_planner_intervals_and_fixed_decode():
     )
     seen = []
     layer = SimpleNamespace(
-        store=SimpleNamespace(shape=shape), gather=lambda selection, *args: selection
+        store=SimpleNamespace(shape=shape),
+        gather=lambda selection, *args, decode=False: selection,
     )
     selection = torch.arange(2048, dtype=torch.int32).view(-1, 1)
     args = (

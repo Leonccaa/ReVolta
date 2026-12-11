@@ -363,6 +363,51 @@ CURRENT_CASES = CASES | {
         (I32, I32, I32, U64, 8, I64, I64, I64, I64, I32, I32, I32, I32, None, n),
         {"COPY_BLOCK_SIZE": 1024, "TEMPORAL_TILES": 4, "SPEC_STATE_REPLAY": True},
     ),
+    # These three compiled again on the first four-request batch after a
+    # warmup that ran sixteen requests.
+    (MAMBA_ALIGN, "preprocess_mamba_align_fused_kernel"): lambda n: (
+        (I32, I32, I32, I32, I32, I32, I32, n),
+        {"BLOCK_SIZE": 256, "MAMBA_BLOCK_SIZE": 1072},
+    ),
+    (MAMBA_ALIGN, "_postprocess_mamba_align_kernel"): lambda n: (
+        (I32, I32, I32, I32, I64, 417, I64, I64, I32, I64, I32, I32, I32, n),
+        {
+            "MAMBA_BLOCK_SIZE": 1072,
+            "COPY_BLOCK_SIZE": 1024,
+            "TEMPORAL_TILES": 16,
+            "SPEC_STATE_REPLAY": False,
+            "DEFERRED_REPLAY": False,
+        },
+    ),
+    (SEGMENTS, "_segment_scores"): lambda n: (
+        (
+            F16,  # q
+            MockTensor(torch.int8),  # cache
+            I32,  # table
+            I32,  # segments
+            I32,  # visible
+            F32,  # output
+            512,  # sq0
+            128,  # sq1
+            1,  # sq2
+            4096,  # sk0
+            264,  # sk1
+            1,  # sk3
+            416,  # st0
+            1,  # st1
+            n,  # num_columns
+            2048,  # num_pages
+            n,  # num_requests
+            11.31,  # divisor
+        ),
+        {
+            "PAGE_SIZE": 268,
+            "TABLE_WIDTH": 123,
+            "MAX_ROWS": 4,
+            "TILES_PER_PROG": 4,
+            "STAGES": 2,
+        },
+    ),
 }
 
 

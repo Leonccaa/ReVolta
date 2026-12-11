@@ -19,7 +19,9 @@ from __future__ import annotations
 import argparse
 import asyncio
 import contextlib
+import multiprocessing
 import os
+import select
 import signal
 import time
 from types import SimpleNamespace
@@ -222,6 +224,59 @@ async def test_shutdown_if_supervisor_server_error_on_startup(
 
     with pytest.raises(ValueError, match="supervisor boom"):
         await supervisor.run()
+
+
+def _rank_with_core(ready, ignore_term):
+    os.setpgrp()
+    if os.fork() == 0:
+        if ignore_term:
+            signal.signal(signal.SIGTERM, signal.SIG_IGN)
+        ready.send(os.getpid())
+    ready.close()
+    while True:
+        signal.pause()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("ignore_term", [False, True])
+async def test_shutdown_reaps_group_after_rank_api_exits(monkeypatch, ignore_term):
+    ctx = multiprocessing.get_context("fork")
+    reader, writer = ctx.Pipe(duplex=False)
+    rank = ctx.Process(target=_rank_with_core, args=(writer, ignore_term))
+    rank.start()
+    writer.close()
+    rank_pid = rank.pid
+    assert rank_pid is not None
+    core_pidfd = None
+    try:
+        assert reader.poll(5)
+        core_pid = reader.recv()
+        assert os.getpgid(core_pid) == rank_pid
+        core_pidfd = os.pidfd_open(core_pid)
+        ready = select.poll()
+        ready.register(core_pidfd, select.POLLIN)
+        rank.kill()
+        rank.join(5)
+        assert rank.exitcode == -signal.SIGKILL
+
+        monkeypatch.setattr(dp_sup, "CHILD_EXIT_GRACE_S", 0.25)
+        supervisor = DPSupervisor(_make_unit_args(shutdown_timeout=0.0))
+        supervisor._processes = [rank]
+        started = time.monotonic()
+        await supervisor._shutdown_children()
+        if ignore_term:
+            assert time.monotonic() - started >= 0.25
+        assert ready.poll(1000), "the dead API's Core survived supervisor shutdown"
+    finally:
+        with contextlib.suppress(ProcessLookupError):
+            os.killpg(rank_pid, signal.SIGKILL)
+        if rank.is_alive():
+            rank.kill()
+        rank.join(5)
+        rank.close()
+        reader.close()
+        if core_pidfd is not None:
+            os.close(core_pidfd)
 
 
 # ---------------------------------------------------------------------------

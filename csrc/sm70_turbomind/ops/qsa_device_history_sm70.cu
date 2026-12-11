@@ -347,8 +347,8 @@ __device__ __forceinline__ void merge_head(const Args& a, int row, int head,
   float numerator = 0.f;
   for (int s = 0; s < a.splits; ++s) {
     const float weight = weights[s];
-    // The H4 FP16 reader stores only the state for an empty split.
-    if constexpr (NH == 4) {
+    // GPU KV readers store only the state for an empty split.
+    if constexpr (NH == 4 || NH == 8) {
       if (weight == 0.f) continue;
     }
     numerator =
@@ -718,18 +718,16 @@ __global__ void merge_n(Args a) {
                                weights, denom_parts, scalars);
 }
 
-// GPU-resident K/V uses the engine's block table directly. The H4 path
-// shares the same workspace and merge for both cache formats.
-template <bool INT8_KV>
+// GPU-resident K/V uses the engine's block table directly. H4 and H8
+// each load the tile once for all local query heads.
+template <bool INT8_KV, int NH>
 void gpu_kv_out(torch::Tensor q, torch::Tensor k, torch::Tensor v,
                 torch::Tensor indices, torch::Tensor table,
                 torch::Tensor requests, torch::Tensor positions,
                 torch::Tensor lengths, torch::Tensor out,
                 std::optional<torch::Tensor> gate, torch::Tensor partial,
-                torch::Tensor state,
-                std::optional<torch::Tensor> k_scales = std::nullopt,
-                std::optional<torch::Tensor> v_scales = std::nullopt) {
-  constexpr int NH = 4;
+                torch::Tensor state, std::optional<torch::Tensor> k_scales,
+                std::optional<torch::Tensor> v_scales) {
   constexpr auto kv_type = INT8_KV ? at::kChar : at::kHalf;
   const c10::cuda::CUDAGuard guard(q.device());
   TORCH_CHECK(q.dim() == 3 && q.size(0) > 0 && q.size(1) == NH &&
@@ -1837,10 +1835,7 @@ void warm_hot_staged_out(torch::Tensor staged_history,
 namespace dcp2_p2p {
 
 constexpr int kMaxM = 64;
-constexpr int kHLocal = 6;
 constexpr int kDim = 256;
-constexpr int kQSlotWords = kMaxM * kHLocal * (kDim / 2);  // 49152 uint2
-constexpr int kOSlotWords = kMaxM * kHLocal * (kDim + 1);  // 98688 uint2
 // A peer wait traps only after about 650 s at the V100 maximum SM clock
 // (1530 MHz), past the default 600 s process-group timeout. On a cold cache
 // one rank can reach a peer op seconds after the others while it JIT-compiles
@@ -1884,6 +1879,7 @@ __device__ __forceinline__ void finish_epoch(unsigned* seq_state) {
   }
 }
 
+template <int kHLocal>
 __global__ __launch_bounds__(128) void dcp2_q_prep_kernel(
     const half* __restrict__ query, int64_t qs0, int64_t qs1,
     half* __restrict__ gathered_q, const int64_t* __restrict__ positions,
@@ -1894,6 +1890,7 @@ __global__ __launch_bounds__(128) void dcp2_q_prep_kernel(
   const int tx = threadIdx.x;
   const unsigned ep = ldv_u32(seq_state);
   const unsigned tag = ep + 1u;
+  constexpr int kQSlotWords = kMaxM * kHLocal * (kDim / 2);
   const int64_t slot_off = static_cast<int64_t>(ep & 1u) * kQSlotWords;
   uint2* my_slot = my_buf + slot_off;
   uint2* peer_slot = peer_buf + slot_off;
@@ -1955,6 +1952,7 @@ __global__ __launch_bounds__(128) void dcp2_q_prep_kernel(
   finish_epoch(seq_state);
 }
 
+template <int kHLocal>
 __global__ __launch_bounds__(256) void dcp2_combine_gate_kernel(
     const float* __restrict__ partial_out,
     const float* __restrict__ partial_lse, const half* __restrict__ gate,
@@ -1964,6 +1962,7 @@ __global__ __launch_bounds__(256) void dcp2_combine_gate_kernel(
   const int tx = threadIdx.x;
   const unsigned ep = ldv_u32(seq_state);
   const unsigned tag = ep + 1u;
+  constexpr int kOSlotWords = kMaxM * kHLocal * (kDim + 1);
   const int64_t slot_off = static_cast<int64_t>(ep & 1u) * kOSlotWords;
   uint2* my_slot = my_buf + slot_off;
   uint2* peer_slot = peer_buf + slot_off;
@@ -1972,7 +1971,7 @@ __global__ __launch_bounds__(256) void dcp2_combine_gate_kernel(
   const int my_h0 = dcp_rank * kHLocal;
   const int peer_h0 = (1 - dcp_rank) * kHLocal;
 
-  // Phase 1: push the peer's 6 heads (partial_out + partial_lse) over NVLink.
+  // Phase 1: push the peer's heads (partial_out + partial_lse) over NVLink.
   for (int idx = blockIdx.x; idx < total_pairs; idx += gridDim.x) {
     const int m = idx / kHLocal;
     const int h = idx % kHLocal;
@@ -1989,7 +1988,7 @@ __global__ __launch_bounds__(256) void dcp2_combine_gate_kernel(
 
   __shared__ float s_lse_peer;
 
-  // Phase 2: poll peer's contribution to our 6 heads, merge base-2 LSE, apply
+  // Phase 2: poll peer's contribution to our heads, merge base-2 LSE, apply
   // exact sigmoid output gate, and write FP16 output.
   for (int idx = blockIdx.x; idx < total_pairs; idx += gridDim.x) {
     const int m = idx / kHLocal;
@@ -2037,6 +2036,7 @@ __global__ __launch_bounds__(256) void dcp2_combine_gate_kernel(
   finish_epoch(seq_state);
 }
 
+template <int kHLocal>
 void dcp2_q_prep_out(torch::Tensor query, torch::Tensor gathered_q,
                      torch::Tensor positions, torch::Tensor lengths,
                      torch::Tensor local_positions, torch::Tensor local_lengths,
@@ -2070,7 +2070,7 @@ void dcp2_q_prep_out(torch::Tensor query, torch::Tensor gathered_q,
 
   const int ctas = std::min(M * kHLocal, 80);
   const auto stream = at::cuda::getCurrentCUDAStream();
-  dcp2_q_prep_kernel<<<ctas, 128, 0, stream>>>(
+  dcp2_q_prep_kernel<kHLocal><<<ctas, 128, 0, stream>>>(
       reinterpret_cast<const half*>(query.data_ptr()), query.stride(0),
       query.stride(1), reinterpret_cast<half*>(gathered_q.data_ptr()),
       positions.data_ptr<int64_t>(), lengths.data_ptr<int32_t>(),
@@ -2082,6 +2082,7 @@ void dcp2_q_prep_out(torch::Tensor query, torch::Tensor gathered_q,
   C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
+template <int kHLocal>
 void dcp2_combine_gate_out(torch::Tensor partial_out, torch::Tensor partial_lse,
                            torch::Tensor gate, torch::Tensor out,
                            int64_t my_buf_ptr, int64_t peer_buf_ptr,
@@ -2110,7 +2111,7 @@ void dcp2_combine_gate_out(torch::Tensor partial_out, torch::Tensor partial_lse,
 
   const int ctas = std::min(M * kHLocal, 80);
   const auto stream = at::cuda::getCurrentCUDAStream();
-  dcp2_combine_gate_kernel<<<ctas, 256, 0, stream>>>(
+  dcp2_combine_gate_kernel<kHLocal><<<ctas, 256, 0, stream>>>(
       partial_out.data_ptr<float>(), partial_lse.data_ptr<float>(),
       reinterpret_cast<const half*>(gate.data_ptr()), gate.stride(0),
       gate.stride(1), reinterpret_cast<half*>(out.data_ptr()), out.stride(0),
@@ -2322,12 +2323,25 @@ TORCH_LIBRARY(vllm_sm70_qsa_device, m) {
       "Tensor lengths, Tensor(b!) local_positions, Tensor(c!) local_lengths, "
       "int my_buf_ptr, int peer_buf_ptr, Tensor(d!) seq_state, int dcp_rank, "
       "int interleave) -> ()");
-  m.impl("dcp2_q_prep", torch::kCUDA, &dcp2_p2p::dcp2_q_prep_out);
+  m.impl("dcp2_q_prep", torch::kCUDA, &dcp2_p2p::dcp2_q_prep_out<6>);
   m.def(
       "dcp2_combine_gate(Tensor partial_out, Tensor partial_lse, Tensor gate, "
       "Tensor(a!) out, int my_buf_ptr, int peer_buf_ptr, "
       "Tensor(b!) seq_state, int dcp_rank) -> ()");
-  m.impl("dcp2_combine_gate", torch::kCUDA, &dcp2_p2p::dcp2_combine_gate_out);
+  m.impl("dcp2_combine_gate", torch::kCUDA,
+         &dcp2_p2p::dcp2_combine_gate_out<6>);
+  m.def(
+      "dcp2_q_prep_h4(Tensor query, Tensor(a!) gathered_q, Tensor positions, "
+      "Tensor lengths, Tensor(b!) local_positions, Tensor(c!) local_lengths, "
+      "int my_buf_ptr, int peer_buf_ptr, Tensor(d!) seq_state, int dcp_rank, "
+      "int interleave) -> ()");
+  m.impl("dcp2_q_prep_h4", torch::kCUDA, &dcp2_p2p::dcp2_q_prep_out<4>);
+  m.def(
+      "dcp2_combine_gate_h4(Tensor partial_out, Tensor partial_lse, "
+      "Tensor gate, Tensor(a!) out, int my_buf_ptr, int peer_buf_ptr, "
+      "Tensor(b!) seq_state, int dcp_rank) -> ()");
+  m.impl("dcp2_combine_gate_h4", torch::kCUDA,
+         &dcp2_p2p::dcp2_combine_gate_out<4>);
   m.def(
       "run_gpu_kv_fp16(Tensor q, Tensor k, Tensor v, Tensor indices, "
       "Tensor table, Tensor requests, Tensor positions, Tensor lengths, "
@@ -2339,9 +2353,10 @@ TORCH_LIBRARY(vllm_sm70_qsa_device, m) {
             torch::Tensor positions, torch::Tensor lengths, torch::Tensor out,
             std::optional<torch::Tensor> gate, torch::Tensor partial,
             torch::Tensor state) {
-           device_qsa::gpu_kv_out<false>(q, k, v, indices, table, requests,
-                                         positions, lengths, out, gate, partial,
-                                         state);
+           auto run = q.size(1) == 8 ? device_qsa::gpu_kv_out<false, 8>
+                                     : device_qsa::gpu_kv_out<false, 4>;
+           run(q, k, v, indices, table, requests, positions, lengths, out, gate,
+               partial, state, std::nullopt, std::nullopt);
          });
   m.def(
       "run_gpu_kv_int8(Tensor q, Tensor k, Tensor v, Tensor k_scales, "
@@ -2355,9 +2370,10 @@ TORCH_LIBRARY(vllm_sm70_qsa_device, m) {
             torch::Tensor positions, torch::Tensor lengths, torch::Tensor out,
             std::optional<torch::Tensor> gate, torch::Tensor partial,
             torch::Tensor state) {
-           device_qsa::gpu_kv_out<true>(q, k, v, indices, table, requests,
-                                        positions, lengths, out, gate, partial,
-                                        state, k_scales, v_scales);
+           auto run = q.size(1) == 8 ? device_qsa::gpu_kv_out<true, 8>
+                                     : device_qsa::gpu_kv_out<true, 4>;
+           run(q, k, v, indices, table, requests, positions, lengths, out, gate,
+               partial, state, k_scales, v_scales);
          });
 }
 

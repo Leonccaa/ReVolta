@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 import queue
+import threading
 from contextlib import nullcontext
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -20,7 +21,7 @@ from vllm.model_executor.layers import ple_offload_layer
 from vllm.model_executor.layers.ple_offload_layer import PleOffloadLayer
 from vllm.model_executor.models.utils import AutoWeightsLoader, WeightsMapper
 from vllm.v1.ple_offload import worker as ple_offload_worker
-from vllm.v1.ple_offload.connector import PleOffloadConnector
+from vllm.v1.ple_offload.connector import _Channel
 from vllm.v1.worker.gpu_worker import Worker
 
 
@@ -394,7 +395,8 @@ def test_ple_host_memory_pressure_warns_without_rejecting(
 
 def test_ple_offload_uses_event_per_inflight_mrv2_batch() -> None:
     """A later batch must not retarget an earlier batch's D2H event."""
-    connector = PleOffloadConnector.__new__(PleOffloadConnector)
+    connector = _Channel.__new__(_Channel)
+    connector.index = 0
     connector.tp_rank = 0
     connector.dp_rank = 0
     connector._uses_cuda_inputs = True
@@ -431,7 +433,7 @@ def test_ple_offload_uses_event_per_inflight_mrv2_batch() -> None:
 def test_ple_offload_request_waits_for_its_bound_event(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    connector = PleOffloadConnector.__new__(PleOffloadConnector)
+    connector = _Channel.__new__(_Channel)
     connector.device = SimpleNamespace(index=0)
     connector._uses_cuda_inputs = True
     connector._d2h_event_pool = queue.Queue(maxsize=1)
@@ -464,7 +466,7 @@ def test_ple_offload_request_waits_for_its_bound_event(
 def test_ple_offload_preserves_mrv1_cpu_staging(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    connector = PleOffloadConnector.__new__(PleOffloadConnector)
+    connector = _Channel.__new__(_Channel)
     connector._uses_cuda_inputs = False
     connector._d2h_event_pool = None
     connector._copy_cpu_inputs = Mock()  # type: ignore[method-assign]
@@ -852,6 +854,9 @@ def test_ple_offload_runner_groups_registrations_by_dp_rank(
         def __init__(self, registrations):
             self.registrations = iter(registrations)
 
+        def poll(self, timeout):
+            return True
+
         def recv(self):
             return next(self.registrations)
 
@@ -918,15 +923,18 @@ def test_ple_offload_runner_groups_registrations_by_dp_rank(
         lambda _: SimpleNamespace(),
     )
 
-    runner.accept_registrations(FakeSocket(registrations), len(registrations))
+    runner.accept_registrations(
+        FakeSocket(registrations), len(registrations), threading.Event()
+    )
 
-    assert set(runner._worker_targets) == {0, 1}
-    assert [target.tp_rank for target in runner._worker_targets[0]["ple"]] == [0, 1]
-    assert [target.tp_rank for target in runner._worker_targets[1]["ple"]] == [0, 1]
-    assert set(runner._input_bufs) == {0, 1}
-    assert runner._input_bufs[0].input_ids_buf[0].item() == 0
-    assert runner._input_bufs[1].input_ids_buf[0].item() == 1
-    assert set(runner._pinned_bufs) == {0, 1}
+    keys = {(0, 0), (1, 0)}
+    assert set(runner._worker_targets) == keys
+    for key in keys:
+        assert [t.tp_rank for t in runner._worker_targets[key]["ple"]] == [0, 1]
+    assert set(runner._input_bufs) == keys
+    assert runner._input_bufs[(0, 0)].input_ids_buf[0].item() == 0
+    assert runner._input_bufs[(1, 0)].input_ids_buf[0].item() == 1
+    assert set(runner._pinned_bufs) == keys
 
 
 def test_ple_offload_runner_routes_requests_layer_first(
@@ -977,23 +985,23 @@ def test_ple_offload_runner_routes_requests_layer_first(
     runner._clamp_input_ids = True
     runner._layers = {"ple0": FakeLayer("ple0"), "ple1": FakeLayer("ple1")}
     runner._worker_targets = {
-        0: {"ple0": [target()], "ple1": [target()]},
-        1: {"ple0": [target()], "ple1": [target()]},
+        (0, 0): {"ple0": [target()], "ple1": [target()]},
+        (1, 0): {"ple0": [target()], "ple1": [target()]},
     }
     runner._input_bufs = {
-        0: ple_offload_worker.PleOffloadInputBuffers(
+        (0, 0): ple_offload_worker.PleOffloadInputBuffers(
             input_ids_buf=torch.tensor([-1, 11], dtype=torch.int32),
             query_start_loc_buf=torch.tensor([0, 2], dtype=torch.int32),
             ngram_context_buf=None,
         ),
-        1: ple_offload_worker.PleOffloadInputBuffers(
+        (1, 0): ple_offload_worker.PleOffloadInputBuffers(
             input_ids_buf=torch.tensor([20], dtype=torch.int32),
             query_start_loc_buf=torch.tensor([0, 1], dtype=torch.int32),
             ngram_context_buf=None,
         ),
     }
     runner._pinned_bufs = {
-        dp_rank: {
+        (dp_rank, 0): {
             layer_name: torch.empty(4, 2, dtype=torch.int32)
             for layer_name in runner._layers
         }
@@ -1027,11 +1035,11 @@ def test_ple_offload_runner_routes_requests_layer_first(
         ("ple1", 20),
     ]
     torch.testing.assert_close(
-        runner._worker_targets[0]["ple1"][0].gpu_output_buffer[:2],
+        runner._worker_targets[(0, 0)]["ple1"][0].gpu_output_buffer[:2],
         torch.tensor([[0, 0], [11, 11]], dtype=torch.int32),
     )
     torch.testing.assert_close(
-        runner._worker_targets[1]["ple1"][0].gpu_output_buffer[:1],
+        runner._worker_targets[(1, 0)]["ple1"][0].gpu_output_buffer[:1],
         torch.tensor([[20, 20]], dtype=torch.int32),
     )
 
@@ -1061,14 +1069,14 @@ def test_ple_offload_four_rank_direct_h2d_and_semaphore() -> None:
     runner._layers = {"ple": FakeLayer()}
     input_ids = torch.tensor([11, 13, 17, 19, 23], dtype=torch.int32)
     runner._input_bufs = {
-        0: ple_offload_worker.PleOffloadInputBuffers(
+        (0, 0): ple_offload_worker.PleOffloadInputBuffers(
             input_ids_buf=input_ids,
             query_start_loc_buf=torch.tensor([0, 5], dtype=torch.int32),
             ngram_context_buf=None,
         )
     }
     runner._pinned_bufs = {
-        0: {"ple": torch.empty(5, 2560, dtype=torch.uint8, pin_memory=True)}
+        (0, 0): {"ple": torch.empty(5, 2560, dtype=torch.uint8, pin_memory=True)}
     }
     targets = []
     for rank in range(4):
@@ -1083,7 +1091,7 @@ def test_ple_offload_four_rank_direct_h2d_and_semaphore() -> None:
                     copy_stream=torch.cuda.Stream(device=rank),
                 )
             )
-    runner._worker_targets = {0: {"ple": targets}}
+    runner._worker_targets = {(0, 0): {"ple": targets}}
     request = ple_offload_worker.PleOffloadRequest(dp_rank=0, num_tokens=5, num_reqs=1)
 
     for expected in (11, 29):

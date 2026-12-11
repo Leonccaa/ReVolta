@@ -558,3 +558,47 @@ def test_host_placement_rejects_dp_dummy_at_startup(monkeypatch, static):
         get_kv_cache_configs(
             config, [production_specs(speculative_blocks=0)], [int(3.6 * (1 << 30))]
         )
+
+
+@pytest.mark.parametrize("mode", ["lend", "shared"])
+def test_lane_roles_follow_the_hot_mode(mode):
+    """``lend``: lent IDs are claims and returns donations (today's roles).
+    ``shared``: they only move the lane partition (lend/unlend); an ID
+    returned and reallocated in one step is unlent, then claimed."""
+    p = HistoryBlockPool(9, True, 16, False)
+    p.configure_host(9, 1, 0)
+    p.admission_observer = SimpleNamespace(
+        _scope=(HOST,), on_allocated=lambda _: None, on_released=lambda _: None
+    )
+    p.configure_elastic(K, hot_mode=mode)
+    p.start_step(1)
+    lent = sorted(p.lend_lane(7, 2))
+    assert p.shared_hot == (mode == "shared") and p.num_lane_lent() == 2
+    roles = p.finish_roles()
+    if mode == "lend":
+        assert (roles.claim, roles.donate, roles.lend) == (lent, [], [])
+    else:
+        assert (roles.lend, roles.claim, roles.donate) == (lent, [], [])
+    assert roles.hot_slots == 6 * K
+    p.start_step(2)
+    p.return_lane(7)
+    assert p.num_lane_lent() == 0
+    roles = p.finish_roles()
+    if mode == "lend":
+        assert (roles.donate, roles.unlend) == (lent, [])
+    else:
+        assert (roles.unlend, roles.donate, roles.claim) == (lent, [], [])
+    assert roles.hot_slots == 8 * K
+    # Lent again, then returned and every ID allocated within one step.
+    p.start_step(3)
+    lent = sorted(p.lend_lane(8, 2))
+    p.finish_roles()
+    p.start_step(4)
+    p.return_lane(8)
+    taken = sorted(b.block_id for b in p.get_new_blocks(8))
+    roles = p.finish_roles()
+    if mode == "lend":
+        assert roles.claim == sorted(set(taken) - set(lent))
+        assert roles.unlend == []
+    else:
+        assert roles.unlend == lent and roles.claim == taken

@@ -121,8 +121,8 @@ vllm serve /data/revolta/views/target-512k \
   --no-async-scheduling \
   --kv-cache-dtype auto \
   --no-language-model-only \
-  --limit-mm-per-prompt '{"image": 16, "video": 1}' \
-  --media-io-kwargs '{"video": {"num_frames": 16}}' \
+  --limit-mm-per-prompt '{"image": 128, "video": 1}' \
+  --media-io-kwargs '{"video": {"num_frames": 8}}' \
   --compilation-config '{"mode": 3, "cudagraph_mode": "FULL_AND_PIECEWISE"}' \
   --structured-outputs-config '{"backend": "xgrammar"}' \
   --seed 0 \
@@ -164,6 +164,7 @@ Notes:
 - **CPU KV pool.** `cpu_bytes_to_use` is the total for all four workers: 48 GiB, 12 GiB per worker. See [KV offload](kv-offload.md) for SSD tiers and other pool sizes.
 - **NVLink.** If all six GPU pairs have direct NVLink, remove `--no-async-scheduling` from either MTP launch on this page. The [NVLink profile](configuration.md#nvlink-tp4-auto-configuration) can then enable async scheduling without manual NVLink flags. DFlash2 remains synchronous with its default draft schedule. See the [0.2.0 measurements](performance.md#nvlink-tp4-acceptance).
 - **Wide verifier.** On a system whose GPUs share one PCIe switch with P2P, the profile also turns on the [AWQ MTP4 wide verifier](configuration.md#awq-mtp4-wide-verifier) for this configuration; the CPU KV pool does not prevent it. NVLink systems keep the standard verifier.
+- **HC sequence parallelism.** On PCIe, as on NVLink, the profile turns on `--enable-hc-sp` for these launches (local single-replica TP4): prompt chunks of at least 4,096 tokens without decode rows split the HyperConnection and PLE rows across the GPUs. With the NVFP4 checkpoint, MTP5, DCP2 and Host KV on four PCIe V100s, it took the first token of an idle 16K and 64K prompt from 4.04 and 16.12 s to 3.77 and 14.82 s. Decode at 4 to 16 requests, a fixed mixed load of long prompts and decoding requests, GSM8K, GPU memory and the KV pool were unchanged; decode at one request was about 1% lower in both comparisons. `--no-enable-hc-sp` turns it off.
 - **Cold startup** took 693 s (about 12 minutes) to reach readiness in the PCIe AWQ + MTP4 acceptance. This includes weight and PLE loading, `torch.compile` and CUDA graph capture. Later starts reuse the compile cache. The first start after an upgrade recompiles.
 
 See [Launch options](configuration.md#launch-options) for the meaning of each option.
@@ -226,8 +227,8 @@ docker run --rm --gpus all \
   --no-async-scheduling \
   --kv-cache-dtype auto \
   --no-language-model-only \
-  --limit-mm-per-prompt '{"image": 16, "video": 1}' \
-  --media-io-kwargs '{"video": {"num_frames": 16}}' \
+  --limit-mm-per-prompt '{"image": 128, "video": 1}' \
+  --media-io-kwargs '{"video": {"num_frames": 8}}' \
   --compilation-config '{"mode": 3, "cudagraph_mode": "FULL_AND_PIECEWISE"}' \
   --structured-outputs-config '{"backend": "xgrammar"}' \
   --seed 0 \

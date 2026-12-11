@@ -32,6 +32,7 @@ def test_width_and_collectives(monkeypatch, world, bound, capture, segmented):
     request = torch.zeros(rows, dtype=torch.int32)
     positions = torch.arange(rows, dtype=torch.int32)
     lengths = torch.tensor([32771], dtype=torch.int32)
+    monkeypatch.setattr(torch.Tensor, "is_cuda", property(lambda _: True))
     monkeypatch.setattr(qsa.torch.cuda, "is_current_stream_capturing", lambda: capture)
     monkeypatch.setattr(qsa, "_LOGITS_WORKSPACE_BYTES", capacity * 4 * 2)
     monkeypatch.setattr(qsa, "_use_sm70_qsa_indexer_cublas", lambda *a: False)

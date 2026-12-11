@@ -77,6 +77,7 @@ class CudaCommunicator(DeviceCommunicatorBase):
         global_ranks: list[int] | None = None,
         global_world_size: int | None = None,
         tcp_store_group: StatelessProcessGroup | None = None,
+        nccl_max_ctas: int | None = None,
     ):
         super().__init__(
             cpu_group,
@@ -86,7 +87,10 @@ class CudaCommunicator(DeviceCommunicatorBase):
             global_ranks,
             global_world_size,
         )
-        if "tp" not in unique_name:
+        # Match the group name exactly (as upstream vLLM does) so other groups
+        # whose names contain "tp", such as the prefill lane's "tp_lane", do
+        # not enable TP-only backends.
+        if unique_name.split(":")[0] != "tp":
             # custom allreduce or torch symm mem can be used only by tp
             use_custom_allreduce = False
             use_top1_custom_ar = False
@@ -138,6 +142,7 @@ class CudaCommunicator(DeviceCommunicatorBase):
             self.pynccl_comm = PyNcclCommunicator(
                 group=self.cpu_group if tcp_store_group is None else tcp_store_group,
                 device=self.device,
+                max_ctas=nccl_max_ctas,
             )
             if is_symmetric_memory_enabled():
                 register_nccl_symmetric_ops(self.pynccl_comm)
@@ -147,6 +152,7 @@ class CudaCommunicator(DeviceCommunicatorBase):
         self.sm70_hc_prefill_peer: HcPrefillPeerRuntime | None = None
         self.sm70_dcp2 = None
         self.sm70_dcp2_pex = None
+        self.ca_peer_banks: CustomAllreduce | None = None
         self.qr_comm: QuickAllReduce | None = None
         self.symm_mem_comm: SymmMemCommunicator | None = None
         self.fi_ar_comm: FlashInferAllReduce | None = None
@@ -189,6 +195,7 @@ class CudaCommunicator(DeviceCommunicatorBase):
                 long_prefill_fusion_enabled=use_sm70_tp4_long_prefill_fused_norm,
                 disable_custom_all_reduce=not use_custom_allreduce,
             )
+            self.ca_peer_banks = self.ca_comm.peer_bank_owner()
 
             if current_platform.is_rocm():
                 # Initialize a custom quick all-reduce implementation for AMD.
@@ -254,7 +261,7 @@ class CudaCommunicator(DeviceCommunicatorBase):
             )
 
         if (
-            "tp" in unique_name
+            unique_name.split(":")[0] == "tp"
             and self.ca_comm is None
             and not use_custom_allreduce
             and self.world_size == 4
@@ -778,7 +785,12 @@ class CudaCommunicator(DeviceCommunicatorBase):
         """
         owners = [
             (name, owner)
-            for name in ("sm70_hc_prefill_peer", "sm70_hc_ll", "sm70_dcp2")
+            for name in (
+                "sm70_hc_prefill_peer",
+                "sm70_hc_ll",
+                "sm70_dcp2",
+                "ca_peer_banks",
+            )
             if (owner := getattr(self, name, None)) is not None
         ]
         if not owners:

@@ -35,11 +35,13 @@ MAX_ROWS = 64  # kMaxRows of the native op
 # (qkvz weight shape, ba weight shape) -> (qkv, z, b, a) columns.
 QFN_GDN_INPUT_SHAPES = ((4096, 2560), (24, 2560))
 QWEN4_GDN_INPUT_SHAPES = ((3072, 2048), (16, 2048))
+QWEN4_TP2_GDN_INPUT_SHAPES = ((6144, 2048), (32, 2048))
 GDN_INPUT_OUTPUT_COLS: dict[
     tuple[tuple[int, ...], tuple[int, ...]], tuple[int, int, int, int]
 ] = {
     QFN_GDN_INPUT_SHAPES: (2560, 1536, 12, 12),
     QWEN4_GDN_INPUT_SHAPES: (2048, 1024, 8, 8),
+    QWEN4_TP2_GDN_INPUT_SHAPES: (4096, 2048, 16, 16),
 }
 _OP2 = "fp16_skinny_gemm2_sm70_out"
 

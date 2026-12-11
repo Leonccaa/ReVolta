@@ -86,23 +86,11 @@ constexpr int kSm70Tp4PushAllreduceThreads = 128;
 constexpr int kSm70Tp4PushAllreduceEpochs = 2;
 constexpr uint16_t kSm70Tp4PushAllreduceSentinel = 0x7f7f;
 constexpr int kSm70Tp4PushAllreduceSentinelByte = 0x7f;
-constexpr size_t kSm70Tp4PushAllreduceM8Bytes =
-    8 * kSm70GemmaRmsNormHiddenSize * sizeof(half);
-constexpr size_t kSm70Tp4PushAllreduceBytes = kSm70Tp4PushAllreduceM8Bytes;
-constexpr size_t kSm70Tp4PushAllreduceM16Bytes =
-    16 * kSm70GemmaRmsNormHiddenSize * sizeof(half);
-constexpr size_t kSm70Tp4PushAllreduceM32Bytes =
-    32 * kSm70GemmaRmsNormHiddenSize * sizeof(half);
+// Each source rank owns a 320 KiB slot in each IPC epoch. The kernels use
+// this capacity as the source-rank stride, including for shorter payloads.
+constexpr size_t kSm70Tp4PushAllreduceMaxBytes = 320 * 1024;
 constexpr size_t kSm70Tp4PushAllreduceM64Bytes =
-    2 * kSm70Tp4PushAllreduceM32Bytes;
-constexpr size_t kSm70Tp4PushAllreduceMaxBytes = kSm70Tp4PushAllreduceM32Bytes;
-constexpr size_t kSm70Tp4PushAllreduce8KiBBytes = 4096 * sizeof(half);
-constexpr size_t kSm70Tp4PushAllreduceQwen4ExpBytes = 2560 * sizeof(half);
-constexpr size_t kSm70Tp4PushAllreduceQwen4ExpMtp5Bytes =
-    5 * 2560 * sizeof(half);
-constexpr size_t kSm70Tp4PushAllreduceQwen38M2Bytes = 2 * 2560 * sizeof(half);
-constexpr size_t kSm70Tp4PushAllreduceQwen38M4Bytes = 4 * 2560 * sizeof(half);
-constexpr size_t kSm70Tp4PushAllreduceQwen38M8Bytes = 8 * 2560 * sizeof(half);
+    2 * kSm70Tp4PushAllreduceMaxBytes;
 constexpr size_t kSm70Tp4PushAllreduceQwen4_35BRowBytes = 2048 * sizeof(half);
 constexpr size_t kSm70Tp4PushAllreduceSignalBytes =
     ((kSm70Tp4PushAllreduceBlocks * sizeof(uint32_t) + 127) / 128) * 128;
@@ -177,93 +165,36 @@ static_assert(kSm70Tp4PushAllreduceAndHcBytes % alignof(Sm70Tp4GatherMailbox) ==
               0);
 constexpr size_t kSm70Tp4PushAllreduceBufferBytes =
     kSm70Tp4PushAllreduceAndHcBytes + sizeof(Sm70Tp4GatherMailbox);
+
+// SM70 TP2 1-stage direct push buffer: one incoming peer slot per epoch.
+// The kernel moves one 16-byte vector per thread in at most 80 blocks of 512
+// threads, each block with its own signal slot, so a message is at most
+// 640 KiB (64 rows of a 5120-wide FP16 hidden state); larger messages take
+// the other paths.
+constexpr int kSm70Tp2PushAllreduceWorldSize = 2;
+constexpr int kSm70Tp2PushAllreduceEpochs = 2;
+constexpr int kSm70Tp2PushAllreduceThreads = 512;
+constexpr int kSm70Tp2PushAllreduceMaxBlocks = 80;
+constexpr size_t kSm70Tp2PushAllreduceSignalBytes = 4096;
+constexpr size_t kSm70Tp2PushAllreduceMaxBytes =
+    64 * kSm70GemmaRmsNormHiddenSize * sizeof(half);
+static_assert(kSm70Tp2PushAllreduceMaxBlocks * kSm70Tp2PushAllreduceThreads *
+                  16 ==
+              kSm70Tp2PushAllreduceMaxBytes);
+constexpr size_t kSm70Tp2PushAllreduceBufferBytes =
+    kSm70Tp2PushAllreduceSignalBytes +
+    kSm70Tp2PushAllreduceEpochs * kSm70Tp2PushAllreduceMaxBytes;
 static_assert(kSm70Qwen38HcGateEpochIndexBase + kSm70Qwen38HcGatePushBlocks <=
               kSm70Qwen38HcPushSignalBytes / sizeof(uint32_t));
 
-inline int sm70_pex_tp4_push_blocks(size_t bytes) {
-  // Keep these graph payloads in sync with _SM70_PEX_TP4_PUSH_BYTES and
-  // _SM70_PEX_TP4_PUSH_WIDE_BYTES.
-  constexpr size_t row_bytes = kSm70Tp4PushAllreduceQwen4ExpBytes;
-  if (bytes % row_bytes != 0) return 0;
-  const size_t rows = bytes / row_bytes;
-  if (!(rows == 18 || rows == 20 || rows == 24 || rows == 25 || rows == 28 ||
-        rows == 30 || rows == 32 || rows == 35 || rows == 36 || rows == 40 ||
-        (rows >= 42 && rows <= 64)))
-    return 0;
+inline int sm70_tp4_push_allreduce_blocks(size_t bytes, int64_t min_blocks) {
+  // Each 128-thread CTA moves 2048 bytes per grid-stride iteration. The
+  // existing signal layout has one epoch word per CTA, for up to 80 CTAs.
   constexpr int block_bytes = kSm70Tp4PushAllreduceThreads * 16;
-  return std::min(kSm70Tp4PushAllreduceBlocks,
-                  static_cast<int>((bytes + block_bytes - 1) / block_bytes));
-}
-
-// Match _sm70_tp4_push_sum2_size for Qwen4-35B-A3B: up to eight draft rows
-// or even verification batches through M16. Do not claim QFN M12's payload.
-inline bool sm70_qwen4_35b_push_batch_size(size_t bytes) {
-  constexpr size_t row_bytes = kSm70Tp4PushAllreduceQwen4_35BRowBytes;
-  const size_t rows = bytes / row_bytes;
-  return bytes % row_bytes == 0 && rows >= 2 && rows <= 16 &&
-         (rows <= 8 || rows % 2 == 0);
-}
-
-inline int sm70_tp4_push_allreduce_blocks(size_t bytes,
-                                          bool allow_generic = false) {
-  // Experimental message-size admission, independent of model or batch shape.
-  // Each thread handles one 16-byte pack. Use the smallest covering grid,
-  // bounded by the existing persistent buffer, including for known payloads.
-  const char* small =
-      std::getenv("VLLM_SM70_TP4_PUSH_ALLREDUCE_SMALL_MESSAGES");
-  if (allow_generic && small != nullptr && std::strcmp(small, "1") == 0 &&
-      bytes > 0 && bytes <= kSm70Tp4PushAllreduceM8Bytes && bytes % 16 == 0) {
-    return static_cast<int>((bytes + kSm70Tp4PushAllreduceThreads * 16 - 1) /
-                            (kSm70Tp4PushAllreduceThreads * 16));
-  }
-  const char* concurrency =
-      std::getenv("VLLM_SM70_TP4_PUSH_ALLREDUCE_CONCURRENCY");
-  if (bytes == kSm70Tp4PushAllreduceM8Bytes ||
-      (concurrency != nullptr && std::strcmp(concurrency, "1") == 0 &&
-       (bytes == kSm70Tp4PushAllreduceM16Bytes ||
-        bytes == kSm70Tp4PushAllreduceM32Bytes))) {
-    return kSm70Tp4PushAllreduceBlocks;
-  }
-  if (bytes == kSm70Tp4PushAllreduce8KiBBytes) {
-    return 4;
-  }
-  if (bytes == kSm70Tp4PushAllreduceQwen4ExpBytes) {
-    return 3;
-  }
-  if (bytes == kSm70Tp4PushAllreduceQwen4_35BRowBytes) {
-    return 2;
-  }
-  const char* batch = std::getenv("VLLM_SM70_TP4_PUSH_ALLREDUCE_QWEN38_BATCH");
-  const bool batch_enabled = batch == nullptr || std::strcmp(batch, "1") == 0;
-  const char* fastpath = std::getenv("VLLM_SM70_QWEN38_BATCH_FASTPATH");
-  const bool m2_enabled =
-      fastpath != nullptr && std::strcmp(fastpath, "1") == 0;
-  if (batch_enabled &&
-      ((m2_enabled && bytes == kSm70Tp4PushAllreduceQwen38M2Bytes) ||
-       bytes == kSm70Tp4PushAllreduceQwen38M4Bytes ||
-       bytes == kSm70Tp4PushAllreduceQwen38M8Bytes)) {
-    const char* blocks =
-        std::getenv("VLLM_SM70_TP4_PUSH_ALLREDUCE_QWEN38_BATCH_BLOCKS");
-    if (blocks != nullptr) {
-      const int parsed = std::atoi(blocks);
-      const int min_blocks = (bytes + kSm70Tp4PushAllreduceThreads * 16 - 1) /
-                             (kSm70Tp4PushAllreduceThreads * 16);
-      // This push kernel handles one pack per thread, without a grid-stride
-      // loop. An undersized launch silently leaves the output tail unwritten.
-      if (parsed >= min_blocks && parsed <= kSm70Tp4PushAllreduceBlocks) {
-        return parsed;
-      }
-    }
-    return static_cast<int>(bytes / (kSm70Tp4PushAllreduceThreads * 16));
-  }
-  if (batch_enabled && sm70_qwen4_35b_push_batch_size(bytes)) {
-    return static_cast<int>(bytes / (kSm70Tp4PushAllreduceThreads * 16));
-  }
-  const char* mtp5 = std::getenv("VLLM_SM70_TP4_PUSH_ALLREDUCE_MTP5");
-  return bytes == kSm70Tp4PushAllreduceQwen4ExpMtp5Bytes &&
-                 (mtp5 == nullptr || std::strcmp(mtp5, "1") == 0)
-             ? 13
-             : 0;
+  const int covering_blocks = (bytes + block_bytes - 1) / block_bytes;
+  if (min_blocks <= kSm70Tp4PushAllreduceBlocks && min_blocks > covering_blocks)
+    return min_blocks;
+  return std::min(kSm70Tp4PushAllreduceBlocks, covering_blocks);
 }
 
 inline int sm70_gemma_rms_norm_threads() {
@@ -1012,6 +943,74 @@ __global__ void __launch_bounds__(1024, 1)
   __syncthreads();
   if (threadIdx.x == 0) {
     local_epochs[blockIdx.x] = (epoch + 1) % kSm70Tp4PushAllreduceEpochs;
+  }
+}
+
+template <bool SumTwoInputs>
+__global__ void __launch_bounds__(kSm70Tp2PushAllreduceThreads, 1)
+    sm70_tp2_cross_device_reduce_1stage_push(RankData push_buffers,
+                                             const half* __restrict__ input_a,
+                                             const half* __restrict__ input_b,
+                                             half* __restrict__ output,
+                                             int rank, int packed_size) {
+  using P = typename packed_t<half>::P;
+  using A = typename packed_t<half>::A;
+
+  const int peer_rank = 1 - rank;
+  auto* local_storage =
+      const_cast<char*>(reinterpret_cast<const char*>(push_buffers.ptrs[rank]));
+  auto* peer_storage = const_cast<char*>(
+      reinterpret_cast<const char*>(push_buffers.ptrs[peer_rank]));
+  auto* local_epochs = reinterpret_cast<uint32_t*>(local_storage);
+  const uint32_t epoch = local_epochs[blockIdx.x];
+  constexpr int packed_stride = kSm70Tp2PushAllreduceMaxBytes / sizeof(P);
+  const int epoch_offset = static_cast<int>(epoch) * packed_stride;
+  const int offset = blockIdx.x * kSm70Tp2PushAllreduceThreads + threadIdx.x;
+
+  if (offset < packed_size) {
+    P own = reinterpret_cast<const P*>(input_a)[offset];
+    if constexpr (SumTwoInputs) {
+      packed_assign_add(own, reinterpret_cast<const P*>(input_b)[offset]);
+    }
+#pragma unroll
+    for (int element = 0; element < P::size; ++element) {
+      sm70_push_escape_sentinel(own.data[element]);
+    }
+
+    void* destination = peer_storage + kSm70Tp2PushAllreduceSignalBytes +
+                        epoch_offset * sizeof(P);
+    sm70_push_store_volatile_16b(own, destination, offset);
+
+    void* source = local_storage + kSm70Tp2PushAllreduceSignalBytes +
+                   epoch_offset * sizeof(P);
+    P peer_val;
+    while (true) {
+      sm70_push_load_volatile_16b(peer_val, source, offset);
+      bool missing = false;
+#pragma unroll
+      for (int element = 0; element < P::size; ++element) {
+        missing |= sm70_push_is_sentinel(peer_val.data[element]);
+      }
+      if (!missing) break;
+    }
+
+    P empty;
+#pragma unroll
+    for (int element = 0; element < P::size; ++element) {
+      *reinterpret_cast<uint16_t*>(&empty.data[element]) =
+          kSm70Tp4PushAllreduceSentinel;
+    }
+    sm70_push_store_volatile_16b(empty, source, offset);
+
+    P peers[2];
+    peers[0] = rank == 0 ? own : peer_val;
+    peers[1] = rank == 0 ? peer_val : own;
+    reinterpret_cast<P*>(output)[offset] = sm70_push_reduce<P, 2, A>(peers);
+  }
+
+  __syncthreads();
+  if (threadIdx.x == 0) {
+    local_epochs[blockIdx.x] = epoch ^ 1u;
   }
 }
 
@@ -1960,9 +1959,10 @@ class CustomAllreduce {
   std::vector<void*> graph_unreg_buffers_;
   // a map from IPC handles to opened IPC pointers
   std::map<IPC_KEY, char*> ipc_handles_;
+  RankData sm70_tp2_push_buffers_{};
+  bool sm70_tp2_push_buffers_registered_ = false;
   RankData sm70_tp4_push_buffers_{};
   bool sm70_tp4_push_buffers_registered_ = false;
-  bool sm70_pcie_switch_ = false;
   RankData sm70_tp8_hierarchical_push_buffers_{};
   bool sm70_tp8_hierarchical_push_buffers_registered_ = false;
 
@@ -2043,6 +2043,28 @@ class CustomAllreduce {
     CUDACHECK(
         cudaMemcpy(d_data, &data, sizeof(RankData), cudaMemcpyHostToDevice));
     buffers_[ptrs[rank_]] = d_data;
+  }
+
+  void register_sm70_tp2_push_buffer(void** ptrs) {
+    if (world_size_ != kSm70Tp2PushAllreduceWorldSize || !fully_connected_ ||
+        !custom_allreduce_current_device_is_sm70()) {
+      throw std::runtime_error(
+          "SM70 TP2 push all-reduce requires fully-connected TP2 on SM70.");
+    }
+    for (int peer = 0; peer < world_size_; ++peer) {
+      if (ptrs[peer] == nullptr) {
+        throw std::runtime_error(
+            "SM70 TP2 push all-reduce received a null peer buffer.");
+      }
+      sm70_tp2_push_buffers_.ptrs[peer] = ptrs[peer];
+    }
+    auto* base = static_cast<char*>(ptrs[rank_]);
+    CUDACHECK(cudaMemset(base, 0, kSm70Tp2PushAllreduceSignalBytes));
+    CUDACHECK(cudaMemset(
+        base + kSm70Tp2PushAllreduceSignalBytes,
+        kSm70Tp4PushAllreduceSentinelByte,
+        kSm70Tp2PushAllreduceBufferBytes - kSm70Tp2PushAllreduceSignalBytes));
+    sm70_tp2_push_buffers_registered_ = true;
   }
 
   void register_sm70_tp4_push_buffer(void** ptrs) {
@@ -2176,7 +2198,8 @@ class CustomAllreduce {
    */
   template <typename T>
   void allreduce(cudaStream_t stream, T* input, T* output, int size,
-                 int threads = 512, int block_limit = defaultBlockLimit) {
+                 int threads = 512, int block_limit = defaultBlockLimit,
+                 int64_t tp4_push_min_blocks = 0) {
     block_limit = custom_allreduce_block_limit(
         block_limit, world_size_, fully_connected_,
         static_cast<size_t>(size) * sizeof(T), true);
@@ -2194,6 +2217,26 @@ class CustomAllreduce {
     RankData* ptrs;
     cudaStreamCaptureStatus status;
     CUDACHECK(cudaStreamIsCapturing(stream, &status));
+    if constexpr (std::is_same_v<T, half>) {
+      // The push protocol never reads `ptrs`; dispatch it before the input is
+      // appended to `graph_unreg_buffers_`.
+      const size_t raw_bytes = static_cast<size_t>(size) * sizeof(half);
+      if (sm70_tp2_push_buffers_registered_ &&
+          status == cudaStreamCaptureStatusActive &&
+          std::getenv("VLLM_CUSTOM_ALLREDUCE_ALGO") == nullptr &&
+          world_size_ == kSm70Tp2PushAllreduceWorldSize && fully_connected_ &&
+          raw_bytes > 0 && raw_bytes <= kSm70Tp2PushAllreduceMaxBytes &&
+          raw_bytes % 16 == 0 && custom_allreduce_current_device_is_sm70()) {
+        const int push_blocks = static_cast<int>(
+            (raw_bytes + kSm70Tp2PushAllreduceThreads * 16 - 1) /
+            (kSm70Tp2PushAllreduceThreads * 16));
+        sm70_tp2_cross_device_reduce_1stage_push<false>
+            <<<push_blocks, kSm70Tp2PushAllreduceThreads, 0, stream>>>(
+                sm70_tp2_push_buffers_, input, nullptr, output, rank_,
+                size / d);
+        return;
+      }
+    }
     if (status == cudaStreamCaptureStatusActive) {
       ptrs = d_rank_data_base_ + graph_unreg_buffers_.size();
       graph_unreg_buffers_.push_back(input);
@@ -2213,21 +2256,19 @@ class CustomAllreduce {
       // The push protocol amortizes peer polling across captured collective
       // chains. A lone eager call stays on the ordinary registered-buffer
       // pull path.
-      if (sm70_tp4_push_buffers_registered_ &&
+      if (tp4_push_min_blocks > 0 && sm70_tp4_push_buffers_registered_ &&
           status == cudaStreamCaptureStatusActive &&
           world_size_ == kSm70Tp4PushAllreduceWorldSize && fully_connected_ &&
+          bytes > 0 && bytes <= kSm70Tp4PushAllreduceMaxBytes &&
+          reinterpret_cast<uintptr_t>(input) % 16 == 0 &&
+          reinterpret_cast<uintptr_t>(output) % 16 == 0 &&
           custom_allreduce_current_device_is_sm70()) {
-        int push_blocks =
-            sm70_pcie_switch_ ? sm70_pex_tp4_push_blocks(bytes) : 0;
-        if (push_blocks == 0) {
-          push_blocks = sm70_tp4_push_allreduce_blocks(bytes, true);
-        }
-        if (push_blocks > 0) {
-          sm70_cross_device_reduce_1stage_push<kSm70Tp4PushAllreduceWorldSize>
-              <<<push_blocks, kSm70Tp4PushAllreduceThreads, 0, stream>>>(
-                  sm70_tp4_push_buffers_, input, output, rank_, size);
-          return;
-        }
+        const int push_blocks =
+            sm70_tp4_push_allreduce_blocks(bytes, tp4_push_min_blocks);
+        sm70_cross_device_reduce_1stage_push<kSm70Tp4PushAllreduceWorldSize>
+            <<<push_blocks, kSm70Tp4PushAllreduceThreads, 0, stream>>>(
+                sm70_tp4_push_buffers_, input, output, rank_, size);
+        return;
       }
       if (sm70_tp8_hierarchical_push_buffers_registered_ &&
           status == cudaStreamCaptureStatusActive &&
@@ -2461,7 +2502,8 @@ class CustomAllreduce {
   template <typename T>
   void allreduce_sum2(cudaStream_t stream, T* input_a, T* input_b, T* output,
                       int size, int threads = 512,
-                      int block_limit = defaultBlockLimit) {
+                      int block_limit = defaultBlockLimit,
+                      int64_t tp4_push_min_blocks = 0) {
     block_limit = custom_allreduce_block_limit(
         block_limit, world_size_, fully_connected_,
         static_cast<size_t>(size) * sizeof(T), false);
@@ -2480,6 +2522,24 @@ class CustomAllreduce {
     RankData* ptrs_b;
     cudaStreamCaptureStatus status;
     CUDACHECK(cudaStreamIsCapturing(stream, &status));
+    if constexpr (std::is_same_v<T, half>) {
+      const size_t raw_bytes = static_cast<size_t>(size) * sizeof(half);
+      if (sm70_tp2_push_buffers_registered_ &&
+          status == cudaStreamCaptureStatusActive &&
+          std::getenv("VLLM_CUSTOM_ALLREDUCE_ALGO") == nullptr &&
+          world_size_ == kSm70Tp2PushAllreduceWorldSize && fully_connected_ &&
+          raw_bytes > 0 && raw_bytes <= kSm70Tp2PushAllreduceMaxBytes &&
+          raw_bytes % 16 == 0 && custom_allreduce_current_device_is_sm70()) {
+        const int push_blocks = static_cast<int>(
+            (raw_bytes + kSm70Tp2PushAllreduceThreads * 16 - 1) /
+            (kSm70Tp2PushAllreduceThreads * 16));
+        sm70_tp2_cross_device_reduce_1stage_push<true>
+            <<<push_blocks, kSm70Tp2PushAllreduceThreads, 0, stream>>>(
+                sm70_tp2_push_buffers_, input_a, input_b, output, rank_,
+                size / d);
+        return;
+      }
+    }
     if (status == cudaStreamCaptureStatusActive) {
       ptrs_a = d_rank_data_base_ + graph_unreg_buffers_.size();
       graph_unreg_buffers_.push_back(input_a);
@@ -2498,33 +2558,6 @@ class CustomAllreduce {
     size /= d;
     auto bytes = size * sizeof(typename packed_t<T>::P);
     if constexpr (std::is_same_v<T, half>) {
-      const char* batch =
-          std::getenv("VLLM_SM70_TP4_PUSH_ALLREDUCE_QWEN38_BATCH");
-      const bool batch_enabled =
-          (batch == nullptr || std::strcmp(batch, "1") == 0) &&
-          (bytes == kSm70Tp4PushAllreduceQwen38M4Bytes ||
-           bytes == kSm70Tp4PushAllreduceQwen38M8Bytes ||
-           bytes == kSm70Tp4PushAllreduceBytes ||
-           sm70_qwen4_35b_push_batch_size(bytes));
-      const char* batch_fastpath =
-          std::getenv("VLLM_SM70_QWEN38_BATCH_FASTPATH");
-      const bool qwen38_m2 = bytes == kSm70Tp4PushAllreduceQwen38M2Bytes &&
-                             batch_fastpath != nullptr &&
-                             std::strcmp(batch_fastpath, "1") == 0 &&
-                             (batch == nullptr || std::strcmp(batch, "1") == 0);
-      const char* mtp5 = std::getenv("VLLM_SM70_TP4_PUSH_ALLREDUCE_MTP5");
-      const bool qwen38_mtp5 =
-          (mtp5 == nullptr || std::strcmp(mtp5, "1") == 0) &&
-          bytes == kSm70Tp4PushAllreduceQwen4ExpMtp5Bytes;
-      const char* qwen4_exp_m1 =
-          std::getenv("VLLM_SM70_TP4_PUSH_ALLREDUCE_SUM2_M1");
-      const bool qwen4_exp_m1_enabled =
-          (bytes == kSm70Tp4PushAllreduceQwen4ExpBytes ||
-           bytes == kSm70Tp4PushAllreduceQwen4_35BRowBytes) &&
-          (qwen4_exp_m1 == nullptr || std::strcmp(qwen4_exp_m1, "1") == 0);
-      const int pex_push_blocks =
-          sm70_pcie_switch_ ? sm70_pex_tp4_push_blocks(bytes) : 0;
-
       if (sm70_tp8_hierarchical_push_buffers_registered_ &&
           status == cudaStreamCaptureStatusActive &&
           sm70_tp8_hierarchical_custom_ar_enabled(world_size_,
@@ -2537,23 +2570,21 @@ class CustomAllreduce {
                 rank_, size);
         return;
       }
-      if (sm70_tp4_push_buffers_registered_ &&
+      if (tp4_push_min_blocks > 0 && sm70_tp4_push_buffers_registered_ &&
           status == cudaStreamCaptureStatusActive &&
           world_size_ == kSm70Tp4PushAllreduceWorldSize && fully_connected_ &&
-          (pex_push_blocks > 0 || batch_enabled || qwen38_m2 || qwen38_mtp5 ||
-           qwen4_exp_m1_enabled) &&
+          bytes > 0 && bytes <= kSm70Tp4PushAllreduceMaxBytes &&
+          reinterpret_cast<uintptr_t>(input_a) % 16 == 0 &&
+          reinterpret_cast<uintptr_t>(input_b) % 16 == 0 &&
+          reinterpret_cast<uintptr_t>(output) % 16 == 0 &&
           custom_allreduce_current_device_is_sm70()) {
-        const int push_blocks = pex_push_blocks > 0
-                                    ? pex_push_blocks
-                                    : sm70_tp4_push_allreduce_blocks(bytes);
-        if (push_blocks > 0) {
-          sm70_cross_device_reduce_sum2_1stage_push<
-              kSm70Tp4PushAllreduceWorldSize>
-              <<<push_blocks, kSm70Tp4PushAllreduceThreads, 0, stream>>>(
-                  sm70_tp4_push_buffers_, input_a, input_b, output, rank_,
-                  size);
-          return;
-        }
+        const int push_blocks =
+            sm70_tp4_push_allreduce_blocks(bytes, tp4_push_min_blocks);
+        sm70_cross_device_reduce_sum2_1stage_push<
+            kSm70Tp4PushAllreduceWorldSize>
+            <<<push_blocks, kSm70Tp4PushAllreduceThreads, 0, stream>>>(
+                sm70_tp4_push_buffers_, input_a, input_b, output, rank_, size);
+        return;
       }
     }
     int blocks = std::min(block_limit, (size + threads - 1) / threads);

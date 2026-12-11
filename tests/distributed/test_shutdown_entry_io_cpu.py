@@ -8,7 +8,7 @@ import multiprocessing
 import os
 import signal
 import time
-from threading import Event, Thread
+from threading import Event, Thread, Timer
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -20,10 +20,11 @@ from vllm.distributed.device_communicators.shm_broadcast import (
     MessageQueue,
     SpinCondition,
 )
+from vllm.utils.process_reaping import ProcessRetirement
 from vllm.v1.executor import multiproc_executor as mp
 
 
-def _io_child(ready, mode, events):
+def _io_child(ready, retirement, mode, events):
     entry = mp.WorkerProc.worker_main
     real_shutdown = mp.WorkerProc.shutdown
     real_monitor = mp.WorkerProc.monitor_death_pipe
@@ -61,6 +62,7 @@ def _io_child(ready, mode, events):
 
     class Worker:
         READY_STR = "READY"
+        _death_pipe_monitor: Thread
 
         def __init__(self, *args, **kwargs):
             if mode == "constructor":
@@ -75,7 +77,7 @@ def _io_child(ready, mode, events):
                 self.rpc_broadcast_mq = MessageQueue.__new__(MessageQueue)
                 self.rpc_broadcast_mq._spin_condition = condition
                 self.rpc_broadcast_mq.shutting_down = False
-                self.rpc_broadcast_mq.wait_until_ready = lambda: None
+                self.rpc_broadcast_mq.wait_until_ready = lambda **kwargs: None
             response_calls = 0
 
             def response_shutdown():
@@ -89,7 +91,7 @@ def _io_child(ready, mode, events):
 
             self.worker_response_mq = SimpleNamespace(
                 export_handle=lambda: None,
-                wait_until_ready=lambda: None,
+                wait_until_ready=lambda **kwargs: None,
                 shutdown=response_shutdown,
             )
             self.peer_response_handles = []
@@ -97,23 +99,34 @@ def _io_child(ready, mode, events):
 
         def monitor_death_pipe(self, pipe, requested):
             self.requested = requested
-            if mode.startswith("death"):
+            if mode.startswith("death") or mode == "signal_term":
                 real_monitor(self, pipe, requested)
             elif mode in ("cancelled", "inherited"):
                 requested.set()
 
         def worker_busy_loop(self):
             record("serving")
-            if mode.startswith("signal"):
-                signal.raise_signal(
-                    signal.SIGINT if mode == "signal_int" else signal.SIGTERM
-                )
+            if mode == "signal_term":
+                self._death_pipe_monitor.join(timeout=2)
+                assert self.requested.is_set()
+                with zmq.Context() as ctx, ctx.socket(zmq.SUB) as subscriber:
+                    subscriber.bind("inproc://idle-remote")
+                    terminate = Timer(0.1, os.kill, args=(os.getpid(), signal.SIGTERM))
+                    terminate.start()
+                    try:
+                        MessageQueue.recv(subscriber, None)
+                    finally:
+                        terminate.cancel()
+            if mode == "signal_int":
+                signal.raise_signal(signal.SIGINT)
             if mode.startswith("death"):
                 assert self.rpc_broadcast_mq is not None
                 self.rpc_broadcast_mq._spin_condition.wait()
                 assert self.rpc_broadcast_mq.shutting_down
                 assert self.requested.is_set()
-            raise RuntimeError("peer lost" if mode == "runtime" else "cancelled")
+            raise RuntimeError(
+                "peer lost" if mode in ("runtime", "death_runtime") else "cancelled"
+            )
 
         shutdown = real_shutdown
 
@@ -135,7 +148,9 @@ def _io_child(ready, mode, events):
     ):
         entry(
             ready_pipe=ready,
+            retirement_pipe=retirement,
             death_pipe=DeathPipe(),
+            input_shm_handle=None if mode.startswith("signal") else object(),
             inherited_fds=[-1] if mode == "inherited" else [],
             vllm_config=SimpleNamespace(
                 parallel_config=SimpleNamespace(numa_bind=False), watchdog_config=None
@@ -150,6 +165,7 @@ def _io_child(ready, mode, events):
     [
         ("cancelled", 0),
         ("death", 0),
+        ("death_runtime", 1),
         ("runtime", 1),
         ("constructor", 1),
         ("signal_int", 0),
@@ -161,11 +177,16 @@ def _io_child(ready, mode, events):
 def test_terminal_io(mode, expected, tmp_path):
     context = multiprocessing.get_context("spawn")
     reader, writer = context.Pipe(duplex=False)
+    retirement_reader, retirement_writer = context.Pipe(duplex=False)
+    retirement = ProcessRetirement(retirement_reader)
     events = tmp_path / "terminal.events"
-    child = context.Process(target=_io_child, args=(writer, mode, str(events)))
+    child = context.Process(
+        target=_io_child, args=(writer, retirement_writer, mode, str(events))
+    )
     child.start()
     (tmp_path / "child.pid").write_text(str(child.pid))
     writer.close()
+    retirement_writer.close()
     signals = []
 
     def signal_child(name, action):
@@ -202,11 +223,17 @@ def test_terminal_io(mode, expected, tmp_path):
         assert time.monotonic() - started < 4
         if mode.startswith("death"):
             assert "serving" in order
+        if mode == "signal_term":
+            assert retirement.observe() and not retirement.isolated
+            assert "runner.retired" in order
+        if mode == "death_runtime":
+            assert "log:WorkerProc failed." in order
     finally:
         if child.is_alive():
             child.kill()
             child.join(2)
         reader.close()
+        retirement.close()
         child.close()
 
 

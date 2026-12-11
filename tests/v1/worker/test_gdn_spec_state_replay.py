@@ -380,16 +380,19 @@ def test_dflash_replay_gdn_allocation(sm70):
 def test_replay_alone_widens_the_mixed_qkv_verifier_admission(
     monkeypatch, wide, num_tokens
 ):
+    from vllm.config.kernel import Sm70GdnTuningConfig
     from vllm.model_executor.layers.mamba.gdn import qwen_gdn_linear_attn as gdn
 
     _patch_env_flag(monkeypatch, "VLLM_SM70_QWEN38_WIDE_M_GDN", wide)
     _patch_env_flag(monkeypatch, "VLLM_SM70_GDN_TAIL_COPY", False)
     admits = gdn.QwenGatedDeltaNetAttention._mixed_qkv_verify_admits
     # Replay off (MTP, no speculation, DFlash with replay off): the band as before.
-    off = SimpleNamespace(spec_state_replay=False)
-    assert admits(off, num_tokens) == gdn._sm70_mixed_qkv_verify_tokens_ok(num_tokens)  # type: ignore[arg-type]
+    tuning = Sm70GdnTuningConfig()
+    off = SimpleNamespace(spec_state_replay=False, sm70_gdn_tuning=tuning)
+    band = gdn._sm70_mixed_qkv_verify_tokens_ok(num_tokens, tuning)
+    assert admits(off, num_tokens) == band  # type: ignore[arg-type]
     expected_band = 1 < num_tokens <= 16 or (wide and 2 <= num_tokens <= 64)
-    assert gdn._sm70_mixed_qkv_verify_tokens_ok(num_tokens) == expected_band
+    assert band == expected_band
     # Replay on: every verify batch, up to 8 requests x 8 tokens.
     assert admits(SimpleNamespace(spec_state_replay=True), num_tokens)  # type: ignore[arg-type]
 

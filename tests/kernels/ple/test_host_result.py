@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import threading
 from types import SimpleNamespace
 
 import pytest
@@ -9,6 +10,7 @@ import torch
 from vllm.model_executor.kernels.ple.host_result import (
     publish_host_flag,
     wait_host_resets,
+    wait_host_results,
 )
 from vllm.v1.ple_offload.protocol import PleOffloadRequest
 from vllm.v1.ple_offload.worker import (
@@ -27,6 +29,15 @@ def test_host_publication_requires_acknowledgement():
         wait_host_resets([flag], timeout_s=0)
     with pytest.raises(ValueError):
         publish_host_flag(torch.zeros(1, dtype=torch.float32))
+
+
+def test_consumer_waits_on_the_cpu_for_every_result():
+    flags = [torch.zeros(16, dtype=torch.int32).share_memory_() for _ in range(2)]
+    publish_host_flag(flags[0])
+    timer = threading.Timer(0.05, publish_host_flag, (flags[1],))
+    timer.start()
+    wait_host_results(flags)
+    assert [f[0].item() for f in flags] == [1, 1]
 
 
 def test_worker_publishes_exact_rows_without_cuda_submission(monkeypatch):
@@ -50,7 +61,7 @@ def test_worker_publishes_exact_rows_without_cuda_submission(monkeypatch):
     runner._clamp_input_ids = False
     runner._layers = {"layer": Layer()}
     runner._worker_targets = {
-        0: {
+        (0, 0): {
             "layer": [
                 PleOffloadOutputTarget(
                     tp_rank=i,
@@ -64,13 +75,13 @@ def test_worker_publishes_exact_rows_without_cuda_submission(monkeypatch):
         }
     }
     runner._input_bufs = {
-        0: PleOffloadInputBuffers(
+        (0, 0): PleOffloadInputBuffers(
             input_ids_buf=torch.tensor([11, 12, 13], dtype=torch.int32),
             query_start_loc_buf=torch.tensor([0, 3], dtype=torch.int32),
             ngram_context_buf=torch.tensor([[9, 10]], dtype=torch.int32),
         )
     }
-    runner._pinned_bufs = {0: {"layer": buffers[0]}}
+    runner._pinned_bufs = {(0, 0): {"layer": buffers[0]}}
     runner._handle_requests([PleOffloadRequest(0, 3, 1)])
     for buffer, flag in zip(buffers, flags):
         assert torch.equal(buffer[:3], torch.tensor([11, 12, 13])[:, None].expand(3, 7))

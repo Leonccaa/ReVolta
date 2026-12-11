@@ -28,6 +28,7 @@ from .test_sm70_pcie_switch_custom_all_reduce import PCIE_SWITCH_TOPOLOGY, _Fake
 
 @pytest.fixture
 def topology(monkeypatch):
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "")
     monkeypatch.delenv("VLLM_SM70_INTERCONNECT", raising=False)
     monkeypatch.delenv("VLLM_SM70_PCIE_SWITCH_CUSTOM_AR", raising=False)
     monkeypatch.delenv("VLLM_SM70_PCIE_SWITCH_CAR_MAX_BYTES", raising=False)
@@ -49,6 +50,11 @@ def topology(monkeypatch):
     )
     nvml = _FakeNvml(PCIE_SWITCH_TOPOLOGY)
     monkeypatch.setattr(cuda_platform, "pynvml", nvml)
+    monkeypatch.setattr(
+        car.current_platform,
+        "device_id_to_physical_device_id",
+        cuda_platform.NvmlCudaPlatform.device_id_to_physical_device_id,
+    )
     monkeypatch.setattr(
         car.current_platform,
         "get_all_gpu_pci_bus_ids",
@@ -103,7 +109,10 @@ def test_frontend_uses_selected_physical_devices(topology, monkeypatch, caplog):
     get_p2p = Mock(side_effect=topology.nvml.nvmlDeviceGetP2PStatus)
     monkeypatch.setattr(topology.nvml, "nvmlDeviceGetP2PStatus", get_p2p)
     topology.nvml.nvlink = True
-    assert frontend_interconnect_mode(device_ids=(0, 1, 2, 3)) == "nvlink"
+    assert (
+        frontend_interconnect_mode(tensor_parallel_size=4, device_ids=(0, 1, 2, 3))
+        == "nvlink"
+    )
     pairs = {frozenset(call.args[:2]) for call in get_p2p.call_args_list}
     assert pairs == {
         frozenset((a, b)) for a in (4, 5, 6, 7) for b in (4, 5, 6, 7) if a < b
@@ -113,8 +122,19 @@ def test_frontend_uses_selected_physical_devices(topology, monkeypatch, caplog):
     monkeypatch.setattr(
         car.current_platform, "is_pcie_switch_connected", lambda _: True
     )
-    assert frontend_interconnect_mode(device_ids=(0, 1, 2, 3)) == "pex_p2p"
+    assert (
+        frontend_interconnect_mode(tensor_parallel_size=4, device_ids=(0, 1, 2, 3))
+        == "pex_p2p"
+    )
     assert "do not form a 6/6 direct NVLink mesh" in caplog.text
+    # Four PCIe GPUs not under one switch: the workers use NCCL.
+    monkeypatch.setattr(
+        car.current_platform, "is_pcie_switch_connected", lambda _: False
+    )
+    assert (
+        frontend_interconnect_mode(tensor_parallel_size=4, device_ids=(0, 1, 2, 3))
+        == "no_p2p"
+    )
 
 
 def test_frontend_numeric_subset_needs_pci_bus_order(topology, monkeypatch):
@@ -129,18 +149,35 @@ def test_frontend_numeric_subset_needs_pci_bus_order(topology, monkeypatch):
     get_p2p = Mock(side_effect=topology.nvml.nvmlDeviceGetP2PStatus)
     monkeypatch.setattr(topology.nvml, "nvmlDeviceGetP2PStatus", get_p2p)
     topology.nvml.nvlink = True
-    assert frontend_interconnect_mode(device_ids=(0, 1, 2, 3)) == "pex_p2p"
+    assert (
+        frontend_interconnect_mode(tensor_parallel_size=4, device_ids=(0, 1, 2, 3))
+        == "pex_p2p"
+    )
     get_p2p.assert_not_called()
-    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "GPU-a,GPU-b,GPU-c,GPU-d")
-    assert frontend_interconnect_mode(device_ids=(0, 1, 2, 3)) == "nvlink"
+    uuids = ("GPU-a", "GPU-b", "GPU-c", "GPU-d")
+    monkeypatch.setattr(
+        topology.nvml, "nvmlDeviceGetHandleByUUID", uuids.index, raising=False
+    )
+    monkeypatch.setattr(topology.nvml, "nvmlDeviceGetIndex", int, raising=False)
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", ",".join(uuids))
+    assert (
+        frontend_interconnect_mode(tensor_parallel_size=4, device_ids=(0, 1, 2, 3))
+        == "nvlink"
+    )
     monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "")
     monkeypatch.setenv("CUDA_DEVICE_ORDER", "PCI_BUS_ID")
-    assert frontend_interconnect_mode(device_ids=(0, 1, 2, 3)) == "nvlink"
+    assert (
+        frontend_interconnect_mode(tensor_parallel_size=4, device_ids=(0, 1, 2, 3))
+        == "nvlink"
+    )
 
 
 def test_nvlink_candidate_drops_hc_ll_after_failed_p2p(topology, monkeypatch):
     topology.nvml.nvlink = True
-    assert frontend_interconnect_mode(device_ids=(0, 1, 2, 3)) == "nvlink"
+    assert (
+        frontend_interconnect_mode(tensor_parallel_size=4, device_ids=(0, 1, 2, 3))
+        == "nvlink"
+    )
     monkeypatch.setattr(car, "_sm70_hc_ll_requested", lambda: True)
     assert resolve().hc_ll_requested
     topology.driver.return_value = False
@@ -174,11 +211,24 @@ def test_hc_ll_peer_atomics_rejection_is_shared(monkeypatch):
 def test_pex_auto_validates_all_edges_despite_skip_flag(topology):
     decision = resolve()
     assert decision.mode == "pex_p2p" and decision.fully_connected
-    assert decision.max_bytes == 204800 and decision.graph_only
+    assert decision.max_bytes == 327680 and decision.graph_only
     assert topology.driver.call_args_list == [((0, 1),), ((0, 2),), ((0, 3),)]
-    topology.fresh.assert_called_once_with([0, 1, 2, 3])
+    topology.fresh.assert_called_once_with([0, 1, 2, 3], timeout_s=60.0)
     assert decision.nvml == "NVLink=False; PIX/PXB=True"
     assert "fresh IPC all directed peers=passed" in decision.p2p
+
+
+@pytest.mark.parametrize(("cpu_timeout_s", "probe_s"), [(30, 15.0), (600, 60.0)])
+def test_fresh_probe_gives_up_within_the_cpu_group_timeout(
+    topology, monkeypatch, cpu_timeout_s, probe_s
+):
+    # The other ranks wait for rank zero's result in the CPU group.
+    monkeypatch.setattr(
+        "vllm.distributed.utils.get_cpu_distributed_timeout_or_none",
+        lambda: timedelta(seconds=cpu_timeout_s),
+    )
+    assert resolve().mode == "pex_p2p"
+    topology.fresh.assert_called_once_with([0, 1, 2, 3], timeout_s=probe_s)
 
 
 @pytest.mark.parametrize("peer", [1, 2, 3])
@@ -347,7 +397,11 @@ def test_profile_hooks_without_nvml_stay_off(topology, monkeypatch):
     )
     assert _select_sm70_interconnect((), False).mode == "upstream"
     assert _select_sm70_interconnect((0, 1, 2, 3), False).mode == "no_p2p"
-    assert frontend_interconnect_mode(device_ids=(0, 1, 2, 3)) == "pex_p2p"
+    # The workers fail the same query and also fall back to NCCL.
+    assert (
+        frontend_interconnect_mode(tensor_parallel_size=4, device_ids=(0, 1, 2, 3))
+        == "no_p2p"
+    )
 
 
 def test_force_pex_bypasses_topology_but_not_fresh_probe(topology, monkeypatch):
@@ -361,13 +415,16 @@ def test_force_pex_bypasses_topology_but_not_fresh_probe(topology, monkeypatch):
 
 @pytest.mark.parametrize("requested", ["pex", "nccl", "nvlink"])
 @pytest.mark.parametrize("size,cap", [(2, (7, 0)), (8, (7, 0)), (4, (8, 0))])
-def test_new_override_is_scoped_to_sm70_tp4(
-    topology, monkeypatch, requested, size, cap
-):
+def test_override_scope_outside_sm70_tp4(topology, monkeypatch, requested, size, cap):
     monkeypatch.setenv("VLLM_SM70_INTERCONNECT", requested)
-    expected = "upstream" if size == 2 else "no_p2p"
-    assert resolve(size=size, cap=cap).mode == expected
-    topology.fresh.assert_not_called()
+    decision = resolve(size=size, cap=cap)
+    if size == 2 and requested == "pex":
+        assert decision.mode == "tp2_pex_p2p"
+        assert decision.graph_only
+        topology.fresh.assert_called_once_with([0, 1], timeout_s=60.0)
+    else:
+        assert decision.mode == "no_p2p"
+        topology.fresh.assert_not_called()
 
 
 @pytest.mark.parametrize("requested", ["", "pcie", "1", "yes"])
@@ -406,7 +463,7 @@ def test_rank_driver_disagreement_uses_nccl(topology, monkeypatch):
 def test_rank_devices_are_mapped_to_cuda_ordinals(topology):
     topology.nvml.matrix = [[20] * 8 for _ in range(8)]
     assert resolve(physical=[7, 3, 5, 1], visible=[1, 3, 5, 7]).mode == "pex_p2p"
-    topology.fresh.assert_called_once_with([3, 1, 2, 0])
+    topology.fresh.assert_called_once_with([3, 1, 2, 0], timeout_s=60.0)
     assert topology.driver.call_args_list == [((3, 1),), ((3, 2),), ((3, 0),)]
 
 
@@ -567,7 +624,12 @@ def test_constructor_uses_confirmed_policy_before_native_init(
         for i, tensor in enumerate(output):
             tensor.fill_(i)
 
+    def gather_objects(output, value, group):
+        # Rank zero contributes the fresh probe. All ranks disable TP4 push.
+        output[:] = [value] * len(output)
+
     monkeypatch.setattr(car.dist, "all_gather", gather_ids)
+    monkeypatch.setattr(car.dist, "all_gather_object", gather_objects)
     allocate = Mock(return_value=[0] * 4)
     native = Mock(return_value=0)
     monkeypatch.setattr(car.CustomAllreduce, "create_shared_buffer", allocate)
@@ -600,7 +662,7 @@ def test_constructor_uses_confirmed_policy_before_native_init(
         assert native.call_args.args[-1] == comm.interconnect_mode
         assert allocate.call_count == 2
         if pex:
-            assert comm.sm70_pcie_switch_max_bytes == 204800
+            assert comm.sm70_pcie_switch_max_bytes == 327680
             assert comm.sm70_pcie_switch_graph_only
     else:
         allocate.assert_not_called()

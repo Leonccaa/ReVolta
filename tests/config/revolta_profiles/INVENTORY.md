@@ -67,6 +67,7 @@ means the source gives no measured result for that row.
 | Qwen, common | `VLLM_SM70_QWEN38_WIDE_M`, `VLLM_SM70_PLE_PREFILL_CONV_CHUNK`, `VLLM_SM70_QWEN38_GDN_NO_PACK`, `VLLM_SM70_GREEDY_VERIFY`, `VLLM_SM70_SKIP_REJECTED_BATCH_PACKS`, `VLLM_SM70_QSA_SHARED_KEY`, `VLLM_SM70_QSA_REQUEST_SEGMENTS`, `VLLM_SM70_QSA_COMPACT_TOPK`, `VLLM_SM70_PLE_NGRAM_BATCH`, `VLLM_SM70_PLE_INPUT_PREPARE`, `VLLM_PLE_ASYNC_REQUEST_INDICES`, `VLLM_EARLY_MODEL_INPUTS` | `1` | — |
 | Qwen, common | `VLLM_SM70_QWEN38_HYBRID_PLE`, `VLLM_USE_AOT_COMPILE`, `VLLM_QWEN3NEXT_ENABLE_SHARED_MOE_OVERLAP` | `0` | — |
 | Qwen, common | `VLLM_1CAT_DISABLE_SM70_MTP_DEFAULTS` | `1` | Suppresses inherited MTP defaulting. Explicit `dflash` still enters the inherited routine. |
+| Qwen, common | `VLLM_WORKER_MALLOC_MMAP_THRESHOLD` | `1048576` | Over the 40 turns of a 300-image dialogue (Qwen3.8 Flash-Next, TP4, lane on), the TP rank 0 worker's anonymous RSS grew by 1,513 MiB with glibc's default and by 477 MiB at 1 MiB. Set in the worker process at start. |
 | QFN, AWQ QPN geometry | `VLLM_SM70_AWQ_QWEN38_QPN_M1`, `VLLM_SM70_AWQ_QWEN38_GROUPED_QPN`, `VLLM_SM70_AWQ_TUNE_SMALL_SHAPES` | `1` | The native QPN bank was measured for E512, K=2560 and shard N=160. Writing QPN_M1 preserves explicit kernel admission. |
 | QFN, AWQ QPN geometry | `VLLM_SM70_AWQ_QWEN38_GROUPED_QPN_MAX_TOKENS`, `VLLM_SM70_AWQ_QWEN38_GROUPED_QPN_SPLIT`, `VLLM_SM70_AWQ_QWEN38_GROUPED_QPN_PACK_ROWS` | `40`, `8`, `24`, respectively | — |
 | QFN, AWQ QPN geometry, API and AWQ compact metadata enabled | `VLLM_SM70_AWQ_MOE_INT4_ZERO` | `1` | — |
@@ -94,6 +95,11 @@ written in the engine and early VllmConfig calls. Planar refinements occur
 in VllmConfig after KV resolution. A missing row leaves the variable
 untouched by the profile.
 
+The tiers were measured with graphs that call the custom all-reduce. When the
+frontend mode is `no_p2p` no row applies except the Qwen4-35B TP2 row, and the
+reserve is the profiled peak: the same Qwen4 FP8 MTP3 graphs took 0.84 GiB/GPU
+with NCCL against 0.48 GiB with the custom all-reduce.
+
 | Models and condition | MiB/GPU | Source comment or measurement |
 | --- | ---: | --- |
 | QFN, AWQ QPN geometry, or Qwen with ModelOpt NVFP4, before refinement | 700 | Measured for AWQ TP4. |
@@ -104,6 +110,8 @@ untouched by the profile.
 | Qwen, admitted AWQ QPN or ModelOpt NVFP4 MTP with planar KV and no schedule | 600 | MTP4 measured 0.53 GiB with AWQ and 0.51 GiB with NVFP4. |
 | Same MTP with planar KV and a schedule, K < 5 | 705 | Dynamic MTP captured 0.64 GiB/rank with AWQ on TP4. |
 | Same MTP with planar KV and a schedule, K >= 5 | 800 | NVFP4 MTP5 DSD captured 0.73 GiB/rank on TP4. The global K sets the widest captured graph. |
+| Qwen4-35B, ModelOpt NVFP4 MTP with planar KV on TP2, any frontend mode | 350 for capture sizes up to 16, else 1500 | Two V100s with the INT8 cache captured 0.22-0.23 GiB at four requests on the GPU cache and 0.29 GiB with Host KV (graphs up to 16 tokens); the default sizes took 1.34-1.39 GiB. On NCCL (`--disable-custom-all-reduce`, `no_p2p`) the same 16-token graphs took 0.29 GiB with Host KV, where the profiled peak was 0.10 GiB; larger sizes were not measured on NCCL. |
+| Qwen4-35B, FP8 MTP with planar KV on TP4, frontend mode other than `no_p2p` | 600, 705 or 800, as for the three rows above | FP8 MTP3 with a schedule and the INT8 cache captured 0.48 GiB/rank on four PCIe V100s with the custom all-reduce (graphs up to 64 tokens); without a row the reserve was the 8192-token profile peak, 0.93 GiB. With NCCL (`no_p2p`) the same graphs took 0.84 GiB, so that mode, like FP8 on TP2 (not measured), keeps the profiled peak. |
 | Hy4, API, any topology or supported KV | 384 | AWQ and NVFP4 acceptance environment. |
 
 [Reserve measurements](../../../vllm/revolta_profile.py#L113)
@@ -201,7 +209,8 @@ is inactive.
 | Qwen, API, unset | `qsa_dcp_index_shard` | `true` for DFlash2 or Host KV MTP when `indexer_budget // indexer_compress_ratio == 512`. Other cases use `false` | Host KV MTP keeps draft main K/V on host only with a sharded index. |
 | Qwen, ModelOpt NVFP4 profile with auto MoE backend and no explicit policy | `sm70_skinny_moe` | `true` for Qwen4-35B MTP or DFlash2. Other cases use `false` | Keeps most NVFP4 experts on TurboMind. Qwen4-35B uses block-level Skinny decode and matches TurboMind in prompt processing. Outside this rule the audit reports the generic `true` default. |
 | Qwen4-35B, profile admitted, MTP or DFlash2, unset | `sm70_qsa_device_history`, `sm70_qsa_input_batch`, `sm70_hc_down_fixed_order` | `true` | With NVFP4 M64 expert prefill, long-chunk HC increased 4K-prompt processing from 5,821 to 6,307 tokens/s. |
-| Qwen, NVLink auto with MTP or DFlash2, unset | `parallel_config.enable_hc_sp`, `sm70_hc_ll_async` | `true` | Outside this rule unset `enable_hc_sp` resolves to `false`. |
+| Qwen, NVLink auto with MTP or DFlash2, unset | `parallel_config.enable_hc_sp`, `sm70_hc_ll_async` | `true` | Outside these rules unset `enable_hc_sp` resolves to `false`. |
+| Qwen4-35B and Flash-Next, MTP or DFlash2, local single-replica TP4 on PCIe (`pex_p2p` or `no_p2p`), unset | `parallel_config.enable_hc_sp` | `true` | Not where the frontend does not see the placement (TP2, DP, PP): its PCIe modes are fallbacks there, also on NVLink. |
 | Qwen, NVLink auto MTP, unset | `sm70_sparse_target_sampling` | `device_top64` | — |
 | QFN, AWQ MTP4 wide verifier admitted, unset | `sm70_gdn_input_v154` | `true`. Other unset cases resolve to `false` | Same eligibility as the late environment writes above. |
 | Qwen and Hy4, generation with one of the architecture names above | `use_v2_model_runner` | `true` on the supported path | Qwen needs the QSA ring cache and PLE raw-token inputs. Hy4 needs Engram lookback. DFlash forces V2. |
@@ -254,7 +263,7 @@ shared SM70 lane or by a delegated model hook.
 | SM70 requested breakable CUDA graphs, global choice absent | `VLLM_USE_BREAKABLE_CUDAGRAPH`, `compilation_config.mode` | `1` and `NONE`, respectively. Explicit global `0` takes precedence. |
 | CUDA SM70 Flash-V100 compile graph active and compile allowed | `compilation_config.mode`, `cudagraph_mode`, `use_inductor_graph_partition` | Unset values become `VLLM_COMPILE`, `FULL_AND_PIECEWISE`, `false`. |
 | Same compile graph path | `kernel_config.ir_op_priority.rms_norm`, `ir_op_priority.fused_add_rms_norm` | Both `["vllm_c","native"]` for graph quality parity. |
-| Same compile graph path | `inductor_compile_config.combo_kernels`, `benchmark_combo_kernel` | Both `true` for graph quality parity. |
+| Same compile graph path | `inductor_compile_config.combo_kernels`, `benchmark_combo_kernel` | `combo_kernels` `true` for graph quality parity. `benchmark_combo_kernel` `true`, except `false` when the smallest participating card the front end sees has memory times `gpu_memory_utilization` of at most 18 GiB (16 GB V100s), where its trial inputs can run the compile after the KV cache allocation out of memory; on that budget `triton.autotune_at_compile_time` is also `false` (standalone compile otherwise turns it on), so kernels tune on their first run; explicit values are kept. Data-parallel replicas on one machine using cards of different sizes are outside the supported configurations: a replica can keep the default computed by the front end; set `inductor_compile_config.benchmark_combo_kernel` explicitly there. |
 | Same compile graph path, optional eliminate-noops switch on | `pass_config.eliminate_noops` | `true` for graph parity. |
 | Same compile graph path | `VLLM_MQ_BROADCASTER_MAX_CHUNKS`, `VLLM_SM70_LM_HEAD_TOP1`, `VLLM_USE_AOT_COMPILE` | If absent, `64` for startup, `0` for quality parity and `1` for compile-graph parity, respectively. Greedy decode still has the local-logits shortcut. Qwen's profile provides AOT `0` earlier. The qualified compressed-tensors E4M3 DFlash graph-cache branch can also supply AOT `0` and is separate from the target profiles here. |
 | Same compile graph path, target V1 only | `VLLM_MEMORY_PROFILER_ESTIMATE_CUDAGRAPHS` | `0` if absent. V2 retains the graph reserve. |

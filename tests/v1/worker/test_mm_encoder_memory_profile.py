@@ -41,20 +41,38 @@ UNPADDED_CACHE_BYTES = IMAGE_TOKENS * HIDDEN_SIZE * 2
 def test_qwen_maximum_dummy_image_and_video_shapes(monkeypatch):
     # The pinned checkpoint uses p16, merge 2 and a 4096**2 pixel limit.
     # Run its real resize/token arithmetic without downloading a checkpoint.
-    ctx = SimpleNamespace(get_merged_mm_kwargs=lambda kwargs: kwargs, tokenizer=None)
-    info = Qwen3VLProcessingInfo(ctx)
-    vision = SimpleNamespace(patch_size=16, spatial_merge_size=2, temporal_patch_size=2)
-    processor = SimpleNamespace(size={"shortest_edge": 65536, "longest_edge": 16777216})
-    monkeypatch.setattr(
-        info, "get_hf_config", lambda: SimpleNamespace(vision_config=vision)
+    from transformers.models.qwen2_vl.image_processing_qwen2_vl import (
+        Qwen2VLImageProcessor,
     )
-    monkeypatch.setattr(info, "get_image_processor", lambda: processor)
+    from transformers.models.qwen3_vl.processing_qwen3_vl import Qwen3VLProcessor
+
+    vision = SimpleNamespace(patch_size=16, spatial_merge_size=2, temporal_patch_size=2)
+    processor = SimpleNamespace(
+        size={"shortest_edge": 65536, "longest_edge": 16777216},
+        valid_kwargs=Qwen2VLImageProcessor.valid_kwargs,
+    )
     video_processor = Qwen3VLVideoProcessor(
         size={"shortest_edge": 4096, "longest_edge": 25165824},
         patch_size=16,
         temporal_patch_size=2,
         merge_size=2,
     )
+    # The kwarg routing reads the processor's kwarg types (no tokenizer).
+    hf_processor = SimpleNamespace(
+        valid_processor_kwargs=Qwen3VLProcessor.valid_processor_kwargs,
+        image_processor=processor,
+        video_processor=video_processor,
+    )
+    ctx = SimpleNamespace(
+        get_merged_mm_kwargs=lambda kwargs, **_: kwargs,
+        get_hf_processor=lambda *args, **kwargs: hf_processor,
+        tokenizer=None,
+    )
+    info = Qwen3VLProcessingInfo(ctx)
+    monkeypatch.setattr(
+        info, "get_hf_config", lambda: SimpleNamespace(vision_config=vision)
+    )
+    monkeypatch.setattr(info, "get_image_processor", lambda: processor)
     monkeypatch.setattr(info, "get_video_processor", lambda: video_processor)
     size, tokens = info._get_vision_info(
         image_width=4096,
@@ -140,6 +158,7 @@ def config(mode="data", consumer=False, **mm_kwargs):
             disable_chunked_mm_input=False,
             enable_chunked_prefill=True,
         ),
+        kernel_config=SimpleNamespace(long_context_kv=SimpleNamespace(enabled=False)),
     )
 
 
@@ -198,6 +217,7 @@ def runner_fixture(monkeypatch, cfg, registry, rank=0, **runner_kwargs):
 
     runner = SimpleNamespace(
         is_encoder_only=False,
+        profile_encoder_in_lane=False,
         hc_sp_min_tokens=None,
         supports_mm_inputs=True,
         is_first_pp_rank=True,
@@ -207,6 +227,9 @@ def runner_fixture(monkeypatch, cfg, registry, rank=0, **runner_kwargs):
         device=torch.device("cpu"),
         model_state=SimpleNamespace(encoder_runner=encoder),
         max_num_tokens=8192,
+        profile_num_tokens=8192,
+        model=torch.nn.Module(),
+        speculator=None,
         pooling_runner=None,
         _dummy_run=dummy_run,
         _dummy_sampler_run=lambda _: events.append("sampler"),
@@ -291,29 +314,49 @@ def test_ec_consumer_reserves_deepstack_width(monkeypatch):
     assert cache.shape == (IMAGE_TOKENS, 4 * HIDDEN_SIZE)
 
 
-# A full 16384-token cache plus one request of four maximum-size images.
-HOST_REGION_BYTES = 5 * UNPADDED_CACHE_BYTES
+# A full 16384-token cache plus one request of the 524288-token context.
+HOST_REGION_BYTES = UNPADDED_CACHE_BYTES + 524288 * HIDDEN_SIZE * 2
 
 
+class _KVCacheInit(Exception):
+    """initialize_kv_cache went on past the host region check."""
+
+
+@pytest.mark.parametrize("skip_mm_profiling", [False, True])
+@pytest.mark.parametrize("consumer", [True, False])
 @pytest.mark.parametrize("cpu_bytes", [HOST_REGION_BYTES - 1, HOST_REGION_BYTES])
-def test_host_ec_consumer_reserves_only_staging(monkeypatch, cpu_bytes):
-    """An ECCPUConnector consumer keeps encoder outputs in host memory: the
-    profile reserves no encoder cache, only the staging buffer allocated at
-    init. Startup fails unless the host region holds the outputs a full
-    encoder cache keeps pinned plus every item of one admitted request."""
-    cfg, registry = config("weights", consumer=True), Registry()
+def test_host_ec_region_holds_one_request(
+    monkeypatch, cpu_bytes, consumer, skip_mm_profiling
+):
+    """An ECCPUConnector consumer (consumer-only or ec_both) keeps loaded
+    encoder outputs in host memory. Startup fails unless the host region
+    holds the outputs a full encoder cache keeps pinned plus one request up
+    to its context, also with --skip-mm-profiling. The check runs once, when
+    the KV cache is set up and max_model_len is final, not in profile_run.
+    A consumer-only instance reserves no encoder cache, only the staging
+    buffer allocated at init."""
+    cfg = config("weights", consumer=consumer, skip_mm_profiling=skip_mm_profiling)
+    registry = Registry()
     cfg.ec_transfer_config = SimpleNamespace(
         get_from_extra_config=lambda key, default: {"ec_cpu_bytes": cpu_bytes}[key]
     )
-    _, encoder, _, allocations, _ = runner_fixture(monkeypatch, cfg, registry)
+    runner, encoder, _, allocations, _ = runner_fixture(monkeypatch, cfg, registry)
     encoder.host_staging = torch.empty(8192 * HIDDEN_SIZE * 2, dtype=torch.uint8)
+    runner._dummy_run = lambda num_tokens, **kwargs: (torch.ones(8, 1),) * 2
+    model_runner.GPUModelRunner.profile_run(runner)
+    if consumer:
+        assert allocations == []
+
+    def deepcopy(config):
+        raise _KVCacheInit
+
+    monkeypatch.setattr(model_runner, "deepcopy", deepcopy)
     if cpu_bytes < HOST_REGION_BYTES:
         with pytest.raises(ValueError, match=f"at least {HOST_REGION_BYTES}"):
-            encoder.profile_encoder_cache(cfg, registry)
+            model_runner.GPUModelRunner.initialize_kv_cache(runner, None)
         return
-    encoder.profile_encoder_cache(cfg, registry)
-    assert encoder.encoder_cache.encoder_outputs == {}
-    assert allocations == []
+    with pytest.raises(_KVCacheInit):
+        model_runner.GPUModelRunner.initialize_kv_cache(runner, None)
 
 
 def test_skip_mm_profiling_keeps_explicit_opt_out(monkeypatch):
@@ -417,11 +460,16 @@ def test_text_or_non_first_pp_rank_keeps_original_profile(
 MiB = 1 << 20
 
 
-def test_profile_run_measures_decoder_peak_apart_from_encoder(monkeypatch):
+@pytest.mark.parametrize("encoder_in_lane", [False, True])
+def test_profile_run_measures_decoder_peak_apart_from_encoder(
+    monkeypatch, encoder_in_lane
+):
     """The encoder profile's peak and the cache it leaves resident are kept
     out of the decoder activation peak that sizes SM70 graph pools."""
-    cfg, registry = config("weights", consumer=True), Registry()
-    runner, encoder, _, _, _ = runner_fixture(monkeypatch, cfg, registry)
+    cfg, registry = config("weights"), Registry()
+    runner, encoder, _, _, _ = runner_fixture(
+        monkeypatch, cfg, registry, profile_encoder_in_lane=encoder_in_lane
+    )
     memory = {"allocated": 100 * MiB, "peak": 100 * MiB}
 
     def allocate(num_bytes):
@@ -433,6 +481,7 @@ def test_profile_run_measures_decoder_peak_apart_from_encoder(monkeypatch):
         allocate(-500 * MiB)  # 700 MiB encoder cache stays resident
 
     def dummy_run(num_tokens, **kwargs):
+        assert memory["allocated"] == (100 if encoder_in_lane else 800) * MiB
         allocate(300 * MiB)
         allocate(-300 * MiB)
         return torch.ones(8, 1), torch.ones(8, 1)
@@ -451,18 +500,31 @@ def test_profile_run_measures_decoder_peak_apart_from_encoder(monkeypatch):
         lambda _: memory.update(peak=memory["allocated"]),
     )
     model_runner.GPUModelRunner.profile_run(runner)
-    assert runner.encoder_profile_peak == 1300 * MiB
+    assert runner.encoder_profile_peak == (0 if encoder_in_lane else 1300 * MiB)
     assert runner.decoder_activation_peak == 300 * MiB
 
 
-def test_sm70_graph_reserve_takes_decoder_peak_and_kv_the_total(monkeypatch):
+@pytest.mark.parametrize(
+    "lane_running, host_region",
+    [(False, True), (True, True), (True, False)],
+)
+def test_sm70_graph_reserve_takes_decoder_peak_and_kv_the_total(
+    monkeypatch, caplog_vllm, lane_running, host_region
+):
     """MRV2 on SM70 without VLLM_V2_CUDAGRAPH_MEM_MIB reserves the decoder's
     activation peak for graph pools; the KV budget still charges the encoder
-    profile's larger peak."""
+    profile's larger peak. The main path keeps no encoder memory only while
+    the lane runs as the instance's encoder (an ECCPU ec_both instance,
+    ``host_region``); otherwise it profiles its encoder."""
     from contextlib import contextmanager
 
+    import vllm.v1.lane as lane_module
     from vllm.config import CUDAGraphMode
+    from vllm.v1.lane import prefill
     from vllm.v1.worker import gpu_worker
+
+    monkeypatch.setattr(lane_module, "lane_unsupported_reason", lambda _: None)
+    in_lane = lane_running and host_region
 
     monkeypatch.delenv("VLLM_V2_CUDAGRAPH_MEM_MIB", raising=False)
     monkeypatch.setattr(gpu_worker.current_platform, "is_cuda", lambda: True)
@@ -486,14 +548,31 @@ def test_sm70_graph_reserve_takes_decoder_peak_and_kv_the_total(monkeypatch):
         kv_cache_memory_bytes=None, gpu_memory_utilization=0.8
     )
     worker.vllm_config = SimpleNamespace(
-        compilation_config=SimpleNamespace(cudagraph_mode=CUDAGraphMode.FULL)
+        compilation_config=SimpleNamespace(cudagraph_mode=CUDAGraphMode.FULL),
+        ec_transfer_config=(
+            SimpleNamespace(ec_connector="ECCPUConnector", ec_role="ec_both")
+            if host_region
+            else None
+        ),
+        model_config=SimpleNamespace(hf_config=SimpleNamespace()),
+        prefill_lane_config=SimpleNamespace(multimodal=True, enabled=True),
+        scheduler_config=SimpleNamespace(disable_chunked_mm_input=False),
     )
+    lane = SimpleNamespace(activation_peak=1200 * MiB) if lane_running else None
+    monkeypatch.setattr(prefill.PrefillLane, "create", lambda *args: lane)
     worker.use_v2_model_runner = True
+    calls = []
+
+    def profile_run():
+        in_lane = worker.model_runner.profile_encoder_in_lane
+        calls.append(in_lane)
+        worker.model_runner.encoder_profile_peak = 0 if in_lane else 1300 * MiB
+
     worker.model_runner = SimpleNamespace(
-        profile_run=lambda: None,
+        profile_run=profile_run,
+        profile_encoder_in_lane=False,
         model_memory_usage=0,
         profile_cudagraph_memory=lambda: 0,
-        encoder_profile_peak=1300 * MiB,
         decoder_activation_peak=300 * MiB,
     )
 
@@ -509,55 +588,106 @@ def test_sm70_graph_reserve_takes_decoder_peak_and_kv_the_total(monkeypatch):
         )
 
     monkeypatch.setattr(gpu_worker, "memory_profiling", profile)
+    monkeypatch.setattr(torch.accelerator, "memory_allocated", lambda _: 100 * MiB)
     # The decoder peak over the resident 700 MiB encoder cache.
     monkeypatch.setattr(
         gpu_worker.torch.accelerator,
         "memory_stats",
-        lambda _: {"allocated_bytes.all.peak": 1100 * MiB},
+        lambda _: {"allocated_bytes.all.peak": (400 if in_lane else 1100) * MiB},
     )
-    worker.determine_available_memory()
+    # Without the host region the main path keeps its encoder peak beside
+    # the lane's.
+    available = 6200 if in_lane else 5300 if lane_running else 6500
+    assert worker.determine_available_memory() == available * MiB
+    assert calls == [False, in_lane]
     assert worker.cudagraph_memory_estimate == 300 * MiB
-    assert worker.peak_activation_memory == 1200 * MiB
+    assert worker.peak_activation_memory == (300 if in_lane else 1200) * MiB
+    # The start-up log lines that show it on a GPU run.
+    text = caplog_vllm.text
+    assert ("the main path keeps no encoder memory" in text) is in_lane
+    assert ("Prefill lane takes" in text) is lane_running
 
 
 HY4 = {"image": 16, "video": 1}
+QFN = {"image": 128, "video": 1}
 
 
-@pytest.mark.parametrize(
-    "hidden, resident, rows, limits, max_model_len, cpu_mib, fits",
-    [
-        # Hy4 at 32K context: one request is bounded by its context.
-        (3072, 120128, {"image": 4914, "video": 120128}, HY4, 32768, 1024, True),
-        # Hy4 and QFN 2 GiB references: 16 images and one video.
-        (3072, 120128, {"image": 4914, "video": 120128}, HY4, 262144, 2048, True),
-        (2560, 16384, {"image": 16384, "video": 12288}, HY4, 262144, 2048, True),
-        # QFN at 24K, images only: two smaller images fill the context.
-        (2560, 16384, {"image": 16384}, {"image": 16}, 24576, 160, False),
-    ],
-)
-def test_host_region_holds_one_request_up_to_its_context(
-    hidden, resident, rows, limits, max_model_len, cpu_mib, fits
+def _check_floor(
+    width, hidden, resident, limits, max_model_len, cpu_bytes, embeds=False
 ):
     encoder = object.__new__(EncoderRunner)
     encoder.dtype = torch.bfloat16
     cfg = SimpleNamespace(
         ec_transfer_config=SimpleNamespace(
-            get_from_extra_config=lambda key, default: cpu_mib * 1024 * 1024
+            get_from_extra_config=lambda key, default: cpu_bytes
         ),
-        model_config=SimpleNamespace(get_inputs_embeds_size=lambda: hidden),
+        model_config=SimpleNamespace(
+            get_inputs_embeds_size=lambda: hidden,
+            get_multimodal_config=lambda: SimpleNamespace(enable_mm_embeds=embeds),
+        ),
     )
     budget = SimpleNamespace(
-        encoder_cache_size=resident,
-        mm_max_toks_per_item=rows,
-        mm_limits=limits,
-        # As MultiModalBudget derives it: whole maximum-size items only.
-        mm_max_items_per_prompt={
-            m: max(1, min(limits[m], max_model_len // n)) for m, n in rows.items()
-        },
-        max_model_len=max_model_len,
+        encoder_cache_size=resident, mm_limits=limits, max_model_len=max_model_len
     )
+    encoder._check_host_region(cfg, budget, width)
+
+
+QWEN4 = {"image": 128, "video": 1}
+
+
+@pytest.mark.parametrize(
+    "hidden, resident, limits, max_model_len, cpu_mib, fits",
+    [
+        # Reference defaults with an 8192-token encoder cache: Qwen4 128K
+        # (0.53 GiB of 2), QFN 512K (2.54 of 4) and QFN 128K (0.66 of 2).
+        (2048, 8192, QWEN4, 131072, 2048, True),
+        (2560, 8192, QFN, 524288, 4096, True),
+        (2560, 8192, QFN, 131072, 2048, True),
+        (2560, 8192, QFN, 524288, 2048, False),
+        # Hy4 at 32K context: 896 MiB.
+        (3072, 120128, HY4, 32768, 1024, True),
+        (3072, 120128, HY4, 32768, 895, False),
+    ],
+)
+def test_host_region_holds_one_request_up_to_its_context(
+    hidden, resident, limits, max_model_len, cpu_mib, fits
+):
+    args = (hidden, hidden, resident, limits, max_model_len, cpu_mib << 20)
     if fits:
-        encoder._check_host_region(cfg, budget, hidden)
+        _check_floor(*args)
     else:
         with pytest.raises(ValueError, match="too small"):
-            encoder._check_host_region(cfg, budget, hidden)
+            _check_floor(*args)
+
+
+@pytest.mark.parametrize(
+    "resident, limits, max_model_len, blocks",
+    [
+        # Two different 512-row videos of a 32K request, not resized: a floor
+        # from the profiled 64-row image and 128-row videos took 832 blocks.
+        (512, {"image": 1, "video": 2}, 32768, 512 + 64 + 2 * 128),
+        # An explicit local ec_both of 48 MiB at 128K: refused, on purpose.
+        (8192, {"image": 1, "video": 0}, 131072, 48 << 8),
+    ],
+)
+def test_host_region_floor_is_the_context(resident, limits, max_model_len, blocks):
+    args = (2048, 2048, resident, limits, max_model_len)
+    floor = (resident + max_model_len) * 4096
+    with pytest.raises(ValueError, match=f"at least {floor}"):
+        _check_floor(*args, blocks * 4096)
+    _check_floor(*args, floor)
+
+
+def test_host_region_floor_rounds_each_output_to_whole_blocks():
+    # Rows of half a block: a 6-row context of 2 items takes 3 blocks plus
+    # one for each item boundary, 4; a full 4-row cache may hold 4 one-row
+    # outputs of a block each.
+    args = (1280, 2560, 4, {"image": 2}, 6)
+    _check_floor(*args, (4 + 4) * 2560 * 2)
+    with pytest.raises(ValueError, match="too small"):
+        _check_floor(*args, (4 + 4) * 2560 * 2 - 1)
+    # With embedding inputs the limits do not bound the items: up to 6
+    # one-row outputs of a block each.
+    _check_floor(*args, (4 + 6) * 2560 * 2, embeds=True)
+    with pytest.raises(ValueError, match="too small"):
+        _check_floor(*args, (4 + 6) * 2560 * 2 - 1, embeds=True)

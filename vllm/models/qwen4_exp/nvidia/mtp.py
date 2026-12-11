@@ -493,7 +493,8 @@ class Qwen4ExpMultiTokenPredictor(nn.Module):
             envs.VLLM_SM70_MTP_DRAFT_SINGLE_GRAPH
             and not envs.VLLM_BATCH_INVARIANT
             and (self.hc_count, self.hidden_size) == (4, 2048)
-            and vllm_config.parallel_config.tensor_parallel_size == 4
+            # The fused norms are replicated per rank: TP2 and TP4 match.
+            and vllm_config.parallel_config.tensor_parallel_size in (2, 4)
             and model_config.dtype == torch.float16
             and current_platform.is_device_capability(70)
         )
@@ -549,7 +550,7 @@ class Qwen4ExpMultiTokenPredictor(nn.Module):
                     raise NotImplementedError("Qwen4Exp QSA supports DCP1 or DCP2")
                 # Draft graphs capture their own addresses; do not borrow the
                 # target's workspaces or overwrite the draft's top-k selection.
-                max_tokens = draft_vllm_config.scheduler_config.max_num_batched_tokens
+                max_tokens = draft_vllm_config.main_step_max_tokens()
                 dcp_local_indices_buffer = torch.empty(
                     max_tokens,
                     int(config.indexer_budget) + int(config.indexer_compress_ratio) - 1,
@@ -602,11 +603,12 @@ class Qwen4ExpMultiTokenPredictor(nn.Module):
             rms_norm_eps=config.rms_norm_eps,
             hc_per_branch_norm=True,
         )
-        self.hyper_connection_mixer = GatedResidual(
-            hc_config,
-            use_combine=False,
-            prefix=maybe_prefix(prefix, "hyper_connection_mixer"),
-        )
+        with set_current_vllm_config(draft_vllm_config, prefix=prefix):
+            self.hyper_connection_mixer = GatedResidual(
+                hc_config,
+                use_combine=False,
+                prefix=maybe_prefix(prefix, "hyper_connection_mixer"),
+            )
         self.make_empty_intermediate_tensors = make_empty_intermediate_tensors_factory(
             ["hidden_states"], self.hidden_size * self.hc_count
         )
@@ -975,18 +977,29 @@ class Qwen4ExpMTP(nn.Module, SupportsPP, Qwen4ExpMixtureOfExperts):
         inputs_embeds: torch.Tensor | None = None,
         spec_step_idx: int = 0,
     ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor] | IntermediateTensors:
-        backbone = self.model
         if envs.VLLM_SM70_QWEN38_DUAL_COMPILE and is_sm70_decode_graph_compiling():
             backbone = self._sm70_decode_graph_model
             if backbone is None:
                 raise RuntimeError("SM70 Qwen3.8 MTP decode compiler was not prepared")
-        return backbone(
+            return backbone(
+                input_ids,
+                positions,
+                hidden_states,
+                intermediate_tensors,
+                inputs_embeds,
+                spec_step_idx=spec_step_idx,
+            )
+        # Pass row_indices explicitly: an AOT-compiled backbone does not keep
+        # the default of a keyword-only parameter. The decode-graph wrapper
+        # above has no such parameter.
+        return self.model(
             input_ids,
             positions,
             hidden_states,
             intermediate_tensors,
             inputs_embeds,
             spec_step_idx=spec_step_idx,
+            row_indices=None,
         )
 
     def compute_logits(

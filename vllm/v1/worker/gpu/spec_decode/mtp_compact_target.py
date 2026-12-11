@@ -1,25 +1,19 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Compact sampling for uniform-width SM70 MTP verification."""
+"""Compact sampling for SM70 MTP verification."""
 
 from __future__ import annotations
 
 from typing import TYPE_CHECKING, Any
 
-import numpy as np
 import torch
 
 from vllm.logger import init_logger
 from vllm.platforms import current_platform
-from vllm.v1.sample.ops.topk_topp_triton import sort_topk_with_vocab_ties
 from vllm.v1.worker.gpu.sample.output import SamplerOutput
+from vllm.v1.worker.gpu.sample.reasoning_eos import NUM_MASKED_EOS
 from vllm.v1.worker.gpu.spec_decode.dflash2.sparse_rejection import (
-    _TARGET_PROBE_K,
     _TARGET_TOP_K,
-    DFlash2LogitsFallback,
-    _compact_target_reference_rows_gpu,
-    _pack_reference_requests,
-    _sample_reference_requests,
     _supports_sparse_sampling_contract,
 )
 from vllm.v1.worker.gpu.spec_decode.rejection_sampler_utils import (
@@ -41,6 +35,19 @@ def _is_sm70(device: torch.device) -> bool:
     )
 
 
+def compact_window_needed(reasoning: bool) -> int:
+    """Smallest candidate window that keeps compact sampling exact.
+
+    The kernel samples from the first ``_TARGET_TOP_K`` window entries. The
+    window is the exact top of each row by score, then ID, so those entries
+    are the dense top-k. A reasoning row also loses up to ``NUM_MASKED_EOS``
+    EOS IDs to the mask, which ``ReasoningEOSState.mask_window`` moves to the
+    end; with that many entries more, the first ``_TARGET_TOP_K`` are still
+    the top-k of the masked full-vocabulary row, as in dense sampling.
+    """
+    return _TARGET_TOP_K + (NUM_MASKED_EOS if reasoning else 0)
+
+
 def try_mtp_compact_target_rejection(
     model: Any,
     spec_config: SpeculativeConfig,
@@ -51,8 +58,7 @@ def try_mtp_compact_target_rejection(
     grammar_output: GrammarOutput | None,
     *,
     has_lora: bool,
-    device_only: bool = False,
-) -> SamplerOutput | DFlash2LogitsFallback | None:
+) -> SamplerOutput | None:
     """Attempt compact sampling; None leaves the runner's normal route intact."""
 
     def dense(reason: str) -> SamplerOutput | None:
@@ -79,90 +85,47 @@ def try_mtp_compact_target_rejection(
         return dense("unsupported_target")
     if input_batch.is_dummy_batch:
         return dense("dummy_batch")
-    max_steps = rejection_sampler.num_speculative_steps
-    if not 1 <= input_batch.num_reqs <= 8 or not 3 <= max_steps <= 6:
-        return dense("unsupported_width")
-    row_counts = np.diff(input_batch.cu_num_logits_np)
-    steps = int(row_counts[0]) - 1
-    if not np.all(row_counts == steps + 1):
-        return dense("unsupported_or_mixed_width")
-    # Adaptive single-request K2 uses the original configured sampler stride.
-    # Keep the previously covered K3–K5 and cap ranges for other batches.
-    single_k2 = steps == 2 and input_batch.num_reqs == 1
-    if not single_k2 and not 3 <= steps <= max_steps <= 5:
-        return dense("unsupported_or_mixed_width")
     idx = input_batch.idx_mapping_np
-    if np.any(states.temperature.np[idx] != np.float32(1.0)):
-        return dense("temperature")
-    if np.any(states.top_p.np[idx] != np.float32(0.95)):
-        return dense("top_p")
+    # The contract keeps temperature 0 (greedy) and other sampler features on
+    # the dense path; any positive temperature is applied to the window below.
     if not _supports_sparse_sampling_contract(rejection_sampler, input_batch):
         return dense("sampling_transform_or_nonstandard_rejection")
 
     reasoning_eos = sampler.reasoning_eos
-    guarded = reasoning_eos.active_requests(idx) if reasoning_eos is not None else []
-    if len(guarded) == input_batch.num_reqs:
-        return dense("reasoning_eos_all")
+    if reasoning_eos is not None and not reasoning_eos.active_requests(idx):
+        reasoning_eos = None
+    reasoning = reasoning_eos is not None
+    window = rejection_sampler.compact_window
+    if window < compact_window_needed(reasoning):
+        return dense("compact_window_too_small")
 
-    # Probe 64 bypasses the approximate DFlash2 QPN8 selector. The callback
-    # gathers the same already-computed local projection on every TP rank.
-    ids, logits, fallback = probe(sample_hidden_states, _TARGET_PROBE_K)
-    if fallback is None:
-        return dense("projection_has_no_reference")
-    expanded = input_batch.expanded_idx_mapping
-    logits, ids = sort_topk_with_vocab_ties(
-        logits.float(), ids, vocab_size=states.vocab_size, descending=True
-    )
-    if device_only:
-        reference_reqs = np.asarray(guarded, dtype=np.int64)
-        cutoff_count = 0
-    else:
-        reference_rows = _compact_target_reference_rows_gpu(
-            logits, states.top_p.gpu, expanded, strict_top_k=True
-        )
-        cutoffs = np.flatnonzero(
-            np.logical_or.reduceat(reference_rows, input_batch.cu_num_logits_np[:-1])
-        )
-        reference_reqs = np.union1d(cutoffs, guarded) if guarded else cutoffs
-        cutoff_count = cutoffs.size
-    reference_logits = None
-    packed_metadata = None
-    if reference_reqs.size:
-        # Multiproc broadcasts the ordered batch; all ranks derive these
-        # cutoffs from the same gathered Top64 and request sampling params.
-        # Guarded rows come from rank-local state and need the all-gather so
-        # every rank receives the same logits; with none, pack by rows.
-        if (
-            reference_reqs.size < idx.size
-            and not guarded
-            and fallback.processor.use_all_gather
-        ):
-            packed_metadata = _pack_reference_requests(input_batch, reference_reqs)
-            reference_logits = fallback.gather_rows(packed_metadata[0])
-        else:
-            reference_logits = fallback()
-        if reference_reqs.size == idx.size or reference_logits is None:
-            logger.debug(
-                "SM70 MTP compact target route=dense reason=%s requests=%d "
-                "rows=%d cutoff_requests=%d reasoning_eos_requests=%d",
-                "reference_all"
-                if reference_reqs.size == idx.size
-                else "reference_non_gather_rank",
-                idx.size,
-                logits.shape[0],
-                cutoff_count,
-                len(guarded),
-            )
-            return DFlash2LogitsFallback(reference_logits)
-
-    if not device_only:
-        ids = ids[:, :_TARGET_TOP_K]
-        logits = logits[:, :_TARGET_TOP_K]
+    # The callback keeps the exact window path (no approximate selector); the
+    # compact route samples every request from that window.
+    ids, logits, _ = probe(sample_hidden_states, window)
     indices = input_batch.logits_indices
+    draft_sampled = input_batch.input_ids[indices]
+    if reasoning_eos is not None:
+        ids, logits = reasoning_eos.mask_window(
+            ids,
+            logits,
+            input_batch.expanded_idx_mapping,
+            draft_sampled,
+            input_batch.expanded_local_pos,
+        )
+    # The same FP32 division as dense sampling, after the reasoning mask and
+    # before top-k and top-p. A positive temperature keeps the window order
+    # for FP16 logits, which are too far apart to divide to the same FP32
+    # value. With an FP32 LM head two neighbors can round to the same value;
+    # compact sampling then keeps their unscaled order at the top-k cutoff,
+    # where dense sampling breaks the tie by ID.
+    states.apply_temperature(logits, input_batch.expanded_idx_mapping, idx)
+    # The kernel verifies each request between its own row bounds, so any
+    # batch size and any mix of draft counts up to the configured depth work.
+    max_steps = rejection_sampler.num_speculative_steps
     sampled, num_sampled = greedy_draft_sparse_topk_rejection_sample(
         ids,
         logits,
-        input_batch.input_ids[indices],
+        draft_sampled,
         input_batch.cu_num_logits,
         input_batch.positions[indices],
         input_batch.idx_mapping,
@@ -172,34 +135,17 @@ def try_mtp_compact_target_rejection(
         # The kernel bounds verification and the bonus by each actual row end.
         max_steps,
         sampler.use_fp64_gumbel,
-        target_top_k=_TARGET_TOP_K if device_only else None,
+        target_top_k=_TARGET_TOP_K,
     )
-    if reference_logits is not None:
-        reqs, dense_ids, dense_counts = _sample_reference_requests(
-            reference_logits,
-            reference_reqs,
-            input_batch,
-            rejection_sampler,
-            None,
-            packed_metadata=packed_metadata,
-        )
-        sampled.index_copy_(0, reqs, dense_ids)
-        num_sampled.index_copy_(0, reqs, dense_counts)
-    compact_reqs = idx.size - reference_reqs.size
     logger.info_once(
-        "Using SM70 MTP compact target sampling (%s K%d).",
-        "device" if device_only else "guarded",
-        steps,
+        "Using SM70 MTP compact target sampling "
+        "(sm70_sparse_target_sampling True and 'device_top64' select this mode)."
     )
     logger.debug(
-        "SM70 MTP compact target route=%s compact_requests=%d compact_rows=%d "
-        "reference_requests=%d cutoff_requests=%d reasoning_eos_requests=%d",
-        "mixed" if reference_reqs.size else "compact",
-        compact_reqs,
-        compact_reqs * (steps + 1),
-        reference_reqs.size,
-        cutoff_count,
-        len(guarded),
+        "SM70 MTP compact target route=compact requests=%d rows=%d reasoning=%s",
+        input_batch.num_reqs,
+        sample_hidden_states.shape[0],
+        reasoning,
     )
     return SamplerOutput(
         sampled_token_ids=sampled,

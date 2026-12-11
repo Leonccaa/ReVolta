@@ -36,6 +36,7 @@ from .sm70_gdn_input_rowmajor import (
     GDN_INPUT_OUTPUT_COLS,
     QFN_GDN_INPUT_SHAPES,
     QWEN4_GDN_INPUT_SHAPES,
+    QWEN4_TP2_GDN_INPUT_SHAPES,
     gdn_input_rowmajor,
 )
 
@@ -66,6 +67,9 @@ _SHARED_UP_SUFFIX = ".mlp.shared_expert.gate_up_proj"
 _SHARED_BATCH_ANY_VERIFY_SHAPES = ((256, 2048),)
 _OUTPUT_SUFFIXES = (_GDN_OUT_SUFFIX, _QSA_OUT_SUFFIX)
 _QWEN4_QSA_INPUT_SHAPES = ((2560, 2048), (640, 2048))
+# TP2: 8 query heads (+gate) and one KV head per rank; the index projection
+# is the same 640 rows.
+_QWEN4_QSA_INPUT_SHAPES_TP2 = ((4608, 2048), (640, 2048))
 # Per role: FP16 weight data_ptr -> (QPN8 codes, K=128 row-group scales).
 # Filled only by prepare_qwen4_sm70_qpn8_inputs(); the FP16 weights and their
 # packed copies stay. The QSA entry holds the merged qkv + index projection.
@@ -573,6 +577,31 @@ direct_register_custom_op(
 )
 
 
+def _qwen4_sm70_hc_linear(
+    x: torch.Tensor, packed: torch.Tensor, rows: int, role: str, decode: bool
+) -> torch.Tensor:
+    from .sm70_fp16_hc import restore_qwen4_hc_weight
+
+    # Keep the shared weight view inside this op, through its last consumer.
+    weight = restore_qwen4_hc_weight(packed, rows)
+    if decode:
+        return _qwen38_sm70_fp16_gemv(x, weight, role)
+    return torch.nn.functional.linear(x, weight)
+
+
+def _qwen4_sm70_hc_linear_fake(
+    x: torch.Tensor, packed: torch.Tensor, rows: int, role: str, decode: bool
+) -> torch.Tensor:
+    return x.new_empty((*x.shape[:-1], rows))
+
+
+direct_register_custom_op(
+    op_name="qwen4_sm70_hc_linear",
+    op_func=_qwen4_sm70_hc_linear,
+    fake_impl=_qwen4_sm70_hc_linear_fake,
+)
+
+
 def _pack_qsa_input_weight(weight: torch.Tensor) -> torch.Tensor:
     return (
         weight.detach()
@@ -723,7 +752,7 @@ def _can_use_dense_batch(x: torch.Tensor, weight: torch.Tensor, role: str) -> bo
 def _pack_gdn_input_weight(weight: torch.Tensor) -> torch.Tensor:
     """Copy FP16 bits into N32/K16 tiles; keep originals for M1/prefill."""
     if weight.dtype != torch.float16 or weight.shape not in (
-        QFN_GDN_INPUT_SHAPES + QWEN4_GDN_INPUT_SHAPES
+        QFN_GDN_INPUT_SHAPES + QWEN4_GDN_INPUT_SHAPES + QWEN4_TP2_GDN_INPUT_SHAPES
     ):
         raise ValueError("Unsupported packed GDN input weight")
     weight = weight.detach()
@@ -754,8 +783,13 @@ def _can_use_packed_gdn_input(x, packed_qkvz, packed_ba, max_rows=16) -> bool:
         and x.data_ptr() % 16 == 0
         and packed_qkvz is not None
         and packed_ba is not None
+        # Qwen4 TP4 and TP2 pack 96 and 192 column blocks; QFN packs 128.
         and packed_qkvz.shape
-        == ((96, 128, 2, 32, 8) if x.shape[1] == 2048 else (128, 160, 2, 32, 8))
+        in (
+            ((96, 128, 2, 32, 8), (192, 128, 2, 32, 8))
+            if x.shape[1] == 2048
+            else ((128, 160, 2, 32, 8),)
+        )
         and packed_ba.shape == (1, x.shape[1] // 16, 2, 32, 8)
         and all(
             w.device == x.device
@@ -787,8 +821,9 @@ def _qwen38_sm70_fp16_gdn_input(
         and is_sm70_decode_graph_compiling()
     ):
         # qkvz from INT8 QPN8; b/a stay exact FP16 in appended CTAs.
-        qwen4_cols = GDN_INPUT_OUTPUT_COLS[QWEN4_GDN_INPUT_SHAPES]
-        qkv, z, b, a = (x.new_empty((x.shape[0], n)) for n in qwen4_cols)
+        qkv, z, b, a = (
+            x.new_empty((x.shape[0], n)) for n in GDN_INPUT_OUTPUT_COLS[shapes]
+        )
         empty = x.new_empty((0,))
         torch.ops._C.fp8_qpn8_dispatch_ba_split_sm70_out(
             qkv, z, b, a, empty, empty, 0, x, qpn8[0], qpn8[1], ba_weight
@@ -798,14 +833,15 @@ def _qwen38_sm70_fp16_gdn_input(
         )
         return qkv, z, b, a
     if (
-        shapes == QWEN4_GDN_INPUT_SHAPES
+        shapes in (QWEN4_GDN_INPUT_SHAPES, QWEN4_TP2_GDN_INPUT_SHAPES)
         and not envs.VLLM_SM70_QWEN38_GDN_NO_PACK
         and packed_qkvz is not None
         and packed_ba is not None
         and _can_use_packed_gdn_input(x, packed_qkvz, packed_ba, 64)
     ):
-        qwen4_cols = GDN_INPUT_OUTPUT_COLS[QWEN4_GDN_INPUT_SHAPES]
-        qkv, z, b, a = (x.new_empty((x.shape[0], n)) for n in qwen4_cols)
+        qkv, z, b, a = (
+            x.new_empty((x.shape[0], n)) for n in GDN_INPUT_OUTPUT_COLS[shapes]
+        )
         ops.qwen4_gdn_input_splitk4_sm70_out(qkv, z, b, a, x, packed_qkvz, packed_ba)
         logger.info_once("SM70 Qwen4 split-K4 GDN input projection enabled.")
         return qkv, z, b, a
@@ -938,6 +974,12 @@ class Qwen38SM70FP16LinearMethod(UnquantizedLinearMethod):
     """Prepare admitted FP16 projections; use row GEMV for single tokens."""
 
     def process_weights_after_loading(self, layer: nn.Module) -> None:
+        if getattr(layer, "_hc_cpu_staging", None) is not None:
+            from .sm70_fp16_hc import _prepare_hc_batch_weight
+
+            _prepare_hc_batch_weight(layer)
+            if getattr(layer, "_sm70_hc_weight_released", False):
+                return
         super().process_weights_after_loading(layer)
         if getattr(layer, "_sm70_prepare_qsa_input_batch", False):
             weight = layer.weight
@@ -1017,6 +1059,14 @@ class Qwen38SM70FP16LinearMethod(UnquantizedLinearMethod):
         x: torch.Tensor,
         bias: torch.Tensor | None = None,
     ) -> torch.Tensor:
+        if getattr(layer, "_sm70_hc_weight_released", False):
+            return torch.ops.vllm.qwen4_sm70_hc_linear(
+                x,
+                layer._sm70_qwen38_hc_batch_packed,
+                layer.weight.shape[0],
+                layer.prefix,
+                use_sm70_decode_graph_semantics(),
+            )
         # The first dynamic compile sees prefill (M > 1). Keep the M=1
         # decision inside the opaque op so decode does not inherit a baked-in
         # prefill branch.
@@ -1199,7 +1249,7 @@ def enable_qwen38_sm70_fp16_gemv(
         and vllm_config.kernel_config.sm70_qsa_input_batch
         and batch_allowed
         and envs.VLLM_SM70_QWEN38_DUAL_COMPILE
-        and vllm_config.parallel_config.tensor_parallel_size == 4
+        and vllm_config.parallel_config.tensor_parallel_size in (2, 4)
         and vllm_config.speculative_config is not None
         and not torch.backends.cuda.matmul.allow_fp16_accumulation
         and not torch.backends.cuda.matmul.allow_fp16_reduced_precision_reduction
@@ -1216,8 +1266,9 @@ def enable_qwen38_sm70_fp16_gemv(
             ):
                 continue
             shapes = (qkv.weight.shape, index.weight.shape)
-            if shapes == _QWEN4_QSA_INPUT_SHAPES or (
-                shapes == ((3584, 2560), (640, 2560))
+            if shapes in (_QWEN4_QSA_INPUT_SHAPES, _QWEN4_QSA_INPUT_SHAPES_TP2) or (
+                vllm_config.parallel_config.tensor_parallel_size == 4
+                and shapes == ((3584, 2560), (640, 2560))
                 and vllm_config.model_config.quantization == "modelopt_fp4"
                 and vllm_config.speculative_config.use_qwen4_exp_mtp()
             ):
@@ -1335,7 +1386,7 @@ def prepare_qwen4_sm70_qpn8_inputs(module: nn.Module, vllm_config) -> int:
             qkvz, ba = child.in_proj_qkvz, child.in_proj_ba
             if (
                 (tuple(qkvz.weight.shape), tuple(ba.weight.shape))
-                == QWEN4_GDN_INPUT_SHAPES
+                in (QWEN4_GDN_INPUT_SHAPES, QWEN4_TP2_GDN_INPUT_SHAPES)
                 and qkvz.weight.is_cuda
                 and qkvz.weight.dtype == torch.float16
             ):

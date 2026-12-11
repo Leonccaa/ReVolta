@@ -113,18 +113,18 @@ def test_image_budget_rejects_before_raster_allocation(monkeypatch):
     data = png()
     monkeypatch.setattr(Image.Image, "load", load)
     with pytest.raises(ValueError, match="VLLM_MAX_MEDIA_REQUEST_DECODE_BYTES"):
-        MediaConnector().fetch_image(data_url(data))
+        _ = MediaConnector().fetch_image(data_url(data)).media
     assert not loaded
 
 
 def test_request_decoded_bytes_are_shared(monkeypatch):
     monkeypatch.setattr(envs, "VLLM_MAX_MEDIA_REQUEST_DECODE_BYTES", 400, raising=False)
     connector = MediaConnector()
-    connector.fetch_image(data_url(png()))
+    _ = connector.fetch_image(data_url(png())).media
     with pytest.raises(ValueError, match="VLLM_MAX_MEDIA_REQUEST_DECODE_BYTES"):
-        connector.fetch_image(data_url(png()))
+        _ = connector.fetch_image(data_url(png())).media
     # A failed request cannot poison the budget of the next request.
-    MediaConnector().fetch_image(data_url(png()))
+    _ = MediaConnector().fetch_image(data_url(png())).media
 
 
 def test_parallel_decodes_share_atomic_budget(monkeypatch):
@@ -133,7 +133,7 @@ def test_parallel_decodes_share_atomic_budget(monkeypatch):
 
     def load(_):
         try:
-            connector.fetch_image(data_url(png()))
+            _ = connector.fetch_image(data_url(png())).media
             return "ok"
         except ValueError:
             return "rejected"
@@ -150,17 +150,26 @@ def test_item_budget_is_before_fetch(monkeypatch):
         connector.fetch_image("http://127.0.0.1:1/must-not-connect")
 
 
+def test_default_item_budget_holds_128_images_and_a_video(monkeypatch):
+    monkeypatch.delenv("VLLM_MAX_MEDIA_REQUEST_ITEMS", raising=False)
+    connector = MediaConnector()
+    for _ in range(129):
+        connector.fetch_image(data_url(png()))
+    with pytest.raises(ValueError, match="VLLM_MAX_MEDIA_REQUEST_ITEMS"):
+        connector.fetch_image(data_url(png()))
+
+
 def test_pixel_limit_precedes_load(monkeypatch):
     monkeypatch.setattr(envs, "VLLM_MAX_IMAGE_PIXELS", 99, raising=False)
     with pytest.raises(ValueError, match="VLLM_MAX_IMAGE_PIXELS"):
-        ImageMediaIO().load_bytes(png())
+        _ = ImageMediaIO().load_bytes(png()).media
 
 
 def test_request_cannot_raise_server_pixel_limit(monkeypatch):
     monkeypatch.setattr(envs, "VLLM_MAX_IMAGE_PIXELS", 99, raising=False)
     connector = MediaConnector(media_io_kwargs={"image": {"max_image_pixels": 1000}})
     with pytest.raises(ValueError, match="VLLM_MAX_IMAGE_PIXELS"):
-        connector.fetch_image(data_url(png()))
+        _ = connector.fetch_image(data_url(png())).media
 
 
 def test_request_cannot_raise_video_frame_limit(monkeypatch):
@@ -201,8 +210,11 @@ def test_all_message_parsers_share_request_budget(monkeypatch):
     # Avoid model loading: exercise the actual parser and its shared connector.
     tracker.add = MagicMock(return_value="<image>")
     tracker.create_parser().parse_image(data_url(png()))
+    tracker.create_parser().parse_image(data_url(png()))
+    (_, (first, _)), (_, (second, _)) = (c.args for c in tracker.add.call_args_list)
+    _ = first.media
     with pytest.raises(ValueError, match="VLLM_MAX_MEDIA_REQUEST_DECODE_BYTES"):
-        tracker.create_parser().parse_image(data_url(png()))
+        _ = second.media
 
 
 def test_budgeted_image_tensor_identical():

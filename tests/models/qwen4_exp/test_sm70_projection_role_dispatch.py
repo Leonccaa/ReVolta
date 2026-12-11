@@ -273,9 +273,12 @@ def test_qwen4_qpn8_qsa_input_rows(monkeypatch, rows, enabled):
     assert calls == (["ba"] if enabled and rows <= 40 else [])
 
 
-@pytest.mark.parametrize("rows", QPN8_ROWS)
-@pytest.mark.parametrize("enabled", [False, True])
-def test_qwen4_qpn8_gdn_input_rows(monkeypatch, rows, enabled):
+@pytest.mark.parametrize(
+    "rows,enabled,tp",
+    [(rows, enabled, 4) for rows in QPN8_ROWS for enabled in (False, True)]
+    + [(5, True, 2), (41, True, 2)],
+)
+def test_qwen4_qpn8_gdn_input_rows(monkeypatch, rows, enabled, tp):
     calls = _record_qpn8_ops(monkeypatch)
     monkeypatch.setattr(gemv, "_QWEN4_QPN8", _registry("gdn" if enabled else None))
     monkeypatch.setattr(gemv, "_can_use_packed_gdn_input", lambda *args: True)
@@ -288,13 +291,14 @@ def test_qwen4_qpn8_gdn_input_rows(monkeypatch, rows, enabled):
     )
     with sm70_decode_graph_compilation():
         outs = gemv._qwen38_sm70_fp16_gdn_input(
-            _meta(rows, 2048), _meta(3072, 2048), _meta(16, 2048), _meta(1), _meta(1)
+            _meta(rows, 2048),
+            _meta(12288 // tp, 2048),
+            _meta(64 // tp, 2048),
+            _meta(1),
+            _meta(1),
         )
     assert [out.shape for out in outs] == [
-        (rows, 2048),
-        (rows, 1024),
-        (rows, 8),
-        (rows, 8),
+        (rows, n // tp) for n in (8192, 4096, 32, 32)
     ]
     assert calls == (["ba"] if enabled and rows <= 40 else ["fp16"])
 

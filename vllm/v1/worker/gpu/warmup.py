@@ -10,8 +10,7 @@ import torch
 from vllm import PoolingParams, SamplingParams, envs
 from vllm.logger import init_logger
 from vllm.platforms import current_platform
-from vllm.triton_utils import triton
-from vllm.utils.math_utils import cdiv
+from vllm.utils.math_utils import cdiv, next_power_of_2
 from vllm.v1.core.kv_cache_utils import MambaStateGather
 from vllm.v1.core.sched.output import (
     CachedRequestData,
@@ -127,8 +126,7 @@ def _dflash_warmup_profiles(
     cap = PREPARE_DFLASH_INPUTS_TILE_CAP
     query_tokens = speculator.num_query_per_req
     covered_tiles = {
-        min(cap, triton.next_power_of_2(length + query_tokens))
-        for length in profiled_lengths
+        min(cap, next_power_of_2(length + query_tokens)) for length in profiled_lengths
     }
     profiles = []
     for tile in (cap // 2, cap):
@@ -157,21 +155,21 @@ def _greedy_verify_warmup_enabled(model_runner: GPUModelRunner) -> bool:
 
 
 def _mtp_compact_top64_warmup_enabled(model_runner: GPUModelRunner) -> bool:
-    """Whether the device_top64 compact MTP target sampler can run.
+    """Whether the compact MTP target sampler can run.
 
     The route needs a draft-carrying decode whose single request samples with
-    temperature 1.0, top_p 0.95 and the target top_k, and with no penalty,
-    bias, bad words or logprobs; neither the all-features sampler warmup nor
-    plain greedy satisfies it, so one profile of its own parameters compiles
-    its Top64 sort and greedy-draft rejection kernels before serving.
+    a positive temperature and the target top_k, and with no penalty, bias,
+    bad words or logprobs; neither the all-features sampler warmup nor plain
+    greedy satisfies it, so one profile of its own parameters compiles its
+    Top64 sort and greedy-draft rejection kernels before serving.
     """
     if model_runner.num_speculative_steps <= 0 or model_runner.is_pooling_model:
         return False
     vllm_config = getattr(model_runner, "vllm_config", None)
     spec_config = getattr(vllm_config, "speculative_config", None)
     kernel_config = getattr(vllm_config, "kernel_config", None)
-    return getattr(spec_config, "method", None) == "mtp" and (
-        getattr(kernel_config, "sm70_sparse_target_sampling", False) == "device_top64"
+    return getattr(spec_config, "method", None) == "mtp" and bool(
+        getattr(kernel_config, "sm70_sparse_target_sampling", False)
     )
 
 
@@ -297,12 +295,16 @@ def warmup_kernels(
     pair compiles the greedy MTP verification kernel, which no
     sampler-warmup batch can reach.
 
-    With device_top64 compact MTP target sampling on, one more single-request
-    pair carries that route's exact parameters (T=1, top_p 0.95, target top_k)
-    so its Top64 sort and greedy-draft rejection kernels compile at startup.
+    With compact MTP target sampling on, one more single-request pair
+    carries parameters the route admits (T=0.9, top_p 0.95, target top_k) so
+    its window selection, window temperature and greedy-draft rejection
+    kernels compile at startup.
     """
     if model_runner.is_encoder_only:
         return
+    eos_state = getattr(getattr(model_runner, "sampler", None), "reasoning_eos", None)
+    if eos_state is not None:
+        eos_state.warmup(model_runner.vocab_size)
 
     num_spec_steps = model_runner.num_speculative_steps
     # Use 1 + num_spec_steps + 1 tokens so the prefill batch's per-request
@@ -321,9 +323,35 @@ def warmup_kernels(
     profiles: list[tuple[int, int]] = [(length, 1) for length in prompt_lengths]
     if host_store is not None:
         profiles += _host_kv_warmup_profiles(model_runner, prompt_lengths)
+        if any(
+            getattr(layer, "sm70_qsa_host_history", False)
+            and layer.host_history is not None
+            for layer in model_runner.compilation_config.static_forward_context.values()
+        ):
+            from vllm.models.qwen4_exp.nvidia.ops.qsa import QSA_GPU_HISTORY_MAX_ROWS
+
+            if (
+                model_runner.scheduler_config.max_num_seqs * (1 + num_spec_steps)
+                > QSA_GPU_HISTORY_MAX_ROWS
+            ):
+                # Captured decode batches use H4, so the Triton reader that
+                # larger batches take would otherwise compile on first use.
+                profiles.append((default_prompt_len, 1))
     profiles += _dflash_warmup_profiles(
         model_runner, [length for length, _ in profiles] + [1 + num_spec_steps]
     )
+    # Serving runs speculative decodes and a new request's prefill in one
+    # batch, which takes its own GDN verifier variants. Two requests: the
+    # second prefills in two chunks, so its second chunk shares the decode
+    # step with the first. Both chunks are longer than a decode query. The
+    # first request needs its prompt, 1 + K verifier inputs and one output.
+    mixed_profile_idx = -1
+    if (
+        num_spec_steps > 0
+        and 2 * default_prompt_len + num_spec_steps + 2 <= model_runner.max_model_len
+    ):
+        mixed_profile_idx = len(profiles)
+        profiles.append((2 * default_prompt_len, 2))
     # Draft-carrying decode steps only JIT-compile the SM70 greedy MTP
     # verification kernel when every request samples greedily; run the
     # default profile once more with plain greedy parameters for that.
@@ -331,7 +359,7 @@ def warmup_kernels(
     if _greedy_verify_warmup_enabled(model_runner):
         greedy_profile_idx = len(profiles)
         profiles.append((default_prompt_len, 1))
-    # Same reason for the device_top64 compact target sampler: its entry is
+    # Same reason for the compact MTP target sampler: its entry is
     # gated on an exact set of sampling parameters, so one single-request
     # profile carries them and compiles the kernels with the serving widths.
     compact_profile_idx = -1
@@ -343,8 +371,10 @@ def warmup_kernels(
     # unpadded batch still goes through the regular runner admission check.
     hc_sp_profile_idx = -1
     hc_sp_min_tokens = getattr(model_runner, "hc_sp_min_tokens", None)
+    # The main path's largest step (smaller with the prefill lane on).
+    step_tokens = model_runner.profile_num_tokens
     if hc_sp_min_tokens is not None:
-        max_tokens = model_runner.scheduler_config.max_num_batched_tokens
+        max_tokens = step_tokens
         prompt_len = min(max_tokens, model_runner.max_model_len - 1 - num_spec_steps)
         if prompt_len > 0:
             profile_reqs = min(
@@ -387,9 +417,9 @@ def warmup_kernels(
     # Plain greedy parameters: the SM70 greedy verification fast path treats
     # any sampler feature (temperature, logprobs, penalties, bias) as a miss.
     greedy_sampling_params = SamplingParams(temperature=0.0)
-    # Compact-route parameters: temperature and top_p are compared for
-    # equality against 1.0 / 0.95, top_k against the verifier's target top-k,
-    # and every other sampler feature counts as a miss.
+    # Compact-route parameters: the verifier's target top-k and a temperature
+    # other than 1, so the window temperature kernel compiles for the
+    # configured window; every other sampler feature counts as a miss.
     compact_sampling_params: SamplingParams | None = None
     if compact_profile_idx >= 0:
         from vllm.v1.worker.gpu.spec_decode.dflash2.sparse_rejection import (
@@ -397,8 +427,13 @@ def warmup_kernels(
         )
 
         compact_sampling_params = SamplingParams(
-            temperature=1.0, top_p=0.95, top_k=_TARGET_TOP_K, min_p=0.0
+            temperature=0.9, top_p=0.95, top_k=_TARGET_TOP_K, min_p=0.0
         )
+        # Warmup requests do not reason, so the route's reasoning EOS window
+        # mask would otherwise compile on the first reasoning batch.
+        rejection = getattr(model_runner, "rejection_sampler", None)
+        if eos_state is not None and rejection is not None:
+            eos_state.warmup_window(rejection.compact_window)
 
     # Disable KV connector for all warmup runs. Kernel-advertised profiles run
     # with one request so adding an operator does not silently multiply startup
@@ -432,10 +467,14 @@ def warmup_kernels(
                 group_spaces, decode_block_counts, skipped_blocks
             ):
                 space_blocks_per_req[space] += count - skipped
+            if profile_idx == mixed_profile_idx:
+                # Both requests or none; the largest step is a prompt and a half.
+                token_reqs = 2 if prompt_len + prompt_len // 2 <= step_tokens else 0
+            else:
+                token_reqs = step_tokens // max(prompt_len, 1 + num_spec_steps)
             num_reqs = min(
                 model_runner.scheduler_config.max_num_seqs,
-                model_runner.scheduler_config.max_num_batched_tokens
-                // max(prompt_len, 1 + num_spec_steps),
+                token_reqs,
                 # Reserve block 0 (null block) and ensure enough blocks.
                 *(
                     max(1, (blocks - 1) // per_req)
@@ -452,7 +491,7 @@ def warmup_kernels(
                     for blocks, per_req in zip(space_blocks, space_blocks_per_req)
                 ):
                     continue
-            if num_reqs <= 0:
+            if num_reqs <= 0 or (profile_idx == mixed_profile_idx and num_reqs < 2):
                 continue
 
             req_ids = [f"_warmup_{profile_idx}_{i}_" for i in range(num_reqs)]
@@ -492,11 +531,22 @@ def warmup_kernels(
                 for i in range(num_reqs)
             ]
 
+            # The mixed profile's second request prefills its first half here.
+            chunked = (
+                req_ids[1]
+                if profile_idx == mixed_profile_idx and num_reqs == 2
+                else None
+            )
+            first_chunk = prompt_len // 2
+            prefilled = {
+                rid: first_chunk if rid == chunked else prompt_len for rid in req_ids
+            }
+
             prefill_output = SchedulerOutput.make_empty()
             prefill_output.num_spec_tokens_to_schedule = num_spec_steps
             prefill_output.scheduled_new_reqs = new_reqs
-            prefill_output.num_scheduled_tokens = {rid: prompt_len for rid in req_ids}
-            prefill_output.total_num_scheduled_tokens = prompt_len * num_reqs
+            prefill_output.num_scheduled_tokens = prefilled
+            prefill_output.total_num_scheduled_tokens = sum(prefilled.values())
             prefill_output.num_common_prefix_blocks = [0] * num_kv_cache_groups
             prefill_claim = (
                 [block_id for req in new_reqs for block_id in req.block_ids[host_group]]
@@ -511,7 +561,7 @@ def warmup_kernels(
                 prefill_output.host_kv = _host_kv_warmup_step(
                     host_store,
                     profile_idx,
-                    [(rid, prompt_len, prompt_len) for rid in req_ids],
+                    [(rid, n, n) for rid, n in prefilled.items()],
                     claim=prefill_claim if shared_hot_region else [],
                     bindings=prefill_claim,
                 )
@@ -544,8 +594,10 @@ def warmup_kernels(
 
                 cached_req_data = CachedRequestData.make_empty()
                 cached_req_data.req_ids = list(req_ids)
-                cached_req_data.num_computed_tokens = [prompt_len] * num_reqs
-                cached_req_data.num_output_tokens = [1] * num_reqs
+                cached_req_data.num_computed_tokens = [prefilled[r] for r in req_ids]
+                cached_req_data.num_output_tokens = [
+                    0 if rid == chunked else 1 for rid in req_ids
+                ]
                 new_block = any(decode_block_deltas)
                 cached_req_data.new_block_ids = [
                     (
@@ -563,11 +615,16 @@ def warmup_kernels(
                 decode_output.num_spec_tokens_to_schedule = num_spec_steps
                 decode_output.scheduled_cached_reqs = cached_req_data
                 decode_output.num_scheduled_tokens = {
-                    req_id: 1 + num_spec_steps for req_id in req_ids
+                    req_id: prompt_len - first_chunk
+                    if req_id == chunked
+                    else 1 + num_spec_steps
+                    for req_id in req_ids
                 }
                 if num_spec_steps > 0:
                     decode_output.scheduled_spec_decode_tokens = {
-                        req_id: [0] * num_spec_steps for req_id in req_ids
+                        req_id: [0] * num_spec_steps
+                        for req_id in req_ids
+                        if req_id != chunked
                     }
                 decode_output.total_num_scheduled_tokens = sum(
                     decode_output.num_scheduled_tokens.values()
@@ -583,8 +640,8 @@ def warmup_kernels(
                         host_store,
                         profile_idx,
                         [
-                            (rid, 1 + num_spec_steps, prompt_len + 1 + num_spec_steps)
-                            for rid in req_ids
+                            (rid, n, prefilled[rid] + n)
+                            for rid, n in decode_output.num_scheduled_tokens.items()
                         ],
                         claim=decode_claim if shared_hot_region else [],
                         bindings=decode_claim,

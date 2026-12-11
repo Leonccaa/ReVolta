@@ -42,6 +42,7 @@ from vllm.distributed.parallel_state import (
 )
 from vllm.forward_context import (
     BatchDescriptor,
+    ForwardContext,
     get_forward_context,
     set_forward_context,
 )
@@ -64,6 +65,7 @@ from vllm.utils.math_utils import cdiv
 from vllm.utils.mem_utils import DeviceMemoryProfiler, format_gib
 from vllm.utils.platform_utils import is_pin_memory_available
 from vllm.utils.torch_utils import STR_DTYPE_TO_TORCH_DTYPE
+from vllm.v1.core.kv_cache_utils import long_context_host_kv_layers
 from vllm.v1.core.sched.output import GrammarOutput, SchedulerOutput
 from vllm.v1.kv_cache_interface import (
     CircularBufferSpec,
@@ -71,6 +73,7 @@ from vllm.v1.kv_cache_interface import (
     MambaSpec,
     UniformTypeKVCacheSpecs,
 )
+from vllm.v1.lane.scope import scoped_max_tokens
 from vllm.v1.outputs import (
     DraftTokenIds,
     ECConnectorOutput,
@@ -147,7 +150,10 @@ from vllm.v1.worker.mamba_utils import pad_mamba_block_table_widths
 from vllm.v1.worker.utils import KVBlockZeroer, clear_layer_kv_caches
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
+
     from vllm.models.qwen4_exp.nvidia.host_kv.history import HostHistoryStore
+    from vllm.v1.lane.jobs import LaneJob
 
 from vllm.v1.worker.workspace import lock_workspace
 
@@ -186,6 +192,11 @@ def _detach_model_runtime_state(model: nn.Module) -> None:
             module.cleanup()
 
 
+# Fewest tokens a forward runs HC sequence-parallel with (more where CUDA
+# graphs cover longer batches).
+HC_SP_MIN_TOKENS = 4096
+
+
 def _should_use_hc_sp(
     input_batch: InputBatch,
     cg_mode: CUDAGraphMode,
@@ -208,6 +219,11 @@ class GPUModelRunner(LoRAModelRunnerMixin):
     # None from construction: shutdown reads it even when startup failed
     # before the KV cache was initialized.
     host_history: "HostHistoryStore | None" = None
+    # Set by the worker while it runs a prefill lane: queues the step's lane
+    # jobs after the step head below (host KV bindings, roles, zeroing).
+    submit_lane_jobs: "Callable[[list[LaneJob]], None] | None" = None
+    # The worker sets this for the measured profile once the lane has started.
+    profile_encoder_in_lane: bool = False
 
     def __init__(self, vllm_config: VllmConfig, device: torch.device):
         require_reusable_context()
@@ -239,6 +255,11 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         self.vocab_size = self.model_config.get_vocab_size()
         self.max_model_len = self.model_config.max_model_len
         self.max_num_tokens = self.scheduler_config.max_num_batched_tokens
+        # The main path's largest step, fixed here (VllmConfig.
+        # main_step_max_tokens), and the rows of this runner's per-token step
+        # buffers: that step, or in a lane the lane's largest chunk.
+        self.main_step_tokens = vllm_config.main_step_buffer_rows()
+        self.max_step_tokens = scoped_max_tokens(self.main_step_tokens)
         self.max_num_reqs = self.scheduler_config.max_num_seqs
         self.is_encoder_decoder = self.model_config.is_encoder_decoder
 
@@ -360,13 +381,10 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                     self.sampler,
                     self.speculative_config,
                     self.device,
+                    compact_window=self.vllm_config.kernel_config.compact_window,
                 )
             self.prompt_logprobs_worker = PromptLogprobsWorker(self.max_num_reqs)
-            self.structured_outputs_worker = StructuredOutputsWorker(
-                max_num_logits=self.max_num_reqs * (self.num_speculative_steps + 1),
-                vocab_size=self.vocab_size,
-                device=self.device,
-            )
+            self.structured_outputs_worker = self._make_structured_outputs_worker()
 
         # For CUDA graphs, and will init cudagraph_manager after init_attn_backend.
         self.decode_query_len = self.num_speculative_steps + 1
@@ -512,6 +530,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
     def _setup_ple_offload(self, ipc_addr: str) -> None:
         """Attach the shared CPU PLE worker to address-stable MRV2 inputs."""
         from vllm.model_executor.layers.ple_offload_layer import PleOffloadLayer
+        from vllm.v1.lane import prefill_lane_chunk_tokens
         from vllm.v1.ple_offload.connector import PleOffloadConnector
 
         if not any(
@@ -538,6 +557,10 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             query_start_loc_source=query_start_loc_source,
             ngram_context_source=ngram_context_source,
         )
+        if prefill_lane_chunk_tokens(self.vllm_config) > 0:
+            # With a lane, each runner hands its own PLE results to the model
+            # (the lane runner binds its channel the same way).
+            self.model_state.ple_offload_io = self._ple_offload_connector.io
 
     def load_model(self, load_dummy_weights: bool = False, *args, **kwargs) -> None:
         time_before_load = time.perf_counter()
@@ -623,6 +646,30 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             )
 
         get_offloader().post_init()
+        self._log_main_step()
+
+    def _log_main_step(self) -> None:
+        logger.info(
+            "Main path step: up to %d tokens (max_num_batched_tokens %d); its "
+            "per-token buffers are sized for it.",
+            self.main_step_tokens,
+            self.max_num_tokens,
+        )
+
+    def _make_structured_outputs_worker(self) -> StructuredOutputsWorker | None:
+        return StructuredOutputsWorker(
+            max_num_logits=self.max_num_reqs * (self.num_speculative_steps + 1),
+            vocab_size=self.vocab_size,
+            device=self.device,
+        )
+
+    def _check_step_tokens(self, num_tokens: int) -> None:
+        """Before a step writes its buffers: they have max_step_tokens rows."""
+        if num_tokens > self.max_step_tokens:
+            raise ValueError(
+                f"A step of {num_tokens} tokens is larger than the "
+                f"{self.max_step_tokens} the runner's buffers were sized for"
+            )
 
     def get_model(self) -> nn.Module:
         return self.model
@@ -657,6 +704,11 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         return get_kv_cache_spec(self.vllm_config)
 
     def initialize_kv_cache(self, kv_cache_config: KVCacheConfig) -> None:
+        if self.supports_mm_inputs and self.is_first_pp_rank:
+            # max_model_len is final here, also with --max-model-len -1.
+            self.model_state.encoder_runner.check_host_region(
+                self.vllm_config, MULTIMODAL_REGISTRY
+            )
         kv_cache_config = deepcopy(kv_cache_config)
         self.kv_cache_config = kv_cache_config
 
@@ -717,12 +769,11 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         max_num_blocks_per_group = pad_mamba_block_table_widths(
             self.kv_cache_config, max_num_blocks_per_group
         )
-        self.block_tables = BlockTables(
+        self.block_table_kwargs: dict[str, Any] = dict(
             block_sizes=block_sizes,
             max_num_reqs=self.max_num_reqs,
             max_num_batched_tokens=self.max_num_tokens,
             max_num_blocks_per_group=max_num_blocks_per_group,
-            device=self.device,
             kernel_block_sizes=kernel_block_sizes,
             cp_size=self.dcp_size,
             cp_rank=self.dcp_rank,
@@ -730,6 +781,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             slot_mapping_enabled=slot_mapping_enabled,
             dcp_sharded=dcp_sharded,
         )
+        self.block_tables = BlockTables(device=self.device, **self.block_table_kwargs)
         initialize_mamba_ssu_backend(
             self.vllm_config.mamba_config, self.kv_cache_config
         )
@@ -996,6 +1048,10 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 "SM70 V2 auxiliary kernel warmup finished: %s", tuple(warmed)
             )
 
+    def _prepare_forward_context(self, forward_context: ForwardContext) -> None:
+        """Adjust the model forward's context; the prefill lane runs its
+        full-tier forwards as piecewise CUDA graphs here."""
+
     @property
     def hc_sp_min_tokens(self) -> int | None:
         if not self._hc_sp_enabled:
@@ -1005,7 +1061,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             if self.cudagraph_manager is not None
             else self.compilation_config.max_cudagraph_capture_size or 0
         )
-        return max(4096, cmax + 1)
+        return max(HC_SP_MIN_TOKENS, cmax + 1)
 
     @torch.inference_mode()
     @step_eplb_after(is_dummy=True)
@@ -1184,31 +1240,64 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         assert self.pooling_runner is not None
         self.pooling_runner.dummy_pooler_run(hidden_states)
 
+    @property
+    def profile_num_tokens(self) -> int:
+        """The largest forward of a main-path step, which memory profiling
+        and the warm-ups after the KV cache run (VllmConfig.
+        main_step_max_tokens, fixed at construction): a lane that turns
+        itself off later leaves it as profiled."""
+        return self.main_step_tokens
+
     @torch.inference_mode()
     def profile_run(self) -> None:
         self.encoder_profile_peak = 0
         self.decoder_activation_peak = 0
         if self.is_encoder_only:
             return
-        if self.supports_mm_inputs and self.is_first_pp_rank:
-            mm_config = self.model_config.multimodal_config
-            if mm_config is not None and not mm_config.skip_mm_profiling:
-                self.model_state.encoder_runner.profile_encoder_cache(
-                    self.vllm_config, MULTIMODAL_REGISTRY
-                )
+        if not self.profile_encoder_in_lane:
+            if self.supports_mm_inputs and self.is_first_pp_rank:
+                mm_config = self.model_config.multimodal_config
+                if mm_config is not None and not mm_config.skip_mm_profiling:
+                    self.model_state.encoder_runner.profile_encoder_cache(
+                        self.vllm_config, MULTIMODAL_REGISTRY
+                    )
+            self.encoder_profile_peak = torch.accelerator.max_memory_allocated(
+                self.device
+            )
+        # The profile forward skips attention: create the workspaces the
+        # main path's attention grows on first use now, for its step and on
+        # this (its) stream, so they count before the KV cache. They stay
+        # allocated, outside the decoder activation peak below. The main
+        # speculator's draft too (its full-row prefill on mixed steps). Its
+        # readers depend on where each layer's main K/V lives.
+        host_kv_layers = (
+            long_context_host_kv_layers(self.vllm_config, self.get_kv_cache_spec())
+            if self.vllm_config.kernel_config.long_context_kv.enabled
+            else set()
+        )
+        models = [self.model]
+        if self.speculator is not None:
+            models.append(self.speculator.model)
+        for model in models:
+            for module in model.modules():
+                reserve = getattr(module, "reserve_main_step_workspaces", None)
+                if callable(reserve):
+                    reserve(
+                        self.profile_num_tokens, module.layer_name in host_kv_layers
+                    )
         # SM70 graph pools hold decoder activations only, so measure them
         # apart from the encoder profile's peak and the encoder cache it
         # leaves allocated. The KV budget still takes the larger peak.
-        self.encoder_profile_peak = torch.accelerator.max_memory_allocated(self.device)
         torch.accelerator.reset_peak_memory_stats(self.device)
         decoder_base = torch.accelerator.memory_allocated(self.device)
+        num_tokens = self.profile_num_tokens
         hc_sp_min_tokens = self.hc_sp_min_tokens
-        if hc_sp_min_tokens is not None and self.max_num_tokens >= hc_sp_min_tokens:
+        if hc_sp_min_tokens is not None and num_tokens >= hc_sp_min_tokens:
             self._dummy_run(
-                self.max_num_tokens, skip_attn=True, is_profile=True, profile_hc_sp=True
+                num_tokens, skip_attn=True, is_profile=True, profile_hc_sp=True
             )
         hidden_states, sample_hidden_states = self._dummy_run(
-            self.max_num_tokens, skip_attn=True, is_profile=True
+            num_tokens, skip_attn=True, is_profile=True
         )
 
         # Only run sampler/pooler on last PP rank (non-last ranks return None).
@@ -1761,10 +1850,6 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                     input_batch,
                     grammar_output,
                     has_lora=self.lora_config is not None,
-                    device_only=(
-                        self.vllm_config.kernel_config.sm70_sparse_target_sampling
-                        == "device_top64"
-                    ),
                 )
             if isinstance(sparse_result, DFlash2LogitsFallback):
                 cached_logits = sparse_result
@@ -2045,13 +2130,27 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                     self._host_history_live = True
                 self.host_history.bind_pages(host_step.bindings)
                 # shared hot region step head: donate, claim, then zero/begin new IDs
-                # below.
-                self.host_history.apply_roles(host_step.donate, host_step.claim)
+                # below. host_hot_mode=shared: the lend role must stay in this
+                # call, before submit_lane_jobs below. LaneRuntime.submit
+                # records each job's ready event after that call and the lane
+                # waits on it before the job's first forward, so the lane never
+                # sees its IDs while they are still in the main partition.
+                self.host_history.apply_roles(
+                    host_step.donate,
+                    host_step.claim,
+                    lend=host_step.lend,
+                    unlend=host_step.unlend,
+                )
+                if self.host_history.shared and envs.VLLM_SM70_HOST_KV_SHARED_CHECK:
+                    self.host_history.check_shared_invariants()
                 self.host_history.set_step_plan(
                     getattr(host_step, "hot_slots", 0) or None, None
                 )
             if scheduler_output.new_block_ids_to_zero:
                 self._zero_block_ids(scheduler_output.new_block_ids_to_zero)
+            if scheduler_output.lane_jobs:
+                assert self.submit_lane_jobs is not None
+                self.submit_lane_jobs(scheduler_output.lane_jobs)
             if scheduler_output.total_num_scheduled_tokens == 0:
                 # No need to run the model.
                 empty_output = self.kv_connector.no_forward(scheduler_output)
@@ -2082,7 +2181,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         # reach the fixed-order kernel.
         prefill_eager = (
             not dummy_run
-            and self.vllm_config.kernel_config.sm70_hc_down_fixed_order
+            and self.vllm_config.kernel_config.sm70_hc_down_fixed_order is True
             and any(
                 self.req_states.num_computed_prefill_tokens[idx]
                 < self.req_states.prefill_len.np[idx]
@@ -2106,6 +2205,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         num_tokens_across_dp = (
             dp_sync_state.num_tokens_across_dp if dp_sync_state is not None else None
         )
+        self._check_step_tokens(batch_desc.num_tokens)
 
         if batch_desc.num_tokens == 0:
             # All DP ranks have zero tokens to run.
@@ -2309,7 +2409,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 batch_desc.cg_mode,
                 self.hc_sp_min_tokens,
                 skip_compiled=skip_compiled,
-                profile_hc_sp=profile_hc_sp and dummy_run and is_profile,
+                profile_hc_sp=profile_hc_sp and dummy_run,
             ):
                 model_inputs["hc_sp"] = True
 
@@ -2332,6 +2432,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 # QSA runs outside PIECEWISE capture and uses the live batch phase.
                 has_prefill = bool(input_batch.is_prefilling_np.any())
                 get_forward_context().additional_kwargs["qsa_has_prefill"] = has_prefill
+                self._prepare_forward_context(get_forward_context())
                 # Piecewise graphs can replay the same shape for prefill.
                 if (
                     (
@@ -2518,10 +2619,9 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             num_sampled,
             num_rejected,
             input_batch.query_start_loc,
-            reasoning_eos.slots.gpu
-            if reasoning_eos is not None
-            and reasoning_eos.active_requests(input_batch.idx_mapping_np)
-            else None,
+            # Always pass the slots, so warmup and serving use one kernel
+            # variant; an inactive slot (zero) leaves it unchanged.
+            reasoning_eos.slots.gpu if reasoning_eos is not None else None,
         )
         self._sm70_v2_mtp_profile_finish(
             mtp_profile_ctx, "target_state_update", mtp_state_update_start

@@ -15,6 +15,10 @@ from multiprocessing.connection import Connection
 from multiprocessing.process import BaseProcess
 
 _RECEIPT = struct.Struct("!Bd")
+# SIGKILL is asynchronous. After the last SIGKILL of a reap_processes() call,
+# allow at most this long for the kernel to finish the exits. It comes on top
+# of the latest original kill deadline and is not repeated per batch.
+_POST_KILL_WAIT_SECONDS = 1.0
 
 
 def notify_process_retired(
@@ -87,12 +91,18 @@ def reap_processes(
     Terminal callers may defer successful retirees until persistence finishes.
     Return processes still alive after escalation; a signal is not a terminal
     observation and cannot authorize further resource cleanup.
+
+    Each process is killed at its own deadline; waiting for one never delays
+    another's signal. After the last SIGKILL the call waits at most one more
+    second for the killed processes to exit, so the total time is the latest
+    kill deadline plus at most one second.
     """
     retirements = retirements or {}
     started = time.monotonic() if started_at is None else started_at
     terminated: dict[int, float] = {}
     pending = list(procs)
-    unreaped: list[BaseProcess] = []
+    killed: list[BaseProcess] = []
+    last_kill: float | None = None
     while pending:
         now = time.monotonic()
         for proc in pending[:]:
@@ -118,30 +128,35 @@ def reap_processes(
                 deadline = max(deadline, receipt.retired_at + reap_timeout)
             if now < deadline:
                 continue
-            if terminate_timeout is None:
-                assert kill is not None
+            if terminate_timeout is not None:
+                if id(proc) not in terminated:
+                    proc.terminate()
+                    terminated[id(proc)] = now
+                    continue
+                if now < terminated[id(proc)] + terminate_timeout:
+                    continue
+            if kill is None:
+                assert terminate_timeout is not None
+                proc.kill()
+            else:
                 kill(proc)
-                if proc.is_alive():
-                    unreaped.append(proc)
-                if receipt is not None:
-                    receipt.close()
-                pending.remove(proc)
-            elif id(proc) not in terminated:
-                proc.terminate()
-                terminated[id(proc)] = now
-            elif now >= terminated[id(proc)] + terminate_timeout:
-                if kill is None:
-                    proc.kill()
-                else:
-                    kill(proc)
-                if proc.is_alive():
-                    unreaped.append(proc)
-                if receipt is not None:
-                    receipt.close()
-                pending.remove(proc)
+            if receipt is not None:
+                receipt.close()
+            pending.remove(proc)
+            killed.append(proc)
+            last_kill = time.monotonic()
         if pending:
             time.sleep(0.05)
-    return unreaped
+    if last_kill is not None:
+        # Poll without blocking, so killed processes that exit are reaped and
+        # only those still alive at the end are reported.
+        kill_deadline = last_kill + _POST_KILL_WAIT_SECONDS
+        while any(proc.is_alive() for proc in killed):
+            remaining = kill_deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            time.sleep(min(0.05, remaining))
+    return [proc for proc in killed if proc.is_alive()]
 
 
 def process_reap_timeout(config: object) -> float:

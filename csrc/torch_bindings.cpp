@@ -1230,7 +1230,7 @@ TORCH_LIBRARY_EXPAND(CONCAT(TORCH_EXTENSION_NAME, _custom_ar), custom_ar) {
   custom_ar.impl("init_custom_ar", torch::kCUDA, &init_custom_ar);
   custom_ar.def(
       "all_reduce(int fa, Tensor inp, Tensor! out, int reg_buffer, "
-      "int reg_buffer_sz_bytes) -> ()");
+      "int reg_buffer_sz_bytes, int tp4_push_min_blocks=0) -> ()");
   custom_ar.impl("all_reduce", torch::kCUDA, &all_reduce);
   custom_ar.def(
       "sm70_tp2_all_reduce_gemma_rms_norm(int fa, Tensor inp, Tensor "
@@ -1253,7 +1253,8 @@ TORCH_LIBRARY_EXPAND(CONCAT(TORCH_EXTENSION_NAME, _custom_ar), custom_ar) {
                  torch::kCUDA,
                  &sm70_tp4_reduce_scatter_gemma_rms_norm_all_gather);
   custom_ar.def(
-      "all_reduce_sum2(int fa, Tensor inp_a, Tensor inp_b, Tensor! out) -> ()");
+      "all_reduce_sum2(int fa, Tensor inp_a, Tensor inp_b, Tensor! out, "
+      "int tp4_push_min_blocks=0) -> ()");
   custom_ar.impl("all_reduce_sum2", torch::kCUDA, &all_reduce_sum2);
   custom_ar.def(
       "sm70_push_allreduce_hc_combine_norm(int fa, Tensor inp_a, Tensor? "
@@ -1328,6 +1329,8 @@ TORCH_LIBRARY_EXPAND(CONCAT(TORCH_EXTENSION_NAME, _custom_ar), custom_ar) {
 
   custom_ar.def("dispose", &dispose);
   custom_ar.def("meta_size", &meta_size);
+  custom_ar.def("sm70_tp2_push_allreduce_buffer_size",
+                &sm70_tp2_push_allreduce_buffer_size);
   custom_ar.def("sm70_tp4_push_allreduce_buffer_size",
                 &sm70_tp4_push_allreduce_buffer_size);
   custom_ar.def("sm70_dcp2_p2p_buffer_size", &sm70_dcp2_p2p_buffer_size);
@@ -1346,6 +1349,8 @@ TORCH_LIBRARY_EXPAND(CONCAT(TORCH_EXTENSION_NAME, _custom_ar), custom_ar) {
                 &sm70_tp8_hierarchical_push_allreduce_buffer_size);
 
   custom_ar.def("register_buffer", &register_buffer);
+  custom_ar.def("register_sm70_tp2_push_allreduce_buffer",
+                &register_sm70_tp2_push_allreduce_buffer);
   custom_ar.def("register_sm70_tp4_push_allreduce_buffer",
                 &register_sm70_tp4_push_allreduce_buffer);
   custom_ar.def("register_sm70_tp8_hierarchical_push_allreduce_buffer",

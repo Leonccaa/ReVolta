@@ -69,6 +69,18 @@ def wait_host_resets(flags: list[torch.Tensor], timeout_s: float = 30) -> None:
         time.sleep(0)
 
 
+def wait_host_results(flags: list[torch.Tensor]) -> None:
+    """Wait on the CPU until the producer has published every result.
+
+    For a consumer that must not wait on its stream. It sleeps between reads:
+    the caller shares its process (and the GIL) with other work. Like the
+    stream wait it replaces, it has no time limit."""
+    _, load, _ = _atomics()
+    pointers = [f.data_ptr() for f in flags]
+    while any(load(p, 2) != 1 for p in pointers):  # __ATOMIC_ACQUIRE.
+        time.sleep(0.0002)
+
+
 def host_result_capability(device: torch.device) -> str | None:
     """Return a rejection reason; no model, TP count or exact-size predicate."""
     if device.type != "cuda" or device.index is None:

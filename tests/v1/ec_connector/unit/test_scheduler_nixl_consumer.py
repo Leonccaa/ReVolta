@@ -515,3 +515,62 @@ def test_peer_down_frees_blocks_once_the_read_settles(monkeypatch):
     assert s._orphaned_xfers == []
     assert not s.has_pending_push_work()
     s.shutdown()
+
+
+@pytest.mark.parametrize("release", ["finished", "preempted"])
+def test_remote_read_does_not_evict_the_ready_hit_admission_counted(
+    monkeypatch, release
+):
+    """can_admit counts the request's ready entry x as taken; the read it
+    then starts for its remote output y must evict others, not x. The pin
+    goes when the request finishes or is preempted."""
+    s = _consumer_sched(monkeypatch)
+    s._sessions[("h", 1)] = _FakeSession()
+    # A full region: x is the least recently used ready entry.
+    for mm_hash, n_blocks in (("x", 2), ("other", _N - 2)):
+        s._cache.alloc(mm_hash, n_blocks, (n_blocks, _HID))
+        s._cache.mark_ready(mm_hash)
+    req = _Request([_Feature("x", 2), _Feature("y", 2)], params=_params("y", 2))
+
+    assert s.can_admit(req, 0) is True
+    assert s.ensure_cache_available(req, 0) is False  # Waits for y.
+    assert "y" in s._in_flight
+    entry = s._cache.get("x")
+    assert entry is not None and entry.ready and not entry.evictable
+    assert s._cache.get("other") is None
+
+    if release == "finished":
+        s.request_finished(req)
+    else:
+        s.unpin_request(req, 2)  # What preemption passes: request.num_tokens.
+    entry = s._cache.get("x")
+    assert entry is not None and entry.evictable
+    s.shutdown()
+
+
+def test_remote_read_may_evict_the_host_copy_of_a_runner_hit(monkeypatch):
+    """can_admit does not count an output the main runner already holds, so
+    its host copy stays free: the remote read evicts it rather than waiting
+    for another request to finish."""
+    s = _consumer_sched(monkeypatch)
+    s._sessions[("h", 1)] = _FakeSession()
+    s.bind_encoder_cache_query(
+        lambda req, input_id: 2 if req.mm_features[input_id].identifier == "x" else None
+    )
+    # x (a runner hit) is the least recently used ready entry; "busy" is
+    # pinned by another request; the rest is evictable.
+    for mm_hash, n_blocks in (("x", 2), ("busy", 2), ("other", _N - 4)):
+        s._cache.alloc(mm_hash, n_blocks, (n_blocks, _HID))
+        s._cache.mark_ready(mm_hash)
+    s._cache.pin_if_ready("busy")
+    y_blocks = _N - 2
+    req = _Request(
+        [_Feature("x", 2), _Feature("y", y_blocks)], params=_params("y", y_blocks)
+    )
+
+    assert s.can_admit(req, 0) is True
+    assert s.ensure_cache_available(req, 0) is False  # Waits for y.
+    assert "y" in s._in_flight
+    assert s._cache.get("x") is None
+    assert "x" not in s._request_pins.get(req.request_id, set())
+    s.shutdown()

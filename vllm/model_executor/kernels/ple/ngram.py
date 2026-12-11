@@ -2,32 +2,35 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Exact small-batch PLE n-gram IDs without packing or shifted tensors."""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 import torch
 
 from vllm import envs
+from vllm.config.kernel import Sm70PleTuningConfig
 from vllm.platforms import current_platform
 from vllm.triton_utils import tl, triton
 
 
 @dataclass(frozen=True)
 class Sm70PLENgramCapability:
+    tuning: Sm70PleTuningConfig = field(default_factory=Sm70PleTuningConfig)
     operator: str = "sm70_ple_ngram_ids"
     graph_safe: bool = True
-    min_m: int = 2
-    max_m: int = 32
-    # VLLM_SM70_QWEN38_WIDE_M_PLE (one program per token, M-generic kernel).
-    wide_max_m: int = 48
 
     def max_tokens(self) -> int:
-        return self.wide_max_m if envs.VLLM_SM70_QWEN38_WIDE_M_PLE else self.max_m
+        if envs.VLLM_SM70_QWEN38_WIDE_M_PLE:
+            return self.tuning.ngram_wide_max_tokens
+        return self.tuning.ngram_max_tokens
 
     def reason(self, ids, starts, context, multipliers, sizes, offsets):
         if not ids.is_cuda or not current_platform.is_device_capability(70):
             return "requires_sm70"
         m, requests = ids.numel(), starts.numel() - 1
-        if not self.min_m <= m <= self.max_tokens() or not 1 <= requests <= 32:
+        if not (
+            2 <= m <= self.max_tokens()
+            and 1 <= requests <= self.tuning.ngram_max_requests
+        ):
             return "outside_small_batch_band"
         if context.ndim != 2 or context.shape[0] < requests or context.shape[1] != 2:
             return "requires_two_history_tokens_per_request"
@@ -39,9 +42,6 @@ class Sm70PLENgramCapability:
             if tensor.dtype not in (torch.int32, torch.int64):
                 return "requires_integer_inputs"
         return None
-
-
-SM70_PLE_NGRAM = Sm70PLENgramCapability()
 
 
 @triton.jit

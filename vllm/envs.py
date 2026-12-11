@@ -218,7 +218,7 @@ if TYPE_CHECKING:
     VLLM_MAX_MEDIA_DOWNLOAD_SIZE_MB: int = 256
     VLLM_MAX_MEDIA_REQUEST_BYTES: int = 268435456
     VLLM_MAX_MEDIA_REQUEST_DECODE_BYTES: int = 536870912
-    VLLM_MAX_MEDIA_REQUEST_ITEMS: int = 32
+    VLLM_MAX_MEDIA_REQUEST_ITEMS: int = 129
     VLLM_MAX_IMAGE_PIXELS: int = 16777216
     VLLM_MAX_VIDEO_FRAMES: int = 64
     VLLM_IMAGE_FETCH_TIMEOUT: int = 5
@@ -307,6 +307,7 @@ if TYPE_CHECKING:
     VLLM_SM70_AWQ_PRESERVE_DEFAULT_SPLITS_ONLY: bool = False
     VLLM_SM70_AWQ_TP2_FAST_SELECTOR: bool = True
     VLLM_SM70_AWQ_TP2_FAST_TARGETS: str | None = None
+    VLLM_SM70_MOE_GEMM_LAUNCHES: str | None = None
     VLLM_SM70_TP2_AR_GEMMA_RMS_FUSION: bool = False
     VLLM_SM70_TP4_LONG_PREFILL_FUSED_NORM: bool = False
     VLLM_SM70_TP4_LONG_FUSED_NORM_THREADS: int = 512
@@ -374,6 +375,9 @@ if TYPE_CHECKING:
     VLLM_SM70_GDN_CPU_SPEC_QSL_CHECK_FILE: str = ""
     VLLM_SM70_GDN_SKINNY_MPLAN: bool = False
     VLLM_SM70_HOST_DECODE_FAST: bool = True
+    VLLM_SM70_HOST_KV_COMPARE_REPLICAS: bool = False
+    VLLM_SM70_HOST_KV_HOT_MODE: str = ""
+    VLLM_SM70_HOST_KV_SHARED_CHECK: bool = False
     VLLM_SM70_QSA_LOCAL_INPUTS_FUSED: bool = True
     REVOLTA_QSA_GROUPED_LPT: bool = False
     REVOLTA_SKINNY_MPLAN: bool = False
@@ -1041,6 +1045,9 @@ if TYPE_CHECKING:
     VLLM_QWEN4EXP_PLE_HOST_GIB: float | None = None
     VLLM_QWEN4EXP_PLE_VRAM_RESERVE_GIB: float | None = None
     VLLM_QWEN4EXP_PLE_HOST_RESERVE_GIB: float | None = None
+    VLLM_HOST_MEMORY_PREFLIGHT: str = "error"
+    VLLM_HOST_MEMORY_WORKER_RESERVE_GIB: float = 0.0
+    VLLM_WORKER_MALLOC_MMAP_THRESHOLD: int = 0
     VLLM_SM70_CHECKPOINT_CACHE_DROP: bool = True
     REVOLTA_RESEARCH_CHECKPOINT_CACHE_DROP: bool = False
     VLLM_LOG_MODEL_INSPECTION: bool = False
@@ -2858,14 +2865,14 @@ environment_variables: dict[str, Callable[[], Any]] = {
         user_visible=True,
     ),
     "VLLM_MAX_MEDIA_REQUEST_ITEMS": env_var(
-        lambda: int(os.getenv("VLLM_MAX_MEDIA_REQUEST_ITEMS", "32")),
+        lambda: int(os.getenv("VLLM_MAX_MEDIA_REQUEST_ITEMS", "129")),
         description=(
             "Maximum total raw media items per request, shared across modalities."
             " Zero disables the limit."
         ),
         category="configuration",
-        declared_default="32",
-        effective_default="32",
+        declared_default="129",
+        effective_default="129",
         automatic_conditions=(),
         acceleration_paths=(),
         user_visible=True,
@@ -4247,6 +4254,34 @@ environment_variables: dict[str, Callable[[], Any]] = {
         acceleration_paths=("TurboMindAwqLinearKernel",),
         user_visible=False,
     ),
+    "VLLM_SM70_MOE_GEMM_LAUNCHES": env_var(
+        lambda: os.getenv("VLLM_SM70_MOE_GEMM_LAUNCHES", None),
+        description=(
+            "SM70 TurboMind launches of grouped (MoE) GEMMs fixed by "
+            "descriptor: entries `desc|cta_m x cta_n x cta_k:splits:swizzle:"
+            "mgroup[@kernel name part]` separated by `;`; the first entry for a "
+            "descriptor counts. A listed descriptor skips the startup "
+            "measurement, which times each candidate once on a cold L2 and can "
+            "rank them differently from a CUDA graph. Only GEMMs dispatched with "
+            "more than one group use the table (per-expert dispatch and dense "
+            "GEMMs do not), descriptors with a built-in fixed launch keep it, and "
+            "an imported or already measured cache entry for the same "
+            "descriptor takes precedence, so set the same value on every rank. "
+            "An entry that is not a candidate for its descriptor, or whose "
+            "splits do not fit the launched groups' workspace, is dispatched as "
+            "before (stage=no_match with TM_GEMM_TRACE=1). An explicit value "
+            "replaces the profile's whole table."
+        ),
+        category="tuning",
+        declared_default="None",
+        effective_default=(
+            "None (raw optional string); unset keeps each GEMM's dispatch "
+            "policy, which times candidates only where it measures."
+        ),
+        automatic_conditions=(),
+        acceleration_paths=("TurboMind FP8",),
+        user_visible=True,
+    ),
     "VLLM_SM70_TP2_AR_GEMMA_RMS_FUSION": env_var(
         lambda: bool(int(os.getenv("VLLM_SM70_TP2_AR_GEMMA_RMS_FUSION", "0"))),
         description=(
@@ -4727,6 +4762,46 @@ environment_variables: dict[str, Callable[[], Any]] = {
         automatic_conditions=(),
         acceleration_paths=("Host-history decode (host KV)",),
         user_visible=True,
+    ),
+    "VLLM_SM70_HOST_KV_COMPARE_REPLICAS": env_var(
+        lambda: bool(int(os.getenv("VLLM_SM70_HOST_KV_COMPARE_REPLICAS", "0"))),
+        description=(
+            "Compare encoded host K/V and scales between same-head DCP1 "
+            "replicas in the scheduler, independently of host deduplication."
+        ),
+        category="debug",
+        declared_default="False",
+        effective_default="False",
+        automatic_conditions=(),
+        acceleration_paths=(),
+        user_visible=False,
+    ),
+    "VLLM_SM70_HOST_KV_HOT_MODE": env_var(
+        lambda: os.getenv("VLLM_SM70_HOST_KV_HOT_MODE", "").strip().lower(),
+        description=(
+            "Overrides kernel_config.long_context_kv.host_hot_mode when set: "
+            "'lend' or 'shared' hot map for the prefill lane."
+        ),
+        category="configuration",
+        declared_default="''",
+        effective_default="'' (use kernel_config.long_context_kv.host_hot_mode).",
+        automatic_conditions=(),
+        acceleration_paths=("Active Host KV hot pages",),
+        user_visible=False,
+    ),
+    "VLLM_SM70_HOST_KV_SHARED_CHECK": env_var(
+        lambda: bool(int(os.getenv("VLLM_SM70_HOST_KV_SHARED_CHECK", "0"))),
+        description=(
+            "With host_hot_mode=shared, check the shared hot map's invariants "
+            "on the device at every main step head (not on the lane side) and "
+            "log violations (one synchronization per step)."
+        ),
+        category="debug",
+        declared_default="False",
+        effective_default="False",
+        automatic_conditions=(),
+        acceleration_paths=(),
+        user_visible=False,
     ),
     "VLLM_SM70_QSA_LOCAL_INPUTS_FUSED": env_var(
         _promoted_flag("VLLM_SM70_QSA_LOCAL_INPUTS_FUSED", "1"),
@@ -7906,37 +7981,39 @@ environment_variables: dict[str, Callable[[], Any]] = {
             "still checks P2P. Auto preserves the legacy PCIe-switch switch; "
             "explicit modes override it. disable-custom-all-reduce wins. "
             "Use an explicit mode for diagnostics or unavailable NVML; auto "
-            "is the safe default. Other architectures and TP sizes retain "
-            "the upstream policy."
+            "is the safe default. On PCIe-only SM70 TP2, auto and pex require "
+            "PIX/PXB and fresh IPC and enable only captured FP16 push. "
+            "The nccl mode also disables PCIe push on SM70 TP2."
         ),
         category="configuration",
         declared_default="auto",
         effective_default="auto",
         automatic_conditions=(
             "CUDA SM70",
-            "tensor parallel size 4",
+            "tensor parallel size 2 or 4",
             "CPU group agrees on topology and P2P",
         ),
         acceleration_paths=("SM70 collectives",),
         user_visible=True,
     ),
-    # Legacy PEX admission: auto requires PIX/PXB; 1 bypasses NVML topology;
-    # 0 excludes only PEX. All PEX paths now require fresh all-peer IPC access.
+    # Legacy PEX admission: 1 bypasses the TP4 topology query; 0 excludes PEX.
     "VLLM_SM70_PCIE_SWITCH_CUSTOM_AR": env_var(
         lambda: os.getenv("VLLM_SM70_PCIE_SWITCH_CUSTOM_AR", "auto").strip().lower(),
         description=(
             "Custom all-reduce for four SM70 GPUs under one PCIe switch "
             "(nvidia-smi PIX/PXB, no NVLink): auto enables it when SM70, "
             "TP4 and the topology hold; 1 skips the topology query (the P2P "
-            "test still runs); 0 disables it. Explicit pex/nccl/nvlink values "
+            "test still runs); 0 disables it. On SM70 TP2, auto and 1 both "
+            "require PIX/PXB and allow only captured FP16 push. "
+            "Explicit pex/nccl/nvlink values "
             "of VLLM_SM70_INTERCONNECT take precedence. PEX always performs "
             "fresh all-peer IPC validation, ignoring VLLM_SKIP_P2P_CHECK and "
-            "the persistent P2P cache. Other topologies keep the upstream rule."
+            "the persistent P2P cache."
         ),
         category="experimental",
         declared_default="auto",
         effective_default="auto",
-        automatic_conditions=("SM70", "tensor parallel size 4", "PCIe switch"),
+        automatic_conditions=("SM70", "tensor parallel size 2 or 4", "PCIe switch"),
         acceleration_paths=("SM70 collectives",),
         user_visible=False,
     ),
@@ -7960,8 +8037,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_SM70_PCIE_SWITCH_CAR_GRAPH_ONLY": env_var(
         lambda: bool(int(os.getenv("VLLM_SM70_PCIE_SWITCH_CAR_GRAPH_ONLY", "1"))),
         description=(
-            "In the SM70 PCIe-switch custom all-reduce mode, use custom "
-            "all-reduce only inside CUDA graph capture; eager calls use NCCL."
+            "In the SM70 TP4 PCIe-switch mode, use custom all-reduce only "
+            "inside CUDA graph capture; eager calls use NCCL. The SM70 TP2 "
+            "PCIe push mode always requires graph capture."
         ),
         category="tuning",
         declared_default="True",
@@ -16457,6 +16535,65 @@ environment_variables: dict[str, Callable[[], Any]] = {
         acceleration_paths=(),
         user_visible=True,
     ),
+    # Startup check for the combined configured host-memory demand.
+    "VLLM_HOST_MEMORY_PREFLIGHT": env_var(
+        env_with_choices(
+            "VLLM_HOST_MEMORY_PREFLIGHT", "error", ["error", "warn", "off"]
+        ),
+        description=(
+            "How to handle a host-memory budget that exceeds startup headroom: "
+            "error stops startup, warn logs the shortage, and off skips the "
+            "combined budget check. The automatic PLE placement check still runs."
+        ),
+        category="configuration",
+        declared_default="'error'",
+        effective_default="'error'",
+        automatic_conditions=(),
+        acceleration_paths=(),
+        user_visible=True,
+    ),
+    # Keep the default at zero pending December 9 worker RSS measurements.
+    "VLLM_HOST_MEMORY_WORKER_RESERVE_GIB": env_var(
+        lambda: float(os.getenv("VLLM_HOST_MEMORY_WORKER_RESERVE_GIB", "0")),
+        description=(
+            "Additional host memory in GiB reserved per local worker for runtime "
+            "growth in the startup host-memory budget check."
+        ),
+        category="configuration",
+        declared_default="0.0",
+        effective_default="0.0",
+        automatic_conditions=(),
+        acceleration_paths=(),
+        user_visible=True,
+    ),
+    "VLLM_WORKER_MALLOC_MMAP_THRESHOLD": env_var(
+        lambda: int(os.getenv("VLLM_WORKER_MALLOC_MMAP_THRESHOLD", "0")),
+        description=(
+            "Bytes from which a GPU worker's host allocations get their own "
+            "mmap (glibc mallopt M_MMAP_THRESHOLD, set when each "
+            "multiprocessing worker process starts), so large buffers it "
+            "frees, such as decoded images, go back to the system instead of "
+            "staying resident in the heap. Each such allocation is mapped "
+            "afresh and pays its page faults on first use. 0 keeps glibc's "
+            "behaviour. An operator's MALLOC_MMAP_THRESHOLD_ takes "
+            "precedence. glibc only."
+        ),
+        category="configuration",
+        declared_default="0",
+        effective_default=(
+            "0; the Qwen QSA model profiles (Qwen3.8 Flash-Next, Qwen4-35B-A3B) "
+            "set '1048576' under automatic_conditions."
+        ),
+        automatic_conditions=(
+            (
+                "vllm/revolta_profiles sets '1048576' when all visible CUDA "
+                "devices are SM70 and selector metadata describes QSA; explicit "
+                "environment values win."
+            ),
+        ),
+        acceleration_paths=(),
+        user_visible=True,
+    ),
     "VLLM_SM70_CHECKPOINT_CACHE_DROP": env_var(
         _promoted_flag("VLLM_SM70_CHECKPOINT_CACHE_DROP", "1"),
         description=(
@@ -19247,10 +19384,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_SM70_QSA_INDEXER_CUBLAS_MIN_ROWS": env_var(
         lambda: os.getenv("VLLM_SM70_QSA_INDEXER_CUBLAS_MIN_ROWS"),
         description=(
-            "Legacy override for SM70_QSA_TUNING.cublas_min_rows. The operator "
+            "Legacy override for sm70_qsa_tuning.cublas_min_rows. The operator "
             "tuning table uses 512 when unset; retain this alias only to "
-            "replay old tuning during one released compatibility cycle. Remove in "
-            "1.5.2."
+            "replay old tuning during one released compatibility cycle."
         ),
         category="deprecated",
         declared_default="None",
@@ -19259,7 +19395,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
             "compatibility alias is unset."
         ),
         automatic_conditions=(
-            "'512' at vllm/models/qwen4_exp/nvidia/ops/qsa.py:module",
+            "'512' at vllm/config/kernel.py:Sm70QsaTuningConfig.cublas_min_rows",
         ),
         acceleration_paths=("QSA sparse attention/indexer",),
         user_visible=False,
@@ -19267,10 +19403,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_SM70_QSA_INDEXER_CUBLAS_MIN_SCORE_ELEMENTS": env_var(
         lambda: os.getenv("VLLM_SM70_QSA_INDEXER_CUBLAS_MIN_SCORE_ELEMENTS"),
         description=(
-            "Legacy override for SM70_QSA_TUNING.cublas_min_score_elements. "
+            "Legacy override for sm70_qsa_tuning.cublas_min_score_elements. "
             "The operator tuning table uses 1048576 when unset; retain this "
-            "alias only to replay old tuning during the 1.5.1 compatibility "
-            "cycle. Remove after one released compatibility version."
+            "alias only to replay old tuning during one released compatibility "
+            "cycle."
         ),
         category="deprecated",
         declared_default="None",
@@ -19279,7 +19415,8 @@ environment_variables: dict[str, Callable[[], Any]] = {
             "compatibility alias is unset."
         ),
         automatic_conditions=(
-            "str(1024 ** 2) at vllm/models/qwen4_exp/nvidia/ops/qsa.py:module",
+            "str(1024 ** 2) at vllm/config/kernel.py:"
+            "Sm70QsaTuningConfig.cublas_min_score_elements",
         ),
         acceleration_paths=("QSA sparse attention/indexer",),
         user_visible=False,
@@ -19287,10 +19424,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_SM70_QSA_INDEXER_SCORE_TILE_MB": env_var(
         lambda: os.getenv("VLLM_SM70_QSA_INDEXER_SCORE_TILE_MB"),
         description=(
-            "Legacy override for SM70_QSA_TUNING.score_tile_mb. The operator "
+            "Legacy override for sm70_qsa_tuning.score_tile_mb. The operator "
             "tuning table uses 64 when unset; retain this alias only to replay "
-            "old tuning during one released compatibility cycle. Remove after "
-            "one released compatibility version."
+            "old tuning during one released compatibility cycle."
         ),
         category="deprecated",
         declared_default="None",
@@ -19299,7 +19435,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
             "alias is unset."
         ),
         automatic_conditions=(
-            "'64' at vllm/models/qwen4_exp/nvidia/ops/qsa.py:module",
+            "'64' at vllm/config/kernel.py:Sm70QsaTuningConfig.score_tile_mb",
         ),
         acceleration_paths=("QSA sparse attention/indexer",),
         user_visible=False,
@@ -19372,10 +19508,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_SM70_QSA_XQA_PAGE4_MIN_ROWS": env_var(
         lambda: os.getenv("VLLM_SM70_QSA_XQA_PAGE4_MIN_ROWS"),
         description=(
-            "Legacy override for SM70_QSA_TUNING.xqa_page4_min_rows. The "
+            "Legacy override for sm70_qsa_tuning.xqa_page4_min_rows. The "
             "operator tuning table uses 64 when unset; retain this alias only "
-            "to replay old tuning during one released compatibility cycle. Remove "
-            "in 1.5.2."
+            "to replay old tuning during one released compatibility cycle."
         ),
         category="deprecated",
         declared_default="None",
@@ -19384,7 +19519,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
             "alias is unset."
         ),
         automatic_conditions=(
-            "'64' at vllm/models/qwen4_exp/nvidia/ops/qsa.py:module",
+            "'64' at vllm/config/kernel.py:Sm70QsaTuningConfig.xqa_page4_min_rows",
         ),
         acceleration_paths=("QSA sparse attention/indexer",),
         user_visible=False,
@@ -20587,6 +20722,11 @@ def compile_factors(speculative_config: Any = None) -> dict[str, object]:
 
     ignored_factors: set[str] = {
         "MAX_JOBS",
+        # Startup host-memory accounting only.
+        "VLLM_HOST_MEMORY_PREFLIGHT",
+        "VLLM_HOST_MEMORY_WORKER_RESERVE_GIB",
+        # Host allocator policy of the worker process only.
+        "VLLM_WORKER_MALLOC_MMAP_THRESHOLD",
         # Engine idle policy does not change compiled code.
         "VLLM_SM70_IDLE_CLOCK_SECONDS",
         # Only the resolved physical mesh changes the traced HC graph.
@@ -20596,6 +20736,9 @@ def compile_factors(speculative_config: Any = None) -> dict[str, object]:
         # Runtime branches inside opaque QSA ops; no traced graph change.
         "VLLM_SM70_DCP2_P2P",
         "VLLM_SM70_HOST_DECODE_FAST",
+        "VLLM_SM70_HOST_KV_COMPARE_REPLICAS",
+        "VLLM_SM70_HOST_KV_HOT_MODE",
+        "VLLM_SM70_HOST_KV_SHARED_CHECK",
         "VLLM_SM70_QSA_LOCAL_INPUTS_FUSED",
         "REVOLTA_RESEARCH_HOST_DECODE_FAST",
         "REVOLTA_RESEARCH_QSA_LOCAL_INPUTS_FUSED",

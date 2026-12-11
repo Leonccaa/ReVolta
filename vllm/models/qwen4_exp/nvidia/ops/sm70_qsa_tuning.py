@@ -1,38 +1,40 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Measured SM70 QSA tuning; legacy overrides expire after one released cycle."""
+"""Resolve SM70 QSA tuning and its temporary legacy overrides."""
 
-from dataclasses import dataclass
+from copy import copy
 
 from vllm import envs
+from vllm.config.kernel import Sm70QsaTuningConfig
+from vllm.forward_context import get_forward_context, is_forward_context_available
 from vllm.logger import init_logger
 
 logger = init_logger(__name__)
 
-
-@dataclass(frozen=True)
-class QsaTuning:
-    score_tile_mb: int = 64
-    cublas_min_rows: int = 512
-    cublas_min_score_elements: int = 1024**2
-    xqa_page4_min_rows: int = 64
-
-
-# Keep the qualified SM70 indexer defaults and the conservative 64-row XQA
-# crossover. These constants do not change the scorer, selection or precision.
-# Historical benchmark overrides remain replayable during the compatibility
-# cycle, including its former 4096-row XQA policy.
-SM70_QSA_TUNING = QsaTuning()
+_DEFAULT_TUNING = Sm70QsaTuningConfig()
+_LEGACY_ENVS = {
+    "score_tile_mb": "VLLM_SM70_QSA_INDEXER_SCORE_TILE_MB",
+    "cublas_min_rows": "VLLM_SM70_QSA_INDEXER_CUBLAS_MIN_ROWS",
+    "cublas_min_score_elements": "VLLM_SM70_QSA_INDEXER_CUBLAS_MIN_SCORE_ELEMENTS",
+    "xqa_page4_min_rows": "VLLM_SM70_QSA_XQA_PAGE4_MIN_ROWS",
+}
 
 
-def legacy_qsa_tuning(name: str, default: int) -> int:
-    value = getattr(envs, name)
-    if value is None:
-        return default
-    logger.warning_once(
-        "%s is deprecated and will be removed after one released compatibility "
-        "cycle. SM70 QSA selects measured tuning from SM70_QSA_TUNING; "
-        "the legacy override is honored for this cycle.",
-        name,
-    )
-    return int(value)
+def sm70_qsa_tuning(tuning: Sm70QsaTuningConfig | None = None) -> Sm70QsaTuningConfig:
+    if tuning is None and is_forward_context_available():
+        tuning = get_forward_context().sm70_qsa_tuning
+    tuning = tuning or _DEFAULT_TUNING
+    resolved = tuning
+    for field, name in _LEGACY_ENVS.items():
+        value = getattr(envs, name)
+        if value is not None:
+            logger.warning_once(
+                "%s is deprecated and will be removed after one released compatibility "
+                "cycle. The legacy override is honored for this cycle.",
+                name,
+            )
+            # Preserve legacy integer parsing, including zero and negative values.
+            if resolved is tuning:
+                resolved = copy(tuning)
+            setattr(resolved, field, int(value))
+    return resolved

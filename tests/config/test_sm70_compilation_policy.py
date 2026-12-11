@@ -97,6 +97,7 @@ def policy_module():
         "_sm70_max_cudagraph_capture_size",
         "_configure_sm70_dflash2_graph_cache",
         "_should_disable_legacy_sm70_graph_profiler",
+        "_sm70_tight_vram",
     }
     helpers = [
         node
@@ -106,7 +107,11 @@ def policy_module():
             isinstance(node, ast.Assign)
             and any(
                 isinstance(target, ast.Name)
-                and target.id == "_SM70_NOMTP_CUDAGRAPH_CAPTURE_SIZES"
+                and target.id
+                in (
+                    "_SM70_NOMTP_CUDAGRAPH_CAPTURE_SIZES",
+                    "SM70_TIGHT_VRAM_BUDGET_BYTES",
+                )
                 for target in node.targets
             )
         )
@@ -140,6 +145,7 @@ def policy(policy_module, monkeypatch):
     platform = SimpleNamespace(
         is_cuda=lambda: True,
         is_device_capability=lambda capability, device_id=0: capability == (7, 0),
+        get_device_total_memory=lambda device_id=0: 32 << 30,
     )
     monkeypatch.setattr(policy_module, "current_platform", platform, raising=False)
     monkeypatch.setattr(
@@ -170,16 +176,20 @@ def _config(**overrides: object) -> SimpleNamespace:
         use_inductor_graph_partition=None,
         pass_config=SimpleNamespace(eliminate_noops=False),
         inductor_compile_config={},
+        inductor_compile_config_defaults=set(),
     )
     compilation.update(overrides)
     return SimpleNamespace(
         model_config=None,
         speculative_config=None,
         parallel_config=SimpleNamespace(tensor_parallel_size=1),
-        cache_config=SimpleNamespace(cache_dtype="auto"),
+        cache_config=SimpleNamespace(cache_dtype="auto", gpu_memory_utilization=0.9),
         attention_config=SimpleNamespace(backend=None),
         scheduler_config=SimpleNamespace(max_num_seqs=10, max_num_batched_tokens=2048),
-        kernel_config=SimpleNamespace(ir_op_priority=SimpleNamespace()),
+        kernel_config=SimpleNamespace(
+            ir_op_priority=SimpleNamespace(),
+            sm70_graph_sizes=SimpleNamespace(decode_request_sizes=(1, 2, 4, 8, 16, 32)),
+        ),
         compilation_config=SimpleNamespace(**compilation),
         use_v2_model_runner=False,
         is_speculative_draft=False,
@@ -410,3 +420,74 @@ def test_dual_compile_auto_enabled_for_single_seq_without_full_graphs(policy):
     policy.apply_policy(config)
 
     assert os.environ[DUAL_COMPILE] == "1"
+
+
+@pytest.mark.parametrize(
+    ("card_gib", "utilization", "benchmark"),
+    [
+        # A 16 GB V100 at 0.95, and a 32 GB card limited to the same budget.
+        (16, 0.95, False),
+        (32, 0.473, False),
+        (32, 0.9, True),
+    ],
+)
+def test_combo_benchmark_default_follows_the_device_budget(
+    policy, card_gib, utilization, benchmark
+):
+    # The trial inputs of combo-kernel benchmarking need memory the compile
+    # after the KV cache allocation may not have on 16 GB cards.
+    policy.current_platform.get_device_total_memory = lambda device_id=0: (
+        card_gib << 30
+    )
+    config = _config()
+    config.cache_config.gpu_memory_utilization = utilization
+    policy.apply_policy(config)
+    inductor = config.compilation_config.inductor_compile_config
+    assert inductor["combo_kernels"] is True
+    assert inductor["benchmark_combo_kernel"] is benchmark
+    # Compile-time Triton autotuning: off on a tight budget, else left to
+    # torch (standalone_compile turns it on).
+    if benchmark:
+        assert "triton.autotune_at_compile_time" not in inductor
+    else:
+        assert inductor["triton.autotune_at_compile_time"] is False
+
+
+def test_combo_benchmark_replaces_the_compilation_default(policy):
+    # CompilationConfig fills in benchmark_combo_kernel=True when the user set
+    # neither key; that default still follows the device budget.
+    policy.current_platform.get_device_total_memory = lambda device_id=0: 16 << 30
+    config = _config(
+        inductor_compile_config={"combo_kernels": True, "benchmark_combo_kernel": True},
+        inductor_compile_config_defaults={"benchmark_combo_kernel"},
+    )
+    config.cache_config.gpu_memory_utilization = 0.95
+    policy.apply_policy(config)
+    assert (
+        config.compilation_config.inductor_compile_config["benchmark_combo_kernel"]
+        is False
+    )
+
+
+@pytest.mark.parametrize(("card_gib", "explicit"), [(16, True), (32, False)])
+def test_explicit_combo_benchmark_is_kept(policy, card_gib, explicit):
+    policy.current_platform.get_device_total_memory = lambda device_id=0: (
+        card_gib << 30
+    )
+    config = _config(inductor_compile_config={"benchmark_combo_kernel": explicit})
+    config.cache_config.gpu_memory_utilization = 0.95
+    policy.apply_policy(config)
+    assert (
+        config.compilation_config.inductor_compile_config["benchmark_combo_kernel"]
+        is explicit
+    )
+
+
+def test_explicit_compile_time_autotune_is_kept(policy):
+    policy.current_platform.get_device_total_memory = lambda device_id=0: 16 << 30
+    config = _config(inductor_compile_config={"triton.autotune_at_compile_time": True})
+    config.cache_config.gpu_memory_utilization = 0.95
+    policy.apply_policy(config)
+    inductor = config.compilation_config.inductor_compile_config
+    assert inductor["triton.autotune_at_compile_time"] is True
+    assert inductor["benchmark_combo_kernel"] is False

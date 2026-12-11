@@ -256,7 +256,7 @@ def test_non_divisible_standin_alias_and_sentinels():
 
 
 @pytest.mark.usefixtures("sparse_zero_payloads")
-def test_planar_shared_alias_and_host_row_keep_member_strides():
+def test_planar_shared_alias_and_host_row_keep_member_strides(request):
     from dataclasses import replace
 
     from vllm.v1.attention.kv_cache_view import padded_page_stride
@@ -287,6 +287,7 @@ def test_planar_shared_alias_and_host_row_keep_member_strides():
         rank=2,
         hot_views=[hot_alias_view(t, shape) for t in index],
     )
+    request.addfinalizer(store.close)
     assert all(torch.equal(a, b) for a, b in zip(index, before))
     layer = store.layer("l1")
     cache = layer.host_cache[1]

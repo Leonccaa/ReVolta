@@ -176,6 +176,21 @@ Offline on real queries and keys (12 prompts from 8K to 989K tokens, all 12 QSA 
 
 For 16 concurrent requests with Host KV, use `--max-num-seqs 16`, `"num_speculative_tokens": 5` in `--speculative-config` (the reference launch uses 4, which caps the schedule's 5 at 4) and the MTP schedule `"num_speculative_tokens_per_batch_size": [[1,3,5],[4,8,3],[9,16,3]]`. Measurements and trade-offs: [Performance](performance.md#16-concurrent-requests).
 
+## DCP1 replica dedup
+
+With decode context parallel 1 (DCP1) and a tensor-parallel size of twice the model's KV heads, every KV head is held by two ranks, and both write the same main K/V to the host store. Replica dedup lets the two ranks share one half-row host copy of the target's main K/V instead of each keeping a full row ([#495](https://github.com/Leonccaa/ReVolta/pull/495)). MTP draft data stays private to each rank, and recurrent-state pages keep full rows.
+
+- **When it applies:** Host KV with `main_kv_placement: "host"` (the default), DCP1, and tensor parallel equal to twice the KV heads, for example TP4 with Qwen3.8 Flash-Next or Qwen4-35B-A3B. Other configurations, including the TP4 + DCP2 forms in the [support matrix](known-limits.md#support-matrix), are not affected.
+- **Default:** on. Set `"host_kv_dedup_replicas": false` inside `long_context_kv` in `--kernel-config` to keep full rows per rank.
+- **Capacity:** on the same host budget the store holds more main K/V tokens: 7,002,128 instead of 3,994,752 for Qwen3.8 Flash-Next with 107 GiB (+75%), and 4,593,520 instead of 2,823,648 for Qwen4-35B-A3B with 64 GiB (+63%). Sixteen 1M-token Qwen4-35B-A3B sessions need a store of at least about 215 GiB, which leaves almost no spare pages; 240 GiB is comfortable.
+- **Speed:** decode at 1, 4 and 8 requests was within run-to-run noise of full rows.
+- **SSD tier:** the setting changes the persistent page layout. Pages written with the other setting are not read back, and the new pages go to a new subdirectory of `root_dir`. After switching, remove the old subdirectories or point `root_dir` at an empty directory; until then they count as old-namespace orphan bytes and use quota.
+- **Validated:** four V100 32 GB GPUs, TP4 DCP1 with INT8 Host KV, on PCIe: Qwen3.8 Flash-Next and Qwen4-35B-A3B with decode speed, GSM8K, needle retrieval and full-length concurrent decode, and with SSD read-back after a host-pool eviction and after a restart (outputs token-exact against the first answers). Qwen4-35B-A3B (MTP3) on NVLink with decode speed, GSM8K, needle retrieval and host-page reuse. Qwen3.8 Flash-Next was not run on NVLink with dedup; the setting changes only the host storage layout, not the GPU interconnect path.
+
+## Qwen4-35B-A3B
+
+Host KV also serves Qwen4-35B-A3B: TP4 with DCP1 or DCP2 is supported, TP2 runs but is not optimized. Which weight and KV formats were run in each form is in the table there. How to turn it on, which configurations were tested and what they measured: [Qwen4-35B-A3B: Host KV](qwen4-35b-a3b.md#host-kv).
+
 ## Shutdown order
 
 With Host KV, a stop first drains requests and the Host KV traffic, then shuts the scheduler down, which runs the final SSD flush, publishes the pages atomically and closes the pool, and only then stops the executor ([#415](https://github.com/Leonccaa/ReVolta/pull/415)). Releasing a large registered host pool can take longer than the shutdown budget; it used to run inside that budget and could skip the final flush. The executor is always stopped afterwards, also when the flush times out. With `--shutdown-timeout 0` requests are aborted and the final flush is skipped, as before. A real Host KV + SSD stop and the read-back after a restart were not run for this change. See [Shutdown and diagnostics](configuration.md#shutdown-and-diagnostics).

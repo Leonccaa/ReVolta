@@ -16,7 +16,7 @@ from vllm.compilation.sm70_decode_graph import sm70_decode_graph_compilation
 from vllm.model_executor.layers import ple_offload_layer
 from vllm.model_executor.layers.ple_offload_layer import CpuGpuSemaphore
 from vllm.models.qwen4_exp.nvidia.ple_layer import Qwen4ExpNGramEmbedding
-from vllm.v1.ple_offload.connector import PleOffloadConnector
+from vllm.v1.ple_offload.connector import PleOffloadConnector, _Channel
 
 pytestmark = pytest.mark.skip_global_cleanup
 
@@ -91,9 +91,14 @@ def lane(monkeypatch):
         "qwen4_exp_compute_ple_ngram_ids",
         lambda ids, qsl, ctx, out, name: out.copy_(ids[:, None]),
     )
+    # The connector's main channel holds the layer's own buffer and flag.
+    channel = _Channel.__new__(_Channel)
+    channel.device = torch.device("cpu")
+    channel.semaphores = [sem]
+    channel.gpu_outputs = [layer._gpu_output_buffer]
+    channel.cpu_outputs = [None]
     connector = PleOffloadConnector.__new__(PleOffloadConnector)
-    connector.device = torch.device("cpu")
-    connector._layers = {"ple": layer}
+    connector._main = channel
 
     def produce(num_reqs, num_tokens):
         assert flag.item() == CpuGpuSemaphore.RESET_VALUE
@@ -101,7 +106,8 @@ def lane(monkeypatch):
         layer._gpu_output_buffer[:num_tokens].fill_(42)
         sem.signal(stream)
 
-    connector._launch = Mock(side_effect=produce)
+    channel._launch = Mock(side_effect=produce)
+    connector._launch = channel._launch
 
     def forward(num_tokens, full):
         ids = torch.arange(num_tokens)
@@ -144,7 +150,9 @@ def test_only_remote_consumers_wait(monkeypatch, lane, mode, full):
     torch.testing.assert_close(output, expected)
     lane.connector.release_outputs()
     assert lane.flag.item() == 0
-    assert lane.events.count(("write", 0)) == int(mode != "local")
+    # The connector resets its channel's flags; a connector exists only when
+    # every PLE layer is offloaded, so "local" just resets an idle flag.
+    assert lane.events.count(("write", 0)) == 1
 
 
 @pytest.mark.parametrize("full", [False, True])

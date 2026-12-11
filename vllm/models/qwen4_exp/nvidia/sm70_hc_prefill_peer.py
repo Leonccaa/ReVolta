@@ -18,6 +18,7 @@ from vllm.utils.math_utils import round_up
 from vllm.utils.torch_utils import direct_register_custom_op
 
 from .ops.hc import hc_combine, hc_combine_norm
+from .sm70_fp16_hc import restore_qwen4_hc_weight
 
 logger = init_logger(__name__)
 
@@ -330,31 +331,72 @@ direct_register_custom_op(
 )
 
 
+def _project_down(
+    x: torch.Tensor, down_weight: torch.Tensor, fixed_order: bool
+) -> tuple[torch.Tensor, torch.Tensor]:
+    if fixed_order:
+        return torch.ops.vllm.sm70_hc_prefill_down(x, down_weight)
+    rows = x.shape[0]
+    down_weight = restore_qwen4_hc_weight(down_weight, 272)
+    projected = torch.nn.functional.linear(x, down_weight)
+    lora = x.new_empty((rows, 256))
+    injection = x.new_empty((rows, _TP_SIZE))
+    torch.ops.vllm_sm70_fn_prefill.hc_split_silu_h256(lora, injection, projected)
+    return lora, injection
+
+
+def _project_local(
+    x: torch.Tensor,
+    down_weight: torch.Tensor,
+    up_weight: torch.Tensor,
+    fixed_order: bool,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """This rank's rows of the HC projection (the block before the all-gather)
+    and its injection."""
+    x = x.contiguous()
+    lora, injection = _project_down(x, down_weight, fixed_order)
+    up_weight = restore_qwen4_hc_weight(up_weight, _TP_SIZE * _HIDDEN_SIZE)
+    block = x.new_empty((x.shape[0], _HIDDEN_SIZE))
+    torch.ops.vllm_sm70_fn_prefill.hc_up_gate_mix_h2048(block, x, lora, up_weight)
+    return block, injection
+
+
+def _project_local_fake(
+    x: torch.Tensor,
+    down_weight: torch.Tensor,
+    up_weight: torch.Tensor,
+    fixed_order: bool,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    return x.new_empty((x.shape[0], _HIDDEN_SIZE)), x.new_empty((x.shape[0], _TP_SIZE))
+
+
+# The prefill lane runs this and gathers with a plain sp_all_gather, which
+# its graphs split at.
+direct_register_custom_op(
+    op_name="qwen4exp_sm70_hc_prefill_project_local",
+    op_func=_project_local,
+    fake_impl=_project_local_fake,
+)
+
+
 def _project_allgather(
     x: torch.Tensor,
     down_weight: torch.Tensor,
     up_weight: torch.Tensor,
     fixed_order: bool,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    native = torch.ops.vllm_sm70_fn_prefill
-    x = x.contiguous()
-    rows = x.shape[0]
-    if fixed_order:
-        lora, injection = torch.ops.vllm.sm70_hc_prefill_down(x, down_weight)
-    else:
-        projected = torch.nn.functional.linear(x, down_weight)
-        lora = x.new_empty((rows, 256))
-        injection = x.new_empty((rows, _TP_SIZE))
-        native.hc_split_silu_h256(lora, injection, projected)
     owner = get_active_hc_prefill_peer()
+    rows = x.shape[0]
     if (
         owner is not None
         and 0 < rows <= owner.padded_max_rows
         and not torch.cuda.is_current_stream_capturing()
     ):
+        x = x.contiguous()
+        lora, injection = _project_down(x, down_weight, fixed_order)
+        up_weight = restore_qwen4_hc_weight(up_weight, _TP_SIZE * _HIDDEN_SIZE)
         return owner.up_gate_mix_h2048_allgather(x, lora, up_weight), injection
-    block = x.new_empty((rows, _HIDDEN_SIZE))
-    native.hc_up_gate_mix_h2048(block, x, lora, up_weight)
+    block, injection = _project_local(x, down_weight, up_weight, fixed_order)
     return sp_all_gather(block), injection
 
 

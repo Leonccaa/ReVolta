@@ -3,12 +3,13 @@
 """Inference-only Qwen4Exp model."""
 
 import copy
-from collections.abc import Callable, Iterable, Mapping
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from itertools import islice
 from typing import Any
 
 import torch
 from torch import nn
+from transformers.models.qwen3_vl import Qwen3VLProcessor, Qwen3VLVideoProcessor
 
 from vllm import envs
 from vllm.compilation.decorators import support_torch_compile
@@ -16,14 +17,23 @@ from vllm.compilation.sm70_decode_graph import (
     is_sm70_decode_graph_compiling,
     use_sm70_decode_graph_semantics,
 )
-from vllm.config import CUDAGraphMode, VllmConfig, set_current_vllm_config
+from vllm.config import (
+    CompilationConfig,
+    CUDAGraphMode,
+    VllmConfig,
+    set_current_vllm_config,
+)
 from vllm.config.speculative_kv import dflash_draft_cache_dtype
 from vllm.distributed import get_pp_group, get_tp_group
 from vllm.distributed.device_communicators.cuda_communicator import CudaCommunicator
 from vllm.distributed.device_communicators.sm70_hc_ll import get_tp_hc_ll
 from vllm.logger import init_logger
 from vllm.model_executor.layers.fused_moe import (
+    FusedMoE,
     fused_moe_make_expert_params_mapping,
+)
+from vllm.model_executor.layers.fused_moe.experts.skinny_sm70_moe import (
+    Nvfp4SkinnySm70Experts,
 )
 from vllm.model_executor.layers.fused_moe.runner.moe_runner import MoERunner
 from vllm.model_executor.layers.logits_processor import LogitsProcessor
@@ -96,9 +106,11 @@ from vllm.transformers_utils.configs.qwen4_exp import (
     Qwen4ExpTextConfig,
 )
 from vllm.utils.math_utils import cdiv
-from vllm.utils.torch_utils import STR_DTYPE_TO_TORCH_DTYPE
+from vllm.utils.torch_utils import STR_DTYPE_TO_TORCH_DTYPE, direct_register_custom_op
 from vllm.v1.attention.backends.registry import MambaAttentionBackendEnum
 from vllm.v1.kv_cache_interface import FullAttentionSpec, MambaSpec, get_kv_quant_mode
+from vllm.v1.lane import prefill_lane_chunk_tokens
+from vllm.v1.lane.scope import register_lane_support, scoped_buffer
 
 from ..config import Qwen4ExpConfig
 from . import sm70_moe_decode
@@ -583,6 +595,7 @@ class Qwen4ExpDecoderLayer(nn.Module):
         ngram_context: torch.Tensor | None,
         aux_hidden_states: list[torch.Tensor] | None = None,
         hc_sp: bool = False,
+        ple_offload_io: tuple | None = None,
         dual_moe_partials: bool = False,
         row_indices: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor | HCTensorParallelPartial, torch.Tensor]:
@@ -613,6 +626,7 @@ class Qwen4ExpDecoderLayer(nn.Module):
                 input_ids,
                 query_start_loc,
                 ngram_context,
+                ple_offload_io=ple_offload_io,
                 **hc_kwargs,
             )
 
@@ -883,6 +897,17 @@ class Qwen4ExpMixtureOfExperts(MixtureOfExperts):
             moe.experts.update_expert_map()
 
 
+def offload_input_embedding(embed_tokens: nn.Module, vllm_config: VllmConfig) -> None:
+    """Keep the input embedding (shared with the MTP draft) in pinned host
+    memory when ``--cpu-offload-params`` selects it (with ``--cpu-offload-gb``);
+    an unselective ``--cpu-offload-gb`` leaves it on the GPU. Which selectors
+    match is the offloader's rule."""
+    if vllm_config.offload_config.uva.cpu_offload_params:
+        from vllm.model_executor.offloader import get_offloader
+
+        get_offloader().wrap_module(embed_tokens, parameter_prefix="embed_tokens")
+
+
 _QWEN4EXP_DYNAMIC_ARG_DIMS: dict[str, int | list[int] | dict[int, str]] = {
     "input_ids": 0,
     "positions": -1,
@@ -918,9 +943,12 @@ class Qwen4ExpModel(nn.Module, EagleModelMixin):
         dcp_local_indices_buffer: torch.Tensor | None = None
         dcp_partial_output_buffer: torch.Tensor | None = None
         dcp_partial_lse_buffer: torch.Tensor | None = None
+        # Per-token scratch has a row for each token of the main path's largest
+        # step; a prefill lane's copies, for each of its largest chunk.
+        max_step_tokens = vllm_config.main_step_buffer_rows()
         if self._qsa_layer_ids:
             topk_indices_buffer = torch.empty(
-                vllm_config.scheduler_config.max_num_batched_tokens,
+                max_step_tokens,
                 int(config.indexer_budget) + int(config.indexer_compress_ratio) - 1,
                 dtype=torch.int32,
             )
@@ -967,6 +995,7 @@ class Qwen4ExpModel(nn.Module, EagleModelMixin):
         self.start_layer, self.end_layer, self.layers = make_layers(
             config.num_hidden_layers, get_layer, prefix=f"{prefix}.layers"
         )
+        offload_input_embedding(self.embed_tokens, vllm_config)
         self._sm70_hc_moe_dual_partial = (
             vllm_config.kernel_config.sm70_hc_moe_dual_partial
         )
@@ -1006,12 +1035,16 @@ class Qwen4ExpModel(nn.Module, EagleModelMixin):
         )
         if needs_mtp_hidden:
             self._mtp_hidden_buffer = torch.empty(
-                vllm_config.scheduler_config.max_num_batched_tokens,
+                max_step_tokens,
                 config.hc_count * config.hidden_size,
                 dtype=vllm_config.model_config.dtype,
             )
         else:
             self._mtp_hidden_buffer = None
+        # With a prefill lane the store goes through an opaque op (fixed at
+        # trace time): the compiled graph would otherwise bake in the main
+        # runner's buffer, which the lane must not write.
+        self._mtp_hidden_store_op = prefill_lane_chunk_tokens(vllm_config) > 0
         self._aux_hidden_state_final = False
         self._aux_hidden_state_block_input = (
             qwen4_exp_dflash_feature_contract(vllm_config.speculative_config)
@@ -1075,6 +1108,7 @@ class Qwen4ExpModel(nn.Module, EagleModelMixin):
         query_start_loc: torch.Tensor | None = None,
         ngram_context: torch.Tensor | None = None,
         deepstack_input_embeds: IntermediateTensors | None = None,
+        ple_offload_io: tuple | None = None,
     ) -> torch.Tensor | IntermediateTensors:
         # Keep the compiled signature unchanged: AOT compilation binds
         # keyword-only parameters without their defaults.
@@ -1086,6 +1120,7 @@ class Qwen4ExpModel(nn.Module, EagleModelMixin):
             query_start_loc,
             ngram_context,
             deepstack_input_embeds,
+            ple_offload_io,
             hc_sp=False,
         )
 
@@ -1098,6 +1133,7 @@ class Qwen4ExpModel(nn.Module, EagleModelMixin):
         query_start_loc: torch.Tensor | None = None,
         ngram_context: torch.Tensor | None = None,
         deepstack_input_embeds: IntermediateTensors | None = None,
+        ple_offload_io: tuple | None = None,
         *,
         hc_sp: bool,
     ) -> torch.Tensor | IntermediateTensors:
@@ -1147,6 +1183,7 @@ class Qwen4ExpModel(nn.Module, EagleModelMixin):
                 input_ids=input_ids,
                 query_start_loc=query_start_loc,
                 ngram_context=ngram_context,
+                ple_offload_io=ple_offload_io,
                 **aux_kwargs,
                 **hc_kwargs,
                 **moe_kwargs,
@@ -1207,7 +1244,12 @@ class Qwen4ExpModel(nn.Module, EagleModelMixin):
                     (sample_hidden_states.shape[-1], multi_hidden.shape[-1]), dim=-1
                 )
                 sample_hidden_states = sample_hidden_states.contiguous()
-            self._mtp_hidden_buffer[:num_tokens].copy_(multi_hidden)
+            if self._mtp_hidden_store_op:
+                torch.ops.vllm.qwen4exp_store_mtp_hidden(
+                    self._mtp_hidden_buffer, multi_hidden
+                )
+            else:
+                self._mtp_hidden_buffer[:num_tokens].copy_(multi_hidden)
         elif hc_sp:
             sample_hidden_states = sp_all_gather(sample_hidden_states)[:num_tokens]
         if aux_hidden_states is not None:
@@ -1294,6 +1336,7 @@ class _Qwen4ExpDecodeGraphModel(nn.Module):
         query_start_loc: torch.Tensor | None = None,
         ngram_context: torch.Tensor | None = None,
         deepstack_input_embeds: IntermediateTensors | None = None,
+        ple_offload_io: tuple | None = None,
     ) -> torch.Tensor | IntermediateTensors:
         return self._target_model.forward(
             input_ids,
@@ -1303,13 +1346,11 @@ class _Qwen4ExpDecodeGraphModel(nn.Module):
             query_start_loc,
             ngram_context,
             deepstack_input_embeds,
+            ple_offload_io,
         )
 
 
-@support_torch_compile(
-    dynamic_arg_dims=_QWEN4EXP_DYNAMIC_ARG_DIMS, compile_prefix="qwen4exp_hc_sp"
-)
-class _Qwen4ExpHcSpModel(nn.Module):
+class _Qwen4ExpHcSpView(nn.Module):
     """Shared-weight prefill view with sequence-parallel HC and PLE."""
 
     def __init__(
@@ -1323,7 +1364,7 @@ class _Qwen4ExpHcSpModel(nn.Module):
         # duplicate every checkpoint key and runtime-state traversal.
         object.__setattr__(self, "_target_model", target_model)
 
-    def forward(
+    def _view_forward(
         self,
         input_ids: torch.Tensor | None,
         positions: torch.Tensor,
@@ -1332,6 +1373,7 @@ class _Qwen4ExpHcSpModel(nn.Module):
         query_start_loc: torch.Tensor | None = None,
         ngram_context: torch.Tensor | None = None,
         deepstack_input_embeds: IntermediateTensors | None = None,
+        ple_offload_io: tuple | None = None,
     ) -> torch.Tensor | IntermediateTensors:
         return self._target_model._forward_layout(
             input_ids,
@@ -1341,7 +1383,79 @@ class _Qwen4ExpHcSpModel(nn.Module):
             query_start_loc,
             ngram_context,
             deepstack_input_embeds,
+            ple_offload_io,
             hc_sp=True,
+        )
+
+
+# Each compiled view defines its own forward: the compile wrapper runs a view
+# by swapping in its compiled code as its class's forward.__code__, and the
+# main path and the prefill lane run their views at the same time. A shared
+# forward would let one thread run the other's graph (and the AOT cache key,
+# made from the forward's qualified name, would be shared too).
+
+
+@support_torch_compile(
+    dynamic_arg_dims=_QWEN4EXP_DYNAMIC_ARG_DIMS, compile_prefix="qwen4exp_hc_sp"
+)
+class _Qwen4ExpHcSpModel(_Qwen4ExpHcSpView):
+    """The main path's compiled sequence-parallel view. Traced with the main
+    TP group, so it may bake in the HC prefill peer path."""
+
+    def forward(
+        self,
+        input_ids: torch.Tensor | None,
+        positions: torch.Tensor,
+        intermediate_tensors: IntermediateTensors | None = None,
+        inputs_embeds: torch.Tensor | None = None,
+        query_start_loc: torch.Tensor | None = None,
+        ngram_context: torch.Tensor | None = None,
+        deepstack_input_embeds: IntermediateTensors | None = None,
+        ple_offload_io: tuple | None = None,
+    ) -> torch.Tensor | IntermediateTensors:
+        return self._view_forward(
+            input_ids,
+            positions,
+            intermediate_tensors,
+            inputs_embeds,
+            query_start_loc,
+            ngram_context,
+            deepstack_input_embeds,
+            ple_offload_io,
+        )
+
+
+@support_torch_compile(
+    dynamic_arg_dims=_QWEN4EXP_DYNAMIC_ARG_DIMS,
+    compile_prefix="qwen4exp_hc_sp_lane",
+)
+class _Qwen4ExpHcSpLaneModel(_Qwen4ExpHcSpView):
+    """The prefill lane's own compiled sequence-parallel view. The lane's
+    warm-up traces it on the lane thread, under the lane's TP group, which
+    has no HC prefill peer: its reduce-scatters and all-gathers are the
+    generic ones the lane routes to its own communicator. Its own cache
+    namespace keeps it from loading the main path's graph."""
+
+    def forward(
+        self,
+        input_ids: torch.Tensor | None,
+        positions: torch.Tensor,
+        intermediate_tensors: IntermediateTensors | None = None,
+        inputs_embeds: torch.Tensor | None = None,
+        query_start_loc: torch.Tensor | None = None,
+        ngram_context: torch.Tensor | None = None,
+        deepstack_input_embeds: IntermediateTensors | None = None,
+        ple_offload_io: tuple | None = None,
+    ) -> torch.Tensor | IntermediateTensors:
+        return self._view_forward(
+            input_ids,
+            positions,
+            intermediate_tensors,
+            inputs_embeds,
+            query_start_loc,
+            ngram_context,
+            deepstack_input_embeds,
+            ple_offload_io,
         )
 
 
@@ -1390,6 +1504,8 @@ class Qwen4ExpForCausalLM(
     )
     requires_raw_input_tokens = True
     _hc_sp_model: _Qwen4ExpHcSpModel
+    # Built by prepare_hc_sp_lane_model for the prefill lane.
+    _hc_sp_lane_model: _Qwen4ExpHcSpLaneModel
 
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = "") -> None:
         super().__init__()
@@ -1463,6 +1579,57 @@ class Qwen4ExpForCausalLM(
                             module.prepare_sm70_hc_prefill_projection()
                     if self.vllm_config.kernel_config.sm70_skinny_pf_prefill:
                         self._prepare_hc_sp_shared_experts()
+        config = self._hc_sp_compile_config()
+        with set_current_vllm_config(config):
+            backbone = _Qwen4ExpHcSpModel(target_model=self.model, vllm_config=config)
+        object.__setattr__(self, "_hc_sp_model", backbone)
+
+    def prepare_hc_sp_lane_model(
+        self, graph_sizes: Sequence[int] = ()
+    ) -> CompilationConfig:
+        """Build the prefill lane's sequence-parallel view after
+        prepare_hc_sp_model; the lane's warm-up compiles it. Returns the
+        view's compile configuration, which its graph wrappers hold.
+
+        ``graph_sizes``: the forward sizes the lane captures as piecewise
+        CUDA graphs. The view is then split at attention and at the lane
+        group's out-variant collectives (the functional ones are not
+        splitting points: a collective missing its out variant gets captured,
+        which the lane's peer-copy collectives refuse)."""
+        config = self._hc_sp_compile_config()
+        if graph_sizes:
+            compilation = config.compilation_config
+            compilation.cudagraph_mode = CUDAGraphMode.PIECEWISE
+            # A new list: the copy shares the main configuration's.
+            compilation.splitting_ops = [
+                *CompilationConfig._attention_ops,
+                "vllm::all_reduce_out",
+                "vllm::reduce_scatter_out",
+                "vllm::all_gather_out",
+            ]
+            compilation.cudagraph_capture_sizes = sorted(graph_sizes)
+            compilation.max_cudagraph_capture_size = max(graph_sizes)
+        with set_current_vllm_config(config):
+            backbone = _Qwen4ExpHcSpLaneModel(
+                target_model=self.model, vllm_config=config
+            )
+        object.__setattr__(self, "_hc_sp_lane_model", backbone)
+        return config.compilation_config
+
+    def release_hc_sp_lane_model(self) -> None:
+        """Drop the lane's view once the lane has stopped: its compile hook
+        would keep it alive. Its compile time stays counted, with the main
+        path's view."""
+        view = self.__dict__.get("_hc_sp_lane_model")
+        if view is None:
+            return
+        self._hc_sp_model.vllm_config.compilation_config.compilation_time += (
+            view.vllm_config.compilation_config.compilation_time
+        )
+        view.cleanup()
+        del self.__dict__["_hc_sp_lane_model"]
+
+    def _hc_sp_compile_config(self) -> VllmConfig:
         config = copy.copy(self.vllm_config)
         config.compilation_config = copy.copy(config.compilation_config)
         compilation = config.compilation_config
@@ -1477,9 +1644,7 @@ class Qwen4ExpForCausalLM(
         compilation.cache_dir = ""
         compilation.local_cache_dir = ""
         compilation.traced_files = set()
-        with set_current_vllm_config(config):
-            backbone = _Qwen4ExpHcSpModel(target_model=self.model, vllm_config=config)
-        object.__setattr__(self, "_hc_sp_model", backbone)
+        return config
 
     def _prepare_hc_sp_shared_experts(self) -> None:
         from vllm.model_executor.layers.fused_moe.experts.skinny_sm70_moe import (
@@ -1529,7 +1694,7 @@ class Qwen4ExpForCausalLM(
 
     def get_specialized_compilation_time(self) -> float:
         total = 0.0
-        for name in ("_hc_sp_model", "_sm70_decode_graph_model"):
+        for name in ("_hc_sp_model", "_hc_sp_lane_model", "_sm70_decode_graph_model"):
             model = getattr(self, name, None)
             if model is not None:
                 total += model.vllm_config.compilation_config.compilation_time
@@ -1553,9 +1718,13 @@ class Qwen4ExpForCausalLM(
     ) -> torch.Tensor | IntermediateTensors:
         # Forward kwargs unchanged so the runner's _maybe_add_ngram_kwargs
         # path (query_start_loc / ngram_context) reaches Qwen4ExpModel.
-        backbone: Qwen4ExpModel | _Qwen4ExpHcSpModel = self.model
+        backbone: Qwen4ExpModel | _Qwen4ExpHcSpView = self.model
         if hc_sp:
+            from vllm.v1.lane.scope import in_lane
+
             backbone = self._hc_sp_model
+            if in_lane():
+                backbone = self._hc_sp_lane_model
             owner = get_tp_hc_prefill_peer()
             if owner is not None:
                 with hc_prefill_peer_context(owner):
@@ -1772,7 +1941,10 @@ class Qwen4ExpForCausalLM(
         return self.get_topk_tokens_and_logits_with_fallback(hidden_states, top_k)
 
     def get_mtp_target_hidden_states(self) -> torch.Tensor | None:
-        return self.model._mtp_hidden_buffer
+        buf = self.model._mtp_hidden_buffer
+        if buf is None:
+            return None
+        return scoped_buffer(buf, "mtp_hidden", buf, per_token=True)
 
     def get_mrope_input_positions(
         self,
@@ -1810,25 +1982,64 @@ class Qwen4ExpForCausalLM(
 # Out-of-the-box image budget: 1024 x 1024 in area, against the checkpoint's
 # 16,777,216 pixels. An explicit max_pixels or size.longest_edge replaces it.
 DEFAULT_IMAGE_MAX_PIXELS = 1024 * 1024
+# Out-of-the-box video budget, all frames together: the profiles' 8 frames of
+# about 0.5 MP each (about 2,048 tokens), against the checkpoint's 25,165,824
+# pixels (12,288 tokens). It sizes the startup encoder profile, so it does not
+# apply when the operator turns video resizing off.
+DEFAULT_VIDEO_MAX_PIXELS = 4 * 1024 * 1024
+
+
+class _PadFirstVideoProcessor(Qwen3VLVideoProcessor):
+    """Pad an odd frame count before resizing, not after.
+
+    The processor sizes the frames for the count it gets and then repeats the
+    last frame up to a multiple of the temporal patch, so an odd count could
+    take more than the startup estimate (5 frames of 1024 x 1024 took 3,072
+    tokens against 2,048). Resize runs after any frame sampling.
+    """
+
+    def resize(self, videos, *args, temporal_factor, **kwargs):
+        if pad := -videos.shape[1] % temporal_factor:
+            repeats = videos[:, -1:].expand(-1, pad, -1, -1, -1)
+            videos = torch.cat((videos, repeats), dim=1)
+        return super().resize(videos, *args, temporal_factor=temporal_factor, **kwargs)
 
 
 class Qwen4ExpProcessingInfo(Qwen3VLProcessingInfo):
     def get_hf_config(self) -> Qwen4ExpConfig:
         return self.ctx.get_hf_config(Qwen4ExpConfig)
 
+    def get_hf_processor(self, **kwargs: object) -> Qwen3VLProcessor:
+        processor = super().get_hf_processor(**kwargs)
+        processor.video_processor.__class__ = _PadFirstVideoProcessor
+        return processor
+
     def _merge_and_resolve_mm_processor_kwargs(
         self,
         mm_kwargs: Mapping[str, object],
     ) -> dict[str, Any]:
         merged = super()._merge_and_resolve_mm_processor_kwargs(mm_kwargs)
+        operator = super()._merge_and_resolve_mm_processor_kwargs({})
+        processor = self.get_hf_processor()
         apply_default_max_pixels(
             merged,
-            super()._merge_and_resolve_mm_processor_kwargs({}),
+            operator,
             "images_kwargs",
-            self.get_hf_processor().image_processor.size,
+            processor.image_processor.size,
             DEFAULT_IMAGE_MAX_PIXELS,
             "Qwen4Exp image",
         )
+        if (operator.get("videos_kwargs") or {}).get(
+            "do_resize", processor.video_processor.do_resize
+        ):
+            apply_default_max_pixels(
+                merged,
+                operator,
+                "videos_kwargs",
+                processor.video_processor.size,
+                DEFAULT_VIDEO_MAX_PIXELS,
+                "Qwen4Exp video",
+            )
         return merged
 
     def get_image_size_with_most_features(
@@ -2047,6 +2258,14 @@ class Qwen4ExpForConditionalGeneration(
     def prepare_hc_sp_model(self) -> None:
         self.language_model.prepare_hc_sp_model()
 
+    def prepare_hc_sp_lane_model(
+        self, graph_sizes: Sequence[int] = ()
+    ) -> CompilationConfig:
+        return self.language_model.prepare_hc_sp_lane_model(graph_sizes)
+
+    def release_hc_sp_lane_model(self) -> None:
+        self.language_model.release_hc_sp_lane_model()
+
     def prepare_sm70_decode_graph_model(self) -> bool:
         """Forward decode compiler setup to the wrapped language model."""
         return self.language_model.prepare_sm70_decode_graph_model()
@@ -2081,6 +2300,7 @@ class Qwen4ExpForConditionalGeneration(
             query_start_loc=kwargs.get("query_start_loc"),
             ngram_context=kwargs.get("ngram_context"),
             deepstack_input_embeds=deepstack_input_embeds,
+            ple_offload_io=kwargs.get("ple_offload_io"),
             hc_sp=kwargs.get("hc_sp") is True,
         )
         if inputs_embeds is not None and get_pp_group().is_first_rank:
@@ -2171,6 +2391,67 @@ class Qwen4ExpForConditionalGeneration(
         return Qwen4ExpForCausalLM.get_kv_block_size_alignment(vllm_config)
 
 
+def _reserve_lane_buffers(model: nn.Module, max_tokens: int) -> None:
+    """The lane's scratch its profile warm-up does not reach, created before
+    memory profiling for chunks of up to ``max_tokens``: QSA attention
+    scratch and workspaces (per stream: the lane calls this on each stream
+    it prefills on), the GDN native prefill workspace and the skinny NVFP4
+    MoE prefill workspace. A draft model with a KV-only prefill (all the
+    lane runs of it) only needs its top-k buffers; the lane holds the MTP
+    wrapper, which exposes it as ``supports_last_row_prefill`` (what the
+    lane's admission check reads)."""
+    kv_only = bool(getattr(model, "supports_last_row_prefill", False))
+    for module in model.modules():
+        if isinstance(module, Qwen4ExpQSAAttention):
+            module.reserve_lane_buffers(max_tokens, kv_only=kv_only)
+        elif isinstance(module, QwenGatedDeltaNetAttention) and not kv_only:
+            module.reserve_lane_native_prefill_workspace(max_tokens)
+        elif isinstance(module, FusedMoE) and not kv_only:
+            kernel = module.quant_method.moe_kernel
+            experts = kernel.fused_experts if kernel is not None else None
+            if isinstance(experts, Nvfp4SkinnySm70Experts):
+                experts.reserve_lane_prefill_workspace(
+                    module.moe_config.hidden_dim,
+                    module.w13_weight,
+                    module.moe_config.experts_per_token,
+                    module.activation,
+                    max_tokens,
+                )
+
+
+# Shared state moved behind vllm.v1.lane.scope, so a prefill lane may run this
+# model beside the main runner. QFN checkpoints load the multimodal wrapper;
+# multimodal requests never go to the lane (scheduler), and a variant with
+# deepstack layers is refused because they keep per-step buffers.
+_QWEN4EXP_LANE_SCOPED = (
+    "Qwen4ExpQSAAttention.topk_indices_buffer",
+    "Qwen4ExpQSAAttention DCP2 workspaces",
+    "nvfp4_sm70_moe raw-scale workspace and scale pointer tables",
+    "Qwen4ExpModel._mtp_hidden_buffer (qwen4exp_store_mtp_hidden)",
+    "Qwen4ExpNGramEmbedding.padded_buffer",
+    "QSAIndexer.skip_topk",
+    "flash_attn_v100 cu_seqlens cache key",
+    "SharedExperts output slots",
+    "QwenGatedDeltaNetAttention fused-norm z (_sm70_fused_norm_z)",
+    "QwenGatedDeltaNetAttention deferred replay binding (_native_spec_replay)",
+    "sm70_fp8 exact-dense and QPN8 FP8 dequant workspaces",
+    "skinny NVFP4 MoE QPN prefill workspace (_SKINNY_PREFILL_WS)",
+)
+register_lane_support(
+    Qwen4ExpForCausalLM, _QWEN4EXP_LANE_SCOPED, reserve=_reserve_lane_buffers
+)
+register_lane_support(
+    Qwen4ExpForConditionalGeneration,
+    _QWEN4EXP_LANE_SCOPED,
+    reserve=_reserve_lane_buffers,
+    unsupported=lambda model: (
+        "deepstack visual layers keep per-step buffers"
+        if getattr(model, "use_deepstack", False)
+        else None
+    ),
+)
+
+
 __all__ = [
     "Qwen4ExpDecoderLayer",
     "Qwen4ExpForCausalLM",
@@ -2179,3 +2460,26 @@ __all__ = [
     "Qwen4ExpModel",
     "Qwen4ExpSparseMoeBlock",
 ]
+
+
+def qwen4exp_store_mtp_hidden(buf: torch.Tensor, hidden: torch.Tensor) -> None:
+    """Copy the pre-mixer multi-stream hidden state for the MTP drafter.
+
+    The main runner writes ``buf``; a prefill lane writes its own copy
+    (vllm.v1.lane.scope), which get_mtp_target_hidden_states() returns there.
+    """
+    scoped_buffer(buf, "mtp_hidden", buf, per_token=True)[: hidden.shape[0]].copy_(
+        hidden
+    )
+
+
+def qwen4exp_store_mtp_hidden_fake(buf: torch.Tensor, hidden: torch.Tensor) -> None:
+    return None
+
+
+direct_register_custom_op(
+    op_name="qwen4exp_store_mtp_hidden",
+    op_func=qwen4exp_store_mtp_hidden,
+    mutates_args=["buf"],
+    fake_impl=qwen4exp_store_mtp_hidden_fake,
+)

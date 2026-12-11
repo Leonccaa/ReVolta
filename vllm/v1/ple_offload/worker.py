@@ -69,6 +69,9 @@ from vllm.utils.system_utils import decorate_logs, get_mp_context
 from vllm.utils.torch_utils import set_default_torch_dtype
 from vllm.v1.ple_offload.protocol import (
     _PLE_OFFLOAD_REQUEST_DECODER,
+    LANE_CHANNEL,
+    MAIN_CHANNEL,
+    PleOffloadChannelBuffers,
     PleOffloadRegistration,
     PleOffloadRequest,
 )
@@ -293,6 +296,24 @@ def _log_ple_host_memory_capacity(layers: Iterable[PleOffloadLayer]) -> int:
     return required_bytes
 
 
+def _decode_request(message: bytes) -> PleOffloadRequest:
+    try:
+        return _PLE_OFFLOAD_REQUEST_DECODER.decode(message)
+    except msgspec.DecodeError as error:
+        raise RuntimeError("Unexpected PLE offload request") from error
+
+
+def _recv_available(pull_socket: zmq.Socket) -> list[PleOffloadRequest]:
+    """Read every request that has already arrived, without blocking."""
+    requests = []
+    try:
+        while True:
+            requests.append(_decode_request(pull_socket.recv(zmq.NOBLOCK)))
+    except zmq.Again:
+        pass
+    return requests
+
+
 @dataclass
 class PleOffloadOutputTarget:
     """GPU output destination and semaphore for one TP worker."""
@@ -461,7 +482,7 @@ class PleOffloadWorker:
                 "num_workers": num_workers,
                 "ipc_addr": ipc_addr,
                 "ready_pipe": (ready_reader, ready_writer),
-                "death_pipe": death_reader,
+                "death_pipe": (death_reader, death_writer),
             },
             name="PleOffloadWorker",
             daemon=True,
@@ -478,6 +499,7 @@ class PleOffloadWorker:
         finally:
             parent._config["daemon"] = saved_daemon
         ready_writer.close()
+        death_reader.close()
         return PleOffloadWorkerHandle(
             proc=proc,
             death_writer=death_writer,
@@ -534,18 +556,21 @@ class PleOffloadWorker:
         num_workers: int,
         ipc_addr: str,
         ready_pipe: tuple[Connection, Connection],
-        death_pipe: Connection,
+        death_pipe: tuple[Connection, Connection],
     ) -> None:
         """Load PLE weights, accept registrations, and run the request loop."""
         decorate_logs("PleOffloadWorker")
         _configure_ple_numa_locality(vllm_config)
         ready_reader, ready_writer = ready_pipe
         ready_reader.close()
+        death_reader, death_writer = death_pipe
+        # Under fork the child inherits the writer, preventing EOF on parent exit.
+        death_writer.close()
         shutdown_event = threading.Event()
 
         def monitor_parent() -> None:
             try:
-                death_pipe.recv()
+                death_reader.recv()
             except EOFError:
                 logger.info("Parent exited, shutting down.")
                 shutdown_event.set()
@@ -588,7 +613,9 @@ class PleOffloadWorker:
 
             # READY means that the process can immediately serve requests. Wait
             # for every DP/TP worker to register before notifying the parent.
-            runner.accept_registrations(pull_socket, num_workers)
+            runner.accept_registrations(pull_socket, num_workers, shutdown_event)
+            if shutdown_event.is_set():
+                return
             _prefault_module_storage(runner._layers.values())
             ready_writer.send(
                 {
@@ -613,7 +640,7 @@ class PleOffloadWorker:
                 zmq_context.term()
             if ready_writer is not None:
                 ready_writer.close()
-            death_pipe.close()
+            death_reader.close()
 
 
 class PleOffloadRunner:
@@ -626,14 +653,18 @@ class PleOffloadRunner:
         )
         # name -> PleOffloadLayer (CPU)
         self._layers: dict[str, PleOffloadLayer] = {}
-        # dp_rank -> layer_name -> one destination per TP rank
-        self._worker_targets: dict[int, dict[str, list[PleOffloadOutputTarget]]] = {}
-        # Each (dp_rank, layer_name) pair owns a separate pinned scratch buffer.
-        # Sharing one buffer is unsafe because an asynchronous H2D copy may still
-        # be reading it when another layer or DP rank starts writing.
-        self._pinned_bufs: dict[int, dict[str, torch.Tensor]] = {}
-        # Shared-memory inputs are registered once per DP rank by TP rank zero.
-        self._input_bufs: dict[int, PleOffloadInputBuffers] = {}
+        # Every table below is keyed by (dp_rank, channel): each execution lane
+        # of a DP rank has its own inputs and result buffers.
+        # (dp_rank, channel) -> layer_name -> one destination per TP rank
+        self._worker_targets: dict[
+            tuple[int, int], dict[str, list[PleOffloadOutputTarget]]
+        ] = {}
+        # Each (dp_rank, channel, layer_name) owns a separate pinned scratch
+        # buffer. Sharing one buffer is unsafe because an asynchronous H2D copy
+        # may still be reading it when another layer or DP rank starts writing.
+        self._pinned_bufs: dict[tuple[int, int], dict[str, torch.Tensor]] = {}
+        # Shared-memory inputs are registered once per channel by TP rank zero.
+        self._input_bufs: dict[tuple[int, int], PleOffloadInputBuffers] = {}
         self._load_weights()
 
     @property
@@ -787,16 +818,22 @@ class PleOffloadRunner:
         self,
         pull_socket: zmq.Socket,
         num_workers: int,
+        shutdown_event: threading.Event,
     ) -> None:
-        """Receive every local DP/TP worker's IPC and shared-memory buffers."""
+        """Receive local DP/TP workers' buffers until ready or shutting down."""
         logger.info("Waiting for %d GPU worker registration(s) ...", num_workers)
         registrations: list[PleOffloadRegistration] = []
-        for index in range(num_workers):
+        while len(registrations) < num_workers:
+            readable = pull_socket.poll(timeout=100)
+            if shutdown_event.is_set():
+                return
+            if not readable:
+                continue
             item = ForkingPickler.loads(pull_socket.recv())
             if not isinstance(item, PleOffloadRegistration):
                 raise RuntimeError(
                     "Expected PleOffloadRegistration during setup, got "
-                    f"{type(item).__name__} ({index + 1}/{num_workers})"
+                    f"{type(item).__name__} ({len(registrations) + 1}/{num_workers})"
                 )
             registrations.append(item)
             logger.info(
@@ -834,91 +871,43 @@ class PleOffloadRunner:
                 )
 
         for registration in registrations:
-            cpu_buffers = registration.cpu_output_buffers or {}
-            if set(cpu_buffers) & set(registration.gpu_output_buffers):
-                raise RuntimeError("PLE layer registered both result transports")
-            registered_names = set(cpu_buffers) | set(registration.gpu_output_buffers)
-            if registered_names != set(self.layer_names):
-                raise RuntimeError(
-                    "Registered PLE layers do not match CPU layers: "
-                    f"registered={sorted(registered_names)}, "
-                    f"cpu={sorted(self.layer_names)}"
-                )
-            targets_for_dp = self._worker_targets.setdefault(registration.dp_rank, {})
-            for layer_name, gpu_buffer in registration.gpu_output_buffers.items():
-                target = PleOffloadOutputTarget(
-                    tp_rank=registration.tp_rank,
-                    gpu_output_buffer=gpu_buffer,
-                    sem=CpuGpuSemaphore.from_ipc_tensor(
-                        registration.sem_flag_tensors[layer_name]
-                    ),
-                    copy_stream=torch.cuda.Stream(device=gpu_buffer.device),
-                )
-                targets_for_dp.setdefault(layer_name, []).append(target)
-            for layer_name, cpu_buffer in cpu_buffers.items():
-                flag = registration.sem_flag_tensors[layer_name]
-                if (
-                    cpu_buffer.device.type != "cpu"
-                    or cpu_buffer.ndim != 2
-                    or not cpu_buffer.is_contiguous()
-                    or not cpu_buffer.is_shared()
-                    or cpu_buffer.shape[0]
-                    < self.vllm_config.scheduler_config.max_num_batched_tokens
-                    or cpu_buffer.shape[1]
-                    != int(self.vllm_config.model_config.hf_text_config.ple_embed_dim)
-                    or cpu_buffer.dtype
-                    != self._layers[layer_name].get_offload_output_dtype(
-                        self.vllm_config.model_config.dtype
-                    )
-                    or flag.device.type != "cpu"
-                    or flag.dtype != torch.int32
-                    or not flag.is_contiguous()
-                    or not flag.is_shared()
-                    or flag.numel() < 1
-                ):
-                    raise RuntimeError("Invalid mapped PLE result or flag storage")
-                target = PleOffloadOutputTarget(
-                    tp_rank=registration.tp_rank,
-                    gpu_output_buffer=None,
-                    sem=CpuGpuSemaphore.from_ipc_tensor(flag),
-                    copy_stream=None,
-                    cpu_output_buffer=cpu_buffer,
-                )
-                targets_for_dp.setdefault(layer_name, []).append(target)
-            # All TP ranks in one DP group receive the same input, so buffers
-            # registered by TP rank zero are sufficient for that DP rank.
-            if registration.tp_rank == 0:
-                self._input_bufs[registration.dp_rank] = PleOffloadInputBuffers(
-                    input_ids_buf=registration.input_ids_buf,
-                    query_start_loc_buf=registration.query_start_loc_buf,
-                    ngram_context_buf=registration.ngram_context_buf,
+            self._add_channel(
+                registration.dp_rank, MAIN_CHANNEL, registration.tp_rank, registration
+            )
+            if registration.lane is not None:
+                self._add_channel(
+                    registration.dp_rank,
+                    LANE_CHANNEL,
+                    registration.tp_rank,
+                    registration.lane,
                 )
 
-        if set(self._input_bufs) != set(range(dp_size)):
+        main_dp_ranks = {dp for dp, ch in self._input_bufs if ch == MAIN_CHANNEL}
+        if main_dp_ranks != set(range(dp_size)):
             raise RuntimeError(
                 "TP rank zero did not register PLE input buffers for every DP "
-                f"rank: expected={set(range(dp_size))}, got={set(self._input_bufs)}"
+                f"rank: expected={set(range(dp_size))}, got={main_dp_ranks}"
             )
         self._bind_remote_placements(registrations, dp_size, tp_size)
 
         config = self.vllm_config.model_config.hf_text_config
-        max_tokens = self.vllm_config.scheduler_config.max_num_batched_tokens
         embedding_dim = int(config.ple_embed_dim)
-        for dp_rank, layer_targets in self._worker_targets.items():
-            self._pinned_bufs[dp_rank] = {}
+        for key, layer_targets in self._worker_targets.items():
+            self._pinned_bufs[key] = {}
+            # The main channel holds max_num_batched_tokens rows, a lane
+            # channel one lane chunk.
+            max_tokens = self._input_bufs[key].input_ids_buf.shape[0]
             for layer_name, targets in layer_targets.items():
                 if len(targets) != tp_size:
                     raise RuntimeError(
-                        f"PLE layer {layer_name} for DP rank {dp_rank} received "
-                        f"{len(targets)} targets, expected {tp_size}"
+                        f"PLE layer {layer_name} for (DP rank, channel) {key} "
+                        f"received {len(targets)} targets, expected {tp_size}"
                     )
                 targets.sort(key=lambda target: target.tp_rank)
                 if all(t.cpu_output_buffer is not None for t in targets):
-                    self._pinned_bufs[dp_rank][layer_name] = targets[
-                        0
-                    ].cpu_output_buffer
+                    self._pinned_bufs[key][layer_name] = targets[0].cpu_output_buffer
                     continue
-                self._pinned_bufs[dp_rank][layer_name] = torch.empty(
+                self._pinned_bufs[key][layer_name] = torch.empty(
                     max_tokens,
                     embedding_dim,
                     dtype=self._layers[layer_name].get_offload_output_dtype(
@@ -932,6 +921,74 @@ class PleOffloadRunner:
             tp_size,
             sorted(self.layer_names),
         )
+
+    def _add_channel(
+        self,
+        dp_rank: int,
+        channel: int,
+        tp_rank: int,
+        buffers: PleOffloadRegistration | PleOffloadChannelBuffers,
+    ) -> None:
+        """Record one TP rank's result targets and inputs for one channel."""
+        key = (dp_rank, channel)
+        cpu_buffers = buffers.cpu_output_buffers or {}
+        if set(cpu_buffers) & set(buffers.gpu_output_buffers):
+            raise RuntimeError("PLE layer registered both result transports")
+        registered_names = set(cpu_buffers) | set(buffers.gpu_output_buffers)
+        if registered_names != set(self.layer_names):
+            raise RuntimeError(
+                "Registered PLE layers do not match CPU layers: "
+                f"registered={sorted(registered_names)}, "
+                f"cpu={sorted(self.layer_names)}"
+            )
+        targets_for_key = self._worker_targets.setdefault(key, {})
+        for layer_name, gpu_buffer in buffers.gpu_output_buffers.items():
+            target = PleOffloadOutputTarget(
+                tp_rank=tp_rank,
+                gpu_output_buffer=gpu_buffer,
+                sem=CpuGpuSemaphore.from_ipc_tensor(
+                    buffers.sem_flag_tensors[layer_name]
+                ),
+                copy_stream=torch.cuda.Stream(device=gpu_buffer.device),
+            )
+            targets_for_key.setdefault(layer_name, []).append(target)
+        for layer_name, cpu_buffer in cpu_buffers.items():
+            flag = buffers.sem_flag_tensors[layer_name]
+            if (
+                cpu_buffer.device.type != "cpu"
+                or cpu_buffer.ndim != 2
+                or not cpu_buffer.is_contiguous()
+                or not cpu_buffer.is_shared()
+                or cpu_buffer.shape[0] < buffers.input_ids_buf.shape[0]
+                or cpu_buffer.shape[1]
+                != int(self.vllm_config.model_config.hf_text_config.ple_embed_dim)
+                or cpu_buffer.dtype
+                != self._layers[layer_name].get_offload_output_dtype(
+                    self.vllm_config.model_config.dtype
+                )
+                or flag.device.type != "cpu"
+                or flag.dtype != torch.int32
+                or not flag.is_contiguous()
+                or not flag.is_shared()
+                or flag.numel() < 1
+            ):
+                raise RuntimeError("Invalid mapped PLE result or flag storage")
+            target = PleOffloadOutputTarget(
+                tp_rank=tp_rank,
+                gpu_output_buffer=None,
+                sem=CpuGpuSemaphore.from_ipc_tensor(flag),
+                copy_stream=None,
+                cpu_output_buffer=cpu_buffer,
+            )
+            targets_for_key.setdefault(layer_name, []).append(target)
+        # All TP ranks in one DP group receive the same input, so buffers
+        # registered by TP rank zero are sufficient for that channel.
+        if tp_rank == 0:
+            self._input_bufs[key] = PleOffloadInputBuffers(
+                input_ids_buf=buffers.input_ids_buf,
+                query_start_loc_buf=buffers.query_start_loc_buf,
+                ngram_context_buf=buffers.ngram_context_buf,
+            )
 
     def _bind_remote_placements(
         self,
@@ -991,131 +1048,161 @@ class PleOffloadRunner:
             if pull_socket not in dict(poller.poll(timeout=100)):
                 continue
 
-            requests = []
-            try:
-                requests.append(_PLE_OFFLOAD_REQUEST_DECODER.decode(pull_socket.recv()))
-                while True:
-                    requests.append(
-                        _PLE_OFFLOAD_REQUEST_DECODER.decode(
-                            pull_socket.recv(zmq.NOBLOCK)
-                        )
-                    )
-            except zmq.Again:
-                pass
-            except msgspec.DecodeError as error:
-                raise RuntimeError("Unexpected PLE offload request") from error
+            requests = [_decode_request(pull_socket.recv())]
+            requests += _recv_available(pull_socket)
+            self._handle_requests(requests, pull_socket)
 
-            self._handle_requests(requests)
+    def _handle_requests(
+        self,
+        requests: list[PleOffloadRequest],
+        pull_socket: zmq.Socket | None = None,
+    ) -> None:
+        """Serve main-channel requests first, then lane requests layer by layer.
 
-    def _handle_requests(self, requests: list[PleOffloadRequest]) -> None:
-        """Run requests layer-first so each DP rank can resume promptly."""
-        requests_by_dp: dict[int, PleOffloadRequest] = {}
-        for request in requests:
-            if request.dp_rank not in self._worker_targets:
-                logger.warning(
-                    "No PLE output targets for dp_rank=%d; skipping request.",
-                    request.dp_rank,
-                )
-                continue
-            if request.dp_rank in requests_by_dp:
-                logger.warning(
-                    "Duplicate PLE request for dp_rank=%d; skipping duplicate.",
-                    request.dp_rank,
-                )
-                continue
-            requests_by_dp[request.dp_rank] = request
+        After each lane layer, requests that arrived meanwhile are read and
+        main ones are served completely before the lane continues, so a main
+        step waits for at most one lane layer. One loop serves all channels:
+        the worker's CPU time is shared anyway.
+        """
+        lane_requests = self._serve_main(requests)
+        while lane_requests:
+            lane_by_key = self._requests_by_key(lane_requests)
+            lane_requests = []
+            for layer_name, layer in self._layers.items():
+                for key, request in lane_by_key.items():
+                    self._serve_layer(layer_name, layer, key, request)
+                if pull_socket is not None:
+                    lane_requests += self._serve_main(_recv_available(pull_socket))
 
-        # Speculative placeholders are not vocabulary IDs. Normalize each DP
-        # input once before all PLE layers consume the shared buffer.
-        if self._clamp_input_ids:
-            for dp_rank, request in requests_by_dp.items():
-                self._input_bufs[dp_rank].input_ids_buf[
-                    : request.num_tokens
-                ].clamp_min_(0)
-
+    def _serve_main(self, requests: list[PleOffloadRequest]) -> list[PleOffloadRequest]:
+        """Run main-channel requests layer-first; return the other requests."""
+        main_by_key = self._requests_by_key(
+            [request for request in requests if request.channel == MAIN_CHANNEL]
+        )
         for layer_name, layer in self._layers.items():
-            for dp_rank, request in requests_by_dp.items():
-                targets = self._worker_targets[dp_rank][layer_name]
+            for key, request in main_by_key.items():
+                self._serve_layer(layer_name, layer, key, request)
+        return [request for request in requests if request.channel != MAIN_CHANNEL]
 
-                # The CPU must not overwrite a GPU output buffer until its
-                # previous result has been consumed. The GPU runner resets the
-                # flag after the complete model forward.
-                for target in targets:
-                    if target.copy_stream is not None:
-                        target.copy_stream.synchronize()
-                        target.sem.wait_reset(target.copy_stream)
-                host_flags = [
-                    t.sem.flag_tensor
-                    for t in targets
-                    if t.cpu_output_buffer is not None
-                ]
-                if host_flags:
-                    wait_host_resets(host_flags)
+    def _requests_by_key(
+        self, requests: list[PleOffloadRequest]
+    ) -> dict[tuple[int, int], PleOffloadRequest]:
+        """Group requests by (dp_rank, channel) and prepare their inputs."""
+        requests_by_key: dict[tuple[int, int], PleOffloadRequest] = {}
+        for request in requests:
+            key = (request.dp_rank, request.channel)
+            if key not in self._worker_targets:
+                logger.warning(
+                    "No PLE output targets for dp_rank=%d, channel=%d; "
+                    "skipping request.",
+                    request.dp_rank,
+                    request.channel,
+                )
+                continue
+            if key in requests_by_key:
+                logger.warning(
+                    "Duplicate PLE request for dp_rank=%d, channel=%d; "
+                    "skipping duplicate.",
+                    request.dp_rank,
+                    request.channel,
+                )
+                continue
+            requests_by_key[key] = request
 
-                input_bufs = self._input_bufs[dp_rank]
-                ngram_context = (
-                    input_bufs.ngram_context_buf[: request.num_reqs]
-                    if input_bufs.ngram_context_buf is not None
-                    else None
-                )
-                result = layer.forward_impl(
-                    input_bufs.input_ids_buf[: request.num_tokens],
-                    input_bufs.input_ids_buf[: request.num_tokens],
-                    input_bufs.query_start_loc_buf[: request.num_reqs + 1],
-                    ngram_context,
-                    output_buffer=self._pinned_bufs[dp_rank][layer_name],
-                )
+        # Speculative placeholders are not vocabulary IDs. Normalize each
+        # channel's input once before all PLE layers consume the shared buffer.
+        if self._clamp_input_ids:
+            for key, request in requests_by_key.items():
+                self._input_bufs[key].input_ids_buf[: request.num_tokens].clamp_min_(0)
+        return requests_by_key
 
-                # The result is identical on every TP rank in this DP group.
-                # Each copy stream signals only after its DMA completes.
-                slices = tuple(slice(0, size) for size in result.shape)
-                direct_copy = (
-                    any(t.copy_stream is not None for t in targets)
-                    and result.device.type == "cpu"
-                    and result.is_pinned()
-                    and result.is_contiguous()
-                )
-                result_bytes = result.numel() * result.element_size()
-                for target in targets:
-                    if target.cpu_output_buffer is not None:
-                        destination = target.cpu_output_buffer[slices]
-                        if destination.data_ptr() != result.data_ptr():
-                            destination.copy_(result)
-                        publish_host_flag(target.sem.flag_tensor)
-                        continue
-                    assert target.gpu_output_buffer is not None
-                    assert target.copy_stream is not None
-                    destination = target.gpu_output_buffer[slices]
-                    if (
-                        direct_copy
-                        and destination.is_cuda
-                        and destination.is_contiguous()
-                        and destination.dtype == result.dtype
-                        and destination.numel() == result.numel()
-                    ):
-                        # The pinned source and IPC destination need no Torch
-                        # dtype/stride handling. Enqueue directly on the same
-                        # stream used by the per-rank completion semaphore.
-                        # Raw driver calls do not install Torch's device guard.
-                        # IPC targets and streams can belong to different GPUs;
-                        # select the destination's context for both operations.
-                        with torch.accelerator.device_index(destination.device.index):
-                            status = cuda_driver.cuMemcpyHtoDAsync(
-                                cuda_driver.CUdeviceptr(destination.data_ptr()),
-                                result.data_ptr(),
-                                result_bytes,
-                                cuda_driver.CUstream(target.copy_stream.cuda_stream),
-                            )
-                            if status[0].value != 0:
-                                raise RuntimeError(
-                                    f"PLE H2D copy failed: {status[0]} "
-                                    f"(tp_rank={target.tp_rank}, "
-                                    f"device={destination.device}, "
-                                    f"shape={tuple(destination.shape)}, "
-                                    f"bytes={result_bytes})"
-                                )
-                            target.sem.signal(target.copy_stream)
-                    else:
-                        with torch.cuda.stream(target.copy_stream):
-                            destination.copy_(result, non_blocking=True)
-                            target.sem.signal(target.copy_stream)
+    def _serve_layer(
+        self,
+        layer_name: str,
+        layer: PleOffloadLayer,
+        key: tuple[int, int],
+        request: PleOffloadRequest,
+    ) -> None:
+        """Compute one layer of one request and publish it to every TP rank."""
+        targets = self._worker_targets[key][layer_name]
+
+        # The CPU must not overwrite a GPU output buffer until its
+        # previous result has been consumed. The GPU runner resets the
+        # flag after the complete model forward.
+        for target in targets:
+            if target.copy_stream is not None:
+                target.copy_stream.synchronize()
+                target.sem.wait_reset(target.copy_stream)
+        host_flags = [
+            t.sem.flag_tensor for t in targets if t.cpu_output_buffer is not None
+        ]
+        if host_flags:
+            wait_host_resets(host_flags)
+
+        input_bufs = self._input_bufs[key]
+        ngram_context = (
+            input_bufs.ngram_context_buf[: request.num_reqs]
+            if input_bufs.ngram_context_buf is not None
+            else None
+        )
+        result = layer.forward_impl(
+            input_bufs.input_ids_buf[: request.num_tokens],
+            input_bufs.input_ids_buf[: request.num_tokens],
+            input_bufs.query_start_loc_buf[: request.num_reqs + 1],
+            ngram_context,
+            output_buffer=self._pinned_bufs[key][layer_name],
+        )
+
+        # The result is identical on every TP rank in this DP group.
+        # Each copy stream signals only after its DMA completes.
+        slices = tuple(slice(0, size) for size in result.shape)
+        direct_copy = (
+            any(t.copy_stream is not None for t in targets)
+            and result.device.type == "cpu"
+            and result.is_pinned()
+            and result.is_contiguous()
+        )
+        result_bytes = result.numel() * result.element_size()
+        for target in targets:
+            if target.cpu_output_buffer is not None:
+                destination = target.cpu_output_buffer[slices]
+                if destination.data_ptr() != result.data_ptr():
+                    destination.copy_(result)
+                publish_host_flag(target.sem.flag_tensor)
+                continue
+            assert target.gpu_output_buffer is not None
+            assert target.copy_stream is not None
+            destination = target.gpu_output_buffer[slices]
+            if (
+                direct_copy
+                and destination.is_cuda
+                and destination.is_contiguous()
+                and destination.dtype == result.dtype
+                and destination.numel() == result.numel()
+            ):
+                # The pinned source and IPC destination need no Torch
+                # dtype/stride handling. Enqueue directly on the same
+                # stream used by the per-rank completion semaphore.
+                # Raw driver calls do not install Torch's device guard.
+                # IPC targets and streams can belong to different GPUs;
+                # select the destination's context for both operations.
+                with torch.accelerator.device_index(destination.device.index):
+                    status = cuda_driver.cuMemcpyHtoDAsync(
+                        cuda_driver.CUdeviceptr(destination.data_ptr()),
+                        result.data_ptr(),
+                        result_bytes,
+                        cuda_driver.CUstream(target.copy_stream.cuda_stream),
+                    )
+                    if status[0].value != 0:
+                        raise RuntimeError(
+                            f"PLE H2D copy failed: {status[0]} "
+                            f"(tp_rank={target.tp_rank}, "
+                            f"device={destination.device}, "
+                            f"shape={tuple(destination.shape)}, "
+                            f"bytes={result_bytes})"
+                        )
+                    target.sem.signal(target.copy_stream)
+            else:
+                with torch.cuda.stream(target.copy_stream):
+                    destination.copy_(result, non_blocking=True)
+                    target.sem.signal(target.copy_stream)

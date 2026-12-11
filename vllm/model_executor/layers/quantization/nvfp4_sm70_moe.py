@@ -12,7 +12,8 @@ from __future__ import annotations
 
 import os
 from contextlib import nullcontext
-from typing import ClassVar, Final, Literal
+from types import SimpleNamespace
+from typing import Any, ClassVar, Final, Literal
 
 import torch
 from torch.nn import Parameter
@@ -43,6 +44,7 @@ from vllm.model_executor.layers.quantization.utils.sm70_layer_workspaces import 
     workspace_pool,
 )
 from vllm.triton_utils import tl, triton
+from vllm.v1.lane.scope import in_lane, scoped_buffer, scoped_get, scoped_set
 
 logger = init_logger(__name__)
 
@@ -157,6 +159,64 @@ def _get_qwen38_raw_scale_workspace(device: torch.device) -> torch.Tensor:
         )
         _qwen38_raw_scale_workspaces[device_index] = workspace
     return workspace
+
+
+_RAW_SCALE_LANE_ATTRS = (
+    "w13_tm_scales",
+    "w2_tm_scales",
+    "w13_strided_ptrs_s",
+    "w2_strided_ptrs_s",
+    "w13_head_strided_ptrs_s",
+    "w13_tail_strided_ptrs_s",
+)
+
+
+def _shift_strided_ptrs(table: torch.Tensor, delta: int) -> torch.Tensor:
+    """Copy of a StridedPtr table with every pointer moved by ``delta`` bytes.
+
+    Entries are 16 bytes: an 8-byte (pointer | tag) word, then an int stride
+    and padding. Only the pointer word changes; ``delta`` must be a multiple
+    of 16 so the low tag bits survive.
+    """
+    assert delta % 16 == 0, "workspaces are allocator-aligned"
+    entries = table.detach().view(torch.int64).view(-1, 2).clone()
+    entries[:, 0] += delta
+    return entries.view(torch.uint8).view(-1)
+
+
+def _raw_scale_tables(layer: RoutedExperts, raw_scale: bool) -> Any:
+    """Scale views and scale pointer tables for the running forward.
+
+    With raw-scale storage every layer expands its scales into one shared
+    workspace, and the GEMM pointer tables point into it. The main runner uses
+    the layer's own attributes. A prefill lane (vllm.v1.lane.scope) gets its
+    own workspace, the same views on it, and copies of the scale pointer
+    tables shifted to it; the weight pointer tables are shared unchanged.
+    """
+    if not raw_scale or not in_lane():
+        return layer
+    tables = scoped_get(layer, "_sm70_raw_scale_lane_tables")
+    if tables is not None:
+        return tables
+    main = _get_qwen38_raw_scale_workspace(layer.w13_tm_scales.device)
+    lane = scoped_buffer(main, "nvfp4_raw_scale_workspace", main)
+    delta = lane.data_ptr() - main.data_ptr()
+    tables = SimpleNamespace()
+    for name in _RAW_SCALE_LANE_ATTRS:
+        src = getattr(layer, name, None)
+        if src is None:
+            continue
+        if name.endswith("_tm_scales"):
+            # Same geometry on the lane workspace.
+            setattr(
+                tables,
+                name,
+                lane.as_strided(src.size(), src.stride(), src.storage_offset()),
+            )
+        else:
+            setattr(tables, name, _shift_strided_ptrs(src, delta))
+    scoped_set(layer, "_sm70_raw_scale_lane_tables", tables)
+    return tables
 
 
 def _use_qwen38_raw_grouped_decode(
@@ -1181,6 +1241,16 @@ class NvFp4SM70MoEMethod(FusedMoEMethodBase):
         layer.w2_tm_weight = Parameter(torch.stack(w2_tm_weights), requires_grad=False)
         prepared_w13_scales = torch.stack(w13_tm_scales)
         prepared_w2_scales = torch.stack(w2_tm_scales)
+        w13_k_ld = int(w13_meta[0][0].item())
+        w13_q_ld = int(w13_meta[0][1].item())
+        w2_k_ld = int(w2_meta[0][0].item())
+        w2_q_ld = int(w2_meta[0][1].item())
+        # Free the per-expert prepare outputs before the persistent per-layer
+        # tables below are allocated. Otherwise those small tables land between
+        # the per-expert blocks and pin mostly empty pages once they are freed.
+        del w13_tm_weights, w13_tm_scales, w13_meta, prepared_w13
+        del w2_tm_weights, w2_tm_scales, w2_meta, prepared_w2
+        del w13_unpacked, w13_scales_chunk, w13_scales_half, w2_unpacked, w2_scales_half
         if raw_scale:
             # Extract the raw E4M3 scale codes once per layer from the
             # stacked prepared scales instead of once per expert.
@@ -1195,6 +1265,7 @@ class NvFp4SM70MoEMethod(FusedMoEMethodBase):
                 .view(torch.uint8)
                 .contiguous()
             )
+            del physical_global
             raw_w2_globals = w2_globals.reshape(num_experts, 1).contiguous()
             raw_w2_codes = (
                 (prepared_w2_scales.float() / raw_w2_globals[:, :, None])
@@ -1247,10 +1318,6 @@ class NvFp4SM70MoEMethod(FusedMoEMethodBase):
             layer.w13_tm_scales = Parameter(prepared_w13_scales, requires_grad=False)
             layer.w2_tm_scales = Parameter(prepared_w2_scales, requires_grad=False)
 
-        w13_k_ld = int(w13_meta[0][0].item())
-        w13_q_ld = int(w13_meta[0][1].item())
-        w2_k_ld = int(w2_meta[0][0].item())
-        w2_q_ld = int(w2_meta[0][1].item())
         w13_ptrs = sm70_ops.awq_moe_build_strided_ptrs(
             layer.w13_tm_weight,
             layer.w13_tm_scales,
@@ -2287,9 +2354,12 @@ class NvFp4SM70MoEMethod(FusedMoEMethodBase):
             stage_expert_ids = buffers["dense_expert_ids"]
             stage_experts = int(layer.sm70_nvfp4_num_experts)
 
+        # The main runner reads the layer's own tables; a prefill lane gets
+        # its own raw-scale workspace and scale pointer tables.
+        scales = _raw_scale_tables(layer, raw_scale)
         if raw_scale and not use_m64_w13:
             sm70_ops.nvfp4_expand_raw_scales_sm70_out(
-                layer.w13_tm_scales,
+                scales.w13_tm_scales,
                 layer.w13_raw_scale_codes,
                 layer.w13_raw_global_scales,
                 interleaved_w13,
@@ -2319,13 +2389,13 @@ class NvFp4SM70MoEMethod(FusedMoEMethodBase):
                 (
                     buffers["intermediate"][:, :128],
                     layer.w13_head_strided_ptrs_w,
-                    layer.w13_head_strided_ptrs_s,
+                    scales.w13_head_strided_ptrs_s,
                     256,
                 ),
                 (
                     buffers["intermediate"][:, 128:],
                     layer.w13_tail_strided_ptrs_w,
-                    layer.w13_tail_strided_ptrs_s,
+                    scales.w13_tail_strided_ptrs_s,
                     64,
                 ),
             ):
@@ -2354,7 +2424,7 @@ class NvFp4SM70MoEMethod(FusedMoEMethodBase):
                 stage_offsets,
                 stage_expert_ids,
                 layer.w13_strided_ptrs_w,
-                layer.w13_strided_ptrs_s,
+                scales.w13_strided_ptrs_s,
                 stage_experts,
                 layer.sm70_nvfp4_w13_k_dim,
                 layer.sm70_nvfp4_w13_n_dim,
@@ -2375,7 +2445,7 @@ class NvFp4SM70MoEMethod(FusedMoEMethodBase):
                 stage_offsets,
                 stage_expert_ids,
                 layer.w13_strided_ptrs_w,
-                layer.w13_strided_ptrs_s,
+                scales.w13_strided_ptrs_s,
                 stage_experts,
                 layer.sm70_nvfp4_w13_k_dim,
                 layer.sm70_nvfp4_w13_n_dim,
@@ -2390,7 +2460,7 @@ class NvFp4SM70MoEMethod(FusedMoEMethodBase):
                 buffers["gate_up"],
                 buffers["permuted_input"],
                 layer.w13_tm_weight,
-                layer.w13_tm_scales,
+                scales.w13_tm_scales,
                 topk_ids.view(-1),
                 buffers["sorted_row_idx"],
                 True,
@@ -2402,7 +2472,7 @@ class NvFp4SM70MoEMethod(FusedMoEMethodBase):
                 stage_offsets,
                 stage_expert_ids,
                 layer.w13_strided_ptrs_w,
-                layer.w13_strided_ptrs_s,
+                scales.w13_strided_ptrs_s,
                 stage_experts,
                 layer.sm70_nvfp4_w13_k_dim,
                 layer.sm70_nvfp4_w13_n_dim,
@@ -2417,7 +2487,7 @@ class NvFp4SM70MoEMethod(FusedMoEMethodBase):
             )
         if raw_scale:
             sm70_ops.nvfp4_expand_raw_scales_sm70_out(
-                layer.w2_tm_scales,
+                scales.w2_tm_scales,
                 layer.w2_raw_scale_codes,
                 layer.w2_raw_global_scales,
                 False,
@@ -2428,7 +2498,7 @@ class NvFp4SM70MoEMethod(FusedMoEMethodBase):
             stage_offsets,
             stage_expert_ids,
             layer.w2_strided_ptrs_w,
-            layer.w2_strided_ptrs_s,
+            scales.w2_strided_ptrs_s,
             stage_experts,
             layer.sm70_nvfp4_w2_k_dim,
             layer.sm70_nvfp4_w2_n_dim,

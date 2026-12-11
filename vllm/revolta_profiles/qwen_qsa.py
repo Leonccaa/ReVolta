@@ -38,6 +38,8 @@ COMMON_DEFAULTS = {
     "VLLM_USE_AOT_COMPILE": "0",
     "VLLM_1CAT_DISABLE_SM70_MTP_DEFAULTS": "1",
     "VLLM_QWEN3NEXT_ENABLE_SHARED_MOE_OVERLAP": "0",
+    # Freed image buffers go back to the system (see the variable's docs).
+    "VLLM_WORKER_MALLOC_MMAP_THRESHOLD": "1048576",
 }
 NVFP4_DEFAULTS = {
     "VLLM_SM70_MTP_Q8_PREFILL_MMQ": "1",
@@ -104,6 +106,13 @@ SERVING_MAX_NUM_SEQS = 8
 SERVING_MAX_NUM_BATCHED_TOKENS = 8192
 
 
+def sm70_qsa_tuning_defaults() -> dict[str, Any]:
+    """Hardware defaults for both SM70 Qwen QSA profiles."""
+    from vllm.config.kernel import Sm70QsaTuningConfig
+
+    return {"sm70_qsa_tuning": Sm70QsaTuningConfig()}
+
+
 def has_qwen_qsa_capability(model_config: Any) -> bool:
     """Recognize the selector metadata used by Qwen's QSA kernels."""
     text = getattr(model_config, "hf_text_config", None)
@@ -156,7 +165,9 @@ def add_interconnect_and_serving_defaults(
     """The defaults after the format and model tiers, in their order."""
     from vllm import envs, revolta_profile
 
-    if interconnect_mode != "no_p2p":
+    if interconnect_mode == "no_p2p":
+        revolta_profile.drop_custom_ar_graph_reserve(defaults)
+    else:
         defaults.update(revolta_profile.CUSTOM_AR_DEFAULTS)
     if speculative_method in ("mtp", "dflash") and nvlink_auto:
         defaults["VLLM_SM70_NVLINK_HC"] = "1"
@@ -214,6 +225,7 @@ def speculative_config_defaults(
     async_mtp_default = False
     if mtp_with_prefix_cache:
         mode = revolta_profile.frontend_interconnect_mode(
+            tensor_parallel_size=parallel.tensor_parallel_size,
             disable_custom_all_reduce=parallel.disable_custom_all_reduce,
             device_ids=revolta_profile.local_tp4_device_ids(parallel),
         )

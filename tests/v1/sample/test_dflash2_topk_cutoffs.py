@@ -7,6 +7,7 @@ import os
 import pytest
 import torch
 
+from vllm.model_executor.layers.logits_processor import select_topk_by_score_and_id
 from vllm.triton_utils import HAS_TRITON, tl, triton
 from vllm.v1.sample.ops.topk_topp_sampler import apply_top_k_top_p_pytorch
 from vllm.v1.sample.ops.topk_topp_triton import (
@@ -52,7 +53,7 @@ def _cutoff_input(device):
     ids = torch.randperm(32768, generator=generator)[:24].to(device)
     logits = torch.full((2, 32768), -20.0, device=device)
     logits[:, ids[:18]] = 2.0
-    logits[:, ids[18:]] = 1.0
+    logits[:, ids[18:]] = 1.875
     return logits
 
 
@@ -67,7 +68,7 @@ def _scaled(logits, temperature):
 
 
 def _sorted_probe(logits, temperature):
-    values, ids = logits.topk(64, dim=-1)
+    values, ids = select_topk_by_score_and_id(logits, 64)
     return sort_topk_with_vocab_ties(
         _scaled(values, temperature), ids, vocab_size=logits.shape[1], descending=True
     )
@@ -85,18 +86,50 @@ def _sparse_logits(logits, p, temperature):
 
 
 def _dense_index_ordered_reference(logits, p):
-    ids = logits.argsort(dim=-1, descending=True, stable=True)[:, :20]
-    values = logits.gather(1, ids)
-    candidates = torch.full_like(logits, -float("inf"))
-    candidates.scatter_(1, ids, values)
-    reference = apply_top_k_top_p_pytorch(candidates, None, p)
-    counts = torch.isfinite(reference).sum(-1)
-    # PyTorch supplies the nucleus count; upstream gives its boundary tie
-    # budget to the earliest vocabulary IDs in this score-ordered prefix.
-    mask = torch.arange(20, device=logits.device)[None, :] < counts[:, None]
-    expected = torch.full_like(logits, -float("inf"))
-    expected.scatter_(1, ids, values.masked_fill(~mask, -float("inf")))
-    return expected
+    k = torch.full((logits.shape[0],), 20, dtype=torch.int32, device=logits.device)
+    return apply_top_k_top_p_pytorch(logits.clone(), k, p)
+
+
+def test_sparse_prefix_stops_before_zero_weight_tail():
+    if os.environ.get("TRITON_INTERPRET") == "1":
+        device = "cpu"
+    elif HAS_TRITON and torch.cuda.is_available():
+        device = "cuda"
+    else:
+        pytest.skip("CUDA or CPU Triton interpreter required")
+    temperature = 0.0625
+    raw = torch.full((2, 248320), -22.0, device=device)
+    raw[:, :8] = raw.new_tensor(
+        [
+            0.0,
+            -0.1661376953125,
+            -0.193603515625,
+            -0.251220703125,
+            -0.314208984375,
+            -0.325927734375,
+            -0.32861328125,
+            -0.334228515625,
+        ]
+    )
+    raw[:, 8:64] = -9 - torch.arange(56, device=device) * 0.125
+    p = raw.new_full((2,), 1.0 - 2.0**-24)
+    actual, probe = _sparse_logits(raw, p, temperature)
+    assert not _compact_target_reference_rows(probe).any()
+    scaled = _scaled(raw, temperature)
+    expected = torch.full_like(raw, -float("inf"))
+    expected[:, :8] = scaled[:, :8]
+    k = torch.full((2,), 20, dtype=torch.int32, device=device)
+    for name, masked in (
+        ("compact Triton", actual),
+        ("PyTorch reference", _dense_index_ordered_reference(scaled, p)),
+        ("dense Triton", apply_top_k_top_p_triton(scaled.clone(), k, p)),
+    ):
+        actual_bits = masked.view(torch.int32)
+        expected_bits = expected.view(torch.int32)
+        assert torch.equal(actual_bits, expected_bits), (
+            f"{name}: differing (row, token) "
+            f"{torch.nonzero(actual_bits != expected_bits)[:20].tolist()}"
+        )
 
 
 @pytest.mark.skipif(
@@ -106,16 +139,11 @@ def _dense_index_ordered_reference(logits, p):
 @pytest.mark.parametrize("temperature", [1.0, 1.6, 0.7])
 def test_sparse_prefix_matches_dense_topk_and_guard_on_cpu(top_p, temperature):
     logits = _cutoff_input("cpu")
-    probe, ids = _sorted_probe(logits, temperature)
-    actual = torch.full_like(logits, -float("inf"))
-    actual.scatter_(1, ids[:, :20], probe[:, :20])
-    expected = _dense_index_ordered_reference(
-        _scaled(logits, temperature), torch.ones(2)
-    )
+    p = torch.full((2,), top_p)
+    actual, probe = _sparse_logits(logits, p, temperature)
+    expected = _dense_index_ordered_reference(_scaled(logits, temperature), p)
     assert torch.equal(actual.view(torch.int32), expected.view(torch.int32))
-    assert not _compact_target_reference_rows(
-        probe, 1.0, top_p, vocab_ordered=True
-    ).any()
+    assert not _compact_target_reference_rows(probe).any()
 
 
 @pytest.mark.skipif(

@@ -141,6 +141,70 @@ def test_compatible_cache_loads_on_cpu(
     assert torch.equal(loaded["image"], expected)
 
 
+def _placed_request(items: list[tuple[str, int, int]]) -> MockRequest:
+    request = MockRequest("lane", [h for h, _, _ in items], [n for _, _, n in items])
+    for feature, (_, offset, length) in zip(request.mm_features, items):
+        feature.mm_position = PlaceholderRange(offset=offset, length=length)
+    return request
+
+
+def test_lane_meta_lists_the_files_a_lane_job_reaches(
+    mock_vllm_config_producer, mock_vllm_config_consumer
+):
+    """A lane job loads, each once, the outputs in the directory that its
+    range [start, end] reaches; missing files are left to the lane."""
+    producer = ECExampleConnector(mock_vllm_config_producer, ECConnectorRole.WORKER)
+    for mm_hash in ("before", "a", "end", "after"):
+        producer.save_caches({mm_hash: torch.zeros(2, 4)}, mm_hash)
+    consumer = ECExampleConnector(mock_vllm_config_consumer, ECConnectorRole.SCHEDULER)
+    request = _placed_request(
+        [
+            ("before", 0, 10),
+            ("a", 20, 30),
+            ("missing", 60, 10),
+            ("a", 80, 30),
+            ("end", 200, 10),
+            ("after", 300, 10),
+        ]
+    )
+
+    meta = consumer.build_lane_meta(request, 15, 200)
+
+    assert meta is not None
+    assert [(m.mm_hash, m.num_token) for m in meta.mm_datas] == [
+        ("a", 30),
+        ("end", 10),
+    ]
+    missing_only = _placed_request([("missing", 0, 10)])
+    assert consumer.build_lane_meta(missing_only, 0, 99) is None
+
+
+def test_lane_loads_into_its_own_cache(
+    mock_vllm_config_producer, mock_vllm_config_consumer
+):
+    """The lane loads with its own metadata into its own cache, through the
+    main path's load code, leaving the main runner's bound metadata alone."""
+    producer = ECExampleConnector(mock_vllm_config_producer, ECConnectorRole.WORKER)
+    expected = torch.arange(8, dtype=torch.float32).reshape(2, 4)
+    producer.save_caches({"lane": expected, "main": expected + 1}, "lane")
+    producer.save_caches({"lane": expected, "main": expected + 1}, "main")
+    consumer = ECExampleConnector(mock_vllm_config_consumer, ECConnectorRole.WORKER)
+    main_meta = ECExampleConnectorMetadata()
+    main_meta.add_mm_data(MMMeta.make_meta("main", 2))
+    consumer.bind_connector_metadata(main_meta)
+    lane_meta = ECExampleConnectorMetadata()
+    lane_meta.add_mm_data(MMMeta.make_meta("lane", 2))
+
+    lane_cache: dict[str, torch.Tensor] = {}
+    consumer.load_for_lane(lane_cache, lane_meta)
+    main_cache: dict[str, torch.Tensor] = {}
+    consumer.start_load_caches(main_cache)
+
+    assert list(lane_cache) == ["lane"] and torch.equal(lane_cache["lane"], expected)
+    assert list(main_cache) == ["main"]
+    assert torch.equal(main_cache["main"], expected + 1)
+
+
 class TestECExampleConnectorBasics:
     """Test basic EC connector functionality."""
 
@@ -859,3 +923,33 @@ def test_qwen4_moe_consumer_requires_remote_encoding(
     producer = ECExampleConnector(mock_vllm_config_producer, ECConnectorRole.WORKER)
     producer.save_caches({"h": torch.ones(2, 4)}, "h")
     assert consumer.ensure_cache_available(request, 0)
+
+
+def test_ec_both_lane_saves_what_it_encodes_for_other_instances(
+    mock_vllm_config_producer, mock_vllm_config_consumer
+):
+    """An ec_both lane job loads the outputs the directory has, also those it
+    hands over to the main path, and lists for saving the ones it encodes
+    (not the one at its end, which only a drafter reads). The lane saves
+    them through the main path's save code; another instance finds them."""
+    both = mock_vllm_config_producer
+    both.ec_transfer_config.is_ec_consumer = True
+    scheduler = ECExampleConnector(both, ECConnectorRole.SCHEDULER)
+    worker = ECExampleConnector(both, ECConnectorRole.WORKER)
+    worker.save_caches({"have": torch.zeros(4, 8)}, "have")
+    request = _placed_request(
+        [("lane", 20, 4), ("end", 200, 4), ("have", 300, 4), ("main", 400, 4)]
+    )
+
+    meta = scheduler.build_lane_meta(request, 0, 200, handover=(2, 3))
+
+    assert meta is not None
+    assert [m.mm_hash for m in meta.mm_datas] == ["have"]
+    assert meta.saves == ["lane", "main"]
+    lane_out = torch.arange(32, dtype=torch.float32).reshape(4, 8)
+    lane_cache = {"lane": lane_out, "main": lane_out + 1}
+    worker.save_for_lane(lane_cache, meta.saves, meta)
+
+    mock_vllm_config_consumer.ec_transfer_config.is_ec_consumer = True
+    other = ECExampleConnector(mock_vllm_config_consumer, ECConnectorRole.WORKER)
+    assert other.has_cache_item("lane") and other.has_cache_item("main")

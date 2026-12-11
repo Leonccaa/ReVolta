@@ -8,6 +8,7 @@ GPU copy plumbing. An ec_both instance reuses encoder outputs it has already
 offloaded to CPU instead of recomputing them.
 """
 
+import threading
 from collections.abc import Callable
 from typing import TYPE_CHECKING, Any
 
@@ -46,6 +47,9 @@ class ECCPUConnector(ECConnectorBase):
 
         self.connector_worker = None
         self.connector_scheduler = None
+        # The worker's streams, events and in-flight copies are shared by the
+        # main runner and the prefill lane's thread.
+        self._worker_lock = threading.Lock()
 
         if role == ECConnectorRole.WORKER:
             self.connector_worker = self._make_worker(vllm_config)
@@ -87,9 +91,36 @@ class ECCPUConnector(ECConnectorBase):
         assert self.connector_worker is not None
         metadata = self._get_connector_metadata()
         assert isinstance(metadata, ECCPUConnectorMetadata)
-        self.connector_worker.start_load_caches(
-            encoder_cache, connector_metadata=metadata
-        )
+        with self._worker_lock:
+            self.connector_worker.start_load_caches(
+                encoder_cache, connector_metadata=metadata
+            )
+
+    def load_for_lane(
+        self, encoder_cache: dict[str, torch.Tensor], metadata: ECCPUConnectorMetadata
+    ) -> None:
+        """The prefill lane's loads and releases (build_lane_meta), from its
+        own thread, beside the metadata the main runner has bound."""
+        assert self.connector_worker is not None
+        with self._worker_lock:
+            self.connector_worker.start_load_caches(
+                encoder_cache, connector_metadata=metadata
+            )
+
+    def save_for_lane(
+        self,
+        encoder_cache: dict[str, torch.Tensor],
+        mm_hashes: list[str],
+        metadata: ECCPUConnectorMetadata,
+        record_stream: bool = True,
+    ) -> torch.Event | None:
+        """The prefill lane's saves (build_lane_meta); see
+        ECCPUWorker.save_batch."""
+        assert self.connector_worker is not None
+        with self._worker_lock:
+            return self.connector_worker.save_batch(
+                encoder_cache, mm_hashes, metadata, record_stream
+            )
 
     def save_caches(
         self, encoder_cache: dict[str, torch.Tensor], mm_hash: str, **kwargs
@@ -97,9 +128,10 @@ class ECCPUConnector(ECConnectorBase):
         assert self.connector_worker is not None
         metadata = self._get_connector_metadata()
         assert isinstance(metadata, ECCPUConnectorMetadata)
-        self.connector_worker.save_caches(
-            encoder_cache, mm_hash, connector_metadata=metadata
-        )
+        with self._worker_lock:
+            self.connector_worker.save_caches(
+                encoder_cache, mm_hash, connector_metadata=metadata
+            )
 
     # Scheduler-side forwarders.
     def bind_encoder_cache_query(
@@ -120,6 +152,22 @@ class ECCPUConnector(ECConnectorBase):
             request, num_computed_tokens
         )
 
+    def can_admit(self, request: "Request", num_computed_tokens: int) -> bool:
+        assert self.connector_scheduler is not None
+        return self.connector_scheduler.can_admit(request, num_computed_tokens)
+
+    def lookup(self, identifier: str) -> Any | None:
+        assert self.connector_scheduler is not None
+        return self.connector_scheduler.lookup(identifier)
+
+    def pin_request(self, request: "Request", num_computed_tokens: int) -> None:
+        assert self.connector_scheduler is not None
+        self.connector_scheduler.pin_request(request, num_computed_tokens)
+
+    def unpin_request(self, request: "Request", num_computed_tokens: int) -> None:
+        assert self.connector_scheduler is not None
+        self.connector_scheduler.unpin_request(request, num_computed_tokens)
+
     def take_unavailable_requests(self) -> set[str]:
         assert self.connector_scheduler is not None
         return self.connector_scheduler.take_unavailable_requests()
@@ -135,6 +183,16 @@ class ECCPUConnector(ECConnectorBase):
     def update_state_after_alloc(self, request: "Request", index: int) -> None:
         assert self.connector_scheduler is not None
         self.connector_scheduler.update_state_after_alloc(request, index)
+
+    def build_lane_meta(
+        self,
+        request: "Request",
+        start: int,
+        end: int,
+        handover: tuple[int, ...] = (),
+    ) -> ECCPUConnectorMetadata | None:
+        assert self.connector_scheduler is not None
+        return self.connector_scheduler.build_lane_meta(request, start, end, handover)
 
     def reset_encoder_cache(self) -> None:
         assert self.connector_scheduler is not None
@@ -156,12 +214,14 @@ class ECCPUConnector(ECConnectorBase):
         self, finished_req_ids: set[str]
     ) -> tuple[set[str] | None, set[str] | None]:
         if self.connector_worker is not None:
-            self.connector_worker.flush_saves()
+            with self._worker_lock:
+                self.connector_worker.flush_saves()
         return None, None
 
     def build_connector_worker_meta(self) -> ECConnectorWorkerMetadata | None:
         if self.connector_worker is not None:
-            return self.connector_worker.build_connector_worker_meta()
+            with self._worker_lock:
+                return self.connector_worker.build_connector_worker_meta()
         return None
 
     def update_connector_output(self, connector_output: "ECConnectorOutput") -> None:

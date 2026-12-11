@@ -368,6 +368,65 @@ def test_save_caches_batches_multiple_hashes(make_worker):
         assert torch.all(worker._region.blocks[idx] == sentinel)
 
 
+def test_save_batch_leaves_the_step_batch_open(make_worker, monkeypatch):
+    """The prefill lane's saves go out in a batch of their own; the batch a
+    step has open keeps its descriptors, for the step to flush."""
+    worker = make_worker()
+    step = (object(), object(), 3, 48, ["step"])
+    (
+        worker._save_bufs,
+        worker._save_stream,
+        worker._save_count,
+        worker._save_bytes,
+        worker._save_mm_hashes,
+    ) = step
+    seen: list[tuple] = []
+    monkeypatch.setattr(
+        worker,
+        "save_caches",
+        lambda cache, h, meta, record: seen.append(
+            (h, record, worker._save_bufs, worker._save_count)
+        ),
+    )
+    monkeypatch.setattr(
+        worker, "flush_saves", lambda: seen.append(("flush", worker._save_mm_hashes))
+    )
+
+    meta = _meta(saves={"a": [0], "b": [1]})
+    end = worker.save_batch({}, ["a", "b"], meta, record_stream=False)
+
+    assert end is None  # Nothing to copy.
+    assert seen == [("a", False, None, 0), ("b", False, None, 0), ("flush", [])]
+    assert (
+        worker._save_bufs,
+        worker._save_stream,
+        worker._save_count,
+        worker._save_bytes,
+        worker._save_mm_hashes,
+    ) == step
+    worker._save_bufs = worker._save_stream = None
+
+
+@_requires_swap_blocks_batch
+@_requires_accelerator
+def test_save_batch_copies_beside_an_open_step_batch(make_worker):
+    """A lane batch saved while a step's batch is open lands its own bytes;
+    the step's batch still flushes its own afterwards."""
+    worker = make_worker()
+    step_src = torch.arange(_HIDDEN_DIM, dtype=_DTYPE, device=DEVICE_TYPE)
+    lane_src = step_src + _HIDDEN_DIM
+    worker.save_caches({"s": step_src}, "s", _meta(saves={"s": [1]}))
+
+    end = worker.save_batch({"l": lane_src}, ["l"], _meta(saves={"l": [4]}))
+    assert end is worker._inflight_saves[-1].end_event
+    _wait_for_completion(worker, "l", "saves")
+    worker.flush_saves()
+    _wait_for_completion(worker, "s", "saves")
+
+    assert torch.equal(worker._region.blocks[4], lane_src.cpu().view(torch.uint8))
+    assert torch.equal(worker._region.blocks[1], step_src.cpu().view(torch.uint8))
+
+
 class _HighAddress:
     """A device tensor reporting an address with the high bit set.
 
@@ -598,7 +657,6 @@ def test_shutdown_calls_region_cleanup_and_swallows_errors(caplog_vllm):
     worker._save_count = 0
     worker._save_mm_hashes = []
     worker._inflight_saves = deque()
-    worker._inflight_loads = deque()
     worker._inflight_releases = deque()
     worker._stream_pool = []
     worker._event_pool = []
@@ -626,7 +684,7 @@ def test_shutdown_calls_region_cleanup_and_swallows_errors(caplog_vllm):
 def test_e2e_scheduler_worker_save_then_load(make_worker, monkeypatch):
     """Full pipeline: scheduler allocates blocks, worker saves a GPU tensor to
     mmap via flush_saves, the worker's completion report marks the entry ready,
-    the ec_both worker loads it back to the GPU, the encoder runner gathers
+    the ec_both worker makes it a host-resident entry, the encoder runner gathers
     its rows, and the result matches the original.
 
     Exercises the real scheduler + worker cooperation through a shared

@@ -433,6 +433,7 @@ if(VLLM_GPU_LANG STREQUAL "CUDA")
       "${VLLM_SM70_TURBOMIND_ROOT}/ops/mtp_moe_fp16_sm70_v154.cu"
       "${VLLM_SM70_TURBOMIND_ROOT}/ops/hcx_sm70.cu"
       "csrc/sm70_ring_collectives.cu"
+      "csrc/peer_copy.cu"
       "${VLLM_SM70_TURBOMIND_ROOT}/ops/awq_sm70_gemm.cu")
     list(APPEND VLLM_SM70_TURBOMIND_SRCS
       "${VLLM_SM70_TURBOMIND_ROOT}/ops/gguf_dequant_sm70.cu"

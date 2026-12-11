@@ -61,6 +61,11 @@ class EngineClient(ABC):
     @abstractmethod
     def dead_error(self) -> BaseException: ...
 
+    @property
+    def engine_core_failure(self) -> str | None:
+        """Report an unexpected EngineCore exit or fatal message, if observed."""
+        return None
+
     @abstractmethod
     def generate(
         self,

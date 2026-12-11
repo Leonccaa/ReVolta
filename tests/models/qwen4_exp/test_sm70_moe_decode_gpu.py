@@ -43,7 +43,7 @@ def test_qwen4_block_matches_stepwise_skinny(monkeypatch, fp32_reductions, rows)
     device = torch.device("cuda")
     manager = WorkspaceManager(device)
     monkeypatch.setattr(moe, "current_workspace_manager", lambda: manager)
-    moe._workspace(moe.MAX_ROWS)
+    moe._workspace(moe.MAX_ROWS, 128)
     manager.lock()
     gen = torch.Generator(device=device).manual_seed(43)
 
@@ -228,12 +228,16 @@ def test_w2_shared_matches_torch_and_graph(fp32_reductions, rows):
 
 
 @torch.inference_mode()
-@pytest.mark.parametrize("rows", [8, 16, 17, 24, 32, 40, 41, 48, 64])
-def test_full_nvfp4_moe_matches_torch(monkeypatch, fp32_reductions, rows):
+@pytest.mark.parametrize(
+    "inter,rows",
+    [(128, rows) for rows in (8, 16, 17, 24, 32, 40, 41, 48, 64)]
+    + [(256, rows) for rows in (1, 8, 16, 17, 24, 32, 40, 41, 48, 64)],
+)
+def test_full_nvfp4_moe_matches_torch(monkeypatch, fp32_reductions, inter, rows):
     device = torch.device("cuda")
     manager = WorkspaceManager(device)
     monkeypatch.setattr(moe, "current_workspace_manager", lambda: manager)
-    moe._workspace(moe.MAX_ROWS)
+    moe._workspace(moe.MAX_ROWS, inter)
     manager.lock()
     gen = torch.Generator(device=device).manual_seed(73)
 
@@ -259,11 +263,11 @@ def test_full_nvfp4_moe_matches_torch(monkeypatch, fp32_reductions, rows):
             packed_scales.view(n, k // 16).repeat(256, 1, 1),
         )
 
-    w13_ref, w13, s13 = expert_weight(256, 2048, 2**-6)
-    w2_ref, w2, s2 = expert_weight(2048, 128, 2**-5)
+    w13_ref, w13, s13 = expert_weight(2 * inter, 2048, 2**-6)
+    w2_ref, w2, s2 = expert_weight(2048, inter, 2**-5)
     router = random_half((256, 2048), 0.03)
-    up = random_half((256, 2048), 0.03)
-    down = random_half((2048, 128), 0.03)
+    up = random_half((2 * inter, 2048), 0.03)
+    down = random_half((2048, inter), 0.03)
     gate = random_half((1, 2048), 0.03)
     block = SimpleNamespace(
         gate=SimpleNamespace(weight=router),

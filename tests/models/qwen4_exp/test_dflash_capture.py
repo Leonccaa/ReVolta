@@ -263,7 +263,7 @@ def test_block_input_tap_reads_the_attention_block_input() -> None:
 def test_block_input_tap_on_a_ple_layer_includes_its_ple_term() -> None:
     hidden, block, injection = _inputs()
     ple_term = torch.full_like(hidden, 0.5)
-    layer = _layer(tap=True, ple=lambda *_args: ple_term)
+    layer = _layer(tap=True, ple=lambda *_args, **_kwargs: ple_term)
     layer.aux_hidden_state_block_input = True
     aux: list[torch.Tensor] = []
     _run(layer, hidden, block, injection, aux_hidden_states=aux)
@@ -286,7 +286,7 @@ def test_ple_layer_taps_before_its_ple_term() -> None:
     ple_term = torch.full_like(hidden, 0.5)
     aux: list[torch.Tensor] = []
     _run(
-        _layer(tap=True, ple=lambda *_args: ple_term),
+        _layer(tap=True, ple=lambda *_args, **_kwargs: ple_term),
         hidden,
         block,
         injection,
@@ -323,6 +323,7 @@ def _model(monkeypatch: pytest.MonkeyPatch, num_layers: int = 8) -> Qwen4ExpMode
             input_ids,
             query_start_loc,
             ngram_context,
+            ple_offload_io=None,
             **kw,
         ):
             calls.append(dict(layer=self.layer_idx, kwargs=sorted(kw)))
@@ -373,10 +374,12 @@ def _model(monkeypatch: pytest.MonkeyPatch, num_layers: int = 8) -> Qwen4ExpMode
             tensor_parallel_size=1,
         ),
         scheduler_config=SimpleNamespace(max_num_batched_tokens=16),
+        main_step_max_tokens=lambda: 16,
         cache_config=SimpleNamespace(cache_dtype="auto"),
         compilation_config=SimpleNamespace(mode=0),
         kernel_config=KernelConfig(),
         speculative_config=None,
+        prefill_lane_config=SimpleNamespace(enabled=False),
     )
     model = Qwen4ExpModel(vllm_config=vllm_config)
     model._test_calls = calls

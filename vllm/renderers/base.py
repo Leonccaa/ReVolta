@@ -878,7 +878,8 @@ class BaseRenderer(ABC, Generic[_T]):
                         f"got {len(uuid_items)} vs {len(data_items)}."
                     )
 
-                for i, item in enumerate(data_items):
+                # Raw items: checking for `None` must not decode the media.
+                for i, item in enumerate(data_items.get_all_items_for_hash()):
                     if item is None and uuid_items[i] is None:
                         raise ValueError(
                             f"multi_modal_data[{modality!r}][{i}] is empty but "

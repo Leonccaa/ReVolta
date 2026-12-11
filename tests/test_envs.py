@@ -76,6 +76,21 @@ def test_sm70_qsa_request_segments_is_not_compile_factor(
     assert envs.compile_factors() == baseline
 
 
+def test_host_memory_preflight_settings_do_not_change_compile_factors(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    monkeypatch.delenv("VLLM_HOST_MEMORY_PREFLIGHT", raising=False)
+    monkeypatch.delenv("VLLM_HOST_MEMORY_WORKER_RESERVE_GIB", raising=False)
+    baseline = envs.compile_factors()
+
+    monkeypatch.setenv("VLLM_HOST_MEMORY_PREFLIGHT", "warn")
+    monkeypatch.setenv("VLLM_HOST_MEMORY_WORKER_RESERVE_GIB", "2")
+    factors = envs.compile_factors()
+    assert "VLLM_HOST_MEMORY_PREFLIGHT" not in factors
+    assert "VLLM_HOST_MEMORY_WORKER_RESERVE_GIB" not in factors
+    assert factors == baseline
+
+
 def test_unregistered_vllm_env_vars_are_compile_factors(
     monkeypatch: pytest.MonkeyPatch,
 ):

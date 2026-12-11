@@ -53,6 +53,7 @@ from vllm.config import (
     ParallelConfig,
     PoolerConfig,
     PrefetchOffloadConfig,
+    PrefillLaneConfig,
     ProfilerConfig,
     ReasoningConfig,
     SchedulerConfig,
@@ -701,6 +702,9 @@ class EngineArgs:
     attention_config: AttentionConfig = get_field(VllmConfig, "attention_config")
     mamba_config: MambaConfig = get_field(VllmConfig, "mamba_config")
     kernel_config: KernelConfig = get_field(VllmConfig, "kernel_config")
+    prefill_lane_config: PrefillLaneConfig = get_field(
+        VllmConfig, "prefill_lane_config"
+    )
     enable_flashinfer_autotune: bool = get_field(
         KernelConfig, "enable_flashinfer_autotune"
     )
@@ -763,6 +767,7 @@ class EngineArgs:
     tokens_only: bool = False
 
     shutdown_timeout: int = 0
+    shutdown_engine_grace: float = 5.0
     shutdown_reap_timeout: float | None = None
 
     watchdog_config: WatchdogConfig = get_field(VllmConfig, "watchdog_config")
@@ -807,6 +812,8 @@ class EngineArgs:
             self.mamba_config = MambaConfig(**self.mamba_config)
         if isinstance(self.kernel_config, dict):
             self.kernel_config = KernelConfig(**self.kernel_config)
+        if isinstance(self.prefill_lane_config, dict):
+            self.prefill_lane_config = PrefillLaneConfig(**self.prefill_lane_config)
         if isinstance(self.eplb_config, dict):
             self.eplb_config = EPLBConfig(**self.eplb_config)
         if isinstance(self.weight_transfer_config, dict):
@@ -1631,6 +1638,9 @@ class EngineArgs:
         vllm_group.add_argument("--reasoning-config", **vllm_kwargs["reasoning_config"])
         vllm_group.add_argument("--kernel-config", **vllm_kwargs["kernel_config"])
         vllm_group.add_argument(
+            "--prefill-lane-config", **vllm_kwargs["prefill_lane_config"]
+        )
+        vllm_group.add_argument(
             "--additional-config", **vllm_kwargs["additional_config"]
         )
         vllm_group.add_argument(
@@ -1673,6 +1683,10 @@ class EngineArgs:
             type=int,
             default=0,
             help="Shutdown timeout in seconds. 0 = abort, >0 = wait.",
+        )
+
+        parser.add_argument(
+            "--shutdown-engine-grace", **vllm_kwargs["shutdown_engine_grace"]
         )
 
         parser.add_argument(
@@ -1933,12 +1947,8 @@ class EngineArgs:
                 self.speculative_config = {
                     "method": "mtp",
                     "num_speculative_tokens": 4,
-                    "use_local_argmax_reduction": True,
                 }
                 profile_updates.append("speculative_config=mtp4")
-                profile_updates.append(
-                    "speculative_config.use_local_argmax_reduction=True"
-                )
             else:
                 if profile_updates:
                     logger.info_once(
@@ -1981,7 +1991,11 @@ class EngineArgs:
                 )
             return False
 
-        if "use_local_argmax_reduction" not in self.speculative_config:
+        # Qwen4Exp resolves local argmax using the final draft config.
+        if (
+            model_config.hf_config.model_type not in ("qwen4_exp", "qwen4_exp_text")
+            and "use_local_argmax_reduction" not in self.speculative_config
+        ):
             self.speculative_config["use_local_argmax_reduction"] = True
             profile_updates.append("speculative_config.use_local_argmax_reduction=True")
 
@@ -2003,9 +2017,12 @@ class EngineArgs:
 
     def _set_sm70_mtp_cudagraph_defaults(self) -> None:
         # With no explicit sequence limit, VllmConfig sizes the graphs from
-        # the resolved scheduler capacity.
+        # the resolved scheduler capacity. It also sizes them for a split MTP
+        # request cap: only VllmConfig knows whether the drafter graphs are
+        # split and the final token budget.
         if (
             self.max_num_seqs is None
+            or self.kernel_config.sm70_mtp_graph_max_requests is not None
             or self.cudagraph_capture_sizes is not None
             or self.max_cudagraph_capture_size is not None
             or self.compilation_config.cudagraph_capture_sizes is not None
@@ -2018,15 +2035,19 @@ class EngineArgs:
         decode_query_len = (
             int(self.speculative_config.get("num_speculative_tokens") or 0) + 1
         )
+        graph_sizes = self.kernel_config.sm70_graph_sizes
         if envs.VLLM_SM70_MTP_SPLIT_DRAFT_CUDAGRAPHS:
             sizes = _sm70_mtp_cudagraph_capture_sizes(
-                self.max_num_seqs, decode_query_len
+                self.max_num_seqs,
+                decode_query_len,
+                graph_sizes=graph_sizes,
             )
         else:
             graph_mode = self.compilation_config.cudagraph_mode
             sizes = _sm70_speculative_cudagraph_capture_sizes(
                 self.max_num_seqs,
                 decode_query_len,
+                graph_sizes=graph_sizes,
                 include_mixed_prefill=(
                     self.mixed_prefill_step_latency_ms > 0
                     and (graph_mode is None or graph_mode.has_piecewise_cudagraphs())
@@ -2093,6 +2114,7 @@ class EngineArgs:
             self.tensor_parallel_size,
             disable_custom_all_reduce=self.disable_custom_all_reduce,
             serving=api_server,
+            decode_context_parallel_size=self.decode_context_parallel_size,
         )
         # The profile controls whether the 1Cat MTP defaults apply.
         revolta_profile_enabled = model_profile is not None and ctx.admitted
@@ -2664,6 +2686,7 @@ class EngineArgs:
             attention_config=attention_config,
             mamba_config=mamba_config,
             kernel_config=kernel_config,
+            prefill_lane_config=self.prefill_lane_config,
             lora_config=lora_config,
             speculative_config=speculative_config,
             structured_outputs_config=self.structured_outputs_config,
@@ -2681,6 +2704,7 @@ class EngineArgs:
             revolta_profile_serving=revolta_profile_serving,
             weight_transfer_config=self.weight_transfer_config,
             shutdown_timeout=self.shutdown_timeout,
+            shutdown_engine_grace=self.shutdown_engine_grace,
             shutdown_reap_timeout=self.shutdown_reap_timeout,
             watchdog_config=self.watchdog_config,
         )
@@ -2700,6 +2724,8 @@ class EngineArgs:
             cpu_kv_bytes=cpu_kv_offload_bytes(config)
             * parallel_config.data_parallel_size_local,
             config=config if current_platform.is_cuda() else None,
+            local_worker_count=parallel_config.local_world_size
+            * parallel_config.data_parallel_size_local,
         )
 
         return config

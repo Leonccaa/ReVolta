@@ -6,6 +6,7 @@ import ast
 import importlib.util
 import json
 import os
+from dataclasses import asdict
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -15,6 +16,7 @@ import pytest
 import torch
 
 from vllm import envs
+from vllm.config.kernel import Sm70QsaTuningConfig
 from vllm.revolta_profiles import qwen_qsa
 from vllm.revolta_profiles.qwen4_35b_a3b import Qwen4_35BA3BProfile
 
@@ -39,6 +41,7 @@ COMMON = {
     "VLLM_1CAT_DISABLE_SM70_MTP_DEFAULTS": "1",
     "VLLM_QWEN3NEXT_ENABLE_SHARED_MOE_OVERLAP": "0",
     "VLLM_SM70_CAR_VMM_SAFE": "1",
+    "VLLM_WORKER_MALLOC_MMAP_THRESHOLD": "1048576",
 }
 AWQ = {
     "VLLM_SM70_AWQ_QWEN38_QPN_M1": "1",
@@ -107,14 +110,14 @@ def model_profile(config):
     return get_revolta_model_profile(config)
 
 
-def apply_profile(module, config, tp, *, is_sm70, **kwargs):
+def apply_profile(module, config, tp, *, is_sm70, dcp=1, **kwargs):
     """The common gate, then the model class's environment defaults written
     through the given profile module (isolated state)."""
     profile = model_profile(config)
     if not (
         is_sm70
-        and tp == 4
         and profile is not None
+        and profile.admits_parallel(tp, dcp)
         and profile.has_qsa_capability(config)
         and config.dtype == torch.float16
     ):
@@ -167,6 +170,9 @@ def test_defaults_by_format_and_interconnect(profile, quantization, mode):
                 "VLLM_V2_CUDAGRAPH_MEM_MIB": "700",
             }
         )
+    if mode == "no_p2p":
+        # The tiers were measured with the custom all-reduce.
+        expected.pop("VLLM_V2_CUDAGRAPH_MEM_MIB", None)
     assert {
         k: v
         for k, v in os.environ.items()
@@ -211,6 +217,7 @@ def apply_hy4(config, *, serving=True, mode="pex_p2p"):
         admitted=True,
         interconnect_mode=mode,
         serving=serving,
+        tensor_parallel_size=4,
     )
     get_revolta_model_profile(config).refine_config(
         SimpleNamespace(model_config=config), ctx
@@ -235,6 +242,8 @@ def test_hy4_only_gets_shared_profile_defaults(
     expected = dict(HY4) if serving else {}
     if mode != "no_p2p":
         expected["VLLM_SM70_CAR_VMM_SAFE"] = "1"
+    else:
+        expected.pop("VLLM_V2_CUDAGRAPH_MEM_MIB", None)
     assert applied == expected
     audit = json.loads(
         hy4_profile.profile_audit(enabled=True, quantization=quantization)
@@ -371,6 +380,91 @@ def test_qwen4_35b_fp8_takes_the_nvlink_profile(
     assert (os.environ.get("VLLM_SM70_NVLINK_HC") == "1") is expected
 
 
+@pytest.mark.parametrize(
+    ("config", "mode", "expected"),
+    [
+        (lambda: _qwen4_35b("fp8"), "pex_p2p", True),
+        (lambda: _qwen4_35b("fp8"), "nvlink", True),
+        (lambda: _qwen4_35b("fp8"), "no_p2p", True),
+        # The frontend did not see the placement.
+        (lambda: _qwen4_35b("fp8"), None, False),
+        # PCIe does not depend on the expert format.
+        (_qwen4_35b, "pex_p2p", True),
+        (model, "pex_p2p", True),
+        (model, "no_p2p", True),
+        (model, "nvlink", True),
+        (model, None, False),
+    ],
+)
+def test_hc_sp_default_by_model_and_interconnect(
+    profile, monkeypatch, config, mode, expected
+):
+    monkeypatch.delenv("VLLM_SM70_INTERCONNECT", raising=False)
+    target = config()
+    assert model_profile(target).hc_sp_default(target, mode) is expected
+
+
+@pytest.mark.skip_global_cleanup
+@pytest.mark.parametrize(
+    ("mode", "device_ids", "flags", "expected"),
+    [
+        ("pex_p2p", (0, 1, 2, 3), [], {"value": True, "source": "profile"}),
+        ("no_p2p", (0, 1, 2, 3), [], {"value": True, "source": "profile"}),
+        (
+            "pex_p2p",
+            (0, 1, 2, 3),
+            ["--no-enable-hc-sp"],
+            {"value": False, "source": "explicit"},
+        ),
+        # Without the placement the PCIe modes are the frontend's fallbacks.
+        ("pex_p2p", (), [], None),
+        ("no_p2p", (), [], None),
+    ],
+)
+def test_engineargs_qwen4_35b_hc_sp_on_pcie(
+    profile,
+    monkeypatch,
+    tmp_path,
+    sm70_serving_resolution,
+    mode,
+    device_ids,
+    flags,
+    expected,
+):
+    from vllm import revolta_profile
+    from vllm.platforms import current_platform
+    from vllm.revolta_profiles import REVOLTA_MODEL_PROFILES
+
+    monkeypatch.setattr(revolta_profile, "frontend_interconnect_mode", lambda **_: mode)
+    monkeypatch.setattr(revolta_profile, "local_tp4_device_ids", lambda _: device_ids)
+    monkeypatch.setattr(
+        current_platform, "has_device_capability", lambda cap: cap == 70
+    )
+    monkeypatch.setattr(
+        current_platform,
+        "is_device_capability",
+        lambda cap, device_id=0: cap in (70, (7, 0)),
+    )
+    audit = Mock(wraps=profile.profile_audit)
+    monkeypatch.setattr(revolta_profile, "profile_audit", audit)
+    qwen4 = {
+        "hidden_size": 2048,
+        "linear_num_key_heads": 16,
+        "linear_num_value_heads": 32,
+        "linear_key_head_dim": 128,
+        "linear_value_head_dim": 128,
+    }
+    args, context = hybrid_serving_args(
+        profile, monkeypatch, tmp_path, "mtp", flags, {}, target_text=qwen4
+    )
+    monkeypatch.setitem(
+        REVOLTA_MODEL_PROFILES, "Qwen3NextForCausalLM", Qwen4_35BA3BProfile
+    )
+    config = args.create_engine_config(usage_context=context)
+    assert config.parallel_config.enable_hc_sp is bool(expected and expected["value"])
+    assert audit.call_args.kwargs["config_values"].get("enable_hc_sp") == expected
+
+
 def test_qwen4_35b_native_gdn_verifier_override_survives(profile, monkeypatch):
     name = "VLLM_SM70_MTP_GDN_NATIVE_VERIFY"
     monkeypatch.setenv(name, "0")
@@ -500,7 +594,11 @@ def test_qwen4_35b_mtp_decode_route_override_survives(profile, monkeypatch):
 
 def test_qwen4_35b_spec_kernel_defaults_keep_explicit_values():
     from vllm import revolta_profile
-    from vllm.config.kernel import KernelConfig
+    from vllm.config.kernel import (
+        KernelConfig,
+        Sm70GdnTuningConfig,
+        Sm70PleTuningConfig,
+    )
 
     def config(method, **kernel):
         return SimpleNamespace(
@@ -514,7 +612,11 @@ def test_qwen4_35b_spec_kernel_defaults_keep_explicit_values():
             config.kernel_config, Qwen4_35BA3BProfile.kernel_config_defaults(config)
         )
 
-    assert not Qwen4_35BA3BProfile.kernel_config_defaults(config(None))
+    assert Qwen4_35BA3BProfile.kernel_config_defaults(config(None)) == {
+        "sm70_gdn_tuning": Sm70GdnTuningConfig(),
+        "sm70_ple_tuning": Sm70PleTuningConfig(),
+        **qwen_qsa.sm70_qsa_tuning_defaults(),
+    }
     assert Qwen4_35BA3BProfile.kernel_config_defaults(config("dflash"))
     resolved = config("mtp", sm70_qsa_input_batch=False)
     values = apply(resolved)
@@ -528,7 +630,105 @@ def test_qwen4_35b_spec_kernel_defaults_keep_explicit_values():
     assert apply(resolved) == values
 
 
-@pytest.mark.parametrize("tp", [1, 2, 8])
+PROFILE_KERNEL_FIELDS = (
+    "sm70_hc_ll_async",
+    "sm70_sparse_target_sampling",
+    "sm70_qsa_device_history",
+    "sm70_qsa_input_batch",
+    "sm70_hc_down_fixed_order",
+    "sm70_hc_single_copy",
+    "sm70_qsa_paged_h6_dcp1",
+)
+
+
+@pytest.mark.parametrize("name", PROFILE_KERNEL_FIELDS)
+@pytest.mark.parametrize("how", ["constructor", "assigned", "unset"])
+def test_profile_kernel_fields_keep_values_set_after_construction(name, how):
+    from vllm import revolta_profile
+    from vllm.config.kernel import KernelConfig
+
+    assert revolta_profile.PROFILE_KERNEL_FIELDS == PROFILE_KERNEL_FIELDS
+
+    kernel = KernelConfig(**({name: False} if how == "constructor" else {}))
+    if how == "assigned":
+        # Assigning a field after building EngineArgs is a supported way to
+        # configure the engine from Python (#521).
+        setattr(kernel, name, False)
+    values = revolta_profile.apply_kernel_defaults(kernel, {name: True})
+    explicit = how != "unset"
+    assert getattr(kernel, name) is (not explicit)
+    assert values[name] == {
+        "value": not explicit,
+        "source": "explicit" if explicit else "profile",
+    }
+    # A second resolution keeps both the value and its source.
+    assert revolta_profile.apply_kernel_defaults(kernel, {name: True}) == values
+
+
+def test_unset_profile_kernel_fields_resolve_to_false():
+    from vllm import revolta_profile
+    from vllm.config.kernel import KernelConfig
+
+    kernel = KernelConfig(sm70_hc_single_copy=True)
+    assert kernel.sm70_qsa_device_history is None
+    revolta_profile.resolve_unset_kernel_fields(kernel)
+    for name in revolta_profile.PROFILE_KERNEL_FIELDS:
+        assert getattr(kernel, name) is (name == "sm70_hc_single_copy")
+    # A field resolved to False is the profile's, so a later resolution may
+    # still fill it, while the explicit True stays.
+    values = revolta_profile.apply_kernel_defaults(
+        kernel, {"sm70_qsa_device_history": True, "sm70_hc_single_copy": False}
+    )
+    assert kernel.sm70_qsa_device_history is True
+    assert values["sm70_hc_single_copy"]["source"] == "explicit"
+
+
+@pytest.mark.parametrize("filled", [False, True])
+def test_profile_kernel_fields_keep_values_assigned_after_resolution(filled):
+    from vllm import revolta_profile
+    from vllm.config.kernel import KernelConfig
+
+    # A resolved config reused for another engine: the first resolution filled
+    # the field, then the user changed it before the second one.
+    kernel = KernelConfig()
+    name = "sm70_sparse_target_sampling"
+    if filled:
+        revolta_profile.apply_kernel_defaults(kernel, {name: "device_top64"})
+    else:
+        revolta_profile.resolve_unset_kernel_fields(kernel)
+    assigned = not filled
+    setattr(kernel, name, assigned)
+    values = revolta_profile.apply_kernel_defaults(kernel, {name: "device_top64"})
+    assert getattr(kernel, name) is assigned
+    assert values[name] == {"value": assigned, "source": "explicit"}
+
+
+@pytest.mark.parametrize("profile_in_second", [False, True])
+def test_profile_kernel_fields_keep_values_over_three_resolutions(
+    profile_in_second,
+):
+    from vllm import revolta_profile
+    from vllm.config.kernel import KernelConfig
+
+    # One config resolved three times: no profile sets the field (False is
+    # filled in), the user sets True, then the user sets False again. The
+    # last False is the user's even though it equals the first filled value.
+    kernel = KernelConfig()
+    name = "sm70_sparse_target_sampling"
+    revolta_profile.resolve_unset_kernel_fields(kernel)
+    kernel.sm70_sparse_target_sampling = True
+    if profile_in_second:
+        revolta_profile.apply_kernel_defaults(kernel, {name: "device_top64"})
+    revolta_profile.resolve_unset_kernel_fields(kernel)
+    assert kernel.sm70_sparse_target_sampling is True
+    kernel.sm70_sparse_target_sampling = False
+    values = revolta_profile.apply_kernel_defaults(kernel, {name: "device_top64"})
+    revolta_profile.resolve_unset_kernel_fields(kernel)
+    assert kernel.sm70_sparse_target_sampling is False
+    assert values[name] == {"value": False, "source": "explicit"}
+
+
+@pytest.mark.parametrize("tp", [1, 2, 3, 8])
 def test_other_tp_does_not_mutate_environment(profile, tp):
     assert not apply_profile(profile, model(), tp, is_sm70=True)
     assert set(os.environ) <= {"PYTEST_CURRENT_TEST"}
@@ -594,7 +794,7 @@ def test_sources_after_upstream_auto_defaults(profile, monkeypatch):
         "value": "0",
         "source": "upstream_default",
     }
-    assert len(audit["values"]) == 53
+    assert len(audit["values"]) == 54
     assert audit["values"][FP16[0]]["source"] == "upstream_default"
     assert audit["values"]["NCCL_GRAPH_REGISTER"]["source"] == "upstream_default"
     assert audit["values"]["VLLM_SM70_AWQ_QWEN38_GROUPED_QPN_SPLIT"] == {
@@ -1007,6 +1207,10 @@ def hybrid_serving_args(
 
     monkeypatch.setattr(arg_utils, "current_platform", CpuPlatform())
     monkeypatch.setattr(current_platform, "is_cuda", lambda: True)
+    # Platforms without a GPU have no device count; the TP4 probe needs one.
+    # A real count, or one a test set, stays.
+    if current_platform.device_count is None:
+        monkeypatch.setattr(current_platform, "device_count", lambda: 4)
     monkeypatch.setattr(revolta_profile, "all_visible_devices_sm70", lambda: active)
     monkeypatch.setattr(
         revolta_profile, "_apply_profile_defaults", profile._apply_profile_defaults
@@ -1820,7 +2024,9 @@ def test_frontend_interconnect_mode_and_audit(
     # With no local device IDs the frontend only has the explicit policy.
     if requested is not None:
         monkeypatch.setenv("VLLM_SM70_INTERCONNECT", requested)
-    mode = profile.frontend_interconnect_mode(disable_custom_all_reduce=disabled)
+    mode = profile.frontend_interconnect_mode(
+        tensor_parallel_size=4, disable_custom_all_reduce=disabled
+    )
     assert mode == expected
     assert apply_profile(profile, model(), 4, is_sm70=True, interconnect_mode=mode)
     assert ("VLLM_SM70_CAR_VMM_SAFE" in os.environ) == (expected != "no_p2p")
@@ -1829,7 +2035,71 @@ def test_frontend_interconnect_mode_and_audit(
     # policy must not read "pex_p2p" while the workers log nvlink.
     assert audit["interconnect_mode"] == logged
     assert audit["interconnect_policy"] == ("auto" if requested is None else requested)
-    assert len(audit["values"]) == 53
+    assert len(audit["values"]) == 54
+
+
+def test_frontend_nccl_override_applies_to_tp4_only(profile, monkeypatch):
+    # Workers honor it on TP4 only: a TP2 NVLink pair keeps the custom
+    # all-reduce, and the reserve tiers measured with it.
+    monkeypatch.setenv("VLLM_SM70_INTERCONNECT", "nccl")
+    assert profile.frontend_interconnect_mode(tensor_parallel_size=4) == "no_p2p"
+    assert profile.frontend_interconnect_mode(tensor_parallel_size=2) == "pex_p2p"
+
+
+@pytest.mark.skip_global_cleanup
+def test_engineargs_cross_root_withdraws_custom_ar_defaults(
+    profile, monkeypatch, tmp_path, sm70_serving_resolution
+):
+    # Auto policy on TP4 GPUs under different PCIe roots: EngineArgs applies
+    # the defaults under the PCIe fallback, VllmConfig then sees the placement
+    # and takes the custom all-reduce defaults back.
+    from vllm import revolta_profile
+    from vllm.platforms import current_platform
+
+    monkeypatch.setattr(revolta_profile, "local_tp4_device_ids", lambda _: (0, 1, 2, 3))
+    monkeypatch.setattr(revolta_profile, "_cuda_ids_name_nvml_devices", lambda _: True)
+    monkeypatch.setattr(
+        revolta_profile,
+        "_select_sm70_interconnect",
+        lambda *_: SimpleNamespace(mode="no_p2p"),
+    )
+    monkeypatch.setattr(current_platform, "device_count", lambda: 4)
+    # Without a GPU the platform turns the custom all-reduce off, which
+    # would reach no_p2p without the topology.
+    monkeypatch.setattr(current_platform, "use_custom_allreduce", lambda: True)
+    monkeypatch.setattr(
+        current_platform, "has_device_capability", lambda cap: cap == 70
+    )
+    monkeypatch.setattr(
+        current_platform,
+        "is_device_capability",
+        lambda cap, device_id=0: cap in (70, (7, 0)),
+    )
+    names = ("VLLM_SM70_CAR_VMM_SAFE", "VLLM_V2_CUDAGRAPH_MEM_MIB")
+    before: list[dict] = []
+    # The helper writes through the fixture's module; take back through it.
+    withdraw = profile.withdraw_custom_ar_defaults
+
+    def record_then_withdraw():
+        before.append({name: os.environ.get(name) for name in names})
+        withdraw()
+
+    monkeypatch.setattr(
+        revolta_profile, "withdraw_custom_ar_defaults", record_then_withdraw
+    )
+    args, context = hybrid_serving_args(profile, monkeypatch, tmp_path, "mtp", [], {})
+    args.create_engine_config(usage_context=context)
+    # Written before the placement was known, then taken back.
+    assert before and all(before[0].values()), before
+    assert not any(name in os.environ for name in names)
+
+
+def test_no_p2p_keeps_an_explicit_graph_reserve(profile, monkeypatch):
+    # Set after import vllm, before the config is built.
+    monkeypatch.setenv("VLLM_V2_CUDAGRAPH_MEM_MIB", "860")
+    profile.withdraw_custom_ar_defaults()
+    assert os.environ["VLLM_V2_CUDAGRAPH_MEM_MIB"] == "860"
+    assert profile.value_source("VLLM_V2_CUDAGRAPH_MEM_MIB") == "environment"
 
 
 def _applied_profile(profile, monkeypatch, requested, disabled):
@@ -1840,7 +2110,9 @@ def _applied_profile(profile, monkeypatch, requested, disabled):
         profile._INITIAL_ENV.clear()
         if requested is not None:
             os.environ["VLLM_SM70_INTERCONNECT"] = requested
-        mode = profile.frontend_interconnect_mode(disable_custom_all_reduce=disabled)
+        mode = profile.frontend_interconnect_mode(
+            tensor_parallel_size=4, disable_custom_all_reduce=disabled
+        )
         assert apply_profile(profile, model(), 4, is_sm70=True, interconnect_mode=mode)
         audit = json.loads(profile.profile_audit(enabled=True, interconnect_mode=mode))
         environ = dict(os.environ)
@@ -1945,6 +2217,7 @@ def test_engineargs_nvlink_profile(
                     "sm70_qsa_paged_fp16_h6": False,
                     "sm70_qsa_paged_fp16_h12": False,
                     "sm70_sparse_target_sampling": True,
+                    "compact_window": 32,
                 }
             ),
         ]
@@ -1973,14 +2246,14 @@ def test_engineargs_nvlink_profile(
     assert config.speculative_config.gdn_deferred_commit_metadata is (
         case == "deferred"
     )
-    assert config.parallel_config.enable_hc_sp is enabled
+    # Flash-Next also takes HC sequence parallelism on PCIe.
+    assert config.parallel_config.enable_hc_sp is (case != "explicit")
     assert kernel.sm70_hc_ll_async is enabled
     assert kernel.sm70_qsa_paged_fp16_h6 is enabled
     assert kernel.sm70_qsa_paged_fp16_h12 is (case != "explicit")
+    # Compact MTP sampling is a profile default on every interconnect.
     assert kernel.sm70_sparse_target_sampling == (
-        "device_top64"
-        if case in ("nvlink", "deferred")
-        else case in ("explicit", "assigned")
+        True if case in ("explicit", "assigned") else "device_top64"
     )
     assert envs.VLLM_SM70_NVLINK_HC is enabled
     audit = next(
@@ -2004,10 +2277,38 @@ def test_engineargs_nvlink_profile(
         ):
             assert audit["config_values"][name]["source"] == source
         assert "sm70_qsa_paged_fp16_h12" not in audit["config_values"]
-    elif case in ("pcie", "denied"):
+    assert kernel.compact_window == (32 if case == "explicit" else 64)
+    if case in ("pcie", "denied"):
         assert audit["config_values"] == {
+            "enable_hc_sp": {"value": True, "source": "profile"},
+            "sm70_gdn_tuning": {
+                "value": {
+                    "tail_copy_tokens": [5, 20],
+                    "mixed_qkv_verify_max_tokens": 16,
+                    "mixed_qkv_verify_tail_copy_tokens": [20],
+                    "wide_max_tokens": 64,
+                },
+                "source": "profile",
+            },
+            "sm70_ple_tuning": {
+                "value": {
+                    "ngram_max_tokens": 32,
+                    "ngram_wide_max_tokens": 48,
+                    "ngram_max_requests": 32,
+                    "ngram_cpu_max_tokens": 16,
+                },
+                "source": "profile",
+            },
             "sm70_qsa_paged_int8_h12": {"value": False, "source": "upstream_default"},
             "sm70_skinny_moe": {"value": True, "source": "upstream_default"},
+            "sm70_sparse_target_sampling": {
+                "value": "device_top64",
+                "source": "profile",
+            },
+            "sm70_qsa_tuning": {
+                "value": asdict(Sm70QsaTuningConfig()),
+                "source": "profile",
+            },
         }
 
 
@@ -2040,6 +2341,9 @@ def test_engineargs_int8_qsa_reader_profile(
     from vllm.platforms import current_platform
 
     monkeypatch.setattr(revolta_profile, "frontend_interconnect_mode", lambda **_: mode)
+    # A local TP4 group, independent of the GPUs the test host has.
+    monkeypatch.setattr(revolta_profile, "local_tp4_device_ids", lambda _: (0, 1, 2, 3))
+    monkeypatch.setattr(current_platform, "device_count", lambda: 4)
     monkeypatch.setattr(
         current_platform, "has_device_capability", lambda cap: cap == 70
     )
@@ -2064,7 +2368,108 @@ def test_engineargs_int8_qsa_reader_profile(
     assert config.kernel_config.sm70_qsa_paged_int8_h12 is expected
     values = audit.call_args.kwargs["config_values"]
     assert values[name] == {"value": expected, "source": source}
-    assert ("enable_hc_sp" in values) is (mode == "nvlink")
+    # Flash-Next takes HC sequence parallelism on PCIe and NVLink alike.
+    assert values["enable_hc_sp"] == {"value": True, "source": "profile"}
+
+
+@pytest.mark.skip_global_cleanup
+@pytest.mark.parametrize(
+    ("mode", "method", "kv_dtype", "dcp", "override", "expected"),
+    [
+        ("pex_p2p", "mtp", "int8", 1, None, True),
+        ("pex_p2p", "dflash", "float16", 1, None, True),
+        ("nvlink", "mtp", "float16", 1, None, True),
+        ("pex_p2p", "mtp", "int8", 1, False, False),
+        ("pex_p2p", "mtp", "int8", 2, None, False),
+        ("nvlink", "mtp", "int8", 2, True, True),
+    ],
+)
+def test_engineargs_h6_dcp1_reader_profile(
+    profile,
+    monkeypatch,
+    tmp_path,
+    sm70_serving_resolution,
+    mode,
+    method,
+    kv_dtype,
+    dcp,
+    override,
+    expected,
+):
+    from vllm import revolta_profile
+    from vllm.platforms import current_platform
+
+    monkeypatch.setattr(revolta_profile, "frontend_interconnect_mode", lambda **_: mode)
+    monkeypatch.setattr(revolta_profile, "local_tp4_device_ids", lambda _: (0, 1, 2, 3))
+    monkeypatch.setattr(current_platform, "device_count", lambda: 4)
+    monkeypatch.setattr(
+        current_platform, "has_device_capability", lambda cap: cap == 70
+    )
+    monkeypatch.setattr(
+        current_platform,
+        "is_device_capability",
+        lambda cap, device_id=0: cap in (70, (7, 0)),
+    )
+    audit = Mock(wraps=profile.profile_audit)
+    monkeypatch.setattr(revolta_profile, "profile_audit", audit)
+    name = "sm70_qsa_paged_h6_dcp1"
+    flags = ["--decode-context-parallel-size", str(dcp), "--kv-cache-dtype", kv_dtype]
+    if override is not None:
+        flags += ["--kernel-config", json.dumps({name: override})]
+    args, context = hybrid_serving_args(
+        profile, monkeypatch, tmp_path, method, flags, {}
+    )
+    config = args.create_engine_config(usage_context=context)
+    # Flash-Next turns the H6 reader on with DCP1; an explicit value wins.
+    assert config.kernel_config.sm70_qsa_paged_h6_dcp1 is expected
+    if override is not None:
+        assert name not in config.kernel_config._profile_values
+    elif dcp == 1:
+        values = audit.call_args.kwargs["config_values"]
+        assert values[name] == {"value": True, "source": "profile"}
+
+
+@pytest.mark.skip_global_cleanup
+@pytest.mark.parametrize(
+    ("max_requests", "verifier", "draft"),
+    [
+        (None, [5, 10, 15, 20, 25, 30, 35, 40, 60, 80], 16),
+        (8, [5, 10, 15, 20, 25, 30, 35, 40], 8),
+        (32, [5, 10, 15, 20, 25, 30, 35, 40, 60, 80, 160], 32),
+    ],
+)
+def test_split_mtp_graphs_follow_the_request_cap(
+    profile,
+    monkeypatch,
+    tmp_path,
+    sm70_serving_resolution,
+    max_requests,
+    verifier,
+    draft,
+):
+    # VllmConfig sizes the split verifier graphs from the cap and the drafter
+    # graphs follow them. The CPU fixture skips the final budget trimming.
+    from vllm import revolta_profile
+    from vllm.v1.worker.gpu.cudagraph_utils import (
+        _split_sm70_mtp_manager_capture_sizes,
+    )
+
+    monkeypatch.setattr(
+        revolta_profile, "frontend_interconnect_mode", lambda **_: "pex_p2p"
+    )
+    flags = ["--max-num-seqs", "32"]
+    if max_requests is not None:
+        kernel = {"sm70_mtp_graph_max_requests": max_requests}
+        flags += ["--kernel-config", json.dumps(kernel)]
+    args, context = hybrid_serving_args(
+        profile, monkeypatch, tmp_path, "mtp", flags, {}
+    )
+    monkeypatch.setenv("VLLM_SM70_MTP_SPLIT_DRAFT_CUDAGRAPHS", "1")
+    config = args.create_engine_config(usage_context=context)
+    compilation = config.compilation_config
+    assert compilation.cudagraph_capture_sizes == verifier
+    assert compilation.max_cudagraph_capture_size == verifier[-1]
+    assert _split_sm70_mtp_manager_capture_sizes(config, 1)[-1] == draft
 
 
 @pytest.mark.parametrize(
@@ -2191,6 +2596,40 @@ def test_fp8_dflash_takes_the_nvfp4_graph_defaults(profile, method, kv, reserve,
     )
     assert os.environ.get(GRAPH_RESERVE) == reserve
     assert os.environ.get(TAIL_GRAPHS) == tail
+
+
+@pytest.mark.parametrize(
+    ("kv", "schedule", "k", "tp", "mode", "expected"),
+    [
+        # Measured 0.48 GiB per rank (FP8 + MTP3 with a schedule, INT8 cache,
+        # TP4, custom all-reduce): the NVFP4 MTP tiers, by schedule and draft
+        # count as for NVFP4.
+        ("int8", None, 3, 4, "pex_p2p", "600"),
+        ("fp8_per_token_head", None, 3, 4, "pex_p2p", "600"),
+        ("int8", [(1, 3, 4), (4, 8, 3)], 4, 4, "pex_p2p", "705"),
+        ("int8", [(1, 8, 5)], 5, 4, "nvlink", "800"),
+        # NCCL (no_p2p) took 0.84 GiB, above every tier; scalar KV and TP2
+        # are not measured: the profiled peak, as before.
+        ("int8", [(1, 3, 4), (4, 8, 3)], 4, 4, "no_p2p", None),
+        ("float16", None, 3, 4, "pex_p2p", None),
+        ("int8", None, 3, 2, "pex_p2p", None),
+    ],
+)
+def test_qwen4_35b_fp8_mtp_takes_the_nvfp4_graph_tiers(
+    profile, kv, schedule, k, tp, mode, expected
+):
+    assert apply_profile(
+        profile,
+        _qwen4_35b("fp8"),
+        tp,
+        is_sm70=True,
+        speculative_method="mtp",
+        kv_cache_dtype=kv,
+        num_speculative_tokens_per_batch_size=schedule,
+        num_speculative_tokens=k,
+        interconnect_mode=mode,
+    )
+    assert os.environ.get(GRAPH_RESERVE) == expected
 
 
 def test_resolved_kv_dtype_refines_the_reserve(profile):
@@ -2499,7 +2938,11 @@ def test_vllmconfig_profile_receives_the_speculative_method(profile, monkeypatch
         scheduler_config=SimpleNamespace(mixed_prefill_step_latency_ms=5.0),
     )
     ctx = RevoltaProfileContext(
-        is_sm70=True, admitted=True, interconnect_mode="pex_p2p", serving=True
+        is_sm70=True,
+        admitted=True,
+        interconnect_mode="pex_p2p",
+        serving=True,
+        tensor_parallel_size=4,
     )
     cls.refine_config(config, ctx)
     cls.refine_resolved_config(config, ctx)
@@ -2525,7 +2968,11 @@ def admit_mock_model(monkeypatch, architecture):
         revolta_profiles,
         "revolta_profile_context",
         lambda *a, **k: RevoltaProfileContext(
-            is_sm70=True, admitted=True, interconnect_mode="pex_p2p", serving=False
+            is_sm70=True,
+            admitted=True,
+            interconnect_mode="pex_p2p",
+            serving=False,
+            tensor_parallel_size=4,
         ),
     )
 
@@ -2570,3 +3017,197 @@ def test_speculative_draft_keeps_target_graph_reserve(profile, monkeypatch, tmp_
     assert draft.cache_config.cache_dtype == "float16"
     assert os.environ[GRAPH_RESERVE] == "600"
     apply_kernel.assert_called_once()
+
+
+def test_qwen4_35b_admits_tp2_with_the_tp4_defaults(profile):
+    config = _qwen4_35b()
+    for method in (None, "mtp", "dflash"):
+        tp4 = Qwen4_35BA3BProfile.env_defaults(config, 4, speculative_method=method)
+        tp2 = Qwen4_35BA3BProfile.env_defaults(config, 2, speculative_method=method)
+        assert tp2 == tp4
+    # Only the graph reserve of NVFP4 + MTP with a planar cache differs.
+    nvfp4 = _qwen4_35b("modelopt_fp4")
+    for kv in ("int8", "float16"):
+        tp4, tp2 = (
+            Qwen4_35BA3BProfile.env_defaults(
+                nvfp4,
+                tp,
+                speculative_method="mtp",
+                kv_cache_dtype=kv,
+                num_speculative_tokens_per_batch_size=[(1, 1, 3), (2, 4, 2)],
+                num_speculative_tokens=3,
+            )
+            for tp in (4, 2)
+        )
+        if kv == "int8":
+            assert tp4[GRAPH_RESERVE] == "705" and tp2[GRAPH_RESERVE] == "1500"
+            tp2[GRAPH_RESERVE] = tp4[GRAPH_RESERVE]
+        assert tp2 == tp4
+    assert Qwen4_35BA3BProfile.admits_parallel(2, 1)
+    assert Qwen4_35BA3BProfile.admits_parallel(4, 1)
+    assert apply_profile(profile, config, 2, is_sm70=True)
+    assert os.environ
+
+
+@pytest.mark.parametrize("mode", ["pex_p2p", "no_p2p"])
+@pytest.mark.parametrize(
+    ("size", "reserve"),
+    [(16, 350), (17, 1500), (None, 1500)],
+)
+def test_qwen4_35b_tp2_graph_reserve_follows_the_largest_capture(
+    profile, size, reserve, mode
+):
+    # Tiers by the largest configured capture size; a larger size, or one not
+    # known yet, takes the next larger tier. On NCCL too (no_p2p, e.g. the
+    # custom all-reduce off): its profiled peak undercounts the graphs.
+    defaults = Qwen4_35BA3BProfile.env_defaults(
+        _qwen4_35b("modelopt_fp4"),
+        2,
+        interconnect_mode=mode,
+        speculative_method="mtp",
+        kv_cache_dtype="int8",
+        num_speculative_tokens_per_batch_size=[(1, 1, 3), (2, 4, 2)],
+        num_speculative_tokens=3,
+        max_cudagraph_capture_size=size,
+    )
+    assert defaults[GRAPH_RESERVE] == str(reserve)
+
+
+@pytest.mark.skip_global_cleanup
+@pytest.mark.parametrize(
+    ("explicit", "captures", "reserve"),
+    [
+        (None, None, "1500"),
+        ("800", None, "800"),
+        # The 16 GB recipe: graphs of up to 16 tokens.
+        (None, [4, 8, 16], "350"),
+        ("200", [4, 8, 16], "200"),
+    ],
+)
+def test_qwen4_35b_tp2_graph_reserve_through_the_engine_config(
+    profile, monkeypatch, tmp_path, explicit, captures, reserve
+):
+    # Both profile calls (EngineArgs, then VllmConfig with the resolved KV
+    # dtype and speculative method) leave the TP2 reserve in the environment;
+    # explicit capture sizes select the tier, and an explicit value still wins.
+    from vllm.platforms import current_platform
+
+    # A V100 pair with the custom all-reduce, as measured. Without a GPU the
+    # platform turns it off and VllmConfig resolves no_p2p, which keeps the
+    # same tier.
+    monkeypatch.setattr(current_platform, "use_custom_allreduce", lambda: True)
+    monkeypatch.setattr(current_platform, "device_count", lambda: 2)
+    if explicit is not None:
+        monkeypatch.setenv(GRAPH_RESERVE, explicit)
+    args, context = hybrid_serving_args(
+        profile,
+        monkeypatch,
+        tmp_path,
+        "mtp",
+        ["--tensor-parallel-size", "2", "--kv-cache-dtype", "int8"]
+        + (
+            [
+                "--max-num-seqs",
+                "4",
+                "--compilation-config",
+                json.dumps({"cudagraph_capture_sizes": captures}),
+            ]
+            if captures
+            else []
+        ),
+        {"num_speculative_tokens": 3},
+        serving=False,
+    )
+    target = args.create_model_config()
+    target.model_arch_config.architectures = ["Qwen4MoeForConditionalGeneration"]
+    target.quantization = "modelopt_fp4"
+    target.hf_config.quantization_config = {
+        "quant_method": "modelopt",
+        "quant_algo": "NVFP4",
+        "group_size": 16,
+    }
+    target.hf_text_config.update(dict(Qwen4_35BA3BProfile.GDN_SHAPE))
+    config = args.create_engine_config(usage_context=context)
+    assert config.parallel_config.tensor_parallel_size == 2
+    assert config.cache_config.cache_dtype == "int8"
+    assert config.speculative_config.method == "mtp"
+    assert os.environ[GRAPH_RESERVE] == reserve
+
+
+@pytest.mark.parametrize("tp", [1, 2, 3, 8])
+def test_qwen4_35b_tp2_needs_dcp1(profile, tp):
+    assert not Qwen4_35BA3BProfile.admits_parallel(tp, 2)
+    assert not apply_profile(profile, _qwen4_35b(), tp, is_sm70=True, dcp=2)
+    assert set(os.environ) <= {"PYTEST_CURRENT_TEST"}
+
+
+@pytest.mark.parametrize("which", ["qfn", "hy4"])
+def test_other_models_still_admit_tp4_only(profile, which):
+    cls = qwen38_flash_next() if which == "qfn" else model_profile(hy4_model())
+    assert cls is not None and cls is not Qwen4_35BA3BProfile
+    assert cls.admits_parallel(4, 1) and not cls.admits_parallel(2, 1)
+
+
+@pytest.mark.parametrize(
+    "profile_name,expected,tp,reserve",
+    [("flash_next", 20, 4, 64), ("qwen4", 1, 4, 64), ("qwen4", 1, 2, 192)],
+)
+@pytest.mark.parametrize("mode", ["pex_p2p", "no_p2p", "nvlink"])
+def test_lane_main_coresident_sms(profile_name, expected, tp, reserve, mode):
+    from vllm.revolta_profiles import RevoltaProfileContext
+    from vllm.revolta_profiles.qwen38_flash_next import Qwen38FlashNextProfile
+
+    profile = {"flash_next": Qwen38FlashNextProfile, "qwen4": Qwen4_35BA3BProfile}
+    ctx = RevoltaProfileContext(
+        is_sm70=True,
+        admitted=True,
+        interconnect_mode=mode,
+        serving=True,
+        tensor_parallel_size=tp,
+    )
+    lane = {
+        "enabled": True,
+        "main_coresident_sms": expected,
+        "chunk_tokens": 8192,
+        "multimodal": True,
+        "post_kv_reserve_mib": reserve,
+        # One state block (1632 / 1072 tokens) beside 16 decodes with 7 drafts,
+        # and the two blocks the main path reads in two such steps.
+        "main_step_tokens": 1760 if profile_name == "flash_next" else 1200,
+        "min_prompt_tokens": 3264 if profile_name == "flash_next" else 2144,
+    }
+    if profile_name == "qwen4":
+        lane["peer_copy_staging_mib"] = 32
+        # Graphs remove kernel launches, which the lane waits on over NVLink.
+        lane["cuda_graphs"] = mode == "nvlink"
+    assert profile[profile_name].prefill_lane_defaults(ctx) == lane
+
+
+@pytest.mark.parametrize("mode", ["pex_p2p", "no_p2p", "nvlink"])
+@pytest.mark.parametrize("given", [None, False, True])
+def test_lane_cuda_graphs_on_over_nvlink_unless_given(mode, given):
+    from vllm.config.lane import PrefillLaneConfig
+    from vllm.revolta_profiles import RevoltaProfileContext
+
+    ctx = RevoltaProfileContext(
+        is_sm70=True,
+        admitted=True,
+        interconnect_mode=mode,
+        serving=True,
+        tensor_parallel_size=4,
+    )
+    lane = PrefillLaneConfig(cuda_graphs=given)
+    lane.resolve(Qwen4_35BA3BProfile.prefill_lane_defaults(ctx))
+    assert lane.cuda_graphs is (mode == "nvlink" if given is None else given)
+
+
+def test_sm70_sizing_groups_leave_the_hash_at_defaults():
+    from vllm.config.kernel import KernelConfig, Sm70GraphSizesConfig
+
+    base = KernelConfig().compute_hash()
+    explicit = KernelConfig(sm70_graph_sizes=Sm70GraphSizesConfig()).compute_hash()
+    assert explicit == base
+    tuned = KernelConfig(
+        sm70_graph_sizes={"decode_request_sizes": [1, 2, 4]}
+    ).compute_hash()
+    assert tuned != base

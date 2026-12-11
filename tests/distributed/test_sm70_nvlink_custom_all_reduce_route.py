@@ -1,32 +1,25 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""SM70 TP4 NVLink sum2 routing (CPU-only checks).
+"""SM70 TP4 NVLink push and ordinary custom AR routing (CPU-only)."""
 
-On an NVLink-connected group of four V100s the ordinary all-reduce keeps the
-admission it had: custom below the 8 MiB dispatch ceiling, in eager mode and
-inside CUDA graphs. Only sum2 changes. Inside a CUDA graph it keeps its fused
-push kernel at the sizes that have one; every other call adds the two inputs
-locally and takes that ordinary all-reduce, as under a PCIe switch. The generic
-fused sum2 pull it no longer uses was slower than that route at every measured
-size. PCIe-switch TP4, TP2, TP8 and no_p2p keep the routes they already had.
-"""
-
+from dataclasses import replace
 from unittest.mock import Mock
 
 import pytest
 import torch
 
+from vllm.config.kernel import Sm70Tp4PushPolicy
 from vllm.distributed.device_communicators import custom_all_reduce as car
 from vllm.distributed.device_communicators.cuda_communicator import CudaCommunicator
 from vllm.distributed.device_communicators.custom_all_reduce import CustomAllreduce
 
-from .test_sm70_pcie_sum2_route import FLAGS, _cuda, _custom
+from .test_sm70_pcie_sum2_route import _cuda, _custom
 
 # The reference decode payload is [tokens, 2560] FP16, i.e. 5120 bytes per token.
 TOKEN_BYTES = 2560 * torch.float16.itemsize
-# Payloads with a fused sum2 push kernel (_sm70_tp4_push_sum2_size defaults):
-# 5120, 20480, 25600, 40960 and 81920 bytes.
-SUM2_PUSH_TOKENS = (1, 4, 5, 8, 16)
+# 320 KiB cap (the whole slot) at QFN M64. QFN M2 still requires the explicit
+# FASTPATH opt-in.
+SUM2_PUSH_TOKENS = frozenset(range(1, 65)) - {2}
 DISPATCH_MAX_BYTES = 8 * 1024 * 1024
 # csrc/custom_all_reduce.cuh:73,99-100 (MTP4 verifies five rows per request) and
 # csrc/custom_all_reduce.cuh:80-81 (DFlash2 verifies eight positions at once).
@@ -64,12 +57,15 @@ def _rows(tokens: int, dtype: torch.dtype = torch.float16) -> torch.Tensor:
 
 
 def _nvlink_custom(
-    monkeypatch: pytest.MonkeyPatch, *, capturing: bool
+    monkeypatch: pytest.MonkeyPatch, *, capturing: bool, hidden: int = 2560
 ) -> car.CustomAllreduce:
     """The sum2-route fakes, resolved as SM70 TP4 NVLink with push buffers."""
     communicator = _custom(monkeypatch, switch=False, capturing=capturing)
     communicator.interconnect_mode = "nvlink"
     communicator.sm70_nvlink_tp4 = True
+    communicator.sm70_tp4_push_policy = Sm70Tp4PushPolicy.resolve(
+        None, "nvlink", hidden
+    )
     return communicator
 
 
@@ -80,15 +76,28 @@ def test_flag_defaults_off_for_instances_built_without_init() -> None:
     assert object.__new__(CustomAllreduce).sm70_nvlink_tp4 is False
 
 
-def test_sum2_push_sizes_match_the_native_defaults(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    for key in FLAGS:
-        monkeypatch.delenv(key, raising=False)
-    for tokens in range(1, 65):
-        assert car._sm70_tp4_push_sum2_size(tokens * TOKEN_BYTES) is (
-            tokens in SUM2_PUSH_TOKENS
-        )
+@pytest.mark.parametrize("rows", [9, 11, 13, 15, 20, 24, 32, 80, 81])
+def test_qwen4_nvlink_uses_independent_caps(monkeypatch, rows):
+    custom = _nvlink_custom(monkeypatch, capturing=True, hidden=2048)
+    # The NVLink defaults are both the slot size; set different caps so the
+    # ordinary and sum2 decisions are shown to read their own limit.
+    custom.sm70_tp4_push_policy = replace(
+        custom.sm70_tp4_push_policy, max_bytes=320 * 1024, sum2_max_bytes=80 * 1024
+    )
+    del custom.custom_all_reduce, custom.all_reduce_sum2
+    ordinary = Mock()
+    sum2 = Mock()
+    monkeypatch.setattr(car.ops, "all_reduce", ordinary)
+    monkeypatch.setattr(car.ops, "all_reduce_sum2", sum2)
+    inp = torch.ones(rows, 2048, dtype=torch.float16)
+    comm = _cuda(custom)
+    comm.all_reduce(inp)
+    assert ordinary.call_args.args[-1] == int(rows <= 80)
+    comm.all_reduce_sum2(inp, inp)
+    assert sum2.called is (rows <= 20)
+    if sum2.called:
+        assert sum2.call_args.args[-1] == 1
+    comm.pynccl_comm.all_reduce.assert_not_called()
 
 
 @pytest.mark.parametrize(
@@ -222,10 +231,8 @@ def test_nvlink_step_sum2_routes_for_mtp4_and_dflash2(
     comm = _cuda(custom)
     input_a = torch.ones(tokens, 2560, dtype=torch.float16)
     comm.all_reduce_sum2(input_a, input_a)
-    # Fused: one MTP4 request (5 rows) and one or two DFlash2 requests (8 and 16
-    # rows). Every larger batch now takes the local sum instead of the pull.
+    # Every MTP4 and DFlash2 step of up to eight requests fits the 320 KiB cap.
     fused = tokens in SUM2_PUSH_TOKENS
-    assert fused is (tokens in (5, 8, 16))
     assert custom.all_reduce_sum2.called is fused
     assert comm.all_reduce.called is not fused
 

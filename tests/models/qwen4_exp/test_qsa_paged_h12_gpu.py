@@ -279,7 +279,7 @@ def test_h4_hot_pool_matches_triton(dtype, rows):
 
     init_workspace_manager(dev)
     try:
-        _, state = qsa_gpu_history_workspace(rows, width)
+        _, state = qsa_gpu_history_workspace(rows, width, num_heads=q.shape[1])
         qsa_gpu_history(
             q, k, v, indices, table, req, pos, lengths, out, None, **scale_kwargs
         )

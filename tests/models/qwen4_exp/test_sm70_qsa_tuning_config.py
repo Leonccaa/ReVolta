@@ -40,6 +40,10 @@ LEGACY = (
 )
 
 
+def _is_sm70(capability, device_id=None):
+    return capability in (70, (7, 0))
+
+
 @pytest.fixture(autouse=True)
 def default_tuning(monkeypatch):
     envs.disable_envs_cache()
@@ -105,9 +109,7 @@ def _cublas_inputs(rows):
 def test_cublas_row_and_work_floors(monkeypatch):
     monkeypatch.setattr(qsa_ops, "_SM70_INDEXER_CUBLAS", True)
     monkeypatch.setattr(qsa_ops, "_SM70_QSA_SHORT_APPEND", False)
-    monkeypatch.setattr(
-        qsa_ops.current_platform, "is_device_capability", lambda c: c == 70
-    )
+    monkeypatch.setattr(qsa_ops.current_platform, "is_device_capability", _is_sm70)
     assert qsa_ops._use_sm70_qsa_indexer_cublas(*_cublas_inputs(512))
     assert qsa_ops._qsa_indexer_cublas_work_supported(1024, 1024)
     with configure(cublas_min_rows=1024, cublas_min_score_elements=1024**2 + 1):
@@ -192,7 +194,7 @@ def _shared_key_reason(requests, rows):
 
 def test_shared_key_row_bands(monkeypatch):
     monkeypatch.setattr(
-        qsa_shared_key.current_platform, "is_device_capability", lambda c: c == 70
+        qsa_shared_key.current_platform, "is_device_capability", _is_sm70
     )
     monkeypatch.setattr(qsa_shared_key, "load_operator", lambda: True)
     assert _shared_key_reason(1, 8) is None
@@ -236,9 +238,7 @@ def test_indexer_paged_fallback_selects_the_expected_tokens(
     segments = member.startswith("request_segments_")
     monkeypatch.setattr(torch.Tensor, "is_cuda", property(lambda _: True))
     monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
-    monkeypatch.setattr(
-        qsa_ops.current_platform, "is_device_capability", lambda c: c == 70
-    )
+    monkeypatch.setattr(qsa_ops.current_platform, "is_device_capability", _is_sm70)
     monkeypatch.setattr(qsa_ops, "_SM70_INDEXER_CUBLAS", cublas)
     monkeypatch.setattr(qsa_ops, "_SM70_QSA_SHORT_APPEND", False)
     monkeypatch.setattr(qsa_ops, "_SM70_QSA_MTP_TOPK", False)
@@ -300,9 +300,7 @@ def test_short_capture_keeps_long_replay_blocks_visible(monkeypatch):
     capturing = True
     monkeypatch.setattr(torch.Tensor, "is_cuda", property(lambda _: True))
     monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: capturing)
-    monkeypatch.setattr(
-        qsa_ops.current_platform, "is_device_capability", lambda c: c == 70
-    )
+    monkeypatch.setattr(qsa_ops.current_platform, "is_device_capability", _is_sm70)
     monkeypatch.setattr(qsa_ops, "_SM70_INDEXER_CUBLAS", True)
     monkeypatch.setattr(qsa_ops, "_SM70_QSA_MTP_TOPK", False)
     monkeypatch.setattr(envs, "VLLM_SM70_QSA_COMPACT_TOPK", False)
@@ -426,9 +424,7 @@ def test_h4_and_xqa_paged_fallback_attention(monkeypatch, heads):
     monkeypatch.setattr(qsa, "qsa_gpu_history", history)
     monkeypatch.setattr(qsa_ops, "_SM70_QSA_XQA_PAGE4", True)
     monkeypatch.setattr(qsa_ops, "_qsa_sparse_paged_attention_sm70_xqa_page4", page4)
-    monkeypatch.setattr(
-        qsa_ops.current_platform, "is_device_capability", lambda c: c == 70
-    )
+    monkeypatch.setattr(qsa_ops.current_platform, "is_device_capability", _is_sm70)
     monkeypatch.setattr(torch.Tensor, "is_cuda", property(lambda _: True))
     # Use the single-split launch. The CPU interpreter cannot reduce the
     # scalar boolean mask in the multi-split merge.

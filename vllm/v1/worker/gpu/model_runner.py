@@ -122,7 +122,8 @@ from vllm.v1.worker.gpu.kv_connector import (
     get_kv_connector,
 )
 from vllm.v1.worker.gpu.lora_utils import LoraState
-from vllm.v1.worker.gpu.mm.encoder_cache import EncoderCache
+from vllm.v1.worker.gpu.mm.encoder_cache import EncoderCache, uses_host_encoder_cache
+from vllm.v1.worker.gpu.mm.encoder_runner import EncoderRunner
 from vllm.v1.worker.gpu.model_states import init_model_state
 from vllm.v1.worker.gpu.pool.pooling_runner import PoolingRunner
 from vllm.v1.worker.gpu.pp_utils import PPHandler, scatter_draft_tokens
@@ -293,6 +294,8 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         )
         self.encoder_cache = None
         if self.supports_mm_inputs and self.is_first_pp_rank:
+            if uses_host_encoder_cache(vllm_config):
+                EncoderRunner.preflight_host_region(vllm_config, self.mm_registry)
             self.encoder_cache = EncoderCache()
         self.ec_connector = get_ec_connector(vllm_config, self.encoder_cache)
 

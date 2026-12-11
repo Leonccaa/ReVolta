@@ -171,7 +171,7 @@ The speeds on this page were measured with the command above, and most of its op
 - **Kernels and graphs.** `--dtype half`, `--tensor-parallel-size 4`, `--attention-backend FLASH_ATTN_V100`, `--compilation-config '{"mode": 3, "cudagraph_mode": "FULL_AND_PIECEWISE"}'` and `--kernel-config '{"ple_disk_cascade": false}'` without further keys.
 - **Prompt scheduling.** `--max-num-batched-tokens 8192`, `--enable-chunked-prefill`, `--prefill-pressure-token-budget 1024`, `--prefill-pressure-threshold 1`, `--long-prefill-token-threshold 0` and `--mixed-prefill-step-latency-ms 0`.
 - **Checkpoint.** The view prepared above. The FP8 release as published quantizes the MTP experts twice (see Prepare the checkpoint).
-- **Environment.** No `VLLM_SM70_*` or `VLLM_1CAT_*` variables beyond those the image sets. In particular, leave `VLLM_SM70_INTERCONNECT` unset: the automatic detection selects the NVLink paths.
+- **Environment.** No `VLLM_SM70_*` or `VLLM_1CAT_*` variables beyond those the image sets. In particular, leave `VLLM_SM70_INTERCONNECT` unset: the automatic detection selects the NVLink paths. Where NVML cannot report links that are there (for example a Slurm job that hands the GPUs over through a device cgroup, where `nvidia-smi topo -m` shows no `NV#` entries for them), that variable set to `nvlink` selects the same paths (experimental, not yet run on such a host); see [NVLink TP4 auto-configuration](configuration.md#nvlink-tp4-auto-configuration).
 
 These can be changed for the deployment: `--max-model-len` (validated up to 131072 with the GPU KV cache; [Host KV](#host-kv) was run at 262144), `--gpu-memory-utilization` (it sets the KV pool), `--max-num-seqs` 8 or 16 with the matching schedule, the model name, host, port and API key, `--limit-mm-per-prompt`, `--enable-prefix-caching`, the tool and reasoning parsers, and `--default-chat-template-kwargs` (thinking changes which schedule is fastest, see MTP). `--kv-cache-dtype float16` holds about 0.56 times the tokens and was not measured on the final build of 0.2.2rc2.
 
@@ -182,7 +182,7 @@ After startup, check the log for:
 - `Prepared N Qwen4 SM70 fused checkpoint-FP16 HC modules`.
 - `GPU KV cache size`: about the pool in the checkpoint table for 32 GB cards at `--gpu-memory-utilization 0.90`, with the lane on or off as in the table.
 - `Prefill lane ready` and `Prefill lane takes X GiB from the KV cache`, or `Prefill lane disabled: <reason>` when the lane turned itself off.
-- On NVLink machines: `SM70 interconnect=nvlink source=auto; NVML: NVLink=True; P2P: driver all peers=passed; group consensus passed` and `SM70 HC LL enabled: six direct NVLink pairs and peer atomics`.
+- On NVLink machines: `SM70 interconnect=nvlink source=auto; NVML: NVLink=True; P2P: driver all peers=passed; group consensus passed` and `SM70 HC LL enabled: six direct NVLink pairs and peer atomics`. With a declared mesh the first line reads `source=env:nvlink`, and its NVML part shows what NVML reported (`NVLink=False` or a failed query) rather than `NVLink=True`; the second reads `SM70 HC LL enabled: declared NVLink and peer atomics`.
 
 ### Thinking
 

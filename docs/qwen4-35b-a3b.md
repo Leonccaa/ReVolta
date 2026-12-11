@@ -410,13 +410,13 @@ At one GPU the shape-specific SM70 kernels measured at TP4 and TP2 do not apply 
 
 One V100 32 GB PCIe card, NVFP4, MTP3, INT8 KV, the command above (Host KV) and its GPU KV variant (`--max-model-len 65536`), on a 0.3.0 candidate:
 
-| | Host KV, 4 × 262,144 | GPU KV, 65,536 |
+| | Host KV, `--max-model-len 262144` | GPU KV, `--max-model-len 65536` |
 | --- | --- | --- |
-| Startup peak on the card | 31.6 GB of 32.5 | 31.6 GB of 32.5 |
+| Startup peak on the card | 31,580 of 32,510 MiB | 31,568 of 32,510 MiB |
 | Weights / graph reserve / GPU KV | 23.4 / 0.7 / 5.6 GiB | 23.4 / 0.7 / 5.6 GiB (318,317 tokens) |
 | Text and image smoke | Correct | Correct |
 | Needle, one request | About 157K tokens, found | About 47K tokens, found |
-| Needle, four at once | 4 of 4 | 4 of 4 |
+| Needle, four at once | 4 of 4 (about 157K each) | 4 of 4 (about 47K each) |
 | Four-request decode, total | 250 tok/s | 263 tok/s |
 | Long prompt alongside three decodes | About 101K tokens, first token 71.6 s; longest decode stall 0.69 s | About 30K tokens, first token 20.4 s; longest decode stall 0.66 s |
 
@@ -455,7 +455,7 @@ Start from the command in Launch and change or add:
 | TP4 | 1 | BF16 | INT8 | Runs; not optimized |
 | TP2 | 1 | NVFP4; FP8 | INT8 (FP16 not run on this build); INT8, FP16 | Runs, not optimized: attention reads fall back to generic kernels |
 | TP2 | 2 | — | — | Not possible: with 2 KV heads, DCP can be at most TP ÷ 2 |
-| TP1 | 1 | NVFP4 | INT8 | Supported; see [One 32 GB card](#one-32-gb-card-tp1) |
+| TP1 | 1 | NVFP4 | INT8 | Runs, not optimized; see [One 32 GB card](#one-32-gb-card-tp1) |
 
 MTP and DFlash2 both work with Host KV. Interconnect: PCIe, and NVLink (TP4 DCP1 FP8 INT8 and TP4 DCP2 FP8 INT8 with MTP; TP4 DCP2 NVFP4 FP16 with DFlash2).
 

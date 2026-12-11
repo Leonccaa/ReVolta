@@ -1329,24 +1329,21 @@ class PrefillLane:
             # Its grid barrier needs a CTA on (nearly) every SM at once; a
             # lane NCCL CTA holding one SM could keep it from ever starting.
             reason = "the SM70 HCX decode kernels need every SM at once"
-        staging = "device"
+        staging = config.peer_copy_staging
         if config.comm_backend == "peer_copy":
             # Collective, so every rank runs it.
             reachable, nvlink = _peer_access(
                 main.device,
                 vllm_config.parallel_config.cpu_distributed_timeout_seconds,
             )
-            if config.peer_copy_staging == "host" or (
-                config.peer_copy_staging == "auto" and not reachable
-            ):
-                # Staging in host shared memory needs no peer access.
-                staging = "host"
-            elif reason is None and not reachable:
+            # Staging in host shared memory needs no peer access.
+            if staging == "device" and reason is None and not reachable:
                 reason = (
                     "the GPUs have no peer-to-peer access between them (the "
                     "tensor-parallel GPUs cannot all map each other's memory "
-                    "through CUDA IPC, which device staging needs; "
-                    "peer_copy_staging host or auto works without it)"
+                    "through CUDA IPC, which the lane's collectives need; "
+                    'the experimental {"peer_copy_staging": "host"} works '
+                    "without it)"
                 )
         tiers: list[SmPartition] = []
         if reason is None:

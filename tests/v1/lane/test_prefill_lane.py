@@ -1301,7 +1301,7 @@ def _fake_main(model, enabled=True, by_default=True):
             chunk_tokens_full=6144,
             comm_backend="nccl",
             peer_copy_staging_mib=64,
-            peer_copy_staging="auto",
+            peer_copy_staging="device",
             peer_copy_one_step_kib=None,
             peer_copy_pairwise_min_kib=None,
             peer_copy_concurrent_min_kib=None,
@@ -1646,11 +1646,10 @@ def test_peer_copy_lane_groups_take_no_nccl_cap(monkeypatch):
 
 @pytest.mark.parametrize(
     "staging,reachable,expected",
-    [("auto", False, "host"), ("host", True, "host"), ("auto", True, "device")],
+    [("host", False, "host"), ("host", True, "host"), ("device", True, "device")],
 )
 def test_peer_copy_lane_staging(monkeypatch, staging, reachable, expected):
-    # Without peer access the lane stages through host memory instead of
-    # turning itself off; host staging never reads the peers at once.
+    # Host staging runs without peer access and never reads the peers at once.
     from vllm.distributed import parallel_state
 
     class Stop(Exception):
@@ -1786,12 +1785,12 @@ def test_peer_copy_lane_off_without_peer_access(monkeypatch):
     main, vllm_config, warnings = _declared_main(monkeypatch, lambda flag: flag)
     _stub_peer_copy_queries(monkeypatch, reachable=False)
     vllm_config.prefill_lane_config.comm_backend = "peer_copy"
-    vllm_config.prefill_lane_config.peer_copy_staging = "device"
     assert PrefillLane.create(main, vllm_config) is None
     reason = (
         "the GPUs have no peer-to-peer access between them (the tensor-parallel "
-        "GPUs cannot all map each other's memory through CUDA IPC, which device "
-        "staging needs; peer_copy_staging host or auto works without it)"
+        "GPUs cannot all map each other's memory through CUDA IPC, which the "
+        "lane's collectives need; the experimental "
+        '{"peer_copy_staging": "host"} works without it)'
     )
     assert warnings[-1] == f"Prefill lane disabled: {reason}"
     assert released == []

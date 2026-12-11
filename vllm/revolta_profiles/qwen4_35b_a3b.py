@@ -156,13 +156,12 @@ class Qwen4_35BA3BProfile(RevoltaModelProfile):
         (16, 400),
         (None, 1500),
     )
-    # Graph reserve (MiB) of NVFP4 + MTP with a planar cache on TP1. Not
-    # measured: a TP1 rank carries twice the TP2 width, so these are twice
-    # the TP2 tiers as first set (350 and 1500 MiB), an estimate until
-    # measured on one V100.
+    # Graph reserve (MiB) of NVFP4 + MTP with a planar cache on TP1. Graphs
+    # of up to 16 tokens took about 0.29 GiB on one V100; above that is
+    # twice the TP2 tier, not measured.
     # VLLM_V2_CUDAGRAPH_MEM_MIB overrides it.
     TP1_MTP_PLANAR_KV_GRAPH_TIERS: tuple[tuple[int | None, int], ...] = (
-        (16, 700),
+        (16, 400),
         (None, 3000),
     )
 

@@ -350,7 +350,7 @@ Smoke test, per card, on the simulated budget with the lane off and a 300 MiB gr
 
 ## One 32 GB card (TP1)
 
-**Not yet run on a GPU in this release.** One V100 32 GB card is meant to serve Qwen4-35B-A3B with the NVFP4 checkpoint at `--tensor-parallel-size 1`; the FP8 and BF16 weights do not fit one 32 GB card. Other models keep their own tensor-parallel sizes. The main K/V history stays in host memory ([Host KV](#host-kv)). The recipe below is set for four requests of up to 262,144 tokens each; how many actually run at once is to be confirmed by the startup Host KV plan and the one-card acceptance run:
+One V100 32 GB card serves Qwen4-35B-A3B with the NVFP4 checkpoint at `--tensor-parallel-size 1`; the FP8 and BF16 weights do not fit one 32 GB card. Other models keep their own tensor-parallel sizes. The main K/V history stays in host memory ([Host KV](#host-kv)). The recipe below is set for four requests of up to 262,144 tokens each (see [Measured on one card](#measured-on-one-card)):
 
 ```bash
 vllm serve /path/to/nvfp4 \
@@ -401,10 +401,26 @@ vllm serve /path/to/nvfp4 \
 At `--tensor-parallel-size 1` the ReVolta profile applies the TP2 and TP4 values with these differences; each can be overridden:
 
 - **Packed weight copies off.** One 32 GB card has the memory of two 16 GB cards, where the packed copies did not fit. The profile sets `VLLM_SM70_QWEN38_GDN_NO_PACK=1`, `VLLM_SM70_QWEN38_BATCH_FASTPATH=0`, `VLLM_SM70_MTP_HC_BATCH=0`, `VLLM_SM70_MTP_ROUTER_BATCH=0`, `VLLM_SM70_MTP_SHARED_BATCH=0` and `VLLM_SM70_MTP_STATIC_DRAFT_VOCAB_RANKING=` (empty: the drafter reads the main `lm_head`). Setting one of them in the environment overrides it.
-- **CUDA graph reserve.** With NVFP4 weights, MTP and a planar KV cache (INT8 or `fp8_per_token_head`) only: 700 MiB with capture sizes up to 16, as above, and 3000 MiB for larger or default sizes. These are twice the TP2 values as first set (350 and 1500 MiB), since one card carries twice a TP2 card's width: an estimate, to be measured on one card. `VLLM_V2_CUDAGRAPH_MEM_MIB` overrides it.
+- **CUDA graph reserve.** With NVFP4 weights, MTP and a planar KV cache (INT8 or `fp8_per_token_head`) only: 400 MiB with capture sizes up to 16, as above (the graphs took about 0.29 GiB on one card), and 3000 MiB for larger or default sizes (twice the TP2 value, not measured). `VLLM_V2_CUDAGRAPH_MEM_MIB` overrides it.
 - **Prefill lane off.** The lane's memory comes from the KV budget, which is a few GiB here, as on 16 GB cards. With one GPU it has no collectives to wait on, so it would run; `--prefill-lane-config '{"enabled": true}'` turns it on (not measured; its CUDA graphs need TP4).
 
 At one GPU the shape-specific SM70 kernels measured at TP4 and TP2 do not apply and the general kernels run, so expect lower speed per request than at TP2. There is no all-reduce.
+
+### Measured on one card
+
+One V100 32 GB PCIe card, NVFP4, MTP3, INT8 KV, the command above (Host KV) and its GPU KV variant (`--max-model-len 65536`), on a 0.3.0 candidate:
+
+| | Host KV, 4 × 262,144 | GPU KV, 65,536 |
+| --- | --- | --- |
+| Startup peak on the card | 31.6 GB of 32.5 | 31.6 GB of 32.5 |
+| Weights / graph reserve / GPU KV | 23.4 / 0.7 / 5.6 GiB | 23.4 / 0.7 / 5.6 GiB (318,317 tokens) |
+| Text and image smoke | Correct | Correct |
+| Needle, one request | About 157K tokens, found | About 47K tokens, found |
+| Needle, four at once | 4 of 4 | 4 of 4 |
+| Four-request decode, total | 250 tok/s | 263 tok/s |
+| Long prompt alongside three decodes | About 101K tokens, first token 71.6 s; longest decode stall 0.69 s | About 30K tokens, first token 20.4 s; longest decode stall 0.66 s |
+
+The graph reserve in the table is the 700 MiB this run started with; the profile now reserves 400 MiB, which leaves about 0.3 GiB more for KV.
 
 ## Host KV
 
@@ -439,7 +455,7 @@ Start from the command in Launch and change or add:
 | TP4 | 1 | BF16 | INT8 | Runs; not optimized |
 | TP2 | 1 | NVFP4; FP8 | INT8 (FP16 not run on this build); INT8, FP16 | Runs, not optimized: attention reads fall back to generic kernels |
 | TP2 | 2 | — | — | Not possible: with 2 KV heads, DCP can be at most TP ÷ 2 |
-| TP1 | 1 | NVFP4 | INT8 | Not yet run on a GPU; see [One 32 GB card](#one-32-gb-card-tp1) |
+| TP1 | 1 | NVFP4 | INT8 | Supported; see [One 32 GB card](#one-32-gb-card-tp1) |
 
 MTP and DFlash2 both work with Host KV. Interconnect: PCIe, and NVLink (TP4 DCP1 FP8 INT8 and TP4 DCP2 FP8 INT8 with MTP; TP4 DCP2 NVFP4 FP16 with DFlash2).
 

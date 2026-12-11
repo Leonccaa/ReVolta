@@ -59,7 +59,7 @@ A community report ran FP4-Local with MTP, 4 drafts, and Host KV with INT8 and a
 
 Hy4-flash is supported from 0.2.1rc2 on four V100 GPUs (AWQ and NVFP4, text, image and video input); its status and limits are in [Hy4-flash](hy4-flash.md).
 
-Qwen4-35B-A3B is experimental (from 0.2.2rc1); the validated configuration, its speed and its limits are in [Qwen4-35B-A3B](qwen4-35b-a3b.md). Host KV is supported for it with TP4 at DCP1 or DCP2 and runs, not optimized, with TP2; one 32 GB GPU (TP1) with the NVFP4 checkpoint is not yet run on a GPU ([One 32 GB card](qwen4-35b-a3b.md#one-32-gb-card-tp1)); the tested configurations are in [its Host KV section](qwen4-35b-a3b.md#host-kv).
+Qwen4-35B-A3B is experimental (from 0.2.2rc1); the validated configuration, its speed and its limits are in [Qwen4-35B-A3B](qwen4-35b-a3b.md). Host KV is supported for it with TP4 at DCP1 or DCP2 and runs, not optimized, with TP2; one 32 GB GPU (TP1) runs the NVFP4 checkpoint with Host KV or GPU KV ([One 32 GB card](qwen4-35b-a3b.md#one-32-gb-card-tp1)); the tested configurations are in [its Host KV section](qwen4-35b-a3b.md#host-kv).
 
 ## Known limits
 

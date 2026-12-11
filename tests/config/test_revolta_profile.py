@@ -3074,7 +3074,7 @@ def test_qwen4_35b_admits_tp2_with_the_tp4_defaults(profile):
 @pytest.mark.parametrize("mode", ["pex_p2p", "nvlink", "no_p2p"])
 @pytest.mark.parametrize(
     ("tp", "size", "reserve"),
-    [(2, 16, 400), (2, 17, 1500), (2, None, 1500), (1, None, 3000)],
+    [(2, 16, 400), (2, 17, 1500), (2, None, 1500), (1, 16, 400), (1, None, 3000)],
 )
 def test_qwen4_35b_tp1_tp2_graph_reserve_follows_the_largest_capture(
     profile, tp, size, reserve, mode
@@ -3235,7 +3235,7 @@ def test_qwen4_35b_tp1_through_the_engine_config(
     config = args.create_engine_config(usage_context=context)
     assert config.parallel_config.tensor_parallel_size == 1
     assert config.cache_config.cache_dtype == "int8"
-    assert os.environ[GRAPH_RESERVE] == "700"
+    assert os.environ[GRAPH_RESERVE] == "400"
     assert os.environ["VLLM_SM70_QWEN38_GDN_NO_PACK"] == "1"
     assert config.prefill_lane_config.enabled is lane_on
 

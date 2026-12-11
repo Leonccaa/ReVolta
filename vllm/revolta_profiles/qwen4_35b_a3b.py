@@ -105,12 +105,27 @@ class Qwen4_35BA3BProfile(RevoltaModelProfile):
             "sm70_f16_e4m3k128_f16_tnt_ibb_128x256x2048_256|8x128x32:6:0:1"
         ),
     }
+    # One 32 GB card has the GPU memory of two 16 GB cards at TP2, where the
+    # packed weight copies left a negative KV budget (docs/qwen4-35b-a3b.md,
+    # 16 GB cards): TP1 leaves them out as that recipe does, and the drafter
+    # reads the main lm_head instead of its own 147,456-row copy (0.28 GiB
+    # per card at TP2; about 5% slower at one request). Each name set in the
+    # environment wins.
+    TP1_MEMORY_DEFAULTS = {
+        "VLLM_SM70_QWEN38_GDN_NO_PACK": "1",
+        "VLLM_SM70_QWEN38_BATCH_FASTPATH": "0",
+        "VLLM_SM70_MTP_HC_BATCH": "0",
+        "VLLM_SM70_MTP_ROUTER_BATCH": "0",
+        "VLLM_SM70_MTP_SHARED_BATCH": "0",
+        "VLLM_SM70_MTP_STATIC_DRAFT_VOCAB_RANKING": "",
+    }
     # Audited for this model only, so other models keep their audit line.
     QWEN4_35B_AUDITED_NAMES = tuple(
         sorted(
             set(QWEN4_35B_SPEC_DEFAULTS)
             | set(QWEN4_35B_MTP_DEFAULTS)
             | set(QWEN4_35B_SPEC_FP8_DEFAULTS)
+            | set(TP1_MEMORY_DEFAULTS)
         )
     )
     # Measured fastest for thinking requests (four PCIe V100s); without
@@ -141,23 +156,11 @@ class Qwen4_35BA3BProfile(RevoltaModelProfile):
         (16, 400),
         (None, 1500),
     )
-    # One 32 GB card has the GPU memory of two 16 GB cards at TP2, where the
-    # packed weight copies left a negative KV budget (docs/qwen4-35b-a3b.md,
-    # 16 GB cards): TP1 leaves them out as that recipe does, and the drafter
-    # reads the main lm_head instead of its own 147,456-row copy (0.28 GiB
-    # per card at TP2; about 5% slower at one request). Each name set in the
-    # environment wins.
-    TP1_MEMORY_DEFAULTS = {
-        "VLLM_SM70_QWEN38_GDN_NO_PACK": "1",
-        "VLLM_SM70_QWEN38_BATCH_FASTPATH": "0",
-        "VLLM_SM70_MTP_HC_BATCH": "0",
-        "VLLM_SM70_MTP_ROUTER_BATCH": "0",
-        "VLLM_SM70_MTP_SHARED_BATCH": "0",
-        "VLLM_SM70_MTP_STATIC_DRAFT_VOCAB_RANKING": "",
-    }
-    # A TP1 rank carries twice the TP2 width: the TP2 tiers doubled, an
-    # estimate until measured on one V100. VLLM_V2_CUDAGRAPH_MEM_MIB
-    # overrides it.
+    # Graph reserve (MiB) of NVFP4 + MTP with a planar cache on TP1. Not
+    # measured: a TP1 rank carries twice the TP2 width, so these are twice
+    # the TP2 tiers as first set (350 and 1500 MiB), an estimate until
+    # measured on one V100.
+    # VLLM_V2_CUDAGRAPH_MEM_MIB overrides it.
     TP1_MTP_PLANAR_KV_GRAPH_TIERS: tuple[tuple[int | None, int], ...] = (
         (16, 700),
         (None, 3000),
@@ -231,26 +234,10 @@ class Qwen4_35BA3BProfile(RevoltaModelProfile):
         # TP2 takes the TP4 env, kernel config, INT8 KV, async MTP and MTP
         # schedule tables (the native paths check their own per-rank
         # shapes); only the measured graph reserve differs. The schedule is
-        # to be adjusted after TP2 measurements. TP2 needs DCP 1. TP1 takes
-        # the same tables with NVFP4 weights only (check_weights_fit).
+        # to be adjusted after TP2 measurements. TP2 and TP1 need DCP 1.
         return tensor_parallel_size == 4 or (
             tensor_parallel_size in (1, 2) and decode_context_parallel_size == 1
         )
-
-    @classmethod
-    def check_weights_fit(cls, model_config: Any, tensor_parallel_size: int) -> None:
-        """Only the NVFP4 weights (about 25 GiB) fit one 32 GB card."""
-        from vllm import revolta_profile
-
-        if tensor_parallel_size == 1 and not revolta_profile.has_nvfp4_weights(
-            model_config
-        ):
-            raise ValueError(
-                "Qwen4-35B-A3B runs on one GPU (--tensor-parallel-size 1) with "
-                "the NVFP4 checkpoint only; the FP8 and BF16 weights do not fit "
-                "one V100 32 GB. Use the NVFP4 checkpoint or "
-                "--tensor-parallel-size 2 or 4."
-            )
 
     @classmethod
     def has_gdn_shape(cls, model_config: Any) -> bool:
@@ -419,7 +406,6 @@ class Qwen4_35BA3BProfile(RevoltaModelProfile):
     def apply_engine_defaults(
         cls, engine_args: "EngineArgs", model_config: Any, ctx: RevoltaProfileContext
     ) -> None:
-        cls.check_weights_fit(model_config, engine_args.tensor_parallel_size)
         cls.apply_env_defaults(
             model_config,
             engine_args.tensor_parallel_size,
@@ -453,7 +439,6 @@ class Qwen4_35BA3BProfile(RevoltaModelProfile):
         cls, vllm_config: "VllmConfig", ctx: RevoltaProfileContext
     ) -> None:
         parallel = vllm_config.parallel_config
-        cls.check_weights_fit(vllm_config.model_config, parallel.tensor_parallel_size)
         cls.apply_env_defaults(
             vllm_config.model_config,
             parallel.tensor_parallel_size,
@@ -508,11 +493,7 @@ class Qwen4_35BA3BProfile(RevoltaModelProfile):
 
     @classmethod
     def audited_names(cls, model_config: Any) -> tuple[str, ...]:
-        if not cls.has_gdn_shape(model_config):
-            return ()
-        return tuple(
-            sorted(set(cls.QWEN4_35B_AUDITED_NAMES) | set(cls.TP1_MEMORY_DEFAULTS))
-        )
+        return cls.QWEN4_35B_AUDITED_NAMES if cls.has_gdn_shape(model_config) else ()
 
     @classmethod
     def mm_limits_default(cls) -> dict[str, int] | None:

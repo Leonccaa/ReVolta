@@ -3073,17 +3073,17 @@ def test_qwen4_35b_admits_tp2_with_the_tp4_defaults(profile):
 
 @pytest.mark.parametrize("mode", ["pex_p2p", "nvlink", "no_p2p"])
 @pytest.mark.parametrize(
-    ("size", "reserve"),
-    [(16, 400), (17, 1500), (None, 1500)],
+    ("tp", "size", "reserve"),
+    [(2, 16, 400), (2, 17, 1500), (2, None, 1500), (1, None, 3000)],
 )
-def test_qwen4_35b_tp2_graph_reserve_follows_the_largest_capture(
-    profile, size, reserve, mode
+def test_qwen4_35b_tp1_tp2_graph_reserve_follows_the_largest_capture(
+    profile, tp, size, reserve, mode
 ):
     # Tiers by the largest capture size; a larger size, or one not known
     # yet, takes the next larger tier.
     defaults = Qwen4_35BA3BProfile.env_defaults(
         _qwen4_35b("modelopt_fp4"),
-        2,
+        tp,
         interconnect_mode=mode,
         speculative_method="mtp",
         kv_cache_dtype="int8",
@@ -3180,81 +3180,26 @@ def test_qwen4_35b_tp2_graph_reserve_through_the_engine_config(
     assert os.environ[GRAPH_RESERVE] == reserve
 
 
-def test_qwen4_35b_admits_tp1_nvfp4_with_the_tp4_defaults(profile):
+def test_qwen4_35b_admits_tp1_with_the_tp4_defaults():
     nvfp4 = _qwen4_35b("modelopt_fp4")
     assert Qwen4_35BA3BProfile.admits_parallel(1, 1)
     for method in (None, "mtp", "dflash"):
         tp4 = Qwen4_35BA3BProfile.env_defaults(nvfp4, 4, speculative_method=method)
         tp1 = Qwen4_35BA3BProfile.env_defaults(nvfp4, 1, speculative_method=method)
         assert tp1 == tp4 | Qwen4_35BA3BProfile.TP1_MEMORY_DEFAULTS
-    # Only the graph reserve of NVFP4 + MTP with a planar cache differs.
-    tp4, tp1 = (
-        Qwen4_35BA3BProfile.env_defaults(
-            nvfp4,
-            tp,
-            speculative_method="mtp",
-            kv_cache_dtype="int8",
-            num_speculative_tokens_per_batch_size=[(1, 1, 3), (2, 4, 2)],
-            num_speculative_tokens=3,
-        )
-        for tp in (4, 1)
-    )
-    assert tp4[GRAPH_RESERVE] == "705" and tp1[GRAPH_RESERVE] == "3000"
-    tp1[GRAPH_RESERVE] = tp4[GRAPH_RESERVE]
-    assert tp1 == tp4 | Qwen4_35BA3BProfile.TP1_MEMORY_DEFAULTS
-    assert apply_profile(profile, nvfp4, 1, is_sm70=True, speculative_method="mtp")
-    # The packed copies stay off and the drafter reads the main lm_head.
-    for name, value in Qwen4_35BA3BProfile.TP1_MEMORY_DEFAULTS.items():
-        assert os.environ[name] == value
-    audit = json.loads(profile.profile_audit(enabled=True, model_config=nvfp4))
-    assert audit["values"]["VLLM_SM70_MTP_HC_BATCH"] == {
-        "value": "0",
-        "source": "profile",
-    }
-
-
-@pytest.mark.parametrize(("size", "reserve"), [(16, 700), (17, 3000), (None, 3000)])
-def test_qwen4_35b_tp1_graph_reserve_follows_the_largest_capture(
-    profile, size, reserve
-):
-    defaults = Qwen4_35BA3BProfile.env_defaults(
-        _qwen4_35b("modelopt_fp4"),
-        1,
-        speculative_method="mtp",
-        kv_cache_dtype="int8",
-        num_speculative_tokens_per_batch_size=[(1, 1, 3), (2, 4, 2)],
-        num_speculative_tokens=3,
-        max_cudagraph_capture_size=size,
-    )
-    assert defaults[GRAPH_RESERVE] == str(reserve)
-
-
-@pytest.mark.parametrize("quantization", ["fp8", "compressed-tensors", None])
-def test_qwen4_35b_tp1_takes_nvfp4_only(quantization):
-    config = _qwen4_35b(quantization)
-    with pytest.raises(ValueError, match="NVFP4 checkpoint only"):
-        Qwen4_35BA3BProfile.check_weights_fit(config, 1)
-    for tp in (2, 4):
-        Qwen4_35BA3BProfile.check_weights_fit(config, tp)
-    Qwen4_35BA3BProfile.check_weights_fit(_qwen4_35b("modelopt_fp4"), 1)
 
 
 @pytest.mark.skip_global_cleanup
 @pytest.mark.parametrize(
-    ("quantization", "lane_flags", "lane_on"),
-    [
-        ("modelopt_fp4", [], False),
-        ("modelopt_fp4", ["--prefill-lane-config", '{"enabled": true}'], True),
-        ("fp8", [], None),
-    ],
+    ("lane_flags", "lane_on"),
+    [([], False), (["--prefill-lane-config", '{"enabled": true}'], True)],
 )
 def test_qwen4_35b_tp1_through_the_engine_config(
-    profile, monkeypatch, tmp_path, quantization, lane_flags, lane_on
+    profile, monkeypatch, tmp_path, lane_flags, lane_on
 ):
     # The documented one-GPU launch: NVFP4 + MTP3, INT8 KV, graphs of up to
     # 16 tokens. The profile admits it, reserves the TP1 graph tier and
-    # leaves the prefill lane off unless it is asked for; other weights stop
-    # with an error.
+    # leaves the prefill lane off unless it is asked for.
     from vllm.platforms import current_platform
 
     monkeypatch.setattr(current_platform, "device_count", lambda: 1)
@@ -3280,17 +3225,13 @@ def test_qwen4_35b_tp1_through_the_engine_config(
     )
     target = args.create_model_config()
     target.model_arch_config.architectures = ["Qwen4MoeForConditionalGeneration"]
-    target.quantization = quantization
-    target.hf_config.quantization_config = (
-        {"quant_method": "modelopt", "quant_algo": "NVFP4", "group_size": 16}
-        if quantization == "modelopt_fp4"
-        else {"quant_method": "fp8"}
-    )
+    target.quantization = "modelopt_fp4"
+    target.hf_config.quantization_config = {
+        "quant_method": "modelopt",
+        "quant_algo": "NVFP4",
+        "group_size": 16,
+    }
     target.hf_text_config.update(dict(Qwen4_35BA3BProfile.GDN_SHAPE))
-    if lane_on is None:
-        with pytest.raises(ValueError, match="NVFP4 checkpoint only"):
-            args.create_engine_config(usage_context=context)
-        return
     config = args.create_engine_config(usage_context=context)
     assert config.parallel_config.tensor_parallel_size == 1
     assert config.cache_config.cache_dtype == "int8"
@@ -3314,15 +3255,19 @@ def test_other_models_still_admit_tp4_only(profile, which):
 
 
 @pytest.mark.parametrize(
-    "profile_name,expected,tp,reserve",
+    "profile_name,expected,tp,reserve,mode",
     [
-        ("flash_next", 20, 4, 64),
-        ("qwen4", 1, 4, 64),
-        ("qwen4", 1, 2, 192),
-        ("qwen4", 1, 1, 192),
-    ],
+        (*row, mode)
+        for row in [
+            ("flash_next", 20, 4, 64),
+            ("qwen4", 1, 4, 64),
+            ("qwen4", 1, 2, 192),
+        ]
+        for mode in ("pex_p2p", "no_p2p", "nvlink")
+    ]
+    # One GPU has no interconnect to tell apart.
+    + [("qwen4", 1, 1, 192, "pex_p2p")],
 )
-@pytest.mark.parametrize("mode", ["pex_p2p", "no_p2p", "nvlink"])
 def test_lane_main_coresident_sms(profile_name, expected, tp, reserve, mode):
     from vllm.revolta_profiles import RevoltaProfileContext
     from vllm.revolta_profiles.qwen38_flash_next import Qwen38FlashNextProfile

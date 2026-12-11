@@ -350,7 +350,7 @@ Smoke test, per card, on the simulated budget with the lane off and a 300 MiB gr
 
 ## One 32 GB card (TP1)
 
-**Not yet run on a GPU in this release.** One V100 32 GB card serves Qwen4-35B-A3B with the NVFP4 checkpoint at `--tensor-parallel-size 1`. It is the only checkpoint that runs on one card: the FP8 and BF16 weights do not fit, and with them startup stops with `Qwen4-35B-A3B runs on one GPU (--tensor-parallel-size 1) with the NVFP4 checkpoint only`. Other models keep their own tensor-parallel sizes. The main K/V history stays in host memory ([Host KV](#host-kv)), so four requests of up to 262,144 tokens run at once:
+**Not yet run on a GPU in this release.** One V100 32 GB card is meant to serve Qwen4-35B-A3B with the NVFP4 checkpoint at `--tensor-parallel-size 1`; the FP8 and BF16 weights do not fit one 32 GB card. Other models keep their own tensor-parallel sizes. The main K/V history stays in host memory ([Host KV](#host-kv)). The recipe below is set for four requests of up to 262,144 tokens each; how many actually run at once is to be confirmed by the startup Host KV plan and the one-card acceptance run:
 
 ```bash
 vllm serve /path/to/nvfp4 \
@@ -374,8 +374,6 @@ vllm serve /path/to/nvfp4 \
   --structured-outputs-config '{"backend": "xgrammar"}' \
   --seed 0 \
   --attention-backend FLASH_ATTN_V100 \
-  --prefill-pressure-token-budget 1024 \
-  --prefill-pressure-threshold 1 \
   --long-prefill-token-threshold 0 \
   --mixed-prefill-step-latency-ms 0 \
   --kv-cache-dtype int8 \
@@ -396,27 +394,17 @@ vllm serve /path/to/nvfp4 \
 ```
 
 - `--tokenizer`: a Qwen4-35B-A3B release whose root holds the native tokenizer files, as in [Launch](#launch).
-- `host_store_gib` 28 is the host memory for the four requests' K/V; give the container a `--shm-size` larger than it.
-- Without Host KV, the GPU KV cache holds far fewer tokens: leave out the `long_context_kv` key and `--kv-transfer-config`, and set `--max-model-len 65536`. At startup the engine refuses to start when the KV cache does not hold one `--max-model-len` request.
+- `host_store_gib` 28 is the host memory for the four requests' K/V. It lives in `/dev/shm`, and so does the image encoder cache (ECCPU, on by default, about 2 GiB for this `--max-model-len`). Give the container room for both, for example `--shm-size 40g`.
+- Without Host KV, the GPU KV cache holds far fewer tokens: leave out the `long_context_kv` key and `--kv-transfer-config`, and set `--max-model-len 65536`. The image encoder cache still needs a few GiB of `--shm-size`. At startup the engine refuses to start when the KV cache does not hold one `--max-model-len` request.
 - `--cpu-offload-gb 1 --cpu-offload-params embed_tokens` keeps the input embedding in host memory (about 0.9 GiB less on the card), as on [16 GB cards](#16-gb-cards-experimental).
 
 At `--tensor-parallel-size 1` the ReVolta profile applies the TP2 and TP4 values with these differences; each can be overridden:
 
 - **Packed weight copies off.** One 32 GB card has the memory of two 16 GB cards, where the packed copies did not fit. The profile sets `VLLM_SM70_QWEN38_GDN_NO_PACK=1`, `VLLM_SM70_QWEN38_BATCH_FASTPATH=0`, `VLLM_SM70_MTP_HC_BATCH=0`, `VLLM_SM70_MTP_ROUTER_BATCH=0`, `VLLM_SM70_MTP_SHARED_BATCH=0` and `VLLM_SM70_MTP_STATIC_DRAFT_VOCAB_RANKING=` (empty: the drafter reads the main `lm_head`). Setting one of them in the environment overrides it.
-- **CUDA graph reserve.** 700 MiB with capture sizes up to 16, as above, and 3000 MiB for larger or default sizes: the TP2 values doubled, since one card carries twice a TP2 card's width. An estimate, not measured; `VLLM_V2_CUDAGRAPH_MEM_MIB` overrides it.
+- **CUDA graph reserve.** With NVFP4 weights, MTP and a planar KV cache (INT8 or `fp8_per_token_head`) only: 700 MiB with capture sizes up to 16, as above, and 3000 MiB for larger or default sizes. These are twice the TP2 values as first set (350 and 1500 MiB), since one card carries twice a TP2 card's width: an estimate, to be measured on one card. `VLLM_V2_CUDAGRAPH_MEM_MIB` overrides it.
 - **Prefill lane off.** The lane's memory comes from the KV budget, which is a few GiB here, as on 16 GB cards. With one GPU it has no collectives to wait on, so it would run; `--prefill-lane-config '{"enabled": true}'` turns it on (not measured; its CUDA graphs need TP4).
 
-Expected GPU memory, estimated from the TP2 measurements on 16 GB cards (one card holds what two TP2 cards hold, less the weights each TP2 card keeps a copy of):
-
-| Part | GiB |
-|---|---|
-| Budget at `--gpu-memory-utilization 0.95` | 30.2 |
-| Weights (packed copies off, embedding in host memory) | about 24 |
-| CUDA graph reserve | 0.7 |
-| Activations at `--max-num-batched-tokens 1024`, and memory outside PyTorch | about 0.7 |
-| Left for Host KV (state slots, history segment, hot pages) | about 4.5; TP2 on 16 GB cards ran the same four 262,144-token requests with 2.4 GiB over its two cards |
-
-At one GPU the shape-specific SM70 kernels measured at TP4 and TP2 do not apply: the per-GPU shapes are those of the whole model. Attention reads, the GDN prefill and MTP verification, the shared-expert batch and the NVFP4 expert routes all use their general kernels, so expect lower speed per request than at TP2. There is no all-reduce and no HyperConnection sequence parallelism.
+At one GPU the shape-specific SM70 kernels measured at TP4 and TP2 do not apply and the general kernels run, so expect lower speed per request than at TP2. There is no all-reduce.
 
 ## Host KV
 

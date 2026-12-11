@@ -21,10 +21,6 @@ jobs:
       VLLM_TARGET_DEVICE: cpu
       TRITON_INTERPRET: "1"
       HF_HUB_OFFLINE: "1"
-      NUMBA_DISABLE_JIT: "1"
-      OMP_NUM_THREADS: "1"
-      MKL_NUM_THREADS: "1"
-      OPENBLAS_NUM_THREADS: "1"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -40,7 +36,7 @@ jobs:
           uv pip install --python "$RUNNER_TEMP/cpu-unit-venv/bin/python" \
             --index https://download.pytorch.org/whl/cpu --index-strategy unsafe-best-match \
             -r requirements/common.txt 'torch==2.10.0+cpu' 'torchvision==0.25.0+cpu' \
-            triton==3.6.0 numba==0.67.0 pytest==9.2.0 pytest-asyncio==1.5.0 tblib==3.2.2
+            triton==3.6.0 numba==0.67.0 pytest==9.2.0 tblib==3.2.2
       - name: Run the CPU unit tests
         shell: bash
         run: |
@@ -51,5 +47,6 @@ jobs:
             > "$metadata_dir/revolta-0.dev0.dist-info/METADATA"
           export PYTHONPATH="$GITHUB_WORKSPACE:$metadata_dir"
           export HF_HOME="$RUNNER_TEMP/cpu-unit-hf"
+          # tests/ci_cpu_files.txt holds one test path per line, with no blank or comment lines.
           readarray -t cpu_unit_files < tests/ci_cpu_files.txt
           "$RUNNER_TEMP/cpu-unit-venv/bin/python" -m pytest -q -p no:cacheprovider "${cpu_unit_files[@]}"

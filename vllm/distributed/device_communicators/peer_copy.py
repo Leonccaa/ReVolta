@@ -70,6 +70,58 @@ _WAIT_SLICE_S = 0.05
 _SPIN_S = 5e-5
 _libc_blocking = ctypes.CDLL(None)
 _libc = ctypes.PyDLL(None)
+# mbind(2), to put each rank's host staging slots on its GPU's NUMA node: a
+# GPU writing to memory of the other socket can be several times slower.
+_SYS_MBIND = 237  # x86_64
+_MPOL_PREFERRED = 1
+
+
+def _gpu_numa_node(device: torch.device) -> int:
+    """The NUMA node of the GPU's PCI device; -1 where the system does not
+    say."""
+    from cuda.bindings import runtime
+
+    err, bus_id = runtime.cudaDeviceGetPCIBusId(32, device.index)
+    if err != runtime.cudaError_t.cudaSuccess:
+        return -1
+    name = bus_id.split(b"\0")[0].decode().lower()
+    try:
+        with open(f"/sys/bus/pci/devices/{name}/numa_node") as node:
+            return int(node.read())
+    except (OSError, ValueError):
+        return -1
+
+
+def _prefer_nodes(fd: int, nbytes: int, regions: list[tuple[int, int, int]]) -> None:
+    """Set the file's page placement: each (offset, length, node) region
+    prefers that node. Set through a mapping, it holds for the file, so it
+    applies to the pages allocated next. Only a hint: a failure leaves the
+    placement to the kernel."""
+    if os.uname().machine != "x86_64":
+        return
+    page = mmap.PAGESIZE
+    mapping = mmap.mmap(fd, nbytes)
+    base = np.frombuffer(mapping, dtype=np.uint8)
+    try:
+        for offset, length, node in regions:
+            lo = -(-offset // page) * page
+            hi = (offset + length) // page * page
+            if node < 0 or hi <= lo:
+                continue
+            mask = (ctypes.c_ulong * (node // 64 + 1))()
+            mask[node // 64] = 1 << (node % 64)
+            _libc_blocking.syscall(
+                _SYS_MBIND,
+                ctypes.c_void_p(base.ctypes.data + lo),
+                ctypes.c_ulong(hi - lo),
+                _MPOL_PREFERRED,
+                mask,
+                ctypes.c_ulong(64 * len(mask) + 1),
+                0,
+            )
+    finally:
+        del base
+        mapping.close()
 
 
 class _Timespec(ctypes.Structure):
@@ -331,9 +383,26 @@ class PeerCopyCommunicator(DeviceCommunicatorBase):
         # waits for this broadcast, so rank 0 sends it on failure too.
         path, error = [""], ""
         fd = -1
+        # With host staging, each rank's slots go to its GPU's NUMA node.
+        nodes: list[int] = [-1] * self.world_size
+        if self.host_staging:
+            dist.all_gather_object(
+                nodes, _gpu_numa_node(self.device), group=self.cpu_group
+            )
         if self.rank == 0:
             try:
                 fd, path[0] = tempfile.mkstemp(prefix="vllm-peer-copy-", dir="/dev/shm")
+                if self.host_staging:
+                    os.ftruncate(fd, nbytes)
+                    slot_bytes = 2 * self.capacity
+                    _prefer_nodes(
+                        fd,
+                        nbytes,
+                        [
+                            (_HEADER_BYTES + rank * slot_bytes, slot_bytes, node)
+                            for rank, node in enumerate(nodes)
+                        ],
+                    )
                 # tmpfs allocates lazily: a short /dev/shm would only show as
                 # a SIGBUS at the first write, so take the pages now.
                 os.posix_fallocate(fd, 0, nbytes)

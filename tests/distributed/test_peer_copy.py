@@ -3,10 +3,14 @@
 """Tests for the peer-copy collectives: host transport on the CPU, and CUDA
 IPC transport when a GPU is present (every rank may share one GPU)."""
 
+import mmap
 import multiprocessing
+import os
+import tempfile
 import time
 from typing import Any
 
+import numpy as np
 import pytest
 import torch
 import torch.distributed as dist
@@ -279,7 +283,6 @@ def _short_shm_entry(rank: int, world_size: int, port: int) -> None:
     """Rank 0 cannot take the shared file's pages: every rank must fail at
     once with the reason, not wait for rank 0's path."""
     import errno
-    import os
 
     dist.init_process_group(
         backend="gloo",
@@ -299,6 +302,29 @@ def _short_shm_entry(rank: int, world_size: int, port: int) -> None:
         assert "--shm-size" in str(error) and "No space left" in str(error)
     else:
         raise AssertionError("a short /dev/shm went unnoticed")
+
+
+@pytest.mark.skipif(os.uname().machine != "x86_64", reason="mbind number is x86_64")
+def test_prefer_nodes_sets_the_file_placement() -> None:
+    # Set through a temporary mapping, the placement stays with the file. It
+    # covers the region's whole pages only.
+    from vllm.distributed.device_communicators.peer_copy import _prefer_nodes
+
+    page = mmap.PAGESIZE
+    fd, path = tempfile.mkstemp(dir="/dev/shm")
+    try:
+        os.ftruncate(fd, 3 * page)
+        _prefer_nodes(fd, 3 * page, [(page - 1, 2 * page + 1, 0)])
+        maps = [mmap.mmap(fd, page, offset=i * page) for i in range(3)]
+    finally:
+        os.close(fd)
+        os.unlink(path)
+    starts = [np.frombuffer(m, dtype=np.uint8).ctypes.data for m in maps]
+    with open("/proc/self/numa_maps") as numa_maps:
+        policy = {int(line.split()[0], 16): line.split()[1] for line in numa_maps}
+    for mapping in maps:
+        mapping.close()
+    assert [policy[start] for start in starts] == ["default", "prefer:0", "prefer:0"]
 
 
 def test_short_shm_fails_every_rank():

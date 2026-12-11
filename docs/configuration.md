@@ -503,7 +503,7 @@ Pass these inside `--speculative-config '{..., "sm70_dflash2": {...}}'` (see [DF
 
 ## Removed in 0.3.0
 
-These variables are no longer read. Remove them from the startup environment: a removed `VLLM_*` variable is reported as unknown at startup (an error with `--fail-on-environ-validation`) and still enters the compile cache key.
+These variables are no longer read. Remove them from the startup environment: a removed `VLLM_*` variable is reported as unknown at startup (an error with `--fail-on-environ-validation`) and still changes the compile cache key. A removed `REVOLTA_*` name is ignored without a message, and the switches it named are on by default under `vllm serve`: if you set one to `0` to turn a switch off, set the new name to `0` instead.
 
 | Removed | Use instead |
 | --- | --- |

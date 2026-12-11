@@ -106,7 +106,8 @@ def test_outer_limit_at_system_root(monkeypatch, numa_paths, nodes):
         f"MemTotal: {96 << 20} kB\nMemAvailable: {80 << 20} kB\n"
     )
     set_lazy_env(monkeypatch, "VLLM_HOST_MEMORY_LIMIT_GIB", "60")
-    assert ple.preflight_host_memory(**numa_paths)[:2] == (60 * GIB, 44 * GIB)
+    # Without a service counter this is the remaining allowance.
+    assert ple.preflight_host_memory(**numa_paths)[:2] == (60 * GIB, 60 * GIB)
     if nodes != "0":
         set_lazy_env(monkeypatch, "VLLM_HOST_MEMORY_LIMIT_GIB", "128")
         assert ple.preflight_host_memory(**numa_paths)[:2] == (96 * GIB, 80 * GIB)

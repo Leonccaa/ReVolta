@@ -87,6 +87,7 @@ def test_all_numa_nodes_keep_existing_preflight(numa_paths):
 def test_outer_limit_caps_visible_headroom(monkeypatch, numa_paths, nodes, visible):
     root = numa_paths["root"]
     (root / "worker" / "cpuset.mems.effective").write_text(nodes)
+    (root / "worker" / "memory.current").write_text(str(32 * GIB))
     (root / "memory.max").write_text(visible)
     set_lazy_env(monkeypatch, "VLLM_HOST_MEMORY_LIMIT_GIB", "96")
     assert ple.preflight_host_memory(**numa_paths)[:2] == (96 * GIB, 64 * GIB)
@@ -97,7 +98,8 @@ def test_outer_limit_caps_visible_headroom(monkeypatch, numa_paths, nodes, visib
 @pytest.mark.parametrize("nodes", ["0", "0-1,3"])
 def test_outer_limit_at_system_root(monkeypatch, numa_paths, nodes):
     root = numa_paths["root"]
-    (root / "worker" / "cpuset.mems.effective").write_text(nodes)
+    numa_paths["membership"].write_text("0::/\n")
+    (root / "cpuset.mems.effective").write_text(nodes)
     (root / "memory.max").unlink()
     (root / "memory.current").unlink()
     numa_paths["meminfo"].write_text(
@@ -123,6 +125,8 @@ def test_outer_limit_uses_service_cgroup(monkeypatch, numa_paths):
 
 def test_nonbinding_outer_limit_keeps_numa_availability(monkeypatch, numa_paths):
     root = numa_paths["root"]
+    numa_paths["membership"].write_text("0::/\n")
+    (root / "cpuset.mems.effective").write_text("0")
     (root / "memory.max").unlink()
     (root / "memory.current").unlink()
     monkeypatch.setattr(ple, "physical_host_bytes", lambda: 512 * GIB)
@@ -131,6 +135,16 @@ def test_nonbinding_outer_limit_keeps_numa_availability(monkeypatch, numa_paths)
     )
     set_lazy_env(monkeypatch, "VLLM_HOST_MEMORY_LIMIT_GIB", "512")
     assert ple.preflight_host_memory(**numa_paths)[1] == 106 * GIB
+
+
+def test_outer_limit_excludes_shared_parent_usage(monkeypatch, numa_paths):
+    root = numa_paths["root"]
+    (root / "memory.max").write_text(str(256 * GIB))
+    (root / "memory.current").write_text(str(120 * GIB))
+    set_lazy_env(monkeypatch, "VLLM_HOST_MEMORY_LIMIT_GIB", "96")
+    assert ple.preflight_host_memory(**numa_paths)[:2] == (96 * GIB, 96 * GIB)
+    (root / "memory.current").write_text(str(200 * GIB))
+    assert ple.preflight_host_memory(**numa_paths)[:2] == (96 * GIB, 56 * GIB)
 
 
 def test_restricted_numa_node_caps_preflight(numa_paths):

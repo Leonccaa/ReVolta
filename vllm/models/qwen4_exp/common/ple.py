@@ -550,12 +550,15 @@ def cgroup_host_memory(
         try:
             used = int((node / "memory.current").read_text())
         except (OSError, ValueError):
+            if outer is not None and node != root.resolve():
+                # An unmetered service must not inherit sibling usage.
+                limits.append(outer)
+                remaining.append(outer)
+                outer = None
             if limit < 0:
                 continue
             used = 0
         else:
-            # Apply the service budget at its own cgroup. Parents still
-            # enforce their kernel limits, with their own usage.
             if outer is not None:
                 limit = min(limit, outer) if limit >= 0 else outer
                 outer = None

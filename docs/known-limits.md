@@ -12,6 +12,7 @@ ReVolta is built for four or more V100 32 GB GPUs and validated on four. We reco
 | --- | --- |
 | 4 × V100 32 GB PCIe under one PCIe switch (PIX/PXB in `nvidia-smi topo -m`), P2P enabled | Reference system, with a 128 GiB container memory limit. Release acceptance runs here. |
 | 4 × V100-SXM2 32 GB, all six pairs directly connected by NVLink | Passed [0.2.0 acceptance](performance.md#nvlink-tp4-acceptance). Also tested by the community: [@jttdev](https://github.com/jttdev) ([#2](https://github.com/Leonccaa/ReVolta/issues/2)): speed, retrieval to about 490K tokens, vision (0.1.2); also [#37](https://github.com/Leonccaa/ReVolta/issues/37) and [#38](https://github.com/Leonccaa/ReVolta/issues/38) |
+| 4 × V100-SXM2 32 GB with all six NVLink pairs, on a host whose NVML does not report them (for example GPUs handed over through a device cgroup), with `VLLM_SM70_INTERCONNECT=nvlink` | Experimental: takes the NVLink TP4 profile; not yet run on such a host ([#623](https://github.com/Leonccaa/ReVolta/issues/623)) |
 | The reference system with P2P disabled | Correct output; about 30–55% of P2P throughput (0.1.0 release test) |
 | V100 16 GB, TP2, TP8, other GPU counts | Not tested |
 

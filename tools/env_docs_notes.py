@@ -181,7 +181,7 @@ NOTES: dict[str, dict[str, str]] = {
         since="0.3.1",
         range="non-negative GiB or unset",
         tradeoff=(
-            "Caps the host memory budget at the visible cgroup root. "
+            "Caps the host memory budget for the service cgroup. "
             "Preflight subtracts visible usage and still honors tighter limits."
         ),
         metrics="",

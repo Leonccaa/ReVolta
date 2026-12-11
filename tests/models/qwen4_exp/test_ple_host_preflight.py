@@ -110,6 +110,29 @@ def test_outer_limit_at_system_root(monkeypatch, numa_paths, nodes):
         assert ple.preflight_host_memory(**numa_paths)[:2] == (96 * GIB, 80 * GIB)
 
 
+def test_outer_limit_uses_service_cgroup(monkeypatch, numa_paths):
+    root = numa_paths["root"]
+    (root / "memory.max").unlink()
+    (root / "memory.current").unlink()
+    (root / "worker" / "memory.max").write_text("max")
+    (root / "worker" / "memory.current").write_text(str(8 * GIB))
+    (root / "worker" / "cpuset.mems.effective").write_text("0-1,3")
+    set_lazy_env(monkeypatch, "VLLM_HOST_MEMORY_LIMIT_GIB", "144")
+    assert ple.preflight_host_memory(**numa_paths)[:2] == (144 * GIB, 136 * GIB)
+
+
+def test_nonbinding_outer_limit_keeps_numa_availability(monkeypatch, numa_paths):
+    root = numa_paths["root"]
+    (root / "memory.max").unlink()
+    (root / "memory.current").unlink()
+    monkeypatch.setattr(ple, "physical_host_bytes", lambda: 512 * GIB)
+    numa_paths["meminfo"].write_text(
+        f"MemTotal: {512 << 20} kB\nMemAvailable: {105 << 20} kB\n"
+    )
+    set_lazy_env(monkeypatch, "VLLM_HOST_MEMORY_LIMIT_GIB", "512")
+    assert ple.preflight_host_memory(**numa_paths)[1] == 106 * GIB
+
+
 def test_restricted_numa_node_caps_preflight(numa_paths):
     assert ple.preflight_host_memory(**numa_paths) == (
         263947260 * 1024,

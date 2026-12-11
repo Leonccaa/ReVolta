@@ -540,42 +540,47 @@ def cgroup_host_memory(
     """
     outer = env_gib_bytes("VLLM_HOST_MEMORY_LIMIT_GIB")
     limits, remaining = [], []
-    root = root.resolve()
     for node in _cgroup_ancestors(root, membership):
-        cap = outer if node == root else None
         try:
             limit = int((node / "memory.max").read_text())
         except (OSError, ValueError):
-            if cap is None:
-                continue
-            limit = cap
-        if cap is not None:
-            limit = min(limit, cap)
-        if limit < 0:
+            limit = -1
+        if limit < 0 and outer is None:
             continue
         try:
             used = int((node / "memory.current").read_text())
         except (OSError, ValueError):
-            # The system cgroup root has no memory.current. MemAvailable
-            # already includes reclaimable pages, so do not subtract them twice.
+            if limit < 0:
+                continue
             used = 0
-            if cap is not None:
-                total = total_host_bytes(meminfo)
-                available = available_host_bytes(meminfo)
-                if total is not None and available is not None:
-                    used = max(0, total - available)
         else:
-            try:
-                file_bytes = 0
-                for line in (node / "memory.stat").read_text().splitlines():
-                    key, _, value = line.partition(" ")
-                    if key in ("active_file", "inactive_file"):
-                        file_bytes += int(value)
-                used = max(0, used - file_bytes)
-            except (OSError, ValueError):
-                pass
+            # Apply the service budget at its own cgroup. Parents still
+            # enforce their kernel limits, with their own usage.
+            if outer is not None:
+                limit = min(limit, outer) if limit >= 0 else outer
+                outer = None
+        try:
+            file_bytes = 0
+            for line in (node / "memory.stat").read_text().splitlines():
+                key, _, value = line.partition(" ")
+                if key in ("active_file", "inactive_file"):
+                    file_bytes += int(value)
+            used = max(0, used - file_bytes)
+        except (OSError, ValueError):
+            pass
         limits.append(limit)
         remaining.append(max(0, limit - used))
+    if outer is not None:
+        # The system root has no memory.current. A nonbinding cap must
+        # not constrain a restricted NUMA node by global MemAvailable.
+        total = total_host_bytes(meminfo)
+        if total is None or outer < total:
+            avail = available_host_bytes(meminfo)
+            used = (
+                max(0, total - avail) if total is not None and avail is not None else 0
+            )
+            limits.append(outer)
+            remaining.append(max(0, outer - used))
     return (min(limits), min(remaining)) if limits else (None, None)
 
 

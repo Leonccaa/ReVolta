@@ -723,6 +723,17 @@ NOTES: dict[str, dict[str, str]] = {
         ),
         metrics="",
     ),
+    "VLLM_SM70_HMX8_CE_LANE": dict(
+        section="research",
+        since="0.3.2",
+        range="0, 1",
+        tradeoff=(
+            "With SM70 H-MX8-CE enabled on PCIe, the prefill lane's peer-copy"
+            " all-reduce, reduce-scatter and all-gather also send large FP16"
+            " payloads compressed; set to 0 to keep the lane's collectives exact."
+        ),
+        metrics="",
+    ),
     "VLLM_SM70_HMX8_CE_MIN_BYTES": dict(
         section="research",
         since="0.3.1",

@@ -235,57 +235,39 @@ def _ddtree_parent_ids_require_branch(
 
 
 def _dflash_ddtree_fused_gdn_enabled() -> bool:
-    raw = os.getenv("VLLM_DFLASH_DDTREE_FUSED_GDN", "1")
-    return raw.strip().lower() not in ("0", "false", "no", "off", "")
+    return True
 
 
 def _dflash_ddtree_serial_gdn_enabled() -> bool:
-    raw = os.getenv("VLLM_DFLASH_DDTREE_SERIAL_GDN", "0")
-    return raw.strip().lower() in ("1", "true", "yes", "on")
+    return False
 
 
 def _dflash_ddtree_linear_gdn_enabled() -> bool:
-    raw = os.getenv("VLLM_DFLASH_DDTREE_LINEAR_GDN", "0")
-    return raw.strip().lower() in ("1", "true", "yes", "on")
+    return False
 
 
 def _dflash_ddtree_qla_gdn_enabled() -> bool:
-    raw = os.getenv("VLLM_DFLASH_DDTREE_QLA_GDN", "0")
-    return raw.strip().lower() in ("1", "true", "yes", "on")
+    return False
 
 
 def _dflash_ddtree_conv_kernel_enabled() -> bool:
-    raw = os.getenv("VLLM_DFLASH_DDTREE_CONV_KERNEL", "0")
-    return raw.strip().lower() in ("1", "true", "yes", "on")
+    return False
 
 
 def _dflash_ddtree_path_probe_enabled() -> bool:
-    raw = os.getenv("VLLM_DFLASH_DDTREE_PATH_PROBE", "0")
-    return raw.strip().lower() in ("1", "true", "yes", "on")
+    return False
 
 
 def _dflash_ddtree_path_probe_layer_matches(prefix: str) -> bool:
-    layer_filter = os.getenv(
-        "VLLM_DFLASH_DDTREE_PATH_PROBE_LAYER",
-        "language_model.model.layers.0.linear_attn",
-    ).strip()
-    return not layer_filter or layer_filter in prefix
+    return "language_model.model.layers.0.linear_attn" in prefix
 
 
 def _dflash_ddtree_path_probe_max_reports() -> int:
-    raw = os.getenv("VLLM_DFLASH_DDTREE_PATH_PROBE_MAX_REPORTS", "32")
-    try:
-        return max(0, int(raw))
-    except ValueError:
-        return 32
+    return 32
 
 
 def _dflash_ddtree_path_probe_node_limit() -> int:
-    raw = os.getenv("VLLM_DFLASH_DDTREE_PATH_PROBE_NODE_LIMIT", "16")
-    try:
-        return max(1, int(raw))
-    except ValueError:
-        return 16
+    return 16
 
 
 def _sm70_spec_cache_stride_from_config() -> int:

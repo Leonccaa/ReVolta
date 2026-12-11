@@ -231,19 +231,9 @@ class EncoderRunner:
         itemsize = cast(torch.dtype, vllm_config.model_config.dtype).itemsize
         row_bytes = width * itemsize
         block_bytes = vllm_config.model_config.get_inputs_embeds_size() * itemsize
-        if auto_fit:
-            # The request length may shrink after KV profiling. Only the
-            # configured resident cache is a known lower bound here.
-            rows = vllm_config.scheduler_config.encoder_cache_size
-            assert rows is not None
-            required = _whole_blocks(rows, rows, row_bytes, block_bytes) * block_bytes
-            if cpu_bytes < required:
-                raise ValueError(
-                    f"ec_cpu_bytes={cpu_bytes} is too small: the encoder cache "
-                    f"alone needs {required} bytes before fitting --max-model-len."
-                )
-            return
-        request_rows = budget.max_model_len
+        # KV profiling may shrink the request, but the cache must already
+        # accommodate the largest enabled multimodal item.
+        request_rows = 0 if auto_fit else budget.max_model_len
         # Embedding inputs are not counted against the limits; the context
         # is their item bound.
         request_items = (
@@ -260,6 +250,11 @@ class EncoderRunner:
         )
         needed_bytes = (resident_blocks + request_blocks) * block_bytes
         if cpu_bytes // block_bytes < resident_blocks + request_blocks:
+            if auto_fit:
+                raise ValueError(
+                    f"ec_cpu_bytes={cpu_bytes} is too small: the encoder cache "
+                    f"alone needs {needed_bytes} bytes before fitting --max-model-len."
+                )
             raise ValueError(
                 f"ec_cpu_bytes={cpu_bytes} ({format_gib(cpu_bytes)} GiB) is too "
                 f"small: the ECCPUConnector host region needs "

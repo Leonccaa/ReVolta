@@ -717,6 +717,11 @@ def test_eccpu_auto_fit_checks_deepstack_residency_before_weights():
 
     # The final request budget can shrink with the auto-fit context.
     cfg.scheduler_config.encoder_cache_size = 8192
+    # One image raises the effective cache to 16384 rows at both scales.
+    cpu_bytes = 2 * UNPADDED_CACHE_BYTES - 1
+    with pytest.raises(ValueError, match="encoder cache"):
+        EncoderRunner.preflight_host_region(cfg, Registry())
+    cpu_bytes = 3 << 30
     EncoderRunner.preflight_host_region(cfg, Registry())
     cfg.model_config.max_model_len = 131072
     EncoderRunner.check_host_capacity(cfg, Registry(), 2 * HIDDEN_SIZE)

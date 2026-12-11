@@ -232,19 +232,16 @@ class Qwen4_35BA3BProfile(RevoltaModelProfile):
 
     @classmethod
     def nvlink_auto_profile(cls, model_config: Any, mode: "InterconnectMode") -> bool:
-        from vllm import envs, revolta_profile
+        from vllm import revolta_profile
 
+        # A detected mesh or a declared one; see RevoltaModelProfile.
         quantization = getattr(model_config, "quantization", None)
-        return (
-            mode == "nvlink"
-            and envs.VLLM_SM70_INTERCONNECT == "auto"
-            and (
-                quantization == "awq"
-                or revolta_profile.has_nvfp4_weights(model_config)
-                # The HC and NVLink paths do not depend on the expert weight
-                # format, and the official checkpoint is FP8.
-                or quantization == "fp8"
-            )
+        return mode == "nvlink" and (
+            quantization == "awq"
+            or revolta_profile.has_nvfp4_weights(model_config)
+            # The HC and NVLink paths do not depend on the expert weight
+            # format, and the official checkpoint is FP8.
+            or quantization == "fp8"
         )
 
     @classmethod

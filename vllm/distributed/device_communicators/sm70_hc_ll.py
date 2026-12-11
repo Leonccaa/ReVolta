@@ -10,6 +10,7 @@ import torch.distributed as dist
 from torch.distributed import ProcessGroup
 
 from vllm import _custom_ops as ops
+from vllm import envs
 from vllm.config import get_current_vllm_config
 from vllm.distributed.communication_op import tensor_model_parallel_all_gather
 from vllm.distributed.parallel_state import (
@@ -62,8 +63,12 @@ class Sm70HcLLCommunicator:
             current_platform.get_device_uuid(i): i
             for i in range(torch.accelerator.device_count())
         }
-        # All six pairs must be direct NVLink with native peer atomics.
-        admitted = _full_nvlink_mesh(uuids) and all(
+        # All six pairs must be direct NVLink with native peer atomics. The
+        # links come from NVML, or from an explicit VLLM_SM70_INTERCONNECT=nvlink
+        # on a host whose NVML cannot report them: that group already passed
+        # the P2P admission, and the atomics are measured here either way.
+        declared = envs.VLLM_SM70_INTERCONNECT == "nvlink"
+        admitted = (declared or _full_nvlink_mesh(uuids)) and all(
             ops.sm70_ring_native_peer_atomics(device.index, visible[uuid])
             for index, uuid in enumerate(uuids)
             if index != rank
@@ -74,8 +79,9 @@ class Sm70HcLLCommunicator:
             logger.info("SM70 HC LL disabled: requires direct NVLink and peer atomics.")
             return None
         logger.info(
-            "SM70 HC LL enabled: six direct NVLink pairs and peer atomics; "
-            "peer waits tolerate cold-start rank skew (~650 s)."
+            "SM70 HC LL enabled: %s and peer atomics; "
+            "peer waits tolerate cold-start rank skew (~650 s).",
+            "declared NVLink" if declared else "six direct NVLink pairs",
         )
         return cls(group, device, rank)
 

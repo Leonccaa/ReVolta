@@ -52,7 +52,9 @@ def settings(monkeypatch):
         use_v2_model_runner=True,
         scheduler_config=SimpleNamespace(async_scheduling=False),
         kernel_config=KernelConfig(),
-        parallel_config=SimpleNamespace(pipeline_parallel_size=1),
+        parallel_config=SimpleNamespace(
+            pipeline_parallel_size=1, cpu_distributed_timeout_seconds=None
+        ),
         model_config=SimpleNamespace(
             architectures=["Qwen4ExpForCausalLM"], dtype=torch.float16
         ),
@@ -63,7 +65,7 @@ def settings(monkeypatch):
     monkeypatch.setenv("VLLM_SKIP_P2P_CHECK", "1")
     monkeypatch.setattr(car.current_platform, "is_cuda", lambda: True)
     monkeypatch.setattr(car.current_platform, "is_fully_connected", lambda _: False)
-    monkeypatch.setattr(car, "gpu_p2p_access_check_fresh", lambda _: True)
+    monkeypatch.setattr(car, "gpu_p2p_access_check_fresh", lambda *_, **__: True)
     monkeypatch.setattr(torch.cuda, "can_device_access_peer", lambda *_: True)
     return cfg
 
@@ -131,32 +133,38 @@ def test_async_scheduling_warns_when_hc_ll_requested(
     "case",
     [
         "pex",
-        "forced_nvlink",
-        "partial_mesh",
+        "auto_mesh",
+        "auto_partial_mesh",
+        "declared_no_mesh",
         "atomic",
         "default_off",
         "async",
-        "full_mesh",
     ],
 )
 def test_physical_gate_and_policy(monkeypatch, settings, case):
     settings.speculative_config.method = "mtp"
     settings.kernel_config.sm70_nvlink_mtp_fc_peer = True
-    request = "auto" if case == "pex" else "nvlink"
-    monkeypatch.setenv("VLLM_SM70_INTERCONNECT", request)
+    # VLLM_SM70_INTERCONNECT=nvlink declares the six pairs, which is how a
+    # host whose NVML cannot report them reaches HC LL; with "auto" only the
+    # NVML query decides. Native peer atomics are measured either way.
+    declared = case in ("declared_no_mesh", "atomic", "default_off", "async")
+    monkeypatch.setenv("VLLM_SM70_INTERCONNECT", "nvlink" if declared else "auto")
     if case == "pex":
         monkeypatch.setattr(
             sm70_interconnect, "_sm70_pcie_switch_tp4_mode", lambda *_: True
         )
+    if case.startswith("auto"):
+        monkeypatch.setattr(car.current_platform, "is_fully_connected", lambda _: True)
     if case == "default_off":
         monkeypatch.delenv("VLLM_SM70_NVLINK_HC")
     if case == "async":
         settings.scheduler_config.async_scheduling = True
     edges = {
-        "forced_nvlink": set(),
-        "partial_mesh": {(0, 1), (1, 2), (2, 3), (0, 3)},
+        "auto_partial_mesh": {(0, 1), (1, 2), (2, 3), (0, 3)},
+        "declared_no_mesh": set(),
     }.get(case, _MESH)
-    monkeypatch.setattr(hc_ll, "import_pynvml", lambda: FakeNvml(edges))
+    nvml = Mock(return_value=FakeNvml(edges))
+    monkeypatch.setattr(hc_ll, "import_pynvml", nvml)
     monkeypatch.setattr(
         car.dist,
         "all_gather_object",
@@ -195,7 +203,11 @@ def test_physical_gate_and_policy(monkeypatch, settings, case):
         hc_ll.Sm70HcLLCommunicator.create("tp", torch.device("cuda", rank), rank)
         for rank in range(4)
     ]
-    assert [owner is not None for owner in owners] == [case == "full_mesh"] * 4
+    assert [owner is not None for owner in owners] == [
+        case in ("auto_mesh", "declared_no_mesh")
+    ] * 4
+    # The declaration replaces the six-pair query; nothing else does.
+    assert nvml.called == case.startswith("auto")
 
 
 @pytest.mark.parametrize("method", ["dflash", "mtp"])

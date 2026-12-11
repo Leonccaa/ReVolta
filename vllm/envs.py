@@ -7950,8 +7950,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
         declared_default="False",
         effective_default="False",
         automatic_conditions=(
-            "ReVolta sets '1' for AWQ/NVFP4 MTP or DFlash on detected direct "
-            "NVLink SM70 TP4. Workers must admit P2P and HC LL.",
+            "ReVolta sets '1' for AWQ/NVFP4 MTP or DFlash on a direct NVLink "
+            "SM70 TP4 mesh, detected or declared with "
+            "VLLM_SM70_INTERCONNECT=nvlink. The workers still check P2P for "
+            "the group and native peer atomics for HC LL.",
         ),
         acceleration_paths=("SM70 collectives",),
         user_visible=False,
@@ -7977,13 +7979,14 @@ environment_variables: dict[str, Callable[[], Any]] = {
             "detects NVLink, then the narrow PIX/PXB PEX topology with fresh "
             "all-peer IPC validation; pex bypasses topology but still requires "
             "fresh P2P and retains the PCIe payload/graph limits; nccl disables "
-            "custom AR; nvlink forces the upstream fully-connected path but "
-            "still checks P2P. Auto preserves the legacy PCIe-switch switch; "
-            "explicit modes override it. disable-custom-all-reduce wins. "
-            "Use an explicit mode for diagnostics or unavailable NVML; auto "
-            "is the safe default. On PCIe-only SM70 TP2, auto and pex require "
-            "PIX/PXB and fresh IPC and enable only captured FP16 push. "
-            "The nccl mode also disables PCIe push on SM70 TP2."
+            "custom AR; nvlink forces the upstream fully-connected path, still "
+            "checks P2P, and takes the NVLink profile defaults. Auto preserves "
+            "the legacy PCIe-switch switch; explicit modes override it. "
+            "disable-custom-all-reduce wins. Use an explicit mode for "
+            "diagnostics or unavailable NVML; auto is the safe default. On "
+            "PCIe-only SM70 TP2, auto and pex require PIX/PXB and fresh IPC and "
+            "enable only captured FP16 push. The nccl mode also disables PCIe "
+            "push on SM70 TP2."
         ),
         category="configuration",
         declared_default="auto",

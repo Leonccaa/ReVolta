@@ -34,8 +34,10 @@ affect those paths.
   [Early VllmConfig call](../../../vllm/config/vllm.py#L2080)
   [KV refinement](../../../vllm/config/vllm.py#L2184)
 - “API” means the OpenAI API usage context, with hybrid generation for
-  Qwen or Hy4 admission. “NVLink auto” requires the detected NVLink mode,
-  interconnect policy `auto` and AWQ, ModelOpt NVFP4 or Qwen4-35B FP8.
+  Qwen or Hy4 admission. “NVLink auto” requires the NVLink mode, from the
+  detected mesh or from an explicit `VLLM_SM70_INTERCONNECT=nvlink` on a host
+  whose NVML cannot report the links, and AWQ, ModelOpt NVFP4 or Qwen4-35B
+  FP8.
   “Planar” in the graph reserve means the resolved target dtype
   `int8` or `fp8_per_token_head`. K is the maximum configured draft
   count. DFlash2 uses method `dflash`.

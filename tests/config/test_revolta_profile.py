@@ -355,18 +355,29 @@ def test_mtp_defaults_to_async_scheduling(profile, monkeypatch, config, mode, ex
 
 
 @pytest.mark.parametrize(
-    ("config", "mode", "expected"),
+    ("requested", "config", "mode", "expected"),
     [
-        (lambda: _qwen4_35b("fp8"), "nvlink", True),
-        (lambda: _qwen4_35b("fp8"), "pex_p2p", False),
-        (lambda: model("fp8"), "nvlink", False),
-        (lambda: _qwen4_35b("compressed-tensors"), "nvlink", False),
+        # A mesh NVML reported, with the default policy. A declared one
+        # (VLLM_SM70_INTERCONNECT=nvlink, for a host whose NVML cannot report
+        # the links it has) takes the same defaults.
+        (None, lambda: _qwen4_35b("fp8"), "nvlink", True),
+        ("nvlink", lambda: _qwen4_35b("fp8"), "nvlink", True),
+        # The declaration does not carry a group that is not on NVLink: a PCIe
+        # mode, and custom all-reduce off, keep the PCIe defaults.
+        (None, lambda: _qwen4_35b("fp8"), "pex_p2p", False),
+        ("nccl", lambda: _qwen4_35b("fp8"), "no_p2p", False),
+        ("nvlink", lambda: _qwen4_35b("fp8"), "no_p2p", False),
+        (None, lambda: model("fp8"), "nvlink", False),
+        (None, lambda: _qwen4_35b("compressed-tensors"), "nvlink", False),
     ],
 )
 def test_qwen4_35b_fp8_takes_the_nvlink_profile(
-    profile, monkeypatch, config, mode, expected
+    profile, monkeypatch, requested, config, mode, expected
 ):
-    monkeypatch.delenv("VLLM_SM70_INTERCONNECT", raising=False)
+    if requested is None:
+        monkeypatch.delenv("VLLM_SM70_INTERCONNECT", raising=False)
+    else:
+        monkeypatch.setenv("VLLM_SM70_INTERCONNECT", requested)
     target = config()
     assert model_profile(target).nvlink_auto_profile(target, mode) is expected
     assert apply_profile(
@@ -2144,8 +2155,10 @@ def test_audit_log_text_does_not_change_applied_values(profile, monkeypatch):
     "case",
     [
         "nvlink",
+        "declared",
         "pcie",
         "explicit",
+        "declared_explicit",
         "assigned",
         "denied",
         "deferred",
@@ -2160,7 +2173,13 @@ def test_engineargs_nvlink_profile(
     from vllm.config import vllm as config_module
     from vllm.platforms import current_platform
 
-    topology = Mock(return_value=case != "pcie")
+    # "declared" reaches NVLink only through VLLM_SM70_INTERCONNECT=nvlink,
+    # with NVML reporting no links at all (a host that hands the GPUs over in a
+    # device cgroup): every default below must come out as in the detected
+    # case, whose user overrides "declared_explicit" repeats.
+    declared = case.startswith("declared")
+    case = {"declared": "nvlink", "declared_explicit": "explicit"}.get(case, case)
+    topology = Mock(return_value=case != "pcie" and not declared)
     if case == "denied":
         # CUDA capability reads succeed while NVML topology is not permitted.
         topology.side_effect = RuntimeError("NVMLError_NoPermission")
@@ -2179,6 +2198,8 @@ def test_engineargs_nvlink_profile(
         current_platform, "is_device_capability", lambda cap, device_id=0: cap == (7, 0)
     )
     monkeypatch.setattr(current_platform, "use_custom_allreduce", lambda: True)
+    if declared:
+        monkeypatch.setenv("VLLM_SM70_INTERCONNECT", "nvlink")
     monkeypatch.setattr(revolta_profile, "profile_audit", profile.profile_audit)
     profile_log = Mock(wraps=config_module.logger.info_once)
     monkeypatch.setattr(config_module.logger, "info_once", profile_log)

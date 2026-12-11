@@ -105,12 +105,27 @@ class Qwen4_35BA3BProfile(RevoltaModelProfile):
             "sm70_f16_e4m3k128_f16_tnt_ibb_128x256x2048_256|8x128x32:6:0:1"
         ),
     }
+    # One 32 GB card has the GPU memory of two 16 GB cards at TP2, where the
+    # packed weight copies left a negative KV budget (docs/qwen4-35b-a3b.md,
+    # 16 GB cards): TP1 leaves them out as that recipe does, and the drafter
+    # reads the main lm_head instead of its own 147,456-row copy (0.28 GiB
+    # per card at TP2; about 5% slower at one request). Each name set in the
+    # environment wins.
+    TP1_MEMORY_DEFAULTS = {
+        "VLLM_SM70_QWEN38_GDN_NO_PACK": "1",
+        "VLLM_SM70_QWEN38_BATCH_FASTPATH": "0",
+        "VLLM_SM70_MTP_HC_BATCH": "0",
+        "VLLM_SM70_MTP_ROUTER_BATCH": "0",
+        "VLLM_SM70_MTP_SHARED_BATCH": "0",
+        "VLLM_SM70_MTP_STATIC_DRAFT_VOCAB_RANKING": "",
+    }
     # Audited for this model only, so other models keep their audit line.
     QWEN4_35B_AUDITED_NAMES = tuple(
         sorted(
             set(QWEN4_35B_SPEC_DEFAULTS)
             | set(QWEN4_35B_MTP_DEFAULTS)
             | set(QWEN4_35B_SPEC_FP8_DEFAULTS)
+            | set(TP1_MEMORY_DEFAULTS)
         )
     )
     # Measured fastest for thinking requests (four PCIe V100s); without
@@ -141,6 +156,14 @@ class Qwen4_35BA3BProfile(RevoltaModelProfile):
         (16, 400),
         (None, 1500),
     )
+    # Graph reserve (MiB) of NVFP4 + MTP with a planar cache on TP1. Graphs
+    # of up to 16 tokens took about 0.29 GiB on one V100; above that is
+    # twice the TP2 tier, not measured.
+    # VLLM_V2_CUDAGRAPH_MEM_MIB overrides it.
+    TP1_MTP_PLANAR_KV_GRAPH_TIERS: tuple[tuple[int | None, int], ...] = (
+        (16, 400),
+        (None, 3000),
+    )
 
     @classmethod
     def prefill_lane_defaults(cls, ctx: RevoltaProfileContext) -> dict[str, Any]:
@@ -153,7 +176,10 @@ class Qwen4_35BA3BProfile(RevoltaModelProfile):
         # and seven blocks gave 2329, 3966 and 4684 lane tokens/s over NVLink
         # with decode TPOT unchanged; lane memory is sized by the full tier.
         return {
-            "enabled": True,
+            # One 32 GB card holds the NVFP4 weights with a few GiB left, about
+            # what a 16 GB card has at TP2, where the lane does not fit beside
+            # a long request. --prefill-lane-config turns it on.
+            "enabled": ctx.tensor_parallel_size != 1,
             "main_coresident_sms": 1,
             "chunk_tokens": 8192,
             # Long prompts take turns in the lane instead of prefilling on the
@@ -207,9 +233,9 @@ class Qwen4_35BA3BProfile(RevoltaModelProfile):
         # TP2 takes the TP4 env, kernel config, INT8 KV, async MTP and MTP
         # schedule tables (the native paths check their own per-rank
         # shapes); only the measured graph reserve differs. The schedule is
-        # to be adjusted after TP2 measurements. TP2 needs DCP 1.
+        # to be adjusted after TP2 measurements. TP2 and TP1 need DCP 1.
         return tensor_parallel_size == 4 or (
-            tensor_parallel_size == 2 and decode_context_parallel_size == 1
+            tensor_parallel_size in (1, 2) and decode_context_parallel_size == 1
         )
 
     @classmethod
@@ -292,7 +318,7 @@ class Qwen4_35BA3BProfile(RevoltaModelProfile):
 
         defaults = dict(qwen_qsa.COMMON_DEFAULTS)
         planar_kv = kv_cache_dtype in qwen_qsa.PLANAR_KV_DTYPES
-        tp2_graph_reserve = None
+        graph_reserve = None
         quantization = getattr(model_config, "quantization", None)
         if revolta_profile.has_nvfp4_weights(model_config):
             defaults.update(qwen_qsa.NVFP4_DEFAULTS)
@@ -306,10 +332,13 @@ class Qwen4_35BA3BProfile(RevoltaModelProfile):
                         num_speculative_tokens_per_batch_size, num_speculative_tokens
                     )
                 )
-                if tensor_parallel_size == 2:
-                    tp2_graph_reserve = _graph_reserve_tier(
-                        cls.TP2_MTP_PLANAR_KV_GRAPH_TIERS,
-                        max_cudagraph_capture_size,
+                tiers = {
+                    1: cls.TP1_MTP_PLANAR_KV_GRAPH_TIERS,
+                    2: cls.TP2_MTP_PLANAR_KV_GRAPH_TIERS,
+                }.get(tensor_parallel_size)
+                if tiers is not None:
+                    graph_reserve = _graph_reserve_tier(
+                        tiers, max_cudagraph_capture_size
                     )
         elif quantization == "fp8" and speculative_method == "dflash":
             # Not measured with FP8 weights: the NVFP4 values, since the
@@ -343,6 +372,8 @@ class Qwen4_35BA3BProfile(RevoltaModelProfile):
                 defaults.update(cls.QWEN4_35B_MTP_DEFAULTS)
             if quantization == "fp8":
                 defaults.update(cls.QWEN4_35B_SPEC_FP8_DEFAULTS)
+        if tensor_parallel_size == 1:
+            defaults.update(cls.TP1_MEMORY_DEFAULTS)
         qwen_qsa.add_interconnect_and_serving_defaults(
             defaults,
             interconnect_mode=interconnect_mode,
@@ -350,10 +381,10 @@ class Qwen4_35BA3BProfile(RevoltaModelProfile):
             nvlink_auto=cls.nvlink_auto_profile(model_config, interconnect_mode),
             hybrid_serving=hybrid_serving,
         )
-        if tp2_graph_reserve is not None:
+        if graph_reserve is not None:
             # Kept under no_p2p too: there the profiled peak the reserve
-            # would fall back to was 0.10 GiB.
-            defaults["VLLM_V2_CUDAGRAPH_MEM_MIB"] = str(tp2_graph_reserve)
+            # would fall back to was 0.10 GiB. TP1 has no all-reduce at all.
+            defaults["VLLM_V2_CUDAGRAPH_MEM_MIB"] = str(graph_reserve)
         return defaults
 
     @classmethod

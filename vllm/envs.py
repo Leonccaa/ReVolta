@@ -16249,7 +16249,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
     ),
     "VLLM_HOST_MEMORY_LIMIT_GIB": env_var(
         lambda: float(os.environ["VLLM_HOST_MEMORY_LIMIT_GIB"])
-        if "VLLM_HOST_MEMORY_LIMIT_GIB" in os.environ
+        if os.getenv("VLLM_HOST_MEMORY_LIMIT_GIB", "").strip()
         else None,
         description="Optional outer memory limit in GiB for host memory preflight.",
         category="configuration",

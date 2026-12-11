@@ -531,6 +531,7 @@ def _cgroup_ancestors(root: Path, membership: Path) -> Iterator[Path]:
 def cgroup_host_memory(
     root: Path = Path("/sys/fs/cgroup"),
     membership: Path = Path("/proc/self/cgroup"),
+    meminfo: Path = Path("/proc/meminfo"),
 ) -> tuple[int | None, int | None]:
     """Visible cgroup-v2 hard limit and headroom, including tighter parents.
 
@@ -555,16 +556,24 @@ def cgroup_host_memory(
         try:
             used = int((node / "memory.current").read_text())
         except (OSError, ValueError):
+            # The system cgroup root has no memory.current. MemAvailable
+            # already includes reclaimable pages, so do not subtract them twice.
             used = 0
-        try:
-            file_bytes = 0
-            for line in (node / "memory.stat").read_text().splitlines():
-                key, _, value = line.partition(" ")
-                if key in ("active_file", "inactive_file"):
-                    file_bytes += int(value)
-            used = max(0, used - file_bytes)
-        except (OSError, ValueError):
-            pass
+            if cap is not None:
+                total = total_host_bytes(meminfo)
+                available = available_host_bytes(meminfo)
+                if total is not None and available is not None:
+                    used = max(0, total - available)
+        else:
+            try:
+                file_bytes = 0
+                for line in (node / "memory.stat").read_text().splitlines():
+                    key, _, value = line.partition(" ")
+                    if key in ("active_file", "inactive_file"):
+                        file_bytes += int(value)
+                used = max(0, used - file_bytes)
+            except (OSError, ValueError):
+                pass
         limits.append(limit)
         remaining.append(max(0, limit - used))
     return (min(limits), min(remaining)) if limits else (None, None)
@@ -681,7 +690,9 @@ def numa_host_memory(
 
     node_list = ",".join(map(str, nodes))
     source = f"NUMA nodes {node_list} (cpuset.mems)"
-    limit, headroom = cgroup_host_memory(root=root, membership=membership)
+    limit, headroom = cgroup_host_memory(
+        root=root, membership=membership, meminfo=meminfo
+    )
     bounds = [(limit, headroom, "cgroup v2 memory.max/memory.current")]
     # LXCFS can report a tighter outer limit than the visible cgroup; its
     # /proc/meminfo then totals less than the physical memory the kernel
@@ -723,10 +734,17 @@ def preflight_host_memory(
     )
     if numa_memory is not None:
         return numa_memory
-    total, available = cgroup_host_memory(root=root, membership=membership)
+    total, available = cgroup_host_memory(
+        root=root, membership=membership, meminfo=meminfo
+    )
     host_available = available_host_bytes(meminfo)
     if total is not None:
         source = "cgroup v2 memory.max/memory.current"
+        if envs.VLLM_HOST_MEMORY_LIMIT_GIB is not None:
+            source = "cgroup v2 and VLLM_HOST_MEMORY_LIMIT_GIB"
+            visible = total_host_bytes(meminfo)
+            if visible is not None:
+                total = min(total, visible)
         if (
             host_available is not None
             and available is not None

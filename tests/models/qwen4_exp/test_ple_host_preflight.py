@@ -94,6 +94,22 @@ def test_outer_limit_caps_visible_headroom(monkeypatch, numa_paths, nodes, visib
     assert ple.preflight_host_memory(**numa_paths)[:2] == (80 * GIB, 48 * GIB)
 
 
+@pytest.mark.parametrize("nodes", ["0", "0-1,3"])
+def test_outer_limit_at_system_root(monkeypatch, numa_paths, nodes):
+    root = numa_paths["root"]
+    (root / "worker" / "cpuset.mems.effective").write_text(nodes)
+    (root / "memory.max").unlink()
+    (root / "memory.current").unlink()
+    numa_paths["meminfo"].write_text(
+        f"MemTotal: {96 << 20} kB\nMemAvailable: {80 << 20} kB\n"
+    )
+    set_lazy_env(monkeypatch, "VLLM_HOST_MEMORY_LIMIT_GIB", "60")
+    assert ple.preflight_host_memory(**numa_paths)[:2] == (60 * GIB, 44 * GIB)
+    if nodes != "0":
+        set_lazy_env(monkeypatch, "VLLM_HOST_MEMORY_LIMIT_GIB", "128")
+        assert ple.preflight_host_memory(**numa_paths)[:2] == (96 * GIB, 80 * GIB)
+
+
 def test_restricted_numa_node_caps_preflight(numa_paths):
     assert ple.preflight_host_memory(**numa_paths) == (
         263947260 * 1024,

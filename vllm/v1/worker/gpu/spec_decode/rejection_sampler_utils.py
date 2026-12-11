@@ -829,9 +829,9 @@ def _dflash2_compact_target_row(
     target_stride,
     row,
     top_p,
+    limit_k,
     TOP_K: tl.constexpr,
     BLOCK_K: tl.constexpr,
-    LIMIT_K: tl.constexpr,
 ):
     offsets = tl.arange(0, BLOCK_K)
     mask = offsets < TOP_K
@@ -846,7 +846,7 @@ def _dflash2_compact_target_row(
         other=float("-inf"),
     ).to(tl.float32)
     # Candidates are score-descending, with ascending vocabulary IDs at ties.
-    mask &= (offsets < LIMIT_K) & (logits > -float("inf"))
+    mask &= (offsets < limit_k) & (logits > -float("inf"))
     logits = tl.where(mask, logits, float("-inf"))
 
     # Accumulate weights directly so FP32 normalization cannot leave the
@@ -935,9 +935,9 @@ def _dflash2_sparse_topk_rejection_kernel(
                     target_stride,
                     row,
                     top_p,
+                    TARGET_LIMIT_K,
                     TOP_K=TARGET_TOP_K,
                     BLOCK_K=TARGET_BLOCK_K,
-                    LIMIT_K=TARGET_LIMIT_K,
                 )
             )
             proposed = tl.load(draft_sampled_ptr + row + 1).to(tl.int64)
@@ -999,9 +999,9 @@ def _dflash2_sparse_topk_rejection_kernel(
         target_stride,
         resample_row,
         top_p,
+        TARGET_LIMIT_K,
         TOP_K=TARGET_TOP_K,
         BLOCK_K=TARGET_BLOCK_K,
-        LIMIT_K=TARGET_LIMIT_K,
     )
     is_bonus = resample_row == end_idx - 1
     residual_logits = target_logits
@@ -1187,19 +1187,21 @@ def _greedy_draft_sparse_topk_rejection_kernel(
     draft_sampled_ptr,
     cu_num_logits_ptr,
     idx_mapping_ptr,
+    top_k_ptr,
     top_p_ptr,
     seed_ptr,
     pos_ptr,
     STEPS: tl.constexpr,
     TOP_K: tl.constexpr,
     BLOCK_K: tl.constexpr,
-    LIMIT_K: tl.constexpr,
     USE_FP64: tl.constexpr,
 ):
     req = tl.program_id(0)
     slot = tl.load(idx_mapping_ptr + req)
     start = tl.load(cu_num_logits_ptr + req)
     end = tl.load(cu_num_logits_ptr + req + 1)
+    # Each request keeps its own top-k prefix of the window.
+    top_k = tl.load(top_k_ptr + slot)
     top_p = tl.load(top_p_ptr + slot)
     seed = tl.load(seed_ptr + slot)
     accepted = tl.full((), True, tl.int1)
@@ -1213,9 +1215,9 @@ def _greedy_draft_sparse_topk_rejection_kernel(
                 target_stride,
                 row,
                 top_p,
+                top_k,
                 TOP_K=TOP_K,
                 BLOCK_K=BLOCK_K,
-                LIMIT_K=LIMIT_K,
             )
             proposed = tl.load(draft_sampled_ptr + row + 1)
             proposed_logit = tl.max(
@@ -1237,9 +1239,9 @@ def _greedy_draft_sparse_topk_rejection_kernel(
         target_stride,
         row,
         top_p,
+        top_k,
         TOP_K=TOP_K,
         BLOCK_K=BLOCK_K,
-        LIMIT_K=LIMIT_K,
     )
     if row < end - 1:
         # Residual for a one-hot draft: remove the rejected token, but keep
@@ -1276,21 +1278,20 @@ def greedy_draft_sparse_topk_rejection_sample(
     cu_num_logits: torch.Tensor,
     pos: torch.Tensor,
     idx_mapping: torch.Tensor,
+    top_k: torch.Tensor,
     top_p: torch.Tensor,
     seed: torch.Tensor,
     num_speculative_steps: int,
     use_fp64: bool,
-    *,
-    target_top_k: int | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Sample an FP32 T=1 shortlist with score/ID tie order.
 
-    With target_top_k, keep exactly that prefix before applying top-p.
-    Otherwise the shortlist is already truncated.
+    Each request keeps the first top_k[slot] entries of its rows before
+    applying top-p; a top_k at least the shortlist width keeps all of them.
     ID and score rows must share a stride and follow the verifier row order.
     """
     num_reqs = cu_num_logits.shape[0] - 1
-    top_k = target_topk_ids.shape[1]
+    width = target_topk_ids.shape[1]
     sampled = draft_sampled.new_empty(
         num_reqs, num_speculative_steps + 1, dtype=torch.int64
     )
@@ -1305,13 +1306,13 @@ def greedy_draft_sparse_topk_rejection_sample(
         draft_sampled,
         cu_num_logits,
         idx_mapping,
+        top_k,
         top_p,
         seed,
         pos,
         STEPS=num_speculative_steps,
-        TOP_K=top_k,
-        BLOCK_K=triton.next_power_of_2(top_k),
-        LIMIT_K=top_k if target_top_k is None else target_top_k,
+        TOP_K=width,
+        BLOCK_K=triton.next_power_of_2(width),
         USE_FP64=use_fp64,
         num_warps=1,
     )

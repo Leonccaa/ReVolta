@@ -2003,14 +2003,20 @@ def test_engineargs_profile_receives_frontend_interconnect(
 
 
 AUTO_LOGGED = "auto (resolved by workers)"
+DISABLED_LOGGED = "no_p2p (custom all-reduce disabled; P2P not checked)"
 INTERCONNECT_CASES = [
     (None, False, "pex_p2p", AUTO_LOGGED),
     ("auto", False, "pex_p2p", AUTO_LOGGED),
     ("pex", False, "pex_p2p", "pex_p2p"),
-    (" NCCL ", False, "no_p2p", "no_p2p"),
+    (
+        " NCCL ",
+        False,
+        "no_p2p",
+        "no_p2p (VLLM_SM70_INTERCONNECT=nccl; P2P not checked)",
+    ),
     ("nvlink", False, "nvlink", "nvlink"),
-    ("nvlink", True, "no_p2p", "no_p2p"),
-    ("auto", True, "no_p2p", "no_p2p"),
+    ("nvlink", True, "no_p2p", DISABLED_LOGGED),
+    ("auto", True, "no_p2p", DISABLED_LOGGED),
     ("bogus", False, "pex_p2p", "pending (resolved by workers)"),
 ]
 
@@ -2030,12 +2036,23 @@ def test_frontend_interconnect_mode_and_audit(
     assert mode == expected
     assert apply_profile(profile, model(), 4, is_sm70=True, interconnect_mode=mode)
     assert ("VLLM_SM70_CAR_VMM_SAFE" in os.environ) == (expected != "no_p2p")
-    audit = json.loads(profile.profile_audit(enabled=True, interconnect_mode=mode))
+    audit = json.loads(
+        profile.profile_audit(
+            enabled=True, interconnect_mode=mode, disable_custom_all_reduce=disabled
+        )
+    )
     # Name a mode only for an explicit choice: on an NVLink machine an auto
     # policy must not read "pex_p2p" while the workers log nvlink.
     assert audit["interconnect_mode"] == logged
     assert audit["interconnect_policy"] == ("auto" if requested is None else requested)
     assert len(audit["values"]) == 54
+
+
+def test_audit_marks_topology_no_p2p(profile):
+    # With auto and custom all-reduce enabled, only the TP4 NVML screen gives
+    # the frontend no_p2p; it does not check peer access either.
+    audit = json.loads(profile.profile_audit(enabled=True, interconnect_mode="no_p2p"))
+    assert audit["interconnect_mode"] == "no_p2p (topology; P2P not checked)"
 
 
 def test_frontend_nccl_override_applies_to_tp4_only(profile, monkeypatch):
@@ -2114,7 +2131,13 @@ def _applied_profile(profile, monkeypatch, requested, disabled):
             tensor_parallel_size=4, disable_custom_all_reduce=disabled
         )
         assert apply_profile(profile, model(), 4, is_sm70=True, interconnect_mode=mode)
-        audit = json.loads(profile.profile_audit(enabled=True, interconnect_mode=mode))
+        audit = json.loads(
+            profile.profile_audit(
+                enabled=True,
+                interconnect_mode=mode,
+                disable_custom_all_reduce=disabled,
+            )
+        )
         environ = dict(os.environ)
     envs.disable_envs_cache()
     return mode, audit, environ

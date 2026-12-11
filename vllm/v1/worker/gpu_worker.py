@@ -44,6 +44,7 @@ from vllm.distributed.parallel_state import (
     get_pp_group,
     get_tp_group,
 )
+from vllm.distributed.shutdown import shutdown_step
 from vllm.distributed.weight_transfer import (
     WeightTransferEngine,
     WeightTransferEngineFactory,
@@ -1916,21 +1917,25 @@ class Worker(WorkerBase):
         # (it aborts its collectives and drains its queue), and a lane job can
         # be waiting on PLE results.
         if self._prefill_lane is not None:
-            self._prefill_lane.shutdown()
+            with shutdown_step("worker.prefill-lane"):
+                self._prefill_lane.shutdown()
             self._prefill_lane = None
 
         if self._ple_offload_worker_handle is not None:
-            self._ple_offload_worker_handle.close()
+            with shutdown_step("worker.ple-offload-worker"):
+                self._ple_offload_worker_handle.close()
             self._ple_offload_worker_handle = None
 
         # Release GPU resources held by the model runner so that memory
         # can be reclaimed when running in-process
         if model_runner := getattr(self, "model_runner", None):
-            model_runner.shutdown()
+            with shutdown_step("worker.model-runner"):
+                model_runner.shutdown()
         # After the runner has synchronized the GPU: queued encoder gathers
         # still read the EC host region.
         if ensure_ec_transfer_shutdown is not None:
-            ensure_ec_transfer_shutdown()
+            with shutdown_step("worker.ec-transfer"):
+                ensure_ec_transfer_shutdown()
 
     def elastic_ep_execute(self, execute_method: str, *args, **kwargs):
         return self.elastic_ep_executor.execute(execute_method, *args, **kwargs)

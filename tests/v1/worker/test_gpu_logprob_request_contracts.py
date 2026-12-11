@@ -85,7 +85,7 @@ def test_prompt_logprobs_do_not_read_unknown_next_tokens(
         assert list(output) == ["prompt"]
         result = output["prompt"]
         assert result.logprob_token_ids[:, 0].tolist() == expected_ids
-        expected = torch.log_softmax(logits[:known_rows], dim=-1).gather(
+        expected = torch.log_softmax(logits[:known_rows].cpu(), dim=-1).gather(
             1, result.logprob_token_ids.long()
         )
         torch.testing.assert_close(result.logprobs, expected, atol=2e-5, rtol=1e-5)

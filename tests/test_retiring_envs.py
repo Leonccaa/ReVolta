@@ -14,6 +14,8 @@ META, _ = read_metadata((ROOT / "vllm/envs.py").read_text())
 
 def test_ddtree_switches_are_removed():
     assert not [n for n in envs.environment_variables if "_DDTREE_" in n]
+    assert "VLLM_DFLASH_DEBUG_COORD_TRACE" not in envs.environment_variables
+    assert "VLLM_DFLASH_DEBUG_PP_AUX_DUMP_LIMIT" not in envs.environment_variables
 
 
 def test_lookup_knobs_are_experimental():

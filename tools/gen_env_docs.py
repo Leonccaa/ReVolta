@@ -26,7 +26,6 @@ from tools.env_docs_notes import (  # noqa: E402
     DFLASH2_NOTES,
     NOTES,
     PROFILE_NOTE,
-    REMOVED,
     SECTIONS,
 )
 from tools.pre_commit.check_env_metadata import read_metadata  # noqa: E402
@@ -180,8 +179,7 @@ def render() -> str:
         "Columns: type and default as registered in `vllm/envs.py`; *Since* is "
         "the first release with the variable (1Cat = inherited from 1Cat-vLLM); "
         "*Category* is configuration, tuning or experimental. Developer "
-        "variables are listed by name, followed by the variables removed in "
-        "0.3.0.",
+        "variables are listed by name at the end.",
     ]
     for key, title in SECTIONS.items():
         names = [n for n, note in NOTES.items() if note["section"] == key]
@@ -234,16 +232,6 @@ def render() -> str:
                 cell(effect),
             ]
             lines.append("| " + " | ".join(row) + " |")
-    lines += [
-        "",
-        "### Removed in 0.3.0",
-        "",
-        "These variables are no longer read; setting one has no effect.",
-        "",
-        "| Removed | Use instead |",
-        "|---|---|",
-    ]
-    lines += [f"| {old} | {new} |" for old, new in REMOVED]
     fields = dflash2_fields((ROOT / "vllm/config/sm70_dflash2.py").read_text())
     lines += [
         "",

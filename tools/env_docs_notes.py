@@ -8,8 +8,7 @@ notes. Table sections need: section, since (first release with the variable;
 "1Cat" for variables inherited from 1Cat-vLLM), range, tradeoff (what the
 setting does and when to change it, in one or two sentences) and metrics
 (related /metrics series, or ""). The compact sections (lookup, developer)
-need only section and tradeoff. REMOVED lists variables dropped in a
-release, with their replacement. Add a variable here to document it, then run
+need only section and tradeoff. Add a variable here to document it, then run
 `python tools/gen_env_docs.py`.
 """
 
@@ -37,24 +36,6 @@ COMPACT_SECTIONS = {
         "Leave them unset when serving."
     ),
 }
-
-# Variables removed in 0.3.0: old name(s) -> replacement. Setting one has no
-# effect.
-REMOVED = [
-    ("`REVOLTA_QSA_GROUPED_LPT`", "`VLLM_SM70_QSA_GROUPED_LPT`"),
-    ("`REVOLTA_RESEARCH_CHECKPOINT_CACHE_DROP`", "`VLLM_SM70_CHECKPOINT_CACHE_DROP`"),
-    ("`REVOLTA_RESEARCH_HOST_DECODE_FAST`", "`VLLM_SM70_HOST_DECODE_FAST`"),
-    (
-        "`REVOLTA_RESEARCH_QSA_LOCAL_INPUTS_FUSED`",
-        "`VLLM_SM70_QSA_LOCAL_INPUTS_FUSED`",
-    ),
-    ("`REVOLTA_SKINNY_MPLAN`", "`VLLM_SM70_GDN_SKINNY_MPLAN`"),
-    (
-        "`VLLM_DFLASH_DDTREE_*` (39 variables), `VLLM_DFLASH_DEBUG_COORD_TRACE`, "
-        "`VLLM_DFLASH_DEBUG_PP_AUX_DUMP_LIMIT`",
-        "None; removed with no replacement",
-    ),
-]
 
 PROFILE_NOTE = (
     "The ReVolta profiles (`vllm/revolta_profiles/`) set these on SM70 + TP4 + "

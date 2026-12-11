@@ -204,6 +204,12 @@ class ReasoningParser:
         """Adjust request parameters; override in subclasses as needed."""
         return request
 
+    def prepare_content_delta(
+        self, text: str, token_ids: Sequence[int], previous_token_ids: Sequence[int]
+    ) -> str:
+        """Prepare content when the prompt has already ended reasoning."""
+        return text
+
     def prepare_streaming(
         self, request: "ChatCompletionRequest | ResponsesRequest"
     ) -> None:

@@ -25,6 +25,7 @@ def adjust_qwen4_detokenization(
 
 class Qwen4ReasoningParser(Qwen3ReasoningParser):
     _spaced_stream = False
+    _pending_end = ""
 
     def __init__(self, tokenizer: TokenizerLike, *args, **kwargs) -> None:
         chat_kwargs = dict(kwargs.get("chat_template_kwargs") or {})
@@ -36,6 +37,26 @@ class Qwen4ReasoningParser(Qwen3ReasoningParser):
         )
         kwargs["chat_template_kwargs"] = chat_kwargs
         super().__init__(tokenizer, *args, **kwargs)
+
+    def _has_redundant_end(self, ids: Sequence[int]) -> bool:
+        return (
+            not self.thinking_enabled
+            and len(ids) > 0
+            and ids[0] == self.end_token_id
+            and self.end_token_id in self.model_tokenizer.all_special_ids
+        )
+
+    def prepare_content_delta(
+        self, text: str, token_ids: Sequence[int], previous_token_ids: Sequence[int]
+    ) -> str:
+        # Stop-string lookback may release the marker across multiple deltas.
+        if not previous_token_ids and self._has_redundant_end(token_ids):
+            self._pending_end = self.end_token
+        if self._pending_end:
+            prefix = self._pending_end[: len(text)]
+            self._pending_end = self._pending_end[len(text) :]
+            return text.removeprefix(prefix)
+        return text
 
     def is_reasoning_end(self, input_ids: Sequence[int]) -> bool:
         return not self.thinking_enabled or super().is_reasoning_end(input_ids)
@@ -63,6 +84,8 @@ class Qwen4ReasoningParser(Qwen3ReasoningParser):
         prompt_token_ids: Sequence[int] | None = None,
     ) -> tuple[str | None, str | None]:
         self._spaced_stream = getattr(request, "spaces_between_special_tokens", True)
+        if self._has_redundant_end(token_ids):
+            model_output = model_output.removeprefix(self.end_token)
         return super().extract_reasoning_with_token_ids(
             model_output, token_ids, request, prompt_token_ids
         )
@@ -88,6 +111,9 @@ class Qwen4ReasoningParser(Qwen3ReasoningParser):
         delta_token_ids: Sequence[int],
     ) -> DeltaMessage | None:
         if not self.thinking_enabled:
+            delta_text = self.prepare_content_delta(
+                delta_text, delta_token_ids, previous_token_ids
+            )
             return DeltaMessage(content=delta_text) if delta_text else None
         return super().extract_reasoning_streaming(
             previous_text,

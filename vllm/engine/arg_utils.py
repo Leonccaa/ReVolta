@@ -607,7 +607,7 @@ class EngineArgs:
     )
     mm_processor_kwargs: dict[str, Any] | None = MultiModalConfig.mm_processor_kwargs
     mm_processor_cache_gb: float = MultiModalConfig.mm_processor_cache_gb
-    mm_max_new_images: int = MultiModalConfig.mm_max_new_images
+    mm_max_new_images: int | None = MultiModalConfig.mm_max_new_images
     mm_processor_cache_type: MMCacheType | None = (
         MultiModalConfig.mm_processor_cache_type
     )

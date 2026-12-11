@@ -92,21 +92,6 @@ The count is checked when the request arrives, and it is the loosest of the limi
 
 The count does not change the GPU memory profile. With the ECCPUConnector it sizes the host region; see [Encoder output cache in host memory](#encoder-output-cache-in-host-memory).
 
-The frontend also allows **8 new images per request** by default. Set
-`--mm-max-new-images 16` to allow 16. It counts distinct image hashes the
-frontend process has yet to see. Earlier images still count toward
-`--limit-mm-per-prompt`, and are processed again if evicted from the
-processor cache. The frontend keeps their hashes and placeholder lengths
-until it restarts. Requests over the new-image limit return HTTP 400 with
-instructions to send the images over several turns.
-
-For Flash-Next, a 1080p image uses about 12 MiB of FP16 tensors at the
-default processor pixel budget. One new 1080p JPEG added about 35 MiB of
-peak RSS in a warmed CPU frontend, including those tensors, encoded
-media and temporary buffers. Concurrent requests add to the memory
-demand. Use a gateway queue if you need to bound concurrency across
-frontend processes.
-
 The rest of this section is about other models.
 
 For other models on V100, the engine allows only **1 image and no video** per request unless you set `--limit-mm-per-prompt`. This V100 default applies on pre-Ampere GPUs when the V100 attention path is active (`VLLM_SM70_FLASH_ATTN_V100=1`, the default) and the attention backend is unset, `FLASH_ATTN_V100` or `FLASHINFER_SM70`. The engine then logs `Using SM70 Flash-V100 multimodal default: image=1, video=0`, and a second image is rejected with `At most 1 image(s) may be provided in one prompt`.
@@ -179,6 +164,19 @@ When you need larger images or videos, raise the limits with the server-level `-
 ## Memory use
 
 The budgets limit admitted and retained media data; they are not a hard ceiling on process memory. Decoders and image conversion make temporary copies, and each concurrent request has its own budget. Image and video preprocessing runs in the API server process; see [System memory and storage](configuration.md#system-memory-and-storage) for a measured burst. Also bound HTTP request bodies, concurrent requests and process or container memory.
+
+`--mm-max-new-images N` limits each request to N images that the frontend
+process has not seen before; it is off by default. Earlier images still count
+toward `--limit-mm-per-prompt` and are processed again if evicted from the
+processor cache. A request over the limit returns HTTP 400 with instructions
+to send the images over several turns. "Seen" is per frontend process: it is
+not shared between API server processes (`--api-server-count > 1`, the
+default with data parallelism) and is lost when the frontend restarts. A long
+chat that resends its earlier images can then be rejected, so enable the
+limit only with a single API server process and only if you accept this. The
+frontend keeps one hash per distinct image it accepts, so this index grows
+with the number of distinct images until restart. In a measurement on
+Flash-Next, one new 1080p JPEG added about 35 MiB of peak frontend memory.
 
 <a id="single-item-size-limits"></a>
 

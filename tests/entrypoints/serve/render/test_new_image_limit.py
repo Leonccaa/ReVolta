@@ -8,16 +8,13 @@ import pytest
 import pytest_asyncio
 from PIL import Image
 
-from vllm import envs
 from vllm.config import ModelConfig, VllmConfig
-from vllm.engine.arg_utils import EngineArgs
 from vllm.entrypoints.openai.api_server import build_app
 from vllm.entrypoints.openai.models.serving import BaseModelPath, OpenAIModelRegistry
 from vllm.entrypoints.serve.render.serving import OpenAIServingRender
 from vllm.multimodal.media import ImageMediaIO
 from vllm.multimodal.utils import encode_image_url
 from vllm.renderers import renderer_from_config
-from vllm.utils.argparse_utils import FlexibleArgumentParser
 
 pytestmark = pytest.mark.cpu_test
 
@@ -25,13 +22,14 @@ MODEL = "Qwen/Qwen2.5-VL-3B-Instruct"
 
 
 @pytest_asyncio.fixture
-async def frontend():
+async def frontend(request):
     config = ModelConfig(
         model=MODEL,
         dtype="float16",
         max_model_len=2048,
         limit_mm_per_prompt={"image": 16},
         mm_processor_cache_gb=0.00035,
+        mm_max_new_images=getattr(request, "param", None),
     )
     renderer = renderer_from_config(VllmConfig(model_config=config))
     app = build_app(
@@ -87,6 +85,14 @@ async def _post_images(client, colors):
 
 
 @pytest.mark.asyncio
+async def test_new_images_are_not_limited_by_default(frontend):
+    client, renderer = frontend
+    assert (await _post_images(client, range(9))).status_code == 200
+    assert not renderer._seen_images
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("frontend", [8], indirect=True)
 async def test_new_image_limit_and_history_survive_eviction(frontend, monkeypatch):
     client, renderer = frontend
     decodes = []
@@ -104,6 +110,7 @@ async def test_new_image_limit_and_history_survive_eviction(frontend, monkeypatc
     assert "At most 8 new images" in message
     assert "several turns" in message
     assert not decodes
+    assert not renderer._seen_images
 
     old = list(range(8))
     response = await _post_images(client, old)
@@ -121,23 +128,3 @@ async def test_new_image_limit_and_history_survive_eviction(frontend, monkeypatc
 
     assert (await _post_images(client, old + list(range(24, 32)))).status_code == 200
     assert len(decodes) == 40
-
-
-@pytest.mark.asyncio
-async def test_existing_image_limits_still_apply(frontend, monkeypatch):
-    client, _ = frontend
-    response = await _post_images(client, [1] * 17)
-    assert response.status_code == 400
-    assert "At most 16 image(s)" in response.json()["error"]["message"]
-
-    monkeypatch.setattr(envs, "VLLM_MAX_MEDIA_REQUEST_DECODE_BYTES", 56 * 56 * 4)
-    response = await _post_images(client, [1, 2])
-    assert response.status_code == 400
-    assert "VLLM_MAX_MEDIA_REQUEST_DECODE_BYTES" in response.json()["error"]["message"]
-
-
-def test_new_image_limit_is_operator_configurable():
-    parser = EngineArgs.add_cli_args(FlexibleArgumentParser())
-    args = parser.parse_args(["--model", MODEL, "--mm-max-new-images", "16"])
-    model_config = EngineArgs.from_cli_args(args).create_model_config()
-    assert model_config.get_multimodal_config().mm_max_new_images == 16

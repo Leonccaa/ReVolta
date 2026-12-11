@@ -24,6 +24,7 @@ from vllm.multimodal.media import ImageMediaIO, MediaConnector, MediaWithBytes
 from vllm.multimodal.media.base import LazyMediaWithBytes
 from vllm.multimodal.parse import ImageProcessorItems, MultiModalDataItems
 from vllm.multimodal.processing import ProcessorInputs, TimingContext
+from vllm.multimodal.utils import fetch_image
 
 pytestmark = pytest.mark.cpu_test
 
@@ -205,6 +206,22 @@ def test_decoded_budget_counts_only_missing_images(processor, monkeypatch):
     images = [connector.fetch_image(_url(_png((c, 0, 0), size))) for c in (14, 15)]
     with pytest.raises(ValueError, match="VLLM_MAX_MEDIA_REQUEST_DECODE_BYTES"):
         _apply(processor, images)
+
+
+def test_reused_fetch_image_is_charged_once(processor, monkeypatch):
+    processor.cache.clear_cache()
+    monkeypatch.setattr(processor, "supports_image_batch_splitting", True)
+    size = (56, 56)
+    monkeypatch.setattr(
+        envs,
+        "VLLM_MAX_MEDIA_REQUEST_DECODE_BYTES",
+        size[0] * size[1] * 4,
+        raising=False,
+    )
+    image = fetch_image(_url(_png((16, 0, 0), size)))
+    first = _apply(processor, [image])
+    processor.cache.clear_cache()
+    _assert_same_output(first, _apply(processor, [image]))
 
 
 def test_exif_orientation_matches_eager_decode():

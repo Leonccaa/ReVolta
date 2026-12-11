@@ -1482,8 +1482,7 @@ class BaseMultiModalProcessor(ABC, Generic[_I]):
     ) -> list[MultiModalKwargsItem]:
         kwargs = []
         processed_lazy_images = dict[int, MultiModalKwargsItem]()
-        for raw_image in images.data:
-            image = raw_image
+        for image in images.data:
             lazy_image = image if isinstance(image, LazyMediaWithBytes) else None
             if lazy_image is not None and id(lazy_image) in processed_lazy_images:
                 kwargs.append(processed_lazy_images[id(lazy_image)])

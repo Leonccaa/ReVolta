@@ -15,6 +15,7 @@ ReVolta is built for four or more V100 32 GB GPUs and validated on four. We reco
 | 4 × V100-SXM2 32 GB with all six NVLink pairs, on a host whose NVML does not report them (for example GPUs handed over through a device cgroup), with `VLLM_SM70_INTERCONNECT=nvlink` | Experimental: takes the NVLink TP4 profile; not yet run on such a host ([#623](https://github.com/Leonccaa/ReVolta/issues/623)) |
 | The reference system with P2P disabled | Correct output; about 30–55% of P2P throughput (0.1.0 release test) |
 | Qwen4-35B-A3B on two V100 16 GB, TP2 | Experimental: a smoke test on two V100 32 GB cards limited to a 16 GB budget, not on 16 GB cards; the prefill lane is off there. See [16 GB cards (experimental)](qwen4-35b-a3b.md#16-gb-cards-experimental) |
+| Qwen4-35B-A3B on one V100 32 GB, TP1 | Runs, not optimized: the NVFP4 checkpoint with Host KV or GPU KV; the prefill lane is off. See [One 32 GB card](qwen4-35b-a3b.md#one-32-gb-card-tp1) |
 | Qwen3.8 Flash-Next on V100 16 GB, other 16 GB setups, TP8, other GPU counts | Not tested |
 
 The release builds for SM70 only. Other GPU architectures, ROCm, CPU, XPU, TPU and GGUF are outside the build. There is no GPU CI. The 0.2.0 package was tested on both the PCIe reference system and the fully connected NVLink system.

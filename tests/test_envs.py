@@ -36,6 +36,14 @@ def test_nixl_side_channel_host_is_not_compile_factor(
     assert "VLLM_NIXL_SIDE_CHANNEL_HOST" not in envs.compile_factors()
 
 
+def test_api_key_is_not_compile_factor(monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setenv("VLLM_API_KEY", "test-key-one")
+    factors = envs.compile_factors()
+    assert "VLLM_API_KEY" not in factors
+    monkeypatch.setenv("VLLM_API_KEY", "test-key-two")
+    assert envs.compile_factors() == factors
+
+
 def test_sm70_gemm_lut_path_is_not_compile_factor(
     monkeypatch: pytest.MonkeyPatch,
 ):

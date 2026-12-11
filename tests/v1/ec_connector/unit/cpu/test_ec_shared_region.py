@@ -413,15 +413,16 @@ def test_failed_unpin_clears_cuda_last_error(region):
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a CUDA device")
 def test_failed_registration_does_not_fail_the_next_kernel():
-    """On a device: a failed cudaHostRegister (size 0, invalid value) is
-    cleared, so the next kernel launch does not raise it as its own."""
-    from vllm.distributed.device_communicators.cuda_wrapper import (
-        clear_torch_cuda_last_error,
-    )
+    """On a device: a failed register (size 0, invalid value) or unregister
+    (memory never registered) through the helpers leaves no CUDA error for
+    the next kernel launch to raise as its own."""
+    from vllm.utils.host_memory import register_host_range, unregister_host_range
 
     host = torch.empty(4096, dtype=torch.uint8)
-    assert torch.cuda.cudart().cudaHostRegister(host.data_ptr(), 0, 0).value != 0
-    clear_torch_cuda_last_error()
+    assert register_host_range(host.data_ptr(), 0) != 0
+    torch.zeros(8, device="cuda")
+    torch.accelerator.synchronize()
+    assert unregister_host_range(host.data_ptr()) != 0
     torch.zeros(8, device="cuda")
     torch.accelerator.synchronize()
 

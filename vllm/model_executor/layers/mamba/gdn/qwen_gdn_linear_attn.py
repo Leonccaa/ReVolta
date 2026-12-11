@@ -123,7 +123,6 @@ _SM70_GDN_GRAPH_META: dict[str, dict[str, object]] = {}
 _SM70_FLASHQLA_DECODE_ROUTE_DEBUG_COUNTS: dict[str, int] = {}
 _SM70_GDN_PREFILL_PROFILE_COUNTS: dict[str, int] = {}
 _SM70_GDN_PREFILL_WARMUP_KEYS: set[tuple[object, ...]] = set()
-_DFLASH_DDTREE_PATH_PROBE_REPORTS = 0
 
 
 def _warmup_sm70_qwen_gdn_causal_conv1d(
@@ -252,22 +251,6 @@ def _dflash_ddtree_qla_gdn_enabled() -> bool:
 
 def _dflash_ddtree_conv_kernel_enabled() -> bool:
     return False
-
-
-def _dflash_ddtree_path_probe_enabled() -> bool:
-    return False
-
-
-def _dflash_ddtree_path_probe_layer_matches(prefix: str) -> bool:
-    return "language_model.model.layers.0.linear_attn" in prefix
-
-
-def _dflash_ddtree_path_probe_max_reports() -> int:
-    return 32
-
-
-def _dflash_ddtree_path_probe_node_limit() -> int:
-    return 16
 
 
 def _sm70_spec_cache_stride_from_config() -> int:
@@ -3300,250 +3283,6 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
 
         return query, key, value
 
-    def _probe_ddtree_path_replay_states(
-        self,
-        *,
-        mixed_qkv_spec: torch.Tensor,
-        a_spec: torch.Tensor,
-        b_spec: torch.Tensor,
-        conv_state: torch.Tensor,
-        ssm_state: torch.Tensor,
-        conv_weights: torch.Tensor,
-        spec_query_start_loc: torch.Tensor,
-        spec_state_indices_tensor: torch.Tensor,
-        ddtree_parent_ids: torch.Tensor,
-        ddtree_num_tree_tokens_cpu: torch.Tensor,
-        num_spec_decodes: int,
-        initial_conv_state: torch.Tensor,
-        initial_ssm_state: torch.Tensor,
-    ) -> None:
-        global _DFLASH_DDTREE_PATH_PROBE_REPORTS
-
-        max_reports = _dflash_ddtree_path_probe_max_reports()
-        if max_reports <= _DFLASH_DDTREE_PATH_PROBE_REPORTS:
-            return
-
-        parent_rows = ddtree_parent_ids[:num_spec_decodes].detach().cpu()
-        lengths = ddtree_num_tree_tokens_cpu[:num_spec_decodes].detach().cpu()
-        starts = spec_query_start_loc[: num_spec_decodes + 1].detach().cpu()
-        node_limit = _dflash_ddtree_path_probe_node_limit()
-        device = mixed_qkv_spec.device
-        conv_state_width = min(
-            int(conv_weights.shape[1]) - 1,
-            int(conv_state.shape[-1]),
-        )
-        zero_idx = torch.zeros(1, dtype=torch.int32, device=device)
-        one_idx = torch.ones(1, dtype=torch.int32, device=device)
-        worst: tuple[float, float, int, int, list[int], int] | None = None
-
-        for req_row in range(num_spec_decodes):
-            num_tree_tokens = int(lengths[req_row].item())
-            if num_tree_tokens <= 0:
-                continue
-            query_start = int(starts[req_row].item())
-            query_len = int(starts[req_row + 1].item()) - query_start
-            if query_len != num_tree_tokens + 1:
-                continue
-            token_start = query_start + 1
-            root_state_idx = int(spec_state_indices_tensor[req_row, 0].item())
-            if root_state_idx >= 0:
-                local_conv_state = conv_state.new_empty(
-                    (2, conv_state.shape[1], conv_state.shape[2])
-                )
-                local_conv_state[0].copy_(initial_conv_state[req_row])
-                row_idx = torch.tensor([query_start], dtype=torch.long, device=device)
-                x_row = mixed_qkv_spec.index_select(0, row_idx)
-                conv_state_indices = torch.tensor(
-                    [[0, 1]],
-                    dtype=torch.int32,
-                    device=device,
-                )
-                y_row = causal_conv1d_update(
-                    x_row,
-                    local_conv_state,
-                    conv_weights,
-                    self.conv1d.bias,
-                    self.activation,
-                    conv_state_indices=conv_state_indices,
-                    block_idx_last_scheduled_token=one_idx,
-                    initial_state_idx=zero_idx,
-                    validate_data=False,
-                )
-                query_path, key_path, value_path = self.rearrange_mixed_qkv(y_row)
-                path_token_idx = torch.tensor(
-                    [query_start], dtype=torch.long, device=device
-                )
-                g_path, beta_path = fused_gdn_gating(
-                    self.A_log,
-                    a_spec.index_select(0, path_token_idx),
-                    b_spec.index_select(0, path_token_idx),
-                    self.dt_bias,
-                    beta_dtype=torch.float32,
-                )
-                local_ssm_state = initial_ssm_state[req_row : req_row + 1].clone()
-                _, root_final_state = fused_recurrent_gated_delta_rule(
-                    q=query_path,
-                    k=key_path,
-                    v=value_path,
-                    g=g_path,
-                    beta=beta_path,
-                    initial_state=local_ssm_state,
-                    inplace_final_state=False,
-                    use_qk_l2norm_in_kernel=True,
-                )
-                conv_diff = (
-                    (
-                        conv_state[root_state_idx, :, :conv_state_width].float()
-                        - local_conv_state[1, :, :conv_state_width].float()
-                    )
-                    .abs()
-                    .max()
-                )
-                ssm_diff = (
-                    (ssm_state[root_state_idx].float() - root_final_state[-1].float())
-                    .abs()
-                    .max()
-                )
-                conv_diff_value = float(conv_diff.item())
-                ssm_diff_value = float(ssm_diff.item())
-                if worst is None or max(conv_diff_value, ssm_diff_value) > max(
-                    worst[0], worst[1]
-                ):
-                    worst = (
-                        conv_diff_value,
-                        ssm_diff_value,
-                        req_row,
-                        0,
-                        [],
-                        root_state_idx,
-                    )
-
-            max_node = min(num_tree_tokens, node_limit)
-            for node_slot in range(1, max_node + 1):
-                path_slots: list[int] = []
-                current_slot = node_slot
-                seen_slots: set[int] = set()
-                while current_slot > 0:
-                    if current_slot in seen_slots or current_slot > num_tree_tokens:
-                        path_slots = []
-                        break
-                    seen_slots.add(current_slot)
-                    path_slots.append(current_slot)
-                    parent_slot = int(parent_rows[req_row, current_slot].item())
-                    current_slot = 0 if parent_slot < 0 else parent_slot
-                if not path_slots:
-                    continue
-                path_slots.reverse()
-                token_rows = [query_start]
-                token_rows.extend(token_start + slot - 1 for slot in path_slots)
-
-                local_conv_state = conv_state.new_empty(
-                    (len(token_rows) + 1, conv_state.shape[1], conv_state.shape[2])
-                )
-                local_conv_state[0].copy_(initial_conv_state[req_row])
-                processed_rows: list[torch.Tensor] = []
-                for step_idx, token_row in enumerate(token_rows):
-                    row_idx = torch.tensor([token_row], dtype=torch.long, device=device)
-                    x_row = mixed_qkv_spec.index_select(0, row_idx)
-                    conv_state_indices = torch.tensor(
-                        [[step_idx, step_idx + 1]],
-                        dtype=torch.int32,
-                        device=device,
-                    )
-                    y_row = causal_conv1d_update(
-                        x_row,
-                        local_conv_state,
-                        conv_weights,
-                        self.conv1d.bias,
-                        self.activation,
-                        conv_state_indices=conv_state_indices,
-                        block_idx_last_scheduled_token=one_idx,
-                        initial_state_idx=zero_idx,
-                        validate_data=False,
-                    )
-                    processed_rows.append(y_row.squeeze(0))
-
-                path_mixed_qkv = torch.stack(processed_rows, dim=0)
-                query_path, key_path, value_path = self.rearrange_mixed_qkv(
-                    path_mixed_qkv
-                )
-                path_token_idx = torch.tensor(
-                    token_rows, dtype=torch.long, device=device
-                )
-                g_path, beta_path = fused_gdn_gating(
-                    self.A_log,
-                    a_spec.index_select(0, path_token_idx),
-                    b_spec.index_select(0, path_token_idx),
-                    self.dt_bias,
-                    beta_dtype=torch.float32,
-                )
-                local_ssm_state = initial_ssm_state[req_row : req_row + 1].clone()
-                _, path_final_state = fused_recurrent_gated_delta_rule(
-                    q=query_path,
-                    k=key_path,
-                    v=value_path,
-                    g=g_path,
-                    beta=beta_path,
-                    initial_state=local_ssm_state,
-                    inplace_final_state=False,
-                    use_qk_l2norm_in_kernel=True,
-                )
-                local_ssm_final = path_final_state[-1]
-
-                actual_state_idx = int(
-                    spec_state_indices_tensor[req_row, node_slot].item()
-                )
-                if actual_state_idx < 0:
-                    continue
-                conv_diff = (
-                    (
-                        conv_state[actual_state_idx, :, :conv_state_width].float()
-                        - local_conv_state[
-                            len(token_rows), :, :conv_state_width
-                        ].float()
-                    )
-                    .abs()
-                    .max()
-                )
-                ssm_diff = (
-                    (ssm_state[actual_state_idx].float() - local_ssm_final.float())
-                    .abs()
-                    .max()
-                )
-                conv_diff_value = float(conv_diff.item())
-                ssm_diff_value = float(ssm_diff.item())
-                if worst is None or max(conv_diff_value, ssm_diff_value) > max(
-                    worst[0], worst[1]
-                ):
-                    worst = (
-                        conv_diff_value,
-                        ssm_diff_value,
-                        req_row,
-                        node_slot,
-                        path_slots,
-                        actual_state_idx,
-                    )
-
-        if worst is None:
-            return
-        if max_reports <= _DFLASH_DDTREE_PATH_PROBE_REPORTS:
-            return
-        _DFLASH_DDTREE_PATH_PROBE_REPORTS += 1
-        conv_diff_value, ssm_diff_value, req_row, node_slot, path_slots, state_idx = (
-            worst
-        )
-        logger.info(
-            "DFlash DDTree path probe layer=%s req=%d node=%d path=%s "
-            "state_idx=%d conv_max=%.6g ssm_max=%.6g",
-            self.prefix,
-            req_row,
-            node_slot,
-            tuple(path_slots),
-            state_idx,
-            conv_diff_value,
-            ssm_diff_value,
-        )
-
     def _forward_ddtree_gdn_pure_spec_flashqla(
         self,
         *,
@@ -3834,20 +3573,6 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
         ]
         root_state_indices = spec_state_indices_tensor[:, 0]
         parent_zero_state_indices = selected_root_state_indices.clone()
-        path_probe_initial_conv_state: torch.Tensor | None = None
-        path_probe_initial_ssm_state: torch.Tensor | None = None
-        if (
-            not conv_already_updated
-            and _dflash_ddtree_path_probe_enabled()
-            and _dflash_ddtree_path_probe_layer_matches(self.prefix)
-        ):
-            root_indices = selected_root_state_indices.to(torch.long)
-            path_probe_initial_conv_state = conv_state.index_select(
-                0, root_indices
-            ).clone()
-            path_probe_initial_ssm_state = ssm_state.index_select(
-                0, root_indices
-            ).clone()
         if prefix_rows:
             token_rows, req_rows = zip(*prefix_rows, strict=True)
             token_idx = torch.tensor(token_rows, dtype=torch.long, device=device)
@@ -3998,26 +3723,6 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
                     final_state.to(ssm_state.dtype),
                 )
                 core_attn_out_spec.index_copy_(1, token_idx, core_depth)
-
-        if (
-            path_probe_initial_conv_state is not None
-            and path_probe_initial_ssm_state is not None
-        ):
-            self._probe_ddtree_path_replay_states(
-                mixed_qkv_spec=mixed_qkv_spec,
-                a_spec=a_spec,
-                b_spec=b_spec,
-                conv_state=conv_state,
-                ssm_state=ssm_state,
-                conv_weights=conv_weights,
-                spec_query_start_loc=spec_query_start_loc,
-                spec_state_indices_tensor=spec_state_indices_tensor,
-                ddtree_parent_ids=ddtree_parent_ids,
-                ddtree_num_tree_tokens_cpu=ddtree_num_tree_tokens_cpu,
-                num_spec_decodes=num_spec_decodes,
-                initial_conv_state=path_probe_initial_conv_state,
-                initial_ssm_state=path_probe_initial_ssm_state,
-            )
 
         _sm70_gdn_prefill_profile_end(
             layer_name,

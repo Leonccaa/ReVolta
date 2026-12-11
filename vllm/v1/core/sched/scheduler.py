@@ -93,15 +93,6 @@ from vllm.v1.utils import record_function_or_nullcontext
 logger = init_logger(__name__)
 
 
-def _ddtree_debug_enabled() -> bool:
-    return False
-
-
-def _ddtree_debug_log(message: str, *args: object) -> None:
-    if _ddtree_debug_enabled():
-        logger.info("DFlash DDTree debug: %s", message % args if args else message)
-
-
 _PIXEL_KEYS = ("pixel_values", "pixel_values_videos")
 
 
@@ -255,13 +246,6 @@ class Scheduler(SchedulerInterface):
         self.dflash_ddtree_allow_branched_tree = self.dflash_ddtree_tree_verify and (
             not vllm_config.model_config.is_hybrid
             or self.dflash_ddtree_enable_hybrid_tree_state
-        )
-        _ddtree_debug_log(
-            "init tree_verify=%s allow_branched=%s hybrid=%s hybrid_tree_state=%s",
-            self.dflash_ddtree_tree_verify,
-            self.dflash_ddtree_allow_branched_tree,
-            vllm_config.model_config.is_hybrid,
-            self.dflash_ddtree_enable_hybrid_tree_state,
         )
         # Scheduling policy
         try:
@@ -611,49 +595,19 @@ class Scheduler(SchedulerInterface):
         request: Request,
     ) -> DDTreeDraftPayload | None:
         if not self.dflash_ddtree_tree_verify or not request.spec_token_ids:
-            _ddtree_debug_log(
-                "payload unavailable req=%s tree_verify=%s spec_len=%d",
-                request.request_id,
-                self.dflash_ddtree_tree_verify,
-                len(request.spec_token_ids),
-            )
             return None
         payload = self.ddtree_payloads_by_req_id.get(request.request_id)
         if payload is None:
-            _ddtree_debug_log(
-                "payload missing req=%s spec_len=%d",
-                request.request_id,
-                len(request.spec_token_ids),
-            )
             return None
         if tuple(request.spec_token_ids) != getattr(
             payload, "flat_draft_token_ids", ()
         ):
-            _ddtree_debug_log(
-                "payload flat mismatch req=%s spec_len=%d flat_len=%d",
-                request.request_id,
-                len(request.spec_token_ids),
-                len(getattr(payload, "flat_draft_token_ids", ())),
-            )
             return None
         if (
             not self.dflash_ddtree_allow_branched_tree
             and not self._ddtree_payload_is_flat_chain(payload)
         ):
-            _ddtree_debug_log(
-                "payload rejected branched req=%s tree_len=%d flat_len=%d",
-                request.request_id,
-                len(getattr(payload, "tree_token_ids", ())),
-                len(getattr(payload, "flat_draft_token_ids", ())),
-            )
             return None
-        _ddtree_debug_log(
-            "payload ready req=%s tree_len=%d flat_len=%d is_flat=%s",
-            request.request_id,
-            len(getattr(payload, "tree_token_ids", ())),
-            len(getattr(payload, "flat_draft_token_ids", ())),
-            self._ddtree_payload_is_flat_chain(payload),
-        )
         return payload
 
     @staticmethod
@@ -1032,21 +986,6 @@ class Scheduler(SchedulerInterface):
                 remaining_output_tokens = self._remaining_output_tokens(request)
                 threshold = long_prefill_token_threshold
                 max_len_tokens = self.max_model_len - 1 - request.num_computed_tokens
-                _ddtree_debug_log(
-                    "schedule candidate req=%s base_new=%d tree_new=%d "
-                    "flat_len=%d tree_len=%d token_budget=%d threshold=%d "
-                    "max_len_tokens=%d remaining_output=%d tree_max_output=%d",
-                    request.request_id,
-                    num_new_tokens,
-                    tree_num_new_tokens,
-                    flat_len,
-                    tree_len,
-                    token_budget,
-                    threshold,
-                    max_len_tokens,
-                    remaining_output_tokens,
-                    tree_max_output_tokens,
-                )
                 ddtree_payload_fits_output_budget = (
                     tree_max_output_tokens <= remaining_output_tokens
                 )
@@ -1058,11 +997,6 @@ class Scheduler(SchedulerInterface):
                     and tree_num_new_tokens <= max_len_tokens
                 ):
                     num_new_tokens = tree_num_new_tokens
-                    _ddtree_debug_log(
-                        "schedule expanded req=%s num_new=%d",
-                        request.request_id,
-                        num_new_tokens,
-                    )
             if 0 < long_prefill_token_threshold < num_new_tokens:
                 num_new_tokens = long_prefill_token_threshold
             is_prefill = request.num_computed_tokens < request.num_prompt_tokens
@@ -1115,15 +1049,6 @@ class Scheduler(SchedulerInterface):
                     - request.num_output_placeholders
                 )
                 if num_scheduled_spec_tokens not in (flat_len, tree_len):
-                    _ddtree_debug_log(
-                        "schedule restoring flat req=%s scheduled_spec=%d "
-                        "flat_len=%d tree_len=%d num_new_before=%d",
-                        request.request_id,
-                        num_scheduled_spec_tokens,
-                        flat_len,
-                        tree_len,
-                        num_new_tokens,
-                    )
                     num_new_tokens -= num_scheduled_spec_tokens - flat_len
 
             if num_new_tokens == 0:
@@ -1252,20 +1177,9 @@ class Scheduler(SchedulerInterface):
                     ):
                         spec_token_ids = list(ddtree_tree_token_ids)
                         scheduled_ddtree_payloads[request_id] = ddtree_payload
-                        _ddtree_debug_log(
-                            "scheduled tree req=%s spec_len=%d",
-                            request_id,
-                            len(spec_token_ids),
-                        )
                     else:
                         spec_token_ids = list(
                             request.spec_token_ids[:num_scheduled_spec_tokens]
-                        )
-                        _ddtree_debug_log(
-                            "scheduled flat req=%s spec_len=%d tree_len=%d",
-                            request_id,
-                            len(spec_token_ids),
-                            len(ddtree_tree_token_ids),
                         )
                     scheduled_spec_decode_tokens[request.request_id] = spec_token_ids
                     if (
@@ -3608,32 +3522,9 @@ class Scheduler(SchedulerInterface):
                 or request.is_prefill_chunk
                 or not request.spec_token_ids
             ):
-                _ddtree_debug_log(
-                    "payload store skipped req=%s request=%s finished=%s "
-                    "prefill_chunk=%s spec_len=%d",
-                    req_id,
-                    request is not None,
-                    request.is_finished() if request is not None else None,
-                    request.is_prefill_chunk if request is not None else None,
-                    len(request.spec_token_ids) if request is not None else 0,
-                )
                 continue
             if tuple(request.spec_token_ids) == ddtree_payload.flat_draft_token_ids:
                 self.ddtree_payloads_by_req_id[req_id] = ddtree_payload
-                _ddtree_debug_log(
-                    "payload stored req=%s tree_len=%d flat_len=%d is_flat=%s",
-                    req_id,
-                    len(getattr(ddtree_payload, "tree_token_ids", ())),
-                    len(getattr(ddtree_payload, "flat_draft_token_ids", ())),
-                    self._ddtree_payload_is_flat_chain(ddtree_payload),
-                )
-            else:
-                _ddtree_debug_log(
-                    "payload store flat mismatch req=%s spec_len=%d flat_len=%d",
-                    req_id,
-                    len(request.spec_token_ids),
-                    len(getattr(ddtree_payload, "flat_draft_token_ids", ())),
-                )
 
     def update_draft_token_ids_in_output(
         self, draft_token_ids: DraftTokenIds, scheduler_output: SchedulerOutput
@@ -3670,11 +3561,6 @@ class Scheduler(SchedulerInterface):
                 # the flat DFlash draft row returned by the proposer. Keep the
                 # scheduled tree placeholders intact; replacing them with the
                 # flat row plus -1 padding would silently disable tree verify.
-                _ddtree_debug_log(
-                    "output update preserved tree req=%s spec_len=%d",
-                    req_id,
-                    len(placeholder_spec_tokens),
-                )
                 continue
 
             orig_num_spec_tokens = len(placeholder_spec_tokens)
@@ -3705,19 +3591,8 @@ class Scheduler(SchedulerInterface):
                 and tuple(spec_token_ids) == ddtree_payload.flat_draft_token_ids
             ):
                 sched_ddtree_payloads[req_id] = ddtree_payload
-                _ddtree_debug_log(
-                    "output update attached flat payload req=%s spec_len=%d",
-                    req_id,
-                    len(spec_token_ids),
-                )
             else:
                 sched_ddtree_payloads.pop(req_id, None)
-                _ddtree_debug_log(
-                    "output update removed payload req=%s spec_len=%d has_payload=%s",
-                    req_id,
-                    len(spec_token_ids),
-                    ddtree_payload is not None,
-                )
 
         scheduler_output.num_invalid_spec_tokens = num_invalid_spec_tokens
 

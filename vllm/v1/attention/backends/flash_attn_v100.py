@@ -663,10 +663,6 @@ def _dflash_ddtree_triton_branch_attn_strict() -> bool:
     return False
 
 
-def _dflash_ddtree_worker_profile_enabled() -> bool:
-    return False
-
-
 def _format_tensor_debug(tensor: torch.Tensor | None, name: str) -> str:
     if tensor is None:
         return f"{name}=None"
@@ -4366,16 +4362,7 @@ class FlashAttnV100MetadataBuilder(TritonAttentionMetadataBuilder):
         partition_size_hint: int | None = None,
     ) -> None:
         flash_metadata = _as_flash_v100_metadata(attn_metadata)
-        profile_enabled = _dflash_ddtree_worker_profile_enabled()
-        profile_t0 = time.perf_counter() if profile_enabled else 0.0
-        profile_stage_t0 = profile_t0
         self._clear_smallq_decode_metadata(attn_metadata)
-        clear_ms = (
-            (time.perf_counter() - profile_stage_t0) * 1000.0
-            if profile_enabled
-            else 0.0
-        )
-        profile_stage_t0 = time.perf_counter() if profile_enabled else 0.0
 
         max_query_len = int(getattr(attn_metadata, "max_query_len", 1))
         smallq_max_query_len = self._configured_smallq_max_query_len()
@@ -4417,12 +4404,6 @@ class FlashAttnV100MetadataBuilder(TritonAttentionMetadataBuilder):
             return
 
         block_table = attn_metadata.block_table[:num_reqs]
-        guard_ms = (
-            (time.perf_counter() - profile_stage_t0) * 1000.0
-            if profile_enabled
-            else 0.0
-        )
-        profile_stage_t0 = time.perf_counter() if profile_enabled else 0.0
         if not self._ensure_smallq_decode_buffers(
             num_query_tokens,
             num_reqs,
@@ -4441,29 +4422,17 @@ class FlashAttnV100MetadataBuilder(TritonAttentionMetadataBuilder):
                 f"capacity_block_cols={block_cols}. "
                 "Replay would otherwise use stale captured metadata."
             )
-        ensure_ms = (
-            (time.perf_counter() - profile_stage_t0) * 1000.0
-            if profile_enabled
-            else 0.0
-        )
         assert self._smallq_decode_block_table is not None
         assert self._smallq_decode_seq_lens is not None
         assert self._smallq_query_start_loc is not None
         assert self._smallq_token_indices is not None
 
-        profile_stage_t0 = time.perf_counter() if profile_enabled else 0.0
         query_start_loc = attn_metadata.query_start_loc[: num_reqs + 1]
         real_num_query_tokens = int(query_start_loc_cpu[-1].item())
         if real_num_query_tokens > num_query_tokens:
             return
         padding_tokens = num_query_tokens - real_num_query_tokens
         seq_lens = attn_metadata.seq_lens[:num_reqs]
-        prep_ms = (
-            (time.perf_counter() - profile_stage_t0) * 1000.0
-            if profile_enabled
-            else 0.0
-        )
-        profile_stage_t0 = time.perf_counter() if profile_enabled else 0.0
         if self._use_sm70_dflash2_fused_smallq_metadata:
             _sm70_prepare_smallq_decode_metadata(
                 self._smallq_decode_block_table,
@@ -4476,12 +4445,6 @@ class FlashAttnV100MetadataBuilder(TritonAttentionMetadataBuilder):
                 num_query_tokens=num_query_tokens,
                 real_num_query_tokens=real_num_query_tokens,
             )
-            expand_ms = (
-                (time.perf_counter() - profile_stage_t0) * 1000.0
-                if profile_enabled
-                else 0.0
-            )
-            copy_ms = 0.0
         else:
             query_lens = query_start_loc[1:] - query_start_loc[:-1]
             real_query_lens = query_lens
@@ -4533,13 +4496,7 @@ class FlashAttnV100MetadataBuilder(TritonAttentionMetadataBuilder):
                     torch.zeros_like(decode_block_table),
                     decode_block_table,
                 ).contiguous()
-            expand_ms = (
-                (time.perf_counter() - profile_stage_t0) * 1000.0
-                if profile_enabled
-                else 0.0
-            )
 
-            profile_stage_t0 = time.perf_counter() if profile_enabled else 0.0
             self._smallq_decode_block_table[:num_query_tokens].copy_(
                 decode_block_table,
                 non_blocking=True,
@@ -4552,13 +4509,7 @@ class FlashAttnV100MetadataBuilder(TritonAttentionMetadataBuilder):
                 query_start_loc,
                 non_blocking=True,
             )
-            copy_ms = (
-                (time.perf_counter() - profile_stage_t0) * 1000.0
-                if profile_enabled
-                else 0.0
-            )
 
-        profile_stage_t0 = time.perf_counter() if profile_enabled else 0.0
         flash_metadata.smallq_decode_block_table = self._smallq_decode_block_table[
             :num_query_tokens
         ]
@@ -4588,33 +4539,6 @@ class FlashAttnV100MetadataBuilder(TritonAttentionMetadataBuilder):
                 )
             flash_metadata.smallq_decode_workspace_seq_capacity_hint = raw_seq_capacity
             flash_metadata.smallq_decode_partition_size_hint = partition_size_hint
-        hint_ms = (
-            (time.perf_counter() - profile_stage_t0) * 1000.0
-            if profile_enabled
-            else 0.0
-        )
-        if profile_enabled:
-            logger.info(
-                "FLASH_ATTN_V100 DDTREE_WORKER_PROFILE smallq_metadata "
-                "total_ms=%.3f clear_ms=%.3f guard_ms=%.3f ensure_ms=%.3f "
-                "prep_ms=%.3f expand_ms=%.3f copy_ms=%.3f hint_ms=%.3f "
-                "num_reqs=%d num_query_tokens=%d real_query_tokens=%d "
-                "padding_tokens=%d block_cols=%d fused=%s",
-                (time.perf_counter() - profile_t0) * 1000.0,
-                clear_ms,
-                guard_ms,
-                ensure_ms,
-                prep_ms,
-                expand_ms,
-                copy_ms,
-                hint_ms,
-                num_reqs,
-                num_query_tokens,
-                real_num_query_tokens,
-                padding_tokens,
-                int(block_table.shape[1]),
-                self._use_sm70_dflash2_fused_smallq_metadata,
-            )
         if _draft_graph_debug_enabled():
             _graph_metadata_debug_log(
                 "smallq_update",
@@ -4781,34 +4705,13 @@ class FlashAttnV100MetadataBuilder(TritonAttentionMetadataBuilder):
         return attn_metadata
 
     def build_for_drafting(self, common_attn_metadata, draft_index: int):
-        profile_enabled = _dflash_ddtree_worker_profile_enabled()
-        profile_t0 = time.perf_counter() if profile_enabled else 0.0
-        profile_stage_t0 = profile_t0
         attn_metadata = super().build(
             common_prefix_len=0,
             common_attn_metadata=common_attn_metadata,
             fast_build=True,
         )
-        super_build_ms = (
-            (time.perf_counter() - profile_stage_t0) * 1000.0
-            if profile_enabled
-            else 0.0
-        )
-        profile_stage_t0 = time.perf_counter() if profile_enabled else 0.0
         self._attach_common_flash_metadata(attn_metadata, common_attn_metadata)
-        attach_common_ms = (
-            (time.perf_counter() - profile_stage_t0) * 1000.0
-            if profile_enabled
-            else 0.0
-        )
-        profile_stage_t0 = time.perf_counter() if profile_enabled else 0.0
         self._stabilize_draft_graph_metadata(attn_metadata, common_attn_metadata)
-        stabilize_ms = (
-            (time.perf_counter() - profile_stage_t0) * 1000.0
-            if profile_enabled
-            else 0.0
-        )
-        profile_stage_t0 = time.perf_counter() if profile_enabled else 0.0
         # EAGER drafting build path: same runtime max_seq_len cap as build()
         # above, so the drafter hot loop does not over-launch to the full
         # max_model_len envelope. See build() for the full rationale.
@@ -4819,59 +4722,16 @@ class FlashAttnV100MetadataBuilder(TritonAttentionMetadataBuilder):
                 int(getattr(common_attn_metadata, "max_seq_len", 0) or 0) or None
             ),
         )
-        smallq_ms = (
-            (time.perf_counter() - profile_stage_t0) * 1000.0
-            if profile_enabled
-            else 0.0
-        )
-        profile_stage_t0 = time.perf_counter() if profile_enabled else 0.0
         self._attach_decode_shape_hints(attn_metadata, common_attn_metadata)
-        shape_hints_ms = (
-            (time.perf_counter() - profile_stage_t0) * 1000.0
-            if profile_enabled
-            else 0.0
-        )
-        profile_stage_t0 = time.perf_counter() if profile_enabled else 0.0
         self._update_decode_active_num_partitions(
             attn_metadata,
             stage=f"draft{draft_index}",
         )
-        active_partitions_ms = (
-            (time.perf_counter() - profile_stage_t0) * 1000.0
-            if profile_enabled
-            else 0.0
-        )
-        profile_stage_t0 = time.perf_counter() if profile_enabled else 0.0
         self._debug_draft_metadata(
             f"draft{draft_index}",
             attn_metadata,
             common_attn_metadata,
         )
-        debug_ms = (
-            (time.perf_counter() - profile_stage_t0) * 1000.0
-            if profile_enabled
-            else 0.0
-        )
-        if profile_enabled:
-            logger.info(
-                "FLASH_ATTN_V100 DDTREE_WORKER_PROFILE build_for_drafting "
-                "draft_index=%d total_ms=%.3f super_build_ms=%.3f "
-                "attach_common_ms=%.3f stabilize_ms=%.3f smallq_ms=%.3f "
-                "shape_hints_ms=%.3f active_partitions_ms=%.3f debug_ms=%.3f "
-                "max_query_len=%s num_actual_tokens=%s num_reqs=%s",
-                draft_index,
-                (time.perf_counter() - profile_t0) * 1000.0,
-                super_build_ms,
-                attach_common_ms,
-                stabilize_ms,
-                smallq_ms,
-                shape_hints_ms,
-                active_partitions_ms,
-                debug_ms,
-                getattr(common_attn_metadata, "max_query_len", None),
-                getattr(common_attn_metadata, "num_actual_tokens", None),
-                getattr(common_attn_metadata, "num_reqs", None),
-            )
         return attn_metadata
 
 

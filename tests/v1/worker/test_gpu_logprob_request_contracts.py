@@ -33,16 +33,16 @@ def test_prompt_logprobs_do_not_read_unknown_next_tokens(
     worker = PromptLogprobsWorker(2)
     worker.add_request("prompt", 1, SamplingParams(prompt_logprobs=1))
     worker.add_request("decode", 0, SamplingParams())
-    # The extra storage row makes the old out-of-view read safe to observe.
-    # Never send poisoned IDs to the logprob gather on the unfixed source.
-    storage = torch.full((3, width), -91, dtype=torch.int32, device="cuda")
+    # The extra row makes an out-of-view read observable. The sentinel is a
+    # valid vocabulary ID so an unexpected gather also stays in bounds.
+    storage = torch.full((3, width), 91, dtype=torch.int32, device="cuda")
     storage[1, :4] = torch.tensor([1, 2, 3, 4], device="cuda")
     storage[0, :4] = torch.tensor([5, 6, 7, 8], device="cuda")
-    slots = [1, 0] if mixed else [1]
-    lengths = [query_len, 1] if mixed else [query_len]
+    slots = [0, 1] if mixed else [1]
+    lengths = [1, query_len] if mixed else [query_len]
     cu = np.array([0, *np.cumsum(lengths)], dtype=np.int32)
     batch = SimpleNamespace(
-        req_ids=["prompt", "decode"] if mixed else ["prompt"],
+        req_ids=["decode", "prompt"] if mixed else ["prompt"],
         idx_mapping_np=np.array(slots, dtype=np.int32),
         idx_mapping=torch.tensor(slots, dtype=torch.int32, device="cuda"),
         num_tokens=sum(lengths),
@@ -56,17 +56,14 @@ def test_prompt_logprobs_do_not_read_unknown_next_tokens(
     scored_ids = []
 
     def checked_compute(token_ids, *args):
-        ids = token_ids.tolist()
-        assert ids == expected_ids
-        scored_ids.append(ids)
+        scored_ids.append(token_ids.tolist())
         return real_compute(token_ids, *args)
 
     monkeypatch.setattr(
         prompt_module, "compute_prompt_logprobs_with_chunking", checked_compute
     )
-    logits = torch.arange(128, device="cuda", dtype=torch.float32).repeat(
-        sum(lengths), 1
-    )
+    row_scales = torch.arange(1, batch.num_tokens + 1, device="cuda")[:, None]
+    logits = row_scales * torch.linspace(-3, 3, 128, device="cuda")
     output = worker.compute_prompt_logprobs(
         lambda x: x,
         logits,
@@ -85,7 +82,9 @@ def test_prompt_logprobs_do_not_read_unknown_next_tokens(
         assert list(output) == ["prompt"]
         result = output["prompt"]
         assert result.logprob_token_ids[:, 0].tolist() == expected_ids
-        expected = torch.log_softmax(logits[:known_rows].cpu(), dim=-1).gather(
+        prompt_row = cu[-2]
+        prompt_logits = logits[prompt_row : prompt_row + known_rows].cpu()
+        expected = torch.log_softmax(prompt_logits, dim=-1).gather(
             1, result.logprob_token_ids.long()
         )
         torch.testing.assert_close(result.logprobs, expected, atol=2e-5, rtol=1e-5)

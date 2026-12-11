@@ -384,13 +384,19 @@ def test_scheduler_short_request_burst_uses_idle_gpu_for_hot_region():
     assert max(h.floor_slots for h in steps) <= 48 * 32
     claimed = {hid for h in steps for hid in h.claim}
     donated = {hid for h in steps for hid in h.donate}
-    cached = {b.block_id for b in pool.free_block_queue.get_all_free_blocks()}
-    # Prefix caching retains completed IDs with a reusable hash.
+    cached = {
+        b.block_id
+        for b in pool.free_block_queue.get_all_free_blocks()
+        if b.block_hash is not None
+    }
+    assert cached  # The burst populated the prefix cache before reset.
     assert claimed and claimed <= donated | cached
     assert pool.floor_slots == 0 and not pool.held
     assert pool.hot_slots() == (usable - len(cached)) * pool.slots_per_block
     assert s.reset_prefix_cache()
-    assert claimed <= donated | set(s.schedule().host_kv.donate)
+    reset_donated = set(s.schedule().host_kv.donate)
+    assert cached <= reset_donated
+    assert claimed <= donated | reset_donated
     assert pool.hot_slots() == usable * pool.slots_per_block
 
 

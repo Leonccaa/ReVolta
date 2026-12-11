@@ -395,17 +395,8 @@ def test_rejects_unsupported_inputs_and_traces(banks):
 
 @pytest.fixture(scope="module")
 def awq_layer():
-    from vllm.model_executor.layers.quantization.awq_sm70_moe import AWQSM70MoEMethod
-
     if not hasattr(torch.ops._C, "awq_moe_grouped_decode_sm70_out"):
         pytest.skip("build lacks awq_moe_grouped_decode_sm70_out")
-    process_weights = AWQSM70MoEMethod.process_weights_after_loading
-
-    def process_unclamped_weights(method, layer):
-        # The reference builder uses a bare Module for the Qwen3.8 layer.
-        layer.swiglu_limit = None
-        process_weights(method, layer)
-
     saved = dict(os.environ)
     os.environ.update(
         VLLM_SM70_AWQ_QWEN38_GROUPED_QPN="1",
@@ -417,14 +408,8 @@ def awq_layer():
         VLLM_SM70_AWQ_TUNE_SMALL_SHAPES="0",
     )
     try:
-        with pytest.MonkeyPatch.context() as mp:
-            mp.setattr(
-                AWQSM70MoEMethod,
-                "process_weights_after_loading",
-                process_unclamped_weights,
-            )
-            with set_current_vllm_config(VllmConfig()):
-                layer = ref.build_random_awq_layer()
+        with set_current_vllm_config(VllmConfig()):
+            layer = ref.build_random_awq_layer()
     finally:
         os.environ.clear()
         os.environ.update(saved)

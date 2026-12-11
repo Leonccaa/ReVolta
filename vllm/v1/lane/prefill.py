@@ -124,6 +124,22 @@ def _any_rank(flag: bool) -> bool:
     return _max_rank(int(flag)) > 0
 
 
+def _raise_on_any_rank(failure: str) -> None:
+    """Raise on every rank if ``failure`` is set on any: a DCP lane group's
+    setup failure otherwise reaches the engine only after rank 0, in another
+    group, times out in its first lane collective."""
+    from vllm.distributed.parallel_state import get_world_group
+
+    group = get_world_group()
+    failures: list[str] = [""] * group.world_size
+    torch.distributed.all_gather_object(failures, failure, group=group.cpu_group)
+    if any(failures):
+        reasons = "; ".join(
+            f"rank {rank}: {reason}" for rank, reason in enumerate(failures) if reason
+        )
+        raise RuntimeError(f"Prefill lane communicators failed ({reasons})")
+
+
 _LANE_OFF = "--prefill-lane-config '{\"enabled\": false}'"
 
 
@@ -1416,7 +1432,12 @@ class PrefillLane:
             # 0 turns it off here; the backend's 0 would mean every size.
             if concurrent_kib:
                 peer_copy["concurrent_min_bytes"] = concurrent_kib << 10
-            tp_lane = init_tp_lane_group(peer_copy=peer_copy)
+            try:
+                tp_lane = init_tp_lane_group(peer_copy=peer_copy)
+            except Exception as error:
+                _raise_on_any_rank(str(error) or type(error).__name__)
+                raise
+            _raise_on_any_rank("")
             logger.info(
                 "Prefill lane communicator: %s (peer-copy, %s staging, pairwise "
                 "exchange %s, concurrent pulls %s).",

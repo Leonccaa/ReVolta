@@ -1480,6 +1480,7 @@ def _stub_peer_copy_queries(
     from vllm.v1.lane import prefill
 
     monkeypatch.setattr(prefill, "_peer_access", lambda d, t: (reachable, None))
+    monkeypatch.setattr(prefill, "_raise_on_any_rank", lambda failure: None)
     monkeypatch.setattr(prefill, "_default_pairwise_min_kib", lambda nvlink: pairwise)
     monkeypatch.setattr(
         prefill, "_default_concurrent_min_kib", lambda nvlink: concurrent
@@ -1673,6 +1674,27 @@ def test_peer_copy_lane_staging(monkeypatch, staging, reachable, expected):
     assert ("concurrent_min_bytes" in calls[0]) == (expected == "device")
 
 
+def test_peer_copy_lane_setup_failure_reaches_every_rank(monkeypatch):
+    # A rank whose lane communicators fail reports before raising, so the
+    # other ranks (in other DCP groups too) raise with its reason.
+    from vllm.distributed import parallel_state
+    from vllm.v1.lane import prefill
+
+    def init_lane(nccl_max_ctas=None, peer_copy=None):
+        raise RuntimeError("peer-copy host staging failed (rank 1: no memory)")
+
+    reported: list[str] = []
+    _stub_partitions(monkeypatch, [])
+    main, vllm_config, _ = _declared_main(monkeypatch, lambda flag: flag)
+    _stub_peer_copy_queries(monkeypatch)
+    monkeypatch.setattr(prefill, "_raise_on_any_rank", reported.append)
+    vllm_config.prefill_lane_config.comm_backend = "peer_copy"
+    monkeypatch.setattr(parallel_state, "init_tp_lane_group", init_lane)
+    with pytest.raises(RuntimeError, match="rank 1: no memory"):
+        PrefillLane.create(main, vllm_config)
+    assert reported == ["peer-copy host staging failed (rank 1: no memory)"]
+
+
 def test_lane_sets_switch_interval_and_one_step(monkeypatch):
     import sys
 
@@ -1744,6 +1766,7 @@ def test_pcie_lane_pairs_without_custom_all_reduce(monkeypatch, nvlink, expected
     _stub_partitions(monkeypatch, [])
     main, vllm_config, _ = _declared_main(monkeypatch, lambda flag: flag)
     monkeypatch.setattr(prefill, "_peer_access", lambda d, t: (True, nvlink))
+    monkeypatch.setattr(prefill, "_raise_on_any_rank", lambda failure: None)
     tp = SimpleNamespace(device_communicator=SimpleNamespace(ca_comm=None))
     monkeypatch.setattr(parallel_state, "get_tp_group", lambda: tp)
     vllm_config.prefill_lane_config.comm_backend = "peer_copy"

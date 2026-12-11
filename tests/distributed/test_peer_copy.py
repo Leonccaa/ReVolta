@@ -300,6 +300,43 @@ def test_prefer_nodes_sets_the_file_placement() -> None:
     assert [policy[start] for start in starts] == ["default", "prefer:0", "prefer:0"]
 
 
+def _short_shm_entry(rank: int, world_size: int, port: int) -> None:
+    """Rank 0 cannot take the shared file's pages: every rank must fail at
+    once with the reason, not wait for rank 0's path."""
+    import errno
+
+    dist.init_process_group(
+        backend="gloo",
+        init_method=f"tcp://127.0.0.1:{port}",
+        rank=rank,
+        world_size=world_size,
+    )
+    if rank == 0:
+
+        def short(fd: int, offset: int, length: int) -> None:
+            raise OSError(errno.ENOSPC, "No space left on device")
+
+        os.posix_fallocate = short
+    try:
+        PeerCopyCommunicator(dist.group.WORLD, capacity_bytes=1 << 20)
+    except RuntimeError as error:
+        assert "--shm-size" in str(error) and "No space left" in str(error)
+    else:
+        raise AssertionError("a short /dev/shm went unnoticed")
+
+
+def test_short_shm_fails_every_rank():
+    port = get_open_port()
+    processes = [
+        mp.Process(target=_short_shm_entry, args=(rank, 2, port)) for rank in range(2)
+    ]
+    for process in processes:
+        process.start()
+    for process in processes:
+        process.join(60)
+    assert [process.exitcode for process in processes] == [0, 0]
+
+
 def _group_coordinator_worker(rank: int, world_size: int, port: int) -> None:
     from vllm.distributed.parallel_state import GroupCoordinator
 

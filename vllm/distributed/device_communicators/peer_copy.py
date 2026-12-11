@@ -296,6 +296,31 @@ class PeerCopyCommunicator(DeviceCommunicatorBase):
         )
 
     def _register_host_staging(self) -> list[torch.Tensor]:
+        """``_map_host_staging()`` on every rank. Every rank fails if one
+        does: registering the same pages can fail on one rank only, and a
+        rank left out would only show as a timeout at the first collective."""
+        from cuda.bindings import runtime
+
+        failure = ""
+        try:
+            staging = self._map_host_staging()
+        except Exception as error:  # reported by every rank below
+            staging, failure = [], str(error)
+        failures: list[str] = [""] * self.world_size
+        dist.all_gather_object(failures, failure, group=self.cpu_group)
+        if any(failures):
+            if self._registered:
+                runtime.cudaHostUnregister(self._registered)
+                self._registered = 0
+            reasons = "; ".join(
+                f"rank {rank}: {reason}"
+                for rank, reason in enumerate(failures)
+                if reason
+            )
+            raise RuntimeError(f"peer-copy host staging failed ({reasons})")
+        return staging
+
+    def _map_host_staging(self) -> list[torch.Tensor]:
         """Register the shared file's staging part with CUDA (in this rank's
         device context) and wrap each rank's two slots as tensors of this
         rank's device, through the mapped pointer."""
@@ -327,7 +352,9 @@ class PeerCopyCommunicator(DeviceCommunicatorBase):
 
     def _map_shared_file(self, nbytes: int) -> mmap.mmap:
         """Map one zero-filled file in every rank, then drop its name."""
-        path = [""]
+        # The file's path, or why rank 0 could not make it: every rank
+        # waits for this broadcast, so rank 0 sends it on failure too.
+        path, error = [""], ""
         fd = -1
         # With host staging, each rank's slots go to its GPU's NUMA node.
         nodes: list[int] = [-1] * self.world_size
@@ -352,15 +379,19 @@ class PeerCopyCommunicator(DeviceCommunicatorBase):
             # SIGBUS at the first write, so take the pages now.
             try:
                 os.posix_fallocate(fd, 0, nbytes)
-            except OSError as error:
+            except OSError as failure:
                 os.close(fd)
                 os.unlink(path[0])
-                raise RuntimeError(
-                    f"peer-copy collectives need {nbytes >> 20} MiB of /dev/shm "
-                    f"per group and could not get it ({error}). In a container, "
-                    "run with --ipc=host or a larger --shm-size."
-                ) from error
-        dist.broadcast_object_list(path, src=self.ranks[0], group=self.cpu_group)
+                path[0], error = "", str(failure)
+        message = [path[0], error]
+        dist.broadcast_object_list(message, src=self.ranks[0], group=self.cpu_group)
+        path[0], error = message
+        if error:
+            raise RuntimeError(
+                f"peer-copy collectives need {nbytes >> 20} MiB of /dev/shm "
+                f"per group and could not get it ({error}). In a container, "
+                "run with --ipc=host or a larger --shm-size."
+            )
         if self.rank != 0:
             fd = os.open(path[0], os.O_RDWR)
         try:

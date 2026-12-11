@@ -61,6 +61,10 @@ class ECCPUScheduler:
         self._is_consumer: bool = ec_config.is_ec_consumer
 
         self._region = create_ec_shared_region(vllm_config)
+        # Workers map the region during device initialization, before the
+        # scheduler is constructed. Remove the name after this last open so
+        # the kernel releases the backing when the last mapping closes.
+        self._region.unlink()
         # Block allocator + LRU eviction policy for the shared region.
         self._cache = EmbeddingCache(self._region.num_blocks)
         self._metadata_resolver = PlaceholderMetadataResolver(vllm_config.model_config)

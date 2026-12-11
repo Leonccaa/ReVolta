@@ -17,6 +17,7 @@ from vllm.multimodal.cache import (
     MultiModalProcessorCacheInItem,
     MultiModalProcessorCacheItem,
     MultiModalProcessorCacheItemMetadata,
+    MultiModalProcessorOnlyCache,
     MultiModalProcessorSenderCache,
     MultiModalReceiverCache,
     ShmObjectStoreReceiverCache,
@@ -602,6 +603,29 @@ class _MetadataStubModelConfig:
 
     def get_multimodal_config(self) -> MultiModalConfig:
         return self._mm_config
+
+
+@pytest.mark.skip_global_cleanup
+def test_oversized_item_bypasses_lru_caches():
+    config = _MetadataStubModelConfig(False, cache_gb=8 / GiB_bytes)
+    local = MultiModalProcessorOnlyCache(config)
+    sender = MultiModalProcessorSenderCache(config)
+    receiver = MultiModalReceiverCache(config)
+    fits = _dummy_item({"pixels": 8})
+    oversized = _dummy_item({"pixels": 9})
+
+    for key, item in [("large", oversized), ("fits", fits), ("large", oversized)]:
+        assert local.get_and_update_item((item, []), key)[0] is item
+        payload, _ = sender.get_and_update_item((item, []), key)
+        assert payload is item
+        assert receiver.get_and_update_item(payload, key) is item
+
+    assert not local.is_cached_item("large")
+    assert not sender.is_cached_item("large")
+    assert "large" not in receiver._cache
+    assert local.get_and_update_item(None, "fits")[0] is fits
+    assert sender.get_and_update_item(None, "fits")[0] is None
+    assert receiver.get_and_update_item(None, "fits") is fits
 
 
 def _image_feature(

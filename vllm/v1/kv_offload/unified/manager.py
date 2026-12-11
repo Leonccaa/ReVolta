@@ -636,12 +636,14 @@ class UnifiedStoreManager(OffloadingManager):
         self, keys: Collection[OffloadKey], req_context: ReqContext
     ) -> PrepareStoreOutput | None:
         ordered = tuple(sorted(dict.fromkeys(keys), key=get_offload_group_idx))
-        ordered = tuple(
-            k
-            for k in ordered
-            if (req_context.req_id, k) not in self.rejected_step or k in self.pending
-        )
         missing = tuple(k for k in ordered if not self.is_ready_resident(k))
+        rejected = {
+            k
+            for k in missing
+            if (req_context.req_id, k) in self.rejected_step and k not in self.pending
+        }
+        if rejected:
+            missing = tuple(k for k in missing if k not in rejected)
         if any(k not in self.pending for k in missing):
             # Window/all-policy extras can use the remaining net surplus.
             extra = [k for k in missing if k not in self.pending]
@@ -650,7 +652,8 @@ class UnifiedStoreManager(OffloadingManager):
             )
             if fresh is None:
                 self.events["optional_store_rejected"] += len(extra)
-                missing = tuple(k for k in missing if k not in extra)
+                rejected.update(extra)
+                missing = tuple(k for k in missing if k not in rejected)
                 fresh = []
             for k, h in zip(extra, fresh):
                 self.table.describe(h, self.kind(k), get_offload_group_idx(k))
@@ -660,8 +663,10 @@ class UnifiedStoreManager(OffloadingManager):
         # Optional window extras have no Build, but still have exactly one
         # physical producer. Deduplicate them just like shared build keys.
         ready = tuple(k for k in missing if k not in self._dispatched)
+        # The scheduler stops each group at its first rejected offer.
+        retry = [k for k in ordered if k in rejected] if rejected else []
         if not ready:
-            return PrepareStoreOutput([], ComponentTransferSpec((), 0), [])
+            return PrepareStoreOutput([], ComponentTransferSpec((), 0), [], retry)
         gen = self._next()
         handles = tuple(self.pending[k][0] for k in ready)
         for k, h in zip(ready, handles):
@@ -673,7 +678,9 @@ class UnifiedStoreManager(OffloadingManager):
             if build is None:
                 self.table.finish_io(h, id(h))
         self._prepared[gen] = (ready, handles, True)
-        return PrepareStoreOutput(list(ready), ComponentTransferSpec(handles, gen), [])
+        return PrepareStoreOutput(
+            list(ready), ComponentTransferSpec(handles, gen), [], retry
+        )
 
     def bind_job(
         self, job_id: int, req_id: str, spec: ComponentTransferSpec, store: bool

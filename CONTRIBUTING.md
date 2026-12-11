@@ -46,6 +46,22 @@ BASE=upstream/main HEAD=HEAD python tools/ci/check_commits.py
 
 A local public-text run checks only the generic patterns. The project-internal names come from a repository secret, which pull requests from forks do not receive, so their `public text` check also uses only the generic patterns.
 
+### CPU unit tests (not required)
+
+Every pull request into `main`, `prod` or a `release/` branch also runs the `CPU unit tests` workflow (job `cpu-unit`). It is not a required check: a failure does not block a merge by itself. It runs the test files listed in `tests/ci_cpu_files.txt` on Ubuntu with Python 3.12 and CPU-only PyTorch, with Hugging Face offline mode on. It runs from the source tree without building the ReVolta extensions, needs no GPU and has a 10-minute limit. Unlike the dashboard workflow, it also runs on documentation-only pull requests.
+
+`tests/ci_cpu_files.txt` holds one test file path per line. It must have no blank lines and no comment lines, because the workflow reads every line as a path. To add a test file to the job, add its path as a new line. Add only a test that passes on a machine with no GPU and without the built extensions, and run the whole list once locally first.
+
+To run the list locally, create a Python 3.12 virtual environment with the packages in the workflow's install step (`.github/workflows/cpu-unit.yml`: `requirements/common.txt`, CPU builds of `torch` and `torchvision`, `triton`, `numba`, `pytest` and `tblib`), then run from the repository root:
+
+```bash
+export CUDA_VISIBLE_DEVICES= VLLM_TARGET_DEVICE=cpu TRITON_INTERPRET=1 HF_HUB_OFFLINE=1
+export PYTHONPATH="$PWD"
+python -m pytest -q -p no:cacheprovider $(cat tests/ci_cpu_files.txt)
+```
+
+The job also puts a minimal `revolta` distribution metadata directory on `PYTHONPATH`, because a Triton import check reads the installed distribution's metadata. Copy that step from the workflow file if your environment has no installed `revolta` package.
+
 ### Dashboard checks
 
 The dashboard tests need no model, GPU or PyTorch:

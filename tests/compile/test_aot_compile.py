@@ -1046,3 +1046,23 @@ def test_aot_save_beside_a_writer_with_the_same_pid(
     assert [
         f for f in os.listdir(os.path.dirname(artifact)) if f.endswith(".tmp")
     ] == []
+
+
+def test_failed_aot_save_removes_only_its_own_file(tmp_path: Path, monkeypatch):
+    monkeypatch.setattr(envs, "VLLM_DISABLE_COMPILE_CACHE", False)
+    sibling = tmp_path / "other.tmp"
+    sibling.write_bytes(b"other writer")
+
+    def fail_save(path: str):
+        Path(path).write_bytes(b"partial")
+        raise OSError("disk full")
+
+    mod = Mock(
+        was_aot_compile_fn_loaded_from_disk=False,
+        _aot_cache_dir=str(tmp_path),
+        _aot_compilation_path=str(tmp_path / "artifact"),
+    )
+    mod.aot_compiled_fn.save_compiled_function.side_effect = fail_save
+    CompiledMod.save_aot_compiled_function(mod)
+    mod.aot_compiled_fn.save_compiled_function.assert_called_once()
+    assert list(tmp_path.iterdir()) == [sibling]

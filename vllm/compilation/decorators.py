@@ -701,6 +701,7 @@ def _support_torch_compile(
             self.aot_compiled_fn and self._aot_compilation_path and self._aot_cache_dir
         )
 
+        tmp_file = None
         try:
             os.makedirs(self._aot_cache_dir, exist_ok=True)
             # File saving should be atomic, so we will save to a temporary location
@@ -720,6 +721,9 @@ def _support_torch_compile(
                 self._aot_compilation_path,
             )
         except Exception as e:
+            if tmp_file is not None:
+                with contextlib.suppress(OSError):
+                    os.unlink(tmp_file)
             logger.warning(
                 "unable to save AOT compiled function to %s: %s",
                 self._aot_compilation_path,

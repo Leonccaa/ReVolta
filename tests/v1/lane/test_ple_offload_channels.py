@@ -284,9 +284,7 @@ def test_lane_channel_waits_on_the_cpu_for_its_results(monkeypatch):
     from vllm.v1.ple_offload import connector
 
     monkeypatch.setattr(connector.envs, "VLLM_SM70_QWEN38_HYBRID_PLE", False)
-    # Left set by an earlier chunk that failed in its forward: not this
-    # chunk's result.
-    flag = torch.ones(16, dtype=torch.int32).share_memory_()
+    flag = torch.zeros(16, dtype=torch.int32).share_memory_()
     lane = _channel(monkeypatch, LANE_CHANNEL)
     lane.host_result_regions = {"ple": SimpleNamespace(flag=flag)}
     published = threading.Event()
@@ -308,6 +306,37 @@ def test_lane_channel_waits_on_the_cpu_for_its_results(monkeypatch):
     main = _channel(monkeypatch, MAIN_CHANNEL)
     monkeypatch.setattr(main, "_launch", lambda num_reqs, num_tokens: None)
     main.prepare_forward(1, 3, dummy_run=False)
+
+
+def test_lane_rank_keeps_a_result_published_before_it_arrives(monkeypatch):
+    """TP rank 0 sends the lane request; the worker publishes every rank's
+    results. A rank that reaches prepare_forward later than that must take
+    the result as it is, not reset it and wait for one that never comes."""
+    lane = _channel(monkeypatch, LANE_CHANNEL)  # before importing the connector
+    from vllm.model_executor.kernels.ple.host_result import publish_host_flag
+    from vllm.v1.ple_offload import connector
+
+    monkeypatch.setattr(connector.envs, "VLLM_SM70_QWEN38_HYBRID_PLE", False)
+    flags = [torch.zeros(16, dtype=torch.int32).share_memory_() for _ in range(2)]
+    lane.tp_rank = 1
+    lane.host_result_regions = {
+        f"ple{i}": SimpleNamespace(flag=flag) for i, flag in enumerate(flags)
+    }
+    lane._request_queue = queue.Queue(maxsize=1)
+    # Rank 0's request was served before this rank arrived.
+    for flag in flags:
+        publish_host_flag(flag)
+
+    done = threading.Event()
+
+    def forward():
+        lane.prepare_forward(1, 3, dummy_run=False)
+        done.set()
+
+    threading.Thread(target=forward, daemon=True).start()
+    assert done.wait(timeout=5), "the lane rank lost a result published early"
+    assert [f[0].item() for f in flags] == [1, 1]
+    assert lane._request_queue.empty()  # only rank 0 sends the request
 
 
 def _async_channel(monkeypatch, index: int, depth: int):

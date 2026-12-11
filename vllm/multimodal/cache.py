@@ -120,6 +120,16 @@ MultiModalCacheValue: TypeAlias = (
 _V = TypeVar("_V", bound=MultiModalCacheValue)
 
 
+def _cache_if_fits(cache: LRUCache[str, _V], mm_hash: str, item: _V) -> None:
+    # Use the same byte budget for the sender's metadata and receiver's data.
+    # Only remeasure on rejection, not on every successful insert.
+    try:
+        cache[mm_hash] = item
+    except ValueError:
+        if cache.getsizeof(item) <= cache.maxsize:
+            raise
+
+
 class MultiModalCache:
     @classmethod
     def get_leaf_size(cls, leaf: object) -> int:
@@ -394,7 +404,7 @@ class MultiModalProcessorOnlyCache(BaseMultiModalProcessorCache):
 
         assert mm_item is not None, f"Expected a cached item for {mm_hash=}"
 
-        self._cache[mm_hash] = MultiModalProcessorCacheItem(*mm_item)
+        _cache_if_fits(self._cache, mm_hash, MultiModalProcessorCacheItem(*mm_item))
 
         return mm_item
 
@@ -452,7 +462,9 @@ class MultiModalProcessorSenderCache(BaseMultiModalProcessorCache):
 
         assert mm_item is not None, f"Expected a cached item for {mm_hash=}"
 
-        self._cache[mm_hash] = MultiModalProcessorCacheItemMetadata(*mm_item)
+        _cache_if_fits(
+            self._cache, mm_hash, MultiModalProcessorCacheItemMetadata(*mm_item)
+        )
 
         return mm_item
 
@@ -746,7 +758,7 @@ class MultiModalReceiverCache(BaseMultiModalReceiverCache):
             # item: the caches drifted. Fail this request recoverably.
             raise MultiModalCacheMissError([mm_hash])
 
-        self._cache[mm_hash] = mm_item
+        _cache_if_fits(self._cache, mm_hash, mm_item)
         return mm_item
 
     @override

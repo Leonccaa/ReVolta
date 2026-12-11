@@ -1,7 +1,14 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import pytest
+
 from vllm.config.speculative import SpeculativeConfig
+
+
+def test_ddtree_config_rejected():
+    with pytest.raises(ValueError, match="dflash_ddtree.*no longer supported"):
+        SpeculativeConfig(method="dflash_ddtree", num_speculative_tokens=4)
 
 
 def _config(

@@ -3071,19 +3071,10 @@ def test_qwen4_35b_admits_tp2_with_the_tp4_defaults(profile):
     assert os.environ
 
 
+@pytest.mark.parametrize("mode", ["pex_p2p", "nvlink", "no_p2p"])
 @pytest.mark.parametrize(
-    ("mode", "size", "reserve"),
-    [
-        ("pex_p2p", 16, 350),
-        ("pex_p2p", 17, 1500),
-        ("pex_p2p", None, 1500),
-        ("nvlink", 16, 350),
-        # NCCL (no_p2p, e.g. the custom all-reduce off) has its own tiers:
-        # its profiled peak undercounts the graphs.
-        ("no_p2p", 16, 400),
-        ("no_p2p", 17, 1500),
-        ("no_p2p", None, 1500),
-    ],
+    ("size", "reserve"),
+    [(16, 400), (17, 1500), (None, 1500)],
 )
 def test_qwen4_35b_tp2_graph_reserve_follows_the_largest_capture(
     profile, size, reserve, mode
@@ -3107,17 +3098,19 @@ def test_qwen4_35b_tp2_graph_reserve_follows_the_largest_capture(
 @pytest.mark.parametrize(
     ("explicit", "captures", "graphs", "nccl", "reserve"),
     [
-        (None, None, False, False, "1500"),
-        ("800", None, False, False, "800"),
+        (None, None, False, None, "1500"),
+        ("800", None, False, None, "800"),
         # The 16 GB recipe: graphs of up to 16 tokens.
-        (None, [4, 8, 16], False, False, "350"),
-        ("200", [4, 8, 16], False, False, "200"),
-        (None, [4, 8, 16], False, True, "400"),
-        # Default capture sizes, resolved after the KV dtype: two requests
-        # with MTP3 capture up to 16 tokens.
-        (None, None, True, False, "350"),
-        (None, None, True, True, "400"),
-        ("800", None, True, True, "800"),
+        (None, [4, 8, 16], False, None, "400"),
+        ("200", [4, 8, 16], False, None, "200"),
+        # Default capture sizes, resolved after the KV dtype by the SM70
+        # split MTP sizer: four requests with MTP3 capture up to 16 tokens.
+        (None, None, True, None, "400"),
+        (None, None, True, "flag", "400"),
+        # VLLM_SM70_INTERCONNECT=nccl alone: the frontend still resolves
+        # pex_p2p on TP2 while the workers run NCCL.
+        (None, None, True, "env", "400"),
+        ("800", None, True, "flag", "800"),
     ],
 )
 def test_qwen4_35b_tp2_graph_reserve_through_the_engine_config(
@@ -3129,13 +3122,23 @@ def test_qwen4_35b_tp2_graph_reserve_through_the_engine_config(
     # and an explicit value still wins.
     from vllm.platforms import current_platform
 
-    # A V100 pair with the custom all-reduce, as measured, or NCCL with it
-    # turned off.
+    # A V100 pair with the custom all-reduce, or NCCL with it turned off.
     monkeypatch.setattr(current_platform, "use_custom_allreduce", lambda: True)
     monkeypatch.setattr(current_platform, "device_count", lambda: 2)
     if graphs:
-        # The CPU platform captures no graphs and sizes none.
+        # The SM70 compile graph path, with the GPU checks stubbed.
+        monkeypatch.setenv("VLLM_SM70_FLASH_V100_0DOT3_COMPILE_GRAPH", "1")
+        monkeypatch.setenv("VLLM_SM70_FLASH_ATTN_V100", "1")
+        monkeypatch.setattr(current_platform, "is_cuda", lambda: True)
         monkeypatch.setattr(current_platform, "support_static_graph_mode", lambda: True)
+        monkeypatch.setattr(current_platform, "check_and_update_config", lambda _: None)
+        monkeypatch.setattr(
+            current_platform,
+            "is_device_capability",
+            lambda capability, device_id=0: capability == (7, 0),
+        )
+    if nccl == "env":
+        monkeypatch.setenv("VLLM_SM70_INTERCONNECT", "nccl")
     if explicit is not None:
         monkeypatch.setenv(GRAPH_RESERVE, explicit)
     args, context = hybrid_serving_args(
@@ -3154,8 +3157,12 @@ def test_qwen4_35b_tp2_graph_reserve_through_the_engine_config(
             if captures
             else []
         )
-        + (["--max-num-seqs", "2"] if graphs else [])
-        + (["--disable-custom-all-reduce"] if nccl else []),
+        + (
+            ["--max-num-seqs", "4", "--max-num-batched-tokens", "1024"]
+            if graphs
+            else []
+        )
+        + (["--disable-custom-all-reduce"] if nccl == "flag" else []),
         {"num_speculative_tokens": 3},
         serving=False,
     )
@@ -3173,7 +3180,7 @@ def test_qwen4_35b_tp2_graph_reserve_through_the_engine_config(
     assert config.cache_config.cache_dtype == "int8"
     assert config.speculative_config.method == "mtp"
     if graphs:
-        assert config.compilation_config.max_cudagraph_capture_size == 16
+        assert config.compilation_config.cudagraph_capture_sizes == [4, 8, 12, 16]
     assert os.environ[GRAPH_RESERVE] == reserve
 
 

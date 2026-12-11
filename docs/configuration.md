@@ -355,7 +355,7 @@ Allow extra disk space for compilation caches and the optional disk KV tier. Str
 
 ## Environment variable reference
 
-Every variable below is read once per process (deployment scope). Columns: type and default as registered in `vllm/envs.py`; *Since* is the first release with the variable (1Cat = inherited from 1Cat-vLLM); *Category* is configuration, tuning or experimental. Developer and deprecated variables are listed by name at the end.
+Every variable below is read once per process (deployment scope). Columns: type and default as registered in `vllm/envs.py`; *Since* is the first release with the variable (1Cat = inherited from 1Cat-vLLM); *Category* is configuration, tuning or experimental. Developer variables are listed by name, followed by the variables removed in 0.3.0.
 
 ### Kernel and path switches
 
@@ -483,6 +483,19 @@ These variables log, dump or switch internal paths for development. Leave them u
 - `VLLM_SM70_MTP_DYNAMIC_DRAFT_VOCAB_FULL_REFRESH_INTERVAL`, `VLLM_SM70_MTP_DYNAMIC_DRAFT_VOCAB_FUSED_PROPOSAL`, `VLLM_SM70_MTP_DYNAMIC_DRAFT_VOCAB_GPU_LRU`, `VLLM_SM70_MTP_DYNAMIC_DRAFT_VOCAB_PREFILL_TOPK`: Model Runner V1 only; setting one with Model Runner V2 is an error
 - `VLLM_SM70_MTP_DYNAMIC_DRAFT_VOCAB_TAIL_SIZE`, `VLLM_SM70_MTP_STATIC_DRAFT_VOCAB_RANKING`, `VLLM_SM70_MTP_STATIC_DRAFT_VOCAB_SIZE`: experimental MTP draft vocabulary shortlist, outside release acceptance; it needs a ranking file that ReVolta does not provide
 - `VLLM_SM70_QWEN_GDN_DISABLE_FULL_FORWARD`, `VLLM_SM70_QWEN_GDN_FULL_FORWARD`, `VLLM_SM70_QWEN_GDN_SPEC_CORE_OP`: GDN compile-boundary diagnostics; the image sets 0
+
+### Removed in 0.3.0
+
+These variables are no longer read; setting one has no effect.
+
+| Removed | Use instead |
+|---|---|
+| `REVOLTA_QSA_GROUPED_LPT` | `VLLM_SM70_QSA_GROUPED_LPT` |
+| `REVOLTA_RESEARCH_CHECKPOINT_CACHE_DROP` | `VLLM_SM70_CHECKPOINT_CACHE_DROP` |
+| `REVOLTA_RESEARCH_HOST_DECODE_FAST` | `VLLM_SM70_HOST_DECODE_FAST` |
+| `REVOLTA_RESEARCH_QSA_LOCAL_INPUTS_FUSED` | `VLLM_SM70_QSA_LOCAL_INPUTS_FUSED` |
+| `REVOLTA_SKINNY_MPLAN` | `VLLM_SM70_GDN_SKINNY_MPLAN` |
+| `VLLM_DFLASH_DDTREE_*` (39 variables), `VLLM_DFLASH_DEBUG_COORD_TRACE`, `VLLM_DFLASH_DEBUG_PP_AUX_DUMP_LIMIT` | None; removed with no replacement |
 
 ### speculative_config.sm70_dflash2 keys
 

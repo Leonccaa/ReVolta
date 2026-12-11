@@ -2662,11 +2662,11 @@ def test_fp8_dflash_takes_the_nvfp4_graph_defaults(profile, method, kv, reserve,
         ("fp8_per_token_head", None, 3, 4, "pex_p2p", "600"),
         ("int8", [(1, 3, 4), (4, 8, 3)], 4, 4, "pex_p2p", "705"),
         ("int8", [(1, 8, 5)], 5, 4, "nvlink", "800"),
-        # NCCL (no_p2p) took 0.84 GiB, above every tier; scalar KV and TP2
-        # are not measured: the profiled peak, as before.
+        # NCCL (no_p2p) took 0.84 GiB, above every tier; scalar KV is not
+        # measured: the profiled peak, as before.
         ("int8", [(1, 3, 4), (4, 8, 3)], 4, 4, "no_p2p", None),
         ("float16", None, 3, 4, "pex_p2p", None),
-        ("int8", None, 3, 2, "pex_p2p", None),
+        ("float16", None, 3, 2, "pex_p2p", None),
     ],
 )
 def test_qwen4_35b_fp8_mtp_takes_the_nvfp4_graph_tiers(
@@ -3105,16 +3105,25 @@ def test_qwen4_35b_admits_tp2_with_the_tp4_defaults(profile):
 
 @pytest.mark.parametrize("mode", ["pex_p2p", "nvlink", "no_p2p"])
 @pytest.mark.parametrize(
-    ("tp", "size", "reserve"),
-    [(2, 16, 400), (2, 17, 1500), (2, None, 1500), (1, 16, 400), (1, None, 3000)],
+    ("quantization", "tp", "size", "reserve"),
+    [
+        ("modelopt_fp4", 2, 16, 450),
+        ("modelopt_fp4", 2, 17, 1500),
+        ("modelopt_fp4", 2, None, 1500),
+        ("fp8", 2, 16, 600),
+        ("fp8", 2, 17, 1200),
+        ("fp8", 2, None, 1200),
+        ("modelopt_fp4", 1, 16, 400),
+        ("modelopt_fp4", 1, None, 3000),
+    ],
 )
 def test_qwen4_35b_tp1_tp2_graph_reserve_follows_the_largest_capture(
-    profile, tp, size, reserve, mode
+    profile, quantization, tp, size, reserve, mode
 ):
     # Tiers by the largest capture size; a larger size, or one not known
     # yet, takes the next larger tier.
     defaults = Qwen4_35BA3BProfile.env_defaults(
-        _qwen4_35b("modelopt_fp4"),
+        _qwen4_35b(quantization),
         tp,
         interconnect_mode=mode,
         speculative_method="mtp",
@@ -3128,27 +3137,38 @@ def test_qwen4_35b_tp1_tp2_graph_reserve_follows_the_largest_capture(
 
 @pytest.mark.skip_global_cleanup
 @pytest.mark.parametrize(
-    ("explicit", "captures", "graphs", "nccl", "reserve", "declared"),
+    ("explicit", "captures", "graphs", "nccl", "reserve", "quantization", "declared"),
     [
-        (None, None, False, None, "1500", False),
-        ("800", None, False, None, "800", False),
+        (None, None, False, None, "1500", "modelopt_fp4", False),
+        ("800", None, False, None, "800", "modelopt_fp4", False),
         # The 16 GB recipe: graphs of up to 16 tokens.
-        (None, [4, 8, 16], False, None, "400", False),
-        ("200", [4, 8, 16], False, None, "200", False),
+        (None, [4, 8, 16], False, None, "450", "modelopt_fp4", False),
+        ("200", [4, 8, 16], False, None, "200", "modelopt_fp4", False),
         # Default capture sizes, resolved after the KV dtype by the SM70
         # split MTP sizer: four requests with MTP3 capture up to 16 tokens.
-        (None, None, True, None, "400", False),
-        (None, None, True, "flag", "400", False),
+        (None, None, True, None, "450", "modelopt_fp4", False),
+        (None, None, True, "flag", "450", "modelopt_fp4", False),
         # VLLM_SM70_INTERCONNECT=nccl alone: the frontend still resolves
         # pex_p2p on TP2 while the workers run NCCL.
-        (None, None, True, "env", "400", False),
-        ("800", None, True, "flag", "800", False),
+        (None, None, True, "env", "450", "modelopt_fp4", False),
+        ("800", None, True, "flag", "800", "modelopt_fp4", False),
+        # The FP8 checkpoint takes its own tiers.
+        (None, None, True, None, "600", "fp8", False),
         # A declared NVLink mesh is a TP4 profile: TP2 keeps its defaults.
-        (None, None, False, None, "1500", True),
+        (None, None, False, None, "1500", "modelopt_fp4", True),
     ],
 )
 def test_qwen4_35b_tp2_graph_reserve_through_the_engine_config(
-    profile, monkeypatch, tmp_path, explicit, captures, graphs, nccl, reserve, declared
+    profile,
+    monkeypatch,
+    tmp_path,
+    explicit,
+    captures,
+    graphs,
+    nccl,
+    reserve,
+    quantization,
+    declared,
 ):
     # Both profile calls (EngineArgs, then VllmConfig with the resolved KV
     # dtype and speculative method) leave the TP2 reserve in the environment;
@@ -3202,12 +3222,12 @@ def test_qwen4_35b_tp2_graph_reserve_through_the_engine_config(
     )
     target = args.create_model_config()
     target.model_arch_config.architectures = ["Qwen4MoeForConditionalGeneration"]
-    target.quantization = "modelopt_fp4"
-    target.hf_config.quantization_config = {
-        "quant_method": "modelopt",
-        "quant_algo": "NVFP4",
-        "group_size": 16,
-    }
+    target.quantization = quantization
+    target.hf_config.quantization_config = (
+        {"quant_method": "modelopt", "quant_algo": "NVFP4", "group_size": 16}
+        if quantization == "modelopt_fp4"
+        else {"quant_method": "fp8", "activation_scheme": "dynamic"}
+    )
     target.hf_text_config.update(dict(Qwen4_35BA3BProfile.GDN_SHAPE))
     config = args.create_engine_config(usage_context=context)
     assert config.parallel_config.tensor_parallel_size == 2

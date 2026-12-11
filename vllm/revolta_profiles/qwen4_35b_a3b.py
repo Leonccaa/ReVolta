@@ -150,11 +150,20 @@ class Qwen4_35BA3BProfile(RevoltaModelProfile):
     # four requests of up to 256K with the custom all-reduce, and about 369
     # MiB on NCCL; the default sizes took 1.34-1.39 GiB. On TP2 the frontend
     # does not always know whether the workers end up on the custom
-    # all-reduce or NCCL, so the small tier takes the larger of the two.
-    # Larger sizes were not measured on NCCL.
+    # all-reduce or NCCL, so each tier takes the larger of the two. With
+    # sixteen requests on 32 GB V100s, sizes [4, 8, 12, 16] took 0.25 GiB
+    # with the custom all-reduce and 0.40 GiB (about 414 MiB) on NCCL, and
+    # sizes up to 64 tokens 0.53 and 0.89 GiB.
     TP2_MTP_PLANAR_KV_GRAPH_TIERS: tuple[tuple[int | None, int], ...] = (
-        (16, 400),
+        (16, 450),
         (None, 1500),
+    )
+    # The same for FP8 weights, measured as above: sizes [4, 8, 12, 16] took
+    # 0.36 GiB with the custom all-reduce and 0.52 GiB on NCCL, sizes up to
+    # 64 tokens 0.70 and 1.08 GiB.
+    TP2_FP8_MTP_PLANAR_KV_GRAPH_TIERS: tuple[tuple[int | None, int], ...] = (
+        (16, 600),
+        (None, 1200),
     )
     # Graph reserve (MiB) of NVFP4 + MTP with a planar cache on TP1. Graphs
     # of up to 16 tokens took about 0.29 GiB on one V100; above that is
@@ -346,26 +355,26 @@ class Qwen4_35BA3BProfile(RevoltaModelProfile):
             defaults.update(qwen_qsa.DFLASH_DEFAULTS)
             if planar_kv:
                 defaults.update(qwen_qsa.NVFP4_DFLASH_PLANAR_KV_DEFAULTS)
-        elif (
-            quantization == "fp8"
-            and speculative_method == "mtp"
-            and planar_kv
-            and tensor_parallel_size == 4
-            and interconnect_mode != "no_p2p"
-        ):
-            # The NVFP4 MTP tiers: FP8 + MTP3 (with a schedule) and the INT8
-            # cache captured 0.48 GiB per rank on four PCIe V100s with the
-            # custom all-reduce (graphs up to 64 tokens), under the 705 MiB
-            # tier; without a value the reserve was the 8192-token profile
-            # peak, 0.93 GiB. With NCCL instead (no_p2p, e.g. the custom
-            # all-reduce off) the same graphs took 0.84 GiB, above every
-            # tier, so that path and TP2 (not measured) keep the profiled
-            # peak.
-            defaults.update(
-                qwen_qsa.mtp_planar_kv_defaults(
-                    num_speculative_tokens_per_batch_size, num_speculative_tokens
+        elif quantization == "fp8" and speculative_method == "mtp" and planar_kv:
+            if tensor_parallel_size == 2:
+                graph_reserve = _graph_reserve_tier(
+                    cls.TP2_FP8_MTP_PLANAR_KV_GRAPH_TIERS,
+                    max_cudagraph_capture_size,
                 )
-            )
+            elif tensor_parallel_size == 4 and interconnect_mode != "no_p2p":
+                # The NVFP4 MTP tiers: FP8 + MTP3 (with a schedule) and the
+                # INT8 cache captured 0.48 GiB per rank on four PCIe V100s
+                # with the custom all-reduce (graphs up to 64 tokens), under
+                # the 705 MiB tier; without a value the reserve was the
+                # 8192-token profile peak, 0.93 GiB. With NCCL instead
+                # (no_p2p, e.g. the custom all-reduce off) the same graphs
+                # took 0.84 GiB, above every tier, so that path keeps the
+                # profiled peak.
+                defaults.update(
+                    qwen_qsa.mtp_planar_kv_defaults(
+                        num_speculative_tokens_per_batch_size, num_speculative_tokens
+                    )
+                )
         if speculative_method in ("mtp", "dflash"):
             defaults.update(cls.QWEN4_35B_SPEC_DEFAULTS)
             if speculative_method == "mtp":

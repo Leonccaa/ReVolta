@@ -1094,7 +1094,7 @@ class KernelConfig:
     sm70_sparse_target_sampling: bool | Literal["device_top64"] | None = None
     """Compact target sampling for SM70 MRv2 MTP verification with greedy
     drafts, for batches whose requests sample with a top_k of at most
-    compact_window (two less while a request is still reasoning) and any
+    compact_window (two less while the request is still reasoning) and any
     positive temperature and top_p, at any batch size and draft count. Each
     request samples on device from the first top_k entries of the exact
     compact window, also while it is still reasoning (its EOS IDs are masked

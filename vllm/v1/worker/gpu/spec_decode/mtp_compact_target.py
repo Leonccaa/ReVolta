@@ -96,12 +96,13 @@ def try_mtp_compact_target_rejection(
     ):
         return dense("sampling_transform_or_nonstandard_rejection")
 
+    # The contract fits every top-k in the window; only requests the EOS mask
+    # still applies to need room for the masked IDs as well.
     reasoning_eos = sampler.reasoning_eos
-    if reasoning_eos is not None and not reasoning_eos.active_requests(idx):
+    active = [] if reasoning_eos is None else reasoning_eos.active_requests(idx)
+    if not active:
         reasoning_eos = None
-    reasoning = reasoning_eos is not None
-    max_top_k = int(states.top_k.np[idx].max())
-    if window < compact_window_needed(max_top_k, reasoning):
+    elif window < compact_window_needed(int(states.top_k.np[idx[active]].max()), True):
         return dense("compact_window_too_small")
 
     # The callback keeps the exact window path (no approximate selector); the
@@ -150,7 +151,7 @@ def try_mtp_compact_target_rejection(
         "SM70 MTP compact target route=compact requests=%d rows=%d reasoning=%s",
         input_batch.num_reqs,
         sample_hidden_states.shape[0],
-        reasoning,
+        reasoning_eos is not None,
     )
     return SamplerOutput(
         sampled_token_ids=sampled,

@@ -3,7 +3,8 @@
 """Observable, exception-isolated cleanup stages."""
 
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 
 from vllm.logger import init_logger
 
@@ -44,3 +45,13 @@ class Cleanup:
     def finish(self) -> None:
         if self.errors:
             raise ShutdownError("; ".join(self.errors))
+
+
+@contextmanager
+def shutdown_step(name: str) -> Iterator[None]:
+    """Time one shutdown step so a stop log shows which step dominates."""
+    t0 = time.monotonic()
+    try:
+        yield
+    finally:
+        logger.info("Shutdown step=%s elapsed=%.3fs", name, time.monotonic() - t0)

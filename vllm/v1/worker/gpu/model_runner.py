@@ -40,6 +40,7 @@ from vllm.distributed.parallel_state import (
     is_last_pp_first_tp_rank,
     prepare_communication_buffer_for_model,
 )
+from vllm.distributed.shutdown import shutdown_step
 from vllm.forward_context import (
     BatchDescriptor,
     ForwardContext,
@@ -2839,7 +2840,8 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 )
             return
         try:
-            torch.accelerator.synchronize()
+            with shutdown_step("runner.sync"):
+                torch.accelerator.synchronize()
         except Exception as error:
             from vllm.v1.spec_decode.lookup_quarantine import quarantine
 
@@ -2868,7 +2870,8 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         # close fails. Pending source views remain owned by the registry.
         self.cudagraph_manager = None
         if self._ple_offload_connector is not None:
-            attempt(self._ple_offload_connector.close)
+            with shutdown_step("runner.ple-offload-connector"):
+                attempt(self._ple_offload_connector.close)
             self._ple_offload_connector = None
 
         target_model = getattr(self, "model", None)
@@ -2902,26 +2905,32 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         if hasattr(self, "kv_caches"):
             self.kv_caches.clear()
         if self.host_history is not None:
-            attempt(self.host_history.close)
-            attempt(self.kv_connector.close_host_kv)
+            with shutdown_step("runner.host-history"):
+                attempt(self.host_history.close)
+            with shutdown_step("runner.host-kv"):
+                attempt(self.kv_connector.close_host_kv)
         self.host_history = None
         if hasattr(self, "attn_groups"):
             self.attn_groups.clear()
         if hasattr(self, "kv_cache_config"):
             del self.kv_cache_config
-        attempt(lambda: free_before_shutdown(self.vllm_config))
-        if hasattr(self, "model_state"):
-            del self.model_state
-        if speculator is not None:
-            self.speculator = None
-        if hasattr(self, "model"):
-            del self.model
+        with shutdown_step("runner.free-before-shutdown"):
+            attempt(lambda: free_before_shutdown(self.vllm_config))
+        with shutdown_step("runner.model"):
+            if hasattr(self, "model_state"):
+                del self.model_state
+            if speculator is not None:
+                self.speculator = None
+            if hasattr(self, "model"):
+                del self.model
 
-        # A reported cleanup error carries this frame's traceback. Drop local
-        # model references as well as runner attributes before raising it.
-        target_model = draft_model = speculator = None
-        attempt(gc.collect)
-        attempt(torch.accelerator.empty_cache)
+            # A reported cleanup error carries this frame's traceback. Drop local
+            # model references as well as runner attributes before raising it.
+            target_model = draft_model = speculator = None
+        with shutdown_step("runner.gc"):
+            attempt(gc.collect)
+        with shutdown_step("runner.empty-cache"):
+            attempt(torch.accelerator.empty_cache)
         if errors:
             from vllm.distributed.shutdown import ShutdownError
 

@@ -1105,7 +1105,7 @@ def test_engineargs_profile_precedes_actual_mtp_defaults(profile, monkeypatch):
 def test_hybrid_serving_environment_overrides(profile, monkeypatch):
     overrides = {
         "VLLM_SM70_QSA_GROUPED_LPT": "0",
-        "REVOLTA_SKINNY_MPLAN": "0",
+        "VLLM_SM70_GDN_SKINNY_MPLAN": "0",
         "VLLM_SM70_DFLASH2_FUSED_QKV_PACK": "0",
         "VLLM_SM70_AWQ_MOE_INT4_ZERO": "0",
     }
@@ -1120,7 +1120,6 @@ def test_hybrid_serving_environment_overrides(profile, monkeypatch):
         speculative_method="dflash",
     )
     assert all(os.environ.get(name) == value for name, value in overrides.items())
-    assert "VLLM_SM70_GDN_SKINNY_MPLAN" not in os.environ
 
 
 @pytest.mark.parametrize(("method", "qkv_pack"), [("dflash", "1"), ("mtp", None)])
@@ -2012,15 +2011,21 @@ def test_engineargs_profile_receives_frontend_interconnect(
 
 
 AUTO_LOGGED = "auto (resolved by workers)"
+DISABLED_LOGGED = "no_p2p (custom all-reduce disabled; P2P not checked)"
 INTERCONNECT_CASES = [
     (None, False, "pex_p2p", AUTO_LOGGED),
     ("auto", False, "pex_p2p", AUTO_LOGGED),
     ("pex", False, "pex_p2p", "pex_p2p"),
-    (" NCCL ", False, "no_p2p", "no_p2p"),
+    (
+        " NCCL ",
+        False,
+        "no_p2p",
+        "no_p2p (VLLM_SM70_INTERCONNECT=nccl; P2P not checked)",
+    ),
     # Without the local TP4 placement a declaration is left to the workers.
     ("nvlink", False, "pex_p2p", "pending (resolved by workers)"),
-    ("nvlink", True, "no_p2p", "no_p2p"),
-    ("auto", True, "no_p2p", "no_p2p"),
+    ("nvlink", True, "no_p2p", DISABLED_LOGGED),
+    ("auto", True, "no_p2p", DISABLED_LOGGED),
     ("bogus", False, "pex_p2p", "pending (resolved by workers)"),
 ]
 
@@ -2040,12 +2045,23 @@ def test_frontend_interconnect_mode_and_audit(
     assert mode == expected
     assert apply_profile(profile, model(), 4, is_sm70=True, interconnect_mode=mode)
     assert ("VLLM_SM70_CAR_VMM_SAFE" in os.environ) == (expected != "no_p2p")
-    audit = json.loads(profile.profile_audit(enabled=True, interconnect_mode=mode))
+    audit = json.loads(
+        profile.profile_audit(
+            enabled=True, interconnect_mode=mode, disable_custom_all_reduce=disabled
+        )
+    )
     # Name a mode only for an explicit choice: on an NVLink machine an auto
     # policy must not read "pex_p2p" while the workers log nvlink.
     assert audit["interconnect_mode"] == logged
     assert audit["interconnect_policy"] == ("auto" if requested is None else requested)
     assert len(audit["values"]) == 54
+
+
+def test_audit_marks_topology_no_p2p(profile):
+    # With auto and custom all-reduce enabled, only the TP4 NVML screen gives
+    # the frontend no_p2p; it does not check peer access either.
+    audit = json.loads(profile.profile_audit(enabled=True, interconnect_mode="no_p2p"))
+    assert audit["interconnect_mode"] == "no_p2p (topology; P2P not checked)"
 
 
 def test_frontend_nccl_override_applies_to_tp4_only(profile, monkeypatch):
@@ -2124,7 +2140,13 @@ def _applied_profile(profile, monkeypatch, requested, disabled):
             tensor_parallel_size=4, disable_custom_all_reduce=disabled
         )
         assert apply_profile(profile, model(), 4, is_sm70=True, interconnect_mode=mode)
-        audit = json.loads(profile.profile_audit(enabled=True, interconnect_mode=mode))
+        audit = json.loads(
+            profile.profile_audit(
+                enabled=True,
+                interconnect_mode=mode,
+                disable_custom_all_reduce=disabled,
+            )
+        )
         environ = dict(os.environ)
     envs.disable_envs_cache()
     return mode, audit, environ
@@ -3081,17 +3103,16 @@ def test_qwen4_35b_admits_tp2_with_the_tp4_defaults(profile):
     assert os.environ
 
 
-@pytest.mark.parametrize("mode", ["pex_p2p", "no_p2p"])
+@pytest.mark.parametrize("mode", ["pex_p2p", "nvlink", "no_p2p"])
 @pytest.mark.parametrize(
     ("size", "reserve"),
-    [(16, 350), (17, 1500), (None, 1500)],
+    [(16, 400), (17, 1500), (None, 1500)],
 )
 def test_qwen4_35b_tp2_graph_reserve_follows_the_largest_capture(
     profile, size, reserve, mode
 ):
-    # Tiers by the largest configured capture size; a larger size, or one not
-    # known yet, takes the next larger tier. On NCCL too (no_p2p, e.g. the
-    # custom all-reduce off): its profiled peak undercounts the graphs.
+    # Tiers by the largest capture size; a larger size, or one not known
+    # yet, takes the next larger tier.
     defaults = Qwen4_35BA3BProfile.env_defaults(
         _qwen4_35b("modelopt_fp4"),
         2,
@@ -3107,30 +3128,47 @@ def test_qwen4_35b_tp2_graph_reserve_follows_the_largest_capture(
 
 @pytest.mark.skip_global_cleanup
 @pytest.mark.parametrize(
-    ("explicit", "captures", "reserve", "declared"),
+    ("explicit", "captures", "graphs", "nccl", "reserve", "declared"),
     [
-        (None, None, "1500", False),
-        ("800", None, "800", False),
+        (None, None, False, None, "1500", False),
+        ("800", None, False, None, "800", False),
         # The 16 GB recipe: graphs of up to 16 tokens.
-        (None, [4, 8, 16], "350", False),
-        ("200", [4, 8, 16], "200", False),
+        (None, [4, 8, 16], False, None, "400", False),
+        ("200", [4, 8, 16], False, None, "200", False),
+        # Default capture sizes, resolved after the KV dtype by the SM70
+        # split MTP sizer: four requests with MTP3 capture up to 16 tokens.
+        (None, None, True, None, "400", False),
+        (None, None, True, "flag", "400", False),
+        # VLLM_SM70_INTERCONNECT=nccl alone: the frontend still resolves
+        # pex_p2p on TP2 while the workers run NCCL.
+        (None, None, True, "env", "400", False),
+        ("800", None, True, "flag", "800", False),
         # A declared NVLink mesh is a TP4 profile: TP2 keeps its defaults.
-        (None, None, "1500", True),
+        (None, None, False, None, "1500", True),
     ],
 )
 def test_qwen4_35b_tp2_graph_reserve_through_the_engine_config(
-    profile, monkeypatch, tmp_path, explicit, captures, reserve, declared
+    profile, monkeypatch, tmp_path, explicit, captures, graphs, nccl, reserve, declared
 ):
     # Both profile calls (EngineArgs, then VllmConfig with the resolved KV
     # dtype and speculative method) leave the TP2 reserve in the environment;
-    # explicit capture sizes select the tier, and an explicit value still wins.
+    # the largest capture size, configured or resolved, selects the tier,
+    # and an explicit value still wins.
     from vllm.platforms import current_platform
 
-    # A V100 pair with the custom all-reduce, as measured. Without a GPU the
-    # platform turns it off and VllmConfig resolves no_p2p, which keeps the
-    # same tier.
+    # A V100 pair with the custom all-reduce, or NCCL with it turned off.
     monkeypatch.setattr(current_platform, "use_custom_allreduce", lambda: True)
     monkeypatch.setattr(current_platform, "device_count", lambda: 2)
+    if graphs:
+        # The SM70 compile graph path, with the GPU checks stubbed.
+        monkeypatch.setattr(current_platform, "check_and_update_config", lambda _: None)
+        monkeypatch.setattr(
+            current_platform,
+            "is_device_capability",
+            lambda capability, device_id=0: capability == (7, 0),
+        )
+    if nccl == "env":
+        monkeypatch.setenv("VLLM_SM70_INTERCONNECT", "nccl")
     if explicit is not None:
         monkeypatch.setenv(GRAPH_RESERVE, explicit)
     if declared:
@@ -3151,6 +3189,12 @@ def test_qwen4_35b_tp2_graph_reserve_through_the_engine_config(
             if captures
             else []
         )
+        + (
+            ["--max-num-seqs", "4", "--max-num-batched-tokens", "1024"]
+            if graphs
+            else []
+        )
+        + (["--disable-custom-all-reduce"] if nccl == "flag" else [])
         # The NVLink MTP schedule needs prefix caching and four or five drafts.
         + (["--enable-prefix-caching"] if declared else []),
         {"num_speculative_tokens": 4 if declared else 3},
@@ -3169,6 +3213,8 @@ def test_qwen4_35b_tp2_graph_reserve_through_the_engine_config(
     assert config.parallel_config.tensor_parallel_size == 2
     assert config.cache_config.cache_dtype == "int8"
     assert config.speculative_config.method == "mtp"
+    if graphs:
+        assert config.compilation_config.cudagraph_capture_sizes == [4, 8, 12, 16]
     assert os.environ[GRAPH_RESERVE] == reserve
     if declared:
         assert config.parallel_config.enable_hc_sp is False

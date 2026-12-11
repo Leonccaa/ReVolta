@@ -128,14 +128,17 @@ class Qwen4_35BA3BProfile(RevoltaModelProfile):
 
     # A TP2 rank carries twice the TP4 width, and so do its decode graphs.
     # Graph reserve (MiB) of NVFP4 + MTP with a planar cache on TP2, by the
-    # largest configured capture size, as (up to this size, reserve); the last
-    # tier takes every larger size and a size not known yet. Measured per
-    # rank on two V100s with the INT8 cache: capture sizes [4, 8, 16] took
-    # 0.22-0.23 GiB at four requests on the GPU cache and 0.29 GiB with Host
-    # KV for four requests of up to 256K, at capture; the default sizes took
-    # 1.34-1.39 GiB.
+    # largest capture size, as (up to this size, reserve); the last tier
+    # takes every larger size and a size not known yet. Measured per rank on
+    # two V100s with the INT8 cache: capture sizes [4, 8, 16] took 0.22-0.23
+    # GiB at four requests on the GPU cache and 0.29 GiB with Host KV for
+    # four requests of up to 256K with the custom all-reduce, and about 369
+    # MiB on NCCL; the default sizes took 1.34-1.39 GiB. On TP2 the frontend
+    # does not always know whether the workers end up on the custom
+    # all-reduce or NCCL, so the small tier takes the larger of the two.
+    # Larger sizes were not measured on NCCL.
     TP2_MTP_PLANAR_KV_GRAPH_TIERS: tuple[tuple[int | None, int], ...] = (
-        (16, 350),
+        (16, 400),
         (None, 1500),
     )
 
@@ -348,10 +351,8 @@ class Qwen4_35BA3BProfile(RevoltaModelProfile):
             hybrid_serving=hybrid_serving,
         )
         if tp2_graph_reserve is not None:
-            # Kept under no_p2p too: two V100s on NCCL captured the same 0.29
-            # GiB with Host KV (graphs up to 16 tokens), where the profiled
-            # peak the reserve would fall back to was 0.10 GiB. Larger sizes
-            # were not measured on NCCL.
+            # Kept under no_p2p too: there the profiled peak the reserve
+            # would fall back to was 0.10 GiB.
             defaults["VLLM_V2_CUDAGRAPH_MEM_MIB"] = str(tp2_graph_reserve)
         return defaults
 
@@ -464,10 +465,11 @@ class Qwen4_35BA3BProfile(RevoltaModelProfile):
 
 
 def _explicit_max_capture_size(vllm_config: "VllmConfig") -> int | None:
-    """The largest CUDA graph size the user configured, if any.
+    """The largest CUDA graph capture size known so far, if any.
 
-    The profile's second pass runs before VllmConfig fills in the default
-    capture sizes, so only configured sizes are known here.
+    The first resolved pass runs before VllmConfig fills in the default
+    capture sizes and sees only configured ones; the pass after the sizer
+    sees the final size.
     """
     compilation = vllm_config.compilation_config
     if compilation.max_cudagraph_capture_size is not None:

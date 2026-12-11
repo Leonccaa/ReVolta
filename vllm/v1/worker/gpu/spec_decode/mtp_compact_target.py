@@ -13,7 +13,6 @@ from vllm.platforms import current_platform
 from vllm.v1.worker.gpu.sample.output import SamplerOutput
 from vllm.v1.worker.gpu.sample.reasoning_eos import NUM_MASKED_EOS
 from vllm.v1.worker.gpu.spec_decode.dflash2.sparse_rejection import (
-    _TARGET_TOP_K,
     _supports_sparse_sampling_contract,
 )
 from vllm.v1.worker.gpu.spec_decode.rejection_sampler_utils import (
@@ -35,17 +34,18 @@ def _is_sm70(device: torch.device) -> bool:
     )
 
 
-def compact_window_needed(reasoning: bool) -> int:
+def compact_window_needed(top_k: int, reasoning: bool) -> int:
     """Smallest candidate window that keeps compact sampling exact.
 
-    The kernel samples from the first ``_TARGET_TOP_K`` window entries. The
-    window is the exact top of each row by score, then ID, so those entries
-    are the dense top-k. A reasoning row also loses up to ``NUM_MASKED_EOS``
-    EOS IDs to the mask, which ``ReasoningEOSState.mask_window`` moves to the
-    end; with that many entries more, the first ``_TARGET_TOP_K`` are still
-    the top-k of the masked full-vocabulary row, as in dense sampling.
+    The kernel samples each request from the first ``top_k`` window entries.
+    The window is the exact top of each row by score, then ID, so those
+    entries are the dense top-k. A reasoning row also loses up to
+    ``NUM_MASKED_EOS`` EOS IDs to the mask, which
+    ``ReasoningEOSState.mask_window`` moves to the end; with that many entries
+    more, the first ``top_k`` are still the top-k of the masked
+    full-vocabulary row, as in dense sampling.
     """
-    return _TARGET_TOP_K + (NUM_MASKED_EOS if reasoning else 0)
+    return top_k + (NUM_MASKED_EOS if reasoning else 0)
 
 
 def try_mtp_compact_target_rejection(
@@ -86,17 +86,23 @@ def try_mtp_compact_target_rejection(
     if input_batch.is_dummy_batch:
         return dense("dummy_batch")
     idx = input_batch.idx_mapping_np
-    # The contract keeps temperature 0 (greedy) and other sampler features on
-    # the dense path; any positive temperature is applied to the window below.
-    if not _supports_sparse_sampling_contract(rejection_sampler, input_batch):
+    window = rejection_sampler.compact_window
+    # The contract keeps temperature 0 (greedy), top-k wider than the window
+    # (including no top-k) and other sampler features on the dense path; any
+    # positive temperature is applied to the window below. The route depends
+    # only on request parameters, never on the logits, so it needs no sync.
+    if not _supports_sparse_sampling_contract(
+        rejection_sampler, input_batch, max_top_k=window
+    ):
         return dense("sampling_transform_or_nonstandard_rejection")
 
+    # The contract fits every top-k in the window; only requests the EOS mask
+    # still applies to need room for the masked IDs as well.
     reasoning_eos = sampler.reasoning_eos
-    if reasoning_eos is not None and not reasoning_eos.active_requests(idx):
+    active = [] if reasoning_eos is None else reasoning_eos.active_requests(idx)
+    if not active:
         reasoning_eos = None
-    reasoning = reasoning_eos is not None
-    window = rejection_sampler.compact_window
-    if window < compact_window_needed(reasoning):
+    elif window < compact_window_needed(int(states.top_k.np[idx[active]].max()), True):
         return dense("compact_window_too_small")
 
     # The callback keeps the exact window path (no approximate selector); the
@@ -129,13 +135,13 @@ def try_mtp_compact_target_rejection(
         input_batch.cu_num_logits,
         input_batch.positions[indices],
         input_batch.idx_mapping,
+        states.top_k.gpu,
         states.top_p.gpu,
         states.seeds.gpu,
         # Keep the configured output stride shared with the dense fallback.
         # The kernel bounds verification and the bonus by each actual row end.
         max_steps,
         sampler.use_fp64_gumbel,
-        target_top_k=_TARGET_TOP_K,
     )
     logger.info_once(
         "Using SM70 MTP compact target sampling "
@@ -145,7 +151,7 @@ def try_mtp_compact_target_rejection(
         "SM70 MTP compact target route=compact requests=%d rows=%d reasoning=%s",
         input_batch.num_reqs,
         sample_hidden_states.shape[0],
-        reasoning,
+        reasoning_eos is not None,
     )
     return SamplerOutput(
         sampled_token_ids=sampled,

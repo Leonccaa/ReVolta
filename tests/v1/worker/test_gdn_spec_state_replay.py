@@ -199,13 +199,14 @@ def _replay_config(**overrides):
         gdn_deferred_commit_metadata=False,
         use_dflash=lambda: True,
         use_dflash_ddtree=lambda: False,
+        use_qwen4_exp_mtp=lambda: False,
         sm70_dflash2=policy,
     )
     config = SimpleNamespace(
         speculative_config=spec,
         model_config=SimpleNamespace(is_hybrid=True),
         use_v2_model_runner=True,
-        cache_config=SimpleNamespace(mamba_cache_mode="align"),
+        cache_config=SimpleNamespace(mamba_cache_mode="align", kv_offloading_size=None),
         scheduler_config=SimpleNamespace(async_scheduling=False),
         parallel_config=SimpleNamespace(pipeline_parallel_size=1),
     )
@@ -274,6 +275,7 @@ def test_async_mtp_admits_only_the_native_next_round_path(sm70, deferred):
             "speculative_config.method": "mtp",
             "speculative_config.gdn_state_replay": True,
             "speculative_config.gdn_deferred_commit_metadata": deferred,
+            "speculative_config.use_dflash": lambda: False,
             "speculative_config.use_qwen4_exp_mtp": lambda: True,
             "speculative_config.num_speculative_state_tokens": lambda: 5,
             "cache_config.mamba_ssm_cache_dtype": "float32",
@@ -310,6 +312,7 @@ def _gdn_spec(sm70, method, num_tokens):
         spec.method = method
         spec.num_speculative_tokens = num_tokens
         spec.use_dflash = lambda: method == "dflash"
+        spec.use_qwen4_exp_mtp = lambda: method == "mtp"
         spec.num_speculative_state_tokens = (
             lambda: SpeculativeConfig.num_speculative_state_tokens(spec)  # type: ignore[arg-type]
         )

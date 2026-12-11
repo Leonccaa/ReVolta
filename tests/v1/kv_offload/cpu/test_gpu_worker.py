@@ -496,7 +496,6 @@ def test_store_of_reused_block_finishes_before_zeroing(
     from vllm.distributed.kv_transfer.kv_connector.v1.offloading.worker import (
         OffloadingConnectorWorker,
     )
-    from vllm.v1.kv_offload.worker.worker import OffloadingWorker
 
     page_size = 8192
     gpu = torch.full((8, page_size), 19, dtype=torch.int8, device="cuda")
@@ -504,8 +503,7 @@ def test_store_of_reused_block_finishes_before_zeroing(
     handler = SingleDirectionOffloadingHandler(
         [gpu], [cpu], 1, [[CanonicalKVCacheRef(0, page_size)]], True
     )
-    connector = OffloadingConnectorWorker.__new__(OffloadingConnectorWorker)
-    connector.worker = OffloadingWorker()
+    connector = OffloadingConnectorWorker(SimpleNamespace(vllm_config=None))
     connector.worker.register_handler(GPULoadStoreSpec, CPULoadStoreSpec, handler)
     # Step k queued a store of GPU block 2 into CPU block 0; in step k+1
     # block 2 is handed out again, so the scheduler lists the job to flush.

@@ -40,9 +40,9 @@ def _sparse_target_logits_kernel(
         WIDTH,
         row,
         p,
+        20,
         TOP_K=WIDTH,
         BLOCK_K=BLOCK,
-        LIMIT_K=20,
     )
     col = tl.arange(0, BLOCK)
     tl.store(output + row * WIDTH + col, logits, col < WIDTH)

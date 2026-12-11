@@ -1,10 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Promotion of the REVOLTA_* research switches to VLLM_SM70_* names.
+"""The VLLM_SM70_* switches promoted from REVOLTA_* research names.
 
 0.2.0rc5 promotions kept the promoted default (off); 0.2.0rc12 promotions
-turned their switches on by default. In both cases the old name remains a
-deprecated alias for one release and the new name wins when both are set.
+turned their switches on by default. The old names were removed in 0.3.0.
 """
 
 import warnings
@@ -13,7 +12,7 @@ import pytest
 
 from vllm import envs
 
-# old name -> (new name, default when neither is set)
+# old name -> (new name, default when unset)
 FLAGS = {
     "REVOLTA_QSA_GROUPED_LPT": ("VLLM_SM70_QSA_GROUPED_LPT", False),
     "REVOLTA_SKINNY_MPLAN": ("VLLM_SM70_GDN_SKINNY_MPLAN", False),
@@ -40,13 +39,6 @@ def clean_env(monkeypatch):
     envs.disable_envs_cache()
 
 
-def test_mapping_matches_registry():
-    assert envs.PROMOTED_RESEARCH_ENVS == ALL
-    for old, new in ALL.items():
-        assert old in envs.environment_variables
-        assert new in envs.environment_variables
-
-
 @pytest.mark.parametrize("old,new_default", FLAGS.items())
 def test_default_follows_the_promoted_value(old, new_default):
     new, default = new_default
@@ -66,37 +58,18 @@ def test_new_name_explicit_values_win(monkeypatch, old, new_default, raw):
 
 
 @pytest.mark.parametrize("old,new_default", FLAGS.items())
-def test_old_name_is_a_deprecated_alias(monkeypatch, old, new_default):
-    new, _ = new_default
-    monkeypatch.setenv(old, "1")
-    with pytest.warns(FutureWarning, match=f"{old} is deprecated.*Use {new}"):
-        assert getattr(envs, new) is True
-
-
-@pytest.mark.parametrize("old,new_default", FLAGS.items())
-def test_old_name_can_still_disable(monkeypatch, old, new_default):
-    new, _ = new_default
-    monkeypatch.setenv(old, "0")
-    with pytest.warns(FutureWarning):
-        assert getattr(envs, new) is False
-
-
-@pytest.mark.parametrize("old,new_default", FLAGS.items())
-def test_new_name_wins(monkeypatch, old, new_default):
+def test_old_name_is_removed(monkeypatch, old, new_default):
     new, default = new_default
-    monkeypatch.setenv(old, "1" if not default else "0")
-    monkeypatch.setenv(new, "0" if default else "1")
+    assert old not in envs.environment_variables
+    monkeypatch.setenv(old, "0" if default else "1")
     with warnings.catch_warnings():
         warnings.simplefilter("error")
-        assert getattr(envs, new) is not default
+        assert getattr(envs, new) is default
 
 
 def test_switches_do_not_change_the_compile_cache_key(monkeypatch):
     base = envs.compile_factors()
-    for old, new in ALL.items():
+    for new in ALL.values():
         monkeypatch.setenv(new, "1")
-        monkeypatch.setenv(old, "1")
     envs.disable_envs_cache()
-    with warnings.catch_warnings():
-        warnings.simplefilter("ignore")
-        assert envs.compile_factors() == base
+    assert envs.compile_factors() == base

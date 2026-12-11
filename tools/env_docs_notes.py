@@ -37,10 +37,7 @@ COMPACT_SECTIONS = {
         "These variables log, dump or switch internal paths for development. "
         "Leave them unset when serving."
     ),
-    "retiring": (
-        "Still accepted in 0.2.0; setting one logs a deprecation warning. For a "
-        "renamed variable the new name wins when both are set."
-    ),
+    "retiring": "Still accepted; setting one logs a deprecation warning.",
 }
 
 PROFILE_NOTE = (
@@ -925,26 +922,6 @@ NOTES: dict[str, dict[str, str]] = {
     "VLLM_SM70_MTP_DYNAMIC_DRAFT_VOCAB_PREFILL_TOPK": dict(
         section="developer",
         tradeoff="Model Runner V1 only; setting one with Model Runner V2 is an error",
-    ),
-    "REVOLTA_RESEARCH_CHECKPOINT_CACHE_DROP": dict(
-        section="retiring",
-        tradeoff="`VLLM_SM70_CHECKPOINT_CACHE_DROP`",
-    ),
-    "REVOLTA_RESEARCH_HOST_DECODE_FAST": dict(
-        section="retiring",
-        tradeoff="`VLLM_SM70_HOST_DECODE_FAST`",
-    ),
-    "REVOLTA_RESEARCH_QSA_LOCAL_INPUTS_FUSED": dict(
-        section="retiring",
-        tradeoff="`VLLM_SM70_QSA_LOCAL_INPUTS_FUSED`",
-    ),
-    "REVOLTA_QSA_GROUPED_LPT": dict(
-        section="retiring",
-        tradeoff="`VLLM_SM70_QSA_GROUPED_LPT`",
-    ),
-    "REVOLTA_SKINNY_MPLAN": dict(
-        section="retiring",
-        tradeoff="`VLLM_SM70_GDN_SKINNY_MPLAN`",
     ),
     "VLLM_DFLASH_DDTREE_ATTN_COMPACT_BATCH": dict(
         section="retiring",

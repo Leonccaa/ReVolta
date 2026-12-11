@@ -22,6 +22,7 @@ from vllm.config.vllm import (
     _is_sm70_qwen38_decode_compile_contract,
     _qwen4exp_ple_cascade_requested,
 )
+from vllm.v1.ple_offload.protocol import MAIN_CHANNEL
 
 
 def _qwen38_model_config(
@@ -306,7 +307,8 @@ def test_qwen38_hybrid_ple_skips_decode_offload_request(monkeypatch) -> None:
     set_lazy_env(monkeypatch, "VLLM_SM70_QWEN38_HYBRID_PLE", "1")
     launches: list[tuple[int, int]] = []
     connector = SimpleNamespace(
-        _launch=lambda num_reqs, num_tokens: launches.append((num_reqs, num_tokens))
+        index=MAIN_CHANNEL,
+        _launch=lambda num_reqs, num_tokens: launches.append((num_reqs, num_tokens)),
     )
 
     _Channel.prepare_forward(connector, 1, 1, dummy_run=False, use_local_model=True)
@@ -377,7 +379,10 @@ def test_hybrid_ple_admits_target_decode_widths(monkeypatch, tokens):
 
     monkeypatch.setenv("VLLM_SM70_QWEN38_HYBRID_PLE", "1")
     launches = []
-    connector = SimpleNamespace(_launch=lambda *args: launches.append(args))
+    connector = SimpleNamespace(
+        index=MAIN_CHANNEL,
+        _launch=lambda *args: launches.append(args),
+    )
     _Channel.prepare_forward(connector, 1, tokens, False, True)
     assert launches == []
     _Channel.prepare_forward(connector, 1, tokens, False, False)

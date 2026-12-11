@@ -10,6 +10,7 @@ import torch
 
 from vllm.logger import init_logger
 from vllm.platforms import current_platform
+from vllm.utils.host_memory import register_host_range
 
 logger = init_logger(__name__)
 
@@ -21,9 +22,8 @@ def pin_tensor(tensor: torch.Tensor) -> None:
     every ``pin_memory=True`` allocation up to the next power of 2
     (e.g. 100 GB becomes 128 GB).
     """
-    err = torch.cuda.cudart().cudaHostRegister(tensor.data_ptr(), tensor.nbytes, 0)
-    if err.value != 0:
-        raise RuntimeError(f"cudaHostRegister failed: {err}")
+    if (err := register_host_range(tensor.data_ptr(), tensor.nbytes)) != 0:
+        raise RuntimeError(f"cudaHostRegister failed (code={err})")
 
 
 class _CUmemLocation(ctypes.Structure):

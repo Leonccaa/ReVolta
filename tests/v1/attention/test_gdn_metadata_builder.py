@@ -87,6 +87,7 @@ def test_native_gdn_prefill_workspace_reuse(
         config.prefill_lane_config.enabled = True
         config.scheduler_config.max_num_scheduled_tokens = 64
         config.compilation_config.cudagraph_mode = CUDAGraphMode.NONE
+        config.scheduler_config.main_step_buffer_tokens = config.main_step_max_tokens()
     assert config.main_step_max_tokens() == (64 if lane else 256)
     gdn_config = SimpleNamespace(
         hidden_size=256,

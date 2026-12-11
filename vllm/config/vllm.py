@@ -1734,8 +1734,7 @@ class VllmConfig:
                 )
             if is_mrv2_dflash and not use_v2_model_runner:
                 raise ValueError(
-                    "method='dflash' is implemented only by Model Runner V2. "
-                    "Use method='dflash_ddtree' for the retained V1 DDTree route."
+                    "method='dflash' is implemented only by Model Runner V2."
                 )
             return use_v2_model_runner
 

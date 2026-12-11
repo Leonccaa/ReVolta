@@ -1159,6 +1159,9 @@ class SpeculativeConfig:
         return hf_config
 
     def __post_init__(self):
+        if self.use_dflash_ddtree():
+            raise ValueError("DDTree (method='dflash_ddtree') is no longer supported.")
+
         # Note: "method" is a new parameter that helps to extend the
         # configuration of non-model-based proposers, and the "model" parameter
         # will be used to set the draft model, eagle head, or additional weight

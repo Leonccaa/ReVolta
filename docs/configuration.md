@@ -12,7 +12,7 @@ Terms used in the tables:
 
 <a id="settings-used-by-the-reference-deployment"></a>
 
-The engine turns on the ReVolta profile when all of these hold: every visible GPU is SM70 (V100), `--tensor-parallel-size 4`, the model has QSA selector metadata (Qwen3.8 Flash-Next or Hy4-flash) and `--dtype half`. Hy4-flash gets its own, smaller set of values; see [Hy4-flash](hy4-flash.md#default-configuration). The profile then sets tuned kernel switches and serving defaults for that server. A value you set yourself, as an environment variable or a launch option, always takes precedence.
+The engine turns on the ReVolta profile when all of these hold: every visible GPU is SM70 (V100), `--tensor-parallel-size 4` (Qwen4-35B-A3B also 2 and 1), the model has QSA selector metadata (Qwen3.8 Flash-Next or Hy4-flash) and `--dtype half`. Hy4-flash gets its own, smaller set of values; see [Hy4-flash](hy4-flash.md#default-configuration). The profile then sets tuned kernel switches and serving defaults for that server. A value you set yourself, as an environment variable or a launch option, always takes precedence.
 
 To check it, look for `ReVolta profile {"enabled": true, ...}` in the startup log. The line lists the audited settings with their values and sources (`profile`, `environment` or `upstream_default`); not every setting the profile applies is in that list.
 
@@ -56,7 +56,7 @@ Outside the fully connected [NVLink TP4 profile](#nvlink-tp4-auto-configuration)
 
 ### NVLink TP4 auto-configuration
 
-With `VLLM_SM70_INTERCONNECT=auto`, the SM70 profile selects NVLink defaults for AWQ or NVFP4 with MTP or DFlash2 when all six pairs among the four TP ranks have direct NVLink. This is a single-node, single-replica setup with pipeline parallelism 1. Explicit environment, CLI and JSON settings take precedence.
+With `VLLM_SM70_INTERCONNECT=auto` (the default), the SM70 profile selects NVLink defaults for AWQ or NVFP4 with MTP or DFlash2 when all six pairs among the four TP ranks have direct NVLink. Some hosts cannot report links that are there, for example a Slurm job that hands the GPUs over through a device cgroup, where `nvidia-smi topo -m` shows no `NV#` entries for them. On such a host, `VLLM_SM70_INTERCONNECT=nvlink` declares the mesh and takes the same defaults. Declaring the mesh is experimental: it has not yet been run on a host whose NVML does not report its links. Either way a worker still admits each NVLink path on its own checks: P2P for the group, and native peer atomics for HC LL. This is a single-node, single-replica setup with pipeline parallelism 1. Explicit environment, CLI and JSON settings take precedence.
 
 | Default | What it enables |
 | --- | --- |
@@ -68,7 +68,7 @@ With `VLLM_SM70_INTERCONNECT=auto`, the SM70 profile selects NVLink defaults for
 
 See [NVLink TP4 acceptance](performance.md#nvlink-tp4-acceptance) for the measured configurations and the automatic versus manual comparisons.
 
-If the selected GPUs do not form a six-pair direct mesh, startup warns that they are not fully connected and does not apply the NVLink profile. Check `nvidia-smi topo -m` and select a fully connected group in `CUDA_VISIBLE_DEVICES`.
+With the default `auto`, if the selected GPUs do not form a six-pair direct mesh, startup warns that they are not fully connected and does not apply the NVLink profile. Check `nvidia-smi topo -m` and select a fully connected group in `CUDA_VISIBLE_DEVICES`, or declare the mesh with `VLLM_SM70_INTERCONNECT=nvlink` where NVML does not report links that are there.
 
 When HC LL is active, the final HyperConnection mixers in the target and MTP draft use the fused down/up projection for up to 64 rows. Larger batches and sequence-parallel prefill keep the generic projection.
 
@@ -249,11 +249,11 @@ For a four-V100 tensor-parallel group, a missing peer path does not by itself bl
 
 | Name | Type | Default | Range | Since | Status | Effect and trade-offs |
 | --- | --- | --- | --- | --- | --- | --- |
-| `VLLM_SM70_INTERCONNECT` | string | `auto` | `auto`, `pex`, `nccl`, `nvlink` | 0.1.0 | stable | `auto` detects NVLink, then a PCIe switch topology (PIX/PXB) with a fresh P2P check. `pex` skips the topology query but still checks P2P. `nccl` disables custom all-reduce. `nvlink` forces the fully connected path and still checks P2P. `--disable-custom-all-reduce` overrides all of them. |
+| `VLLM_SM70_INTERCONNECT` | string | `auto` | `auto`, `pex`, `nccl`, `nvlink` | 0.1.0 | stable | `auto` detects NVLink, then a PCIe switch topology (PIX/PXB) with a fresh P2P check. `pex` skips the topology query but still checks P2P. `nccl` disables custom all-reduce. `nvlink` forces the fully connected path and still checks P2P; on a local single-replica TP4 group it also takes the [NVLink TP4 profile](#nvlink-tp4-auto-configuration), which is how a host whose NVML cannot report its links reaches it (experimental). `--disable-custom-all-reduce` overrides all of them. |
 | `VLLM_SM70_PCIE_SWITCH_CAR_MAX_BYTES` | integer bytes | `327680` (320 KiB) | ≥ 0 | 0.1.0 | stable | Largest payload the PCIe switch custom all-reduce handles; larger payloads use NCCL. `0` removes the byte cap but keeps the other custom all-reduce limits. On a PCIe switch TP4 group, an explicit value also sets both TP4 push limits below (`sm70_tp4_push_max_bytes` and `sm70_tp4_push_sum2_max_bytes`) and takes precedence over them. |
 | `sm70_tp4_push_max_bytes`, `sm70_tp4_push_sum2_max_bytes` in `--kernel-config` | integer bytes | PCIe switch TP4: `245760` (240 KiB) for both; NVLink TP4: `327680` (320 KiB) for both | ≥ 0; `0` means the whole 327680-byte slot | 0.2.2 | stable | Largest captured FP16 payload that the SM70 TP4 one-stage push all-reduce takes for an ordinary all-reduce and for the fused residual add plus all-reduce (sum2); larger payloads use NCCL or a local add first. Push also needs a contiguous tensor with 16-byte aligned address and length. 327680 is the size of the registered push buffer slot. The PCIe defaults come from a four-GPU microbenchmark in which push is faster than NCCL up to 240 KiB and slower from 260 KiB. On four NVLink V100s (all six pairs connected) push was faster than the pull kernel and NCCL, and the fused sum2 faster than a local add followed by push, at every size up to the slot, so the NVLink defaults are the slot size. All ranks must use the same values. |
 | `VLLM_SM70_PCIE_SWITCH_CAR_GRAPH_ONLY` | boolean | `1` | `0`, `1` | 0.1.0 | stable | `1` uses custom all-reduce only inside CUDA graphs; eager calls use NCCL. With `0`, eager calls also use it, within the same byte cap. |
-| `VLLM_SM70_NVLINK_HC` | boolean | `0` | `0`, `1` | 0.2.0 | experimental | Flash-Next HC sharding, fused all-reduce and HC, and the QSA DCP2 query exchange and output merge over NVLink. All six GPU pairs must have direct NVLink and native peer atomics; `VLLM_SM70_INTERCONNECT=nvlink` does not bypass this check. The [NVLink TP4 profile](#nvlink-tp4-auto-configuration) sets it to `1` and sets `sm70_hc_ll_async: true` to allow it with asynchronous scheduling. The QSA route takes FP16 queries with six 256-element heads per rank and up to 64 rows. It can change floating-point rounding. |
+| `VLLM_SM70_NVLINK_HC` | boolean | `0` | `0`, `1` | 0.2.0 | experimental | Flash-Next HC sharding, fused all-reduce and HC, and the QSA DCP2 query exchange and output merge over NVLink. All six GPU pairs must have direct NVLink and native peer atomics. `VLLM_SM70_INTERCONNECT=nvlink` declares the pairs where NVML cannot report them, but it does not bypass the atomics or the group's P2P check. The [NVLink TP4 profile](#nvlink-tp4-auto-configuration) sets it to `1` and sets `sm70_hc_ll_async: true` to allow it with asynchronous scheduling. The QSA route takes FP16 queries with six 256-element heads per rank and up to 64 rows. It can change floating-point rounding. |
 | `sm70_hc_chain_max_rows` in `--kernel-config` | integer rows | `48` | 2–64 | 0.2.2 | stable | Largest batch that the Qwen3.8 Flash-Next SM70 TP4 FP32 concurrent HyperConnection chain takes; larger batches use the dense projections. The chain sends every row's output over the TP links, so its cost grows with the row count. On four PCIe V100s with MTP5 it was faster than the dense projections at 32 and 48 rows (8 and 12 requests) and slower at 64 (16 requests). 64 is the kernel's row capacity. |
 | `sm70_mtp_graph_max_requests` in `--kernel-config` | integer requests | unset (16) | 1 or more | 0.2.2 | stable | Largest number of requests for which the SM70 Flash-V100 compile graph captures the split MTP verifier and draft CUDA graphs when no capture sizes are given; larger batches run without these graphs. The capture table uses `sm70_graph_sizes.speculative_request_sizes` up to this value, plus the limit itself, at most `--max-num-seqs`. |
 | `VLLM_SM70_DCP2_P2P` | boolean | `0` | `0`, `1` | 0.2.0 | experimental | QSA DCP2 query and packed output/LSE exchange through the registered PCIe switch push buffers, with the A2A DCP backend (the Flash-Next default). It covers eager uniform decode and dedicated FULL decode graphs up to 53 rows; PIECEWISE graphs keep NCCL. In 0.2.0 tests with four GPUs and AWQ, it gave no stable gain in cold time to first token or decode, and fixed-prompt outputs matched the NCCL path token for token. Needs the native extension from the same build. |
@@ -355,7 +355,7 @@ Allow extra disk space for compilation caches and the optional disk KV tier. Str
 
 ## Environment variable reference
 
-Every variable below is read once per process (deployment scope). Columns: type and default as registered in `vllm/envs.py`; *Since* is the first release with the variable (1Cat = inherited from 1Cat-vLLM); *Category* is configuration, tuning or experimental. Developer and deprecated variables are listed by name at the end.
+Every variable below is read once per process (deployment scope). Columns: type and default as registered in `vllm/envs.py`; *Since* is the first release with the variable (1Cat = inherited from 1Cat-vLLM); *Category* is configuration, tuning or experimental. Developer variables are listed by name at the end.
 
 ### Kernel and path switches
 
@@ -484,13 +484,6 @@ These variables log, dump or switch internal paths for development. Leave them u
 - `VLLM_SM70_MTP_DYNAMIC_DRAFT_VOCAB_TAIL_SIZE`, `VLLM_SM70_MTP_STATIC_DRAFT_VOCAB_RANKING`, `VLLM_SM70_MTP_STATIC_DRAFT_VOCAB_SIZE`: experimental MTP draft vocabulary shortlist, outside release acceptance; it needs a ranking file that ReVolta does not provide
 - `VLLM_SM70_QWEN_GDN_DISABLE_FULL_FORWARD`, `VLLM_SM70_QWEN_GDN_FULL_FORWARD`, `VLLM_SM70_QWEN_GDN_SPEC_CORE_OP`: GDN compile-boundary diagnostics; the image sets 0
 
-### Deprecated variables
-
-Still accepted; setting one logs a deprecation warning.
-
-- `VLLM_DFLASH_DDTREE_ATTN_COMPACT_BATCH`, `VLLM_DFLASH_DDTREE_COMPACT_DRAFTER_CONTEXT`, `VLLM_DFLASH_DDTREE_CONV_KERNEL`, `VLLM_DFLASH_DDTREE_DEBUG`, `VLLM_DFLASH_DDTREE_DISABLE_GDN_FAST_BUILD`, `VLLM_DFLASH_DDTREE_DISABLE_GDN_FAST_BUILD_CACHE`, `VLLM_DFLASH_DDTREE_ENABLE_GDN_FAST_BUILD`, `VLLM_DFLASH_DDTREE_ENABLE_GDN_FAST_BUILD_CACHE`, `VLLM_DFLASH_DDTREE_ENABLE_HYBRID_TREE_STATE`, `VLLM_DFLASH_DDTREE_ENGINE_PROFILE`, `VLLM_DFLASH_DDTREE_FAST_BUILD_DEBUG`, `VLLM_DFLASH_DDTREE_FORCE_MAMBA_COMPACT`, `VLLM_DFLASH_DDTREE_FUSED_GDN`, `VLLM_DFLASH_DDTREE_GDN_FAST_BUILD_TRITON`, `VLLM_DFLASH_DDTREE_GDN_SHARED_COMMON`, `VLLM_DFLASH_DDTREE_GPU_SAMPLER`, `VLLM_DFLASH_DDTREE_LINEAR_GDN`, `VLLM_DFLASH_DDTREE_MAMBA_COMPACT_BATCH`, `VLLM_DFLASH_DDTREE_METADATA_PROFILE`, `VLLM_DFLASH_DDTREE_PATH_PROBE`, `VLLM_DFLASH_DDTREE_PATH_PROBE_LAYER`, `VLLM_DFLASH_DDTREE_PATH_PROBE_MAX_REPORTS`, `VLLM_DFLASH_DDTREE_PATH_PROBE_NODE_LIMIT`, `VLLM_DFLASH_DDTREE_PROFILE`, `VLLM_DFLASH_DDTREE_QLA_GDN`, `VLLM_DFLASH_DDTREE_SERIAL_GDN`, `VLLM_DFLASH_DDTREE_SKIP_MAMBA_COMPACT`, `VLLM_DFLASH_DDTREE_STOCHASTIC_TOPK_LOGITS`, `VLLM_DFLASH_DDTREE_TARGET_FORWARD_NVTX`, `VLLM_DFLASH_DDTREE_TARGET_FORWARD_PROFILER_STEP`, `VLLM_DFLASH_DDTREE_TRACE_JSONL`, `VLLM_DFLASH_DDTREE_TRACE_KV_CACHE_DIFF`, `VLLM_DFLASH_DDTREE_TRITON_BRANCH_ATTN`, `VLLM_DFLASH_DDTREE_TRITON_BRANCH_ATTN_STRICT`, `VLLM_DFLASH_DDTREE_TRITON_SAMPLER`, `VLLM_DFLASH_DDTREE_VERIFY_ROW_TRACE`, `VLLM_DFLASH_DDTREE_VERIFY_ROW_TRACE_CONTEXT`, `VLLM_DFLASH_DDTREE_VERIFY_ROW_TRACE_TOPK`, `VLLM_DFLASH_DDTREE_WORKER_PROFILE` → no replacement: DDTree (the `dflash_ddtree` speculative method) is retired
-- `VLLM_DFLASH_DEBUG_COORD_TRACE`, `VLLM_DFLASH_DEBUG_PP_AUX_DUMP_LIMIT` → no replacement: glm5next is outside the supported models
-
 ### speculative_config.sm70_dflash2 keys
 
 Pass these inside `--speculative-config '{..., "sm70_dflash2": {...}}'` (see [DFlash2](dflash2.md)). `None` (unset) takes the built-in default when the DFlash2 verifier qualifies (Flash-Next on SM70 under the ReVolta serving profile), otherwise the value of the matching legacy `VLLM_SM70_DFLASH2_*` environment variable; shape, dtype and native checks still decide each dispatch.
@@ -507,6 +500,19 @@ Pass these inside `--speculative-config '{..., "sm70_dflash2": {...}}'` (see [DF
 | `verify_fastpath` | bool \| None | `None` | Fast metadata path for verify steps in the hybrid (GDN + attention) model state. |
 
 <!-- END GENERATED: tools/gen_env_docs.py -->
+
+## Removed in 0.3.0
+
+These variables are no longer read. Remove them from the startup environment: a removed `VLLM_*` variable is reported as unknown at startup (an error with `--fail-on-environ-validation`) and still enters the compile cache key.
+
+| Removed | Use instead |
+| --- | --- |
+| `REVOLTA_QSA_GROUPED_LPT` | `VLLM_SM70_QSA_GROUPED_LPT` |
+| `REVOLTA_RESEARCH_CHECKPOINT_CACHE_DROP` | `VLLM_SM70_CHECKPOINT_CACHE_DROP` |
+| `REVOLTA_RESEARCH_HOST_DECODE_FAST` | `VLLM_SM70_HOST_DECODE_FAST` |
+| `REVOLTA_RESEARCH_QSA_LOCAL_INPUTS_FUSED` | `VLLM_SM70_QSA_LOCAL_INPUTS_FUSED` |
+| `REVOLTA_SKINNY_MPLAN` | `VLLM_SM70_GDN_SKINNY_MPLAN` |
+| `VLLM_DFLASH_DDTREE_*` (39 variables), `VLLM_DFLASH_DEBUG_COORD_TRACE`, `VLLM_DFLASH_DEBUG_PP_AUX_DUMP_LIMIT` | None |
 
 ## See also
 

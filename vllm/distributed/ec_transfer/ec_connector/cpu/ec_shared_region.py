@@ -146,7 +146,7 @@ class ECSharedRegion:
         total_size_bytes = num_blocks * block_size_bytes
         # Path in /dev/shm (tmpfs); unique per engine instance.
         self._mmap_path = f"/dev/shm/vllm_ec_{engine_id}.mmap"
-        # True for the process that created the file (responsible for unlink).
+        # The creator populates the file and can remove its name at cleanup.
         self._is_creator = False
         # True after successful cudaHostRegister (cleanup must unregister).
         self._is_pinned = False
@@ -216,23 +216,28 @@ class ECSharedRegion:
             logger.debug("cudaHostRegister %.2f MB", self._blocks_nbytes / 1e6)
             self._is_pinned = True
 
+    def unlink(self) -> None:
+        """Remove the backing name without closing any open mapping."""
+        try:
+            os.unlink(self._mmap_path)
+        except FileNotFoundError:
+            pass  # The scheduler or the creator already removed the name.
+        except OSError:
+            logger.warning("Failed to unlink path %s", self._mmap_path, exc_info=True)
+            return
+        else:
+            logger.info("Removed EC mmap file %s", self._mmap_path)
+        self._is_creator = False
+
     def cleanup(self, keep_mapping: bool = False) -> None:
         """Tear down the region. Lifecycle method; no concurrent access.
 
-        With `keep_mapping`, only the file name is removed: a transfer that
-        could not be cancelled may still write into the memory, so it stays
-        mapped until the process exits.
+        With `keep_mapping`, this mapping stays open for transfers that could
+        not be cancelled. Unlinking the name does not affect those transfers.
         """
         logger.info("Starting ECSharedRegion cleanup...")
         if self._is_creator:
-            try:
-                os.unlink(self._mmap_path)
-                logger.info("Removed EC mmap file %s", self._mmap_path)
-            except Exception:
-                logger.warning(
-                    "Failed to unlink path %s", self._mmap_path, exc_info=True
-                )
-            self._is_creator = False
+            self.unlink()
         if keep_mapping:
             logger.warning(
                 "Keeping EC region %s mapped until exit: a transfer into it "

@@ -127,7 +127,12 @@ class RevoltaModelProfile:
 
     @classmethod
     def nvlink_auto_profile(cls, model_config: Any, mode: "InterconnectMode") -> bool:
-        """Whether the automatic NVLink profile covers this checkpoint."""
+        """Whether the automatic NVLink profile covers this checkpoint.
+
+        The mode is nvlink for a detected mesh as well as for a declared one
+        (VLLM_SM70_INTERCONNECT=nvlink, for a host whose NVML cannot report
+        the links); each NVLink path still admits itself on the workers.
+        """
         return False
 
     @classmethod

@@ -9,7 +9,6 @@ builder can be tested and evolved without changing scheduler semantics.
 
 from __future__ import annotations
 
-import os
 import time
 from dataclasses import dataclass
 
@@ -203,7 +202,7 @@ def build_ddtree_payloads_from_logits(
     requested_top_k = budget if top_k is None else top_k
     effective_top_k = min(requested_top_k, vocab_size)
 
-    profile_enabled = os.getenv("VLLM_DFLASH_DDTREE_WORKER_PROFILE", "0") == "1"
+    profile_enabled = False
     profile_t0 = time.perf_counter() if profile_enabled else 0.0
     profile_stage_t0 = profile_t0
     float_logits = logits.float()
@@ -385,7 +384,7 @@ def build_ddtree_payloads_from_topk(
     if effective_top_k < 1:
         raise ValueError("top-k candidate count must be >= 1")
 
-    profile_enabled = os.getenv("VLLM_DFLASH_DDTREE_WORKER_PROFILE", "0") == "1"
+    profile_enabled = False
     profile_t0 = time.perf_counter() if profile_enabled else 0.0
     profile_stage_t0 = profile_t0
     topk_token_ids_cpu = (

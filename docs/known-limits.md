@@ -12,6 +12,7 @@ ReVolta is built for four or more V100 32 GB GPUs and validated on four. We reco
 | --- | --- |
 | 4 × V100 32 GB PCIe under one PCIe switch (PIX/PXB in `nvidia-smi topo -m`), P2P enabled | Reference system, with a 128 GiB container memory limit. Release acceptance runs here. |
 | 4 × V100-SXM2 32 GB, all six pairs directly connected by NVLink | Passed [0.2.0 acceptance](performance.md#nvlink-tp4-acceptance). Also tested by the community: [@jttdev](https://github.com/jttdev) ([#2](https://github.com/Leonccaa/ReVolta/issues/2)): speed, retrieval to about 490K tokens, vision (0.1.2); also [#37](https://github.com/Leonccaa/ReVolta/issues/37) and [#38](https://github.com/Leonccaa/ReVolta/issues/38) |
+| 4 × V100-SXM2 32 GB with all six NVLink pairs, on a host whose NVML does not report them (for example GPUs handed over through a device cgroup), with `VLLM_SM70_INTERCONNECT=nvlink` | Experimental: takes the NVLink TP4 profile; not yet run on such a host ([#623](https://github.com/Leonccaa/ReVolta/issues/623)) |
 | The reference system with P2P disabled | Correct output; about 30–55% of P2P throughput (0.1.0 release test) |
 | Qwen4-35B-A3B on two V100 16 GB, TP2 | Experimental: a smoke test on two V100 32 GB cards limited to a 16 GB budget, not on 16 GB cards; the prefill lane is off there. See [16 GB cards (experimental)](qwen4-35b-a3b.md#16-gb-cards-experimental) |
 | Qwen3.8 Flash-Next on V100 16 GB, other 16 GB setups, TP8, other GPU counts | Not tested |
@@ -59,7 +60,7 @@ A community report ran FP4-Local with MTP, 4 drafts, and Host KV with INT8 and a
 
 Hy4-flash is supported from 0.2.1rc2 on four V100 GPUs (AWQ and NVFP4, text, image and video input); its status and limits are in [Hy4-flash](hy4-flash.md).
 
-Qwen4-35B-A3B is experimental (from 0.2.2rc1); the validated configuration, its speed and its limits are in [Qwen4-35B-A3B](qwen4-35b-a3b.md). Host KV is supported for it with TP4 at DCP1 or DCP2 and runs, not optimized, with TP2; the tested configurations are in [its Host KV section](qwen4-35b-a3b.md#host-kv).
+Qwen4-35B-A3B is experimental (from 0.2.2rc1); the validated configuration, its speed and its limits are in [Qwen4-35B-A3B](qwen4-35b-a3b.md). Host KV is supported for it with TP4 at DCP1 or DCP2 and runs, not optimized, with TP2; one 32 GB GPU (TP1) runs the NVFP4 checkpoint with Host KV or GPU KV ([One 32 GB card](qwen4-35b-a3b.md#one-32-gb-card-tp1)); the tested configurations are in [its Host KV section](qwen4-35b-a3b.md#host-kv).
 
 ## Known limits
 

@@ -176,6 +176,16 @@ NOTES: dict[str, dict[str, str]] = {
         ),
         metrics="",
     ),
+    "VLLM_HOST_MEMORY_LIMIT_GIB": dict(
+        section="deployment",
+        since="0.3.1",
+        range="non-negative GiB or unset",
+        tradeoff=(
+            "Caps the host memory budget at the visible cgroup root. "
+            "Preflight subtracts visible usage and still honors tighter limits."
+        ),
+        metrics="",
+    ),
     "VLLM_HOST_MEMORY_PREFLIGHT": dict(
         section="deployment",
         since="0.2.2",

@@ -1000,6 +1000,7 @@ if TYPE_CHECKING:
     VLLM_QWEN4EXP_PLE_HOST_GIB: float | None = None
     VLLM_QWEN4EXP_PLE_VRAM_RESERVE_GIB: float | None = None
     VLLM_QWEN4EXP_PLE_HOST_RESERVE_GIB: float | None = None
+    VLLM_HOST_MEMORY_LIMIT_GIB: float | None = None
     VLLM_HOST_MEMORY_PREFLIGHT: str = "error"
     VLLM_HOST_MEMORY_WORKER_RESERVE_GIB: float = 0.0
     VLLM_WORKER_MALLOC_MMAP_THRESHOLD: int = 0
@@ -16246,6 +16247,18 @@ environment_variables: dict[str, Callable[[], Any]] = {
         acceleration_paths=(),
         user_visible=True,
     ),
+    "VLLM_HOST_MEMORY_LIMIT_GIB": env_var(
+        lambda: float(os.environ["VLLM_HOST_MEMORY_LIMIT_GIB"])
+        if "VLLM_HOST_MEMORY_LIMIT_GIB" in os.environ
+        else None,
+        description="Optional outer memory limit in GiB for host memory preflight.",
+        category="configuration",
+        declared_default="None",
+        effective_default="None",
+        automatic_conditions=(),
+        acceleration_paths=(),
+        user_visible=True,
+    ),
     # Startup check for the combined configured host-memory demand.
     "VLLM_HOST_MEMORY_PREFLIGHT": env_var(
         env_with_choices(
@@ -19497,6 +19510,7 @@ def compile_factors(speculative_config: Any = None) -> dict[str, object]:
         "MAX_JOBS",
         # Startup host-memory accounting only.
         "VLLM_HOST_MEMORY_PREFLIGHT",
+        "VLLM_HOST_MEMORY_LIMIT_GIB",
         "VLLM_HOST_MEMORY_WORKER_RESERVE_GIB",
         # Host allocator policy of the worker process only.
         "VLLM_WORKER_MALLOC_MMAP_THRESHOLD",

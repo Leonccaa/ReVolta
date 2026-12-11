@@ -698,3 +698,25 @@ def test_host_region_floor_rounds_each_output_to_whole_blocks():
     _check_floor(*args, (4 + 6) * 2560 * 2, embeds=True)
     with pytest.raises(ValueError, match="too small"):
         _check_floor(*args, (4 + 6) * 2560 * 2 - 1, embeds=True)
+
+
+def test_eccpu_auto_fit_checks_deepstack_residency_before_weights():
+    cfg = config("weights")
+    cfg.model_config.original_max_model_len = -1
+    cfg.model_config.hf_config.vision_config = SimpleNamespace(
+        out_hidden_size=HIDDEN_SIZE, deepstack_visual_indexes=[1]
+    )
+    cfg.scheduler_config.encoder_cache_size = 524288
+    # Enough for one scale, but not for two, even without a request.
+    cpu_bytes = 3 << 30
+    cfg.ec_transfer_config = SimpleNamespace(
+        get_from_extra_config=lambda key, default: cpu_bytes
+    )
+    with pytest.raises(ValueError, match="encoder cache"):
+        EncoderRunner.preflight_host_region(cfg, Registry())
+
+    # The final request budget can shrink with the auto-fit context.
+    cfg.scheduler_config.encoder_cache_size = 8192
+    EncoderRunner.preflight_host_region(cfg, Registry())
+    cfg.model_config.max_model_len = 131072
+    EncoderRunner.check_host_capacity(cfg, Registry(), 2 * HIDDEN_SIZE)

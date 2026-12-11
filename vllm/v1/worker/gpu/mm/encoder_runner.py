@@ -1,5 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+from typing import cast
+
 import numpy as np
 import torch
 
@@ -180,27 +182,35 @@ class EncoderRunner:
     ) -> None:
         """Check the configured row width before loading model weights."""
         model = vllm_config.model_config
-        if model.original_max_model_len == -1:
-            # The KV budget may reduce the auto-fit context after loading.
-            return
         vision = getattr(model.hf_config, "vision_config", None)
         width = getattr(vision, "out_hidden_size", model.get_inputs_embeds_size())
         if vision is not None:
             width *= 1 + len(getattr(vision, "deepstack_visual_indexes", None) or ())
-        cls.check_host_capacity(vllm_config, mm_registry, width)
+        cls.check_host_capacity(
+            vllm_config, mm_registry, width, auto_fit=model.original_max_model_len == -1
+        )
 
     @classmethod
     def check_host_capacity(
-        cls, vllm_config: VllmConfig, mm_registry: MultiModalRegistry, width: int
+        cls,
+        vllm_config: VllmConfig,
+        mm_registry: MultiModalRegistry,
+        width: int,
+        *,
+        auto_fit: bool = False,
     ) -> None:
         budget = MultiModalBudget(vllm_config, mm_registry)
         if budget.get_encoder_budget() > 0:
-            cls._check_host_region(vllm_config, budget, width)
+            cls._check_host_region(vllm_config, budget, width, auto_fit=auto_fit)
         budget.reset_cache()
 
     @staticmethod
     def _check_host_region(
-        vllm_config: VllmConfig, budget: MultiModalBudget, width: int
+        vllm_config: VllmConfig,
+        budget: MultiModalBudget,
+        width: int,
+        *,
+        auto_fit: bool = False,
     ) -> None:
         """The ECCPU region holds, in whole blocks, the outputs a full encoder
         cache keeps pinned and the encoder outputs of one request: a request
@@ -218,9 +228,21 @@ class EncoderRunner:
         ec_config = vllm_config.ec_transfer_config
         assert ec_config is not None
         cpu_bytes = int(ec_config.get_from_extra_config("ec_cpu_bytes", 0))
-        itemsize = vllm_config.model_config.dtype.itemsize
+        itemsize = cast(torch.dtype, vllm_config.model_config.dtype).itemsize
         row_bytes = width * itemsize
         block_bytes = vllm_config.model_config.get_inputs_embeds_size() * itemsize
+        if auto_fit:
+            # The request length may shrink after KV profiling. Only the
+            # configured resident cache is a known lower bound here.
+            rows = vllm_config.scheduler_config.encoder_cache_size
+            assert rows is not None
+            required = _whole_blocks(rows, rows, row_bytes, block_bytes) * block_bytes
+            if cpu_bytes < required:
+                raise ValueError(
+                    f"ec_cpu_bytes={cpu_bytes} is too small: the encoder cache "
+                    f"alone needs {required} bytes before fitting --max-model-len."
+                )
+            return
         request_rows = budget.max_model_len
         # Embedding inputs are not counted against the limits; the context
         # is their item bound.

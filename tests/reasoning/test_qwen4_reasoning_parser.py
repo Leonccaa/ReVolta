@@ -152,8 +152,9 @@ def test_qwen_content_ids_start_at_the_first_tool_call():
 
 @pytest.mark.parametrize("structural", [True, False])
 @pytest.mark.parametrize("split", [0, 3, 8])
+@pytest.mark.parametrize("spaced", [False, True])
 def test_qwen4_preclosed_answer_only_drops_initial_special_end(
-    monkeypatch, structural, split
+    monkeypatch, structural, split, spaced
 ):
     tokenizer = _byte_tokenizer()
     tokenizer.add_special_tokens({"additional_special_tokens": ["</think>"]})
@@ -170,6 +171,9 @@ def test_qwen4_preclosed_answer_only_drops_initial_special_end(
         if structural
         else [i for char in marker for i in tokenizer.encode(char)]
     )
+    request.spaces_between_special_tokens = spaced
+    if spaced and structural:
+        marker = decode_spaced_prefix(tokenizer, ids, "")
     suffix = "answer</think>"
     expected = suffix if structural else marker + suffix
     assert parser.extract_reasoning_with_token_ids(

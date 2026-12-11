@@ -25,7 +25,7 @@ def adjust_qwen4_detokenization(
 
 class Qwen4ReasoningParser(Qwen3ReasoningParser):
     _spaced_stream = False
-    _pending_end = ""
+    _pending_end: str | None = None
 
     def __init__(self, tokenizer: TokenizerLike, *args, **kwargs) -> None:
         chat_kwargs = dict(kwargs.get("chat_template_kwargs") or {})
@@ -47,16 +47,24 @@ class Qwen4ReasoningParser(Qwen3ReasoningParser):
         )
 
     def prepare_content_delta(
-        self, text: str, token_ids: Sequence[int], previous_token_ids: Sequence[int]
-    ) -> str:
-        # Stop-string lookback may release the marker across multiple deltas.
-        if not previous_token_ids and self._has_redundant_end(token_ids):
+        self, text: str, token_ids: list[int], previous_token_ids: Sequence[int]
+    ) -> tuple[str, list[int]]:
+        # Keep tool-parser offsets aligned without changing the sampled IDs.
+        if (
+            self._pending_end is None
+            and not previous_token_ids
+            and self._has_redundant_end(token_ids)
+        ):
             self._pending_end = self.end_token
-        if self._pending_end:
+            token_ids = token_ids[1:]
+        # Stop-string lookback may release the marker across multiple deltas.
+        if self._pending_end and text:
+            if self._pending_end == self.end_token and self._spaced_stream:
+                text = text.removeprefix(" ")
             prefix = self._pending_end[: len(text)]
             self._pending_end = self._pending_end[len(text) :]
-            return text.removeprefix(prefix)
-        return text
+            text = text.removeprefix(prefix)
+        return text, token_ids
 
     def is_reasoning_end(self, input_ids: Sequence[int]) -> bool:
         return not self.thinking_enabled or super().is_reasoning_end(input_ids)
@@ -85,7 +93,8 @@ class Qwen4ReasoningParser(Qwen3ReasoningParser):
     ) -> tuple[str | None, str | None]:
         self._spaced_stream = getattr(request, "spaces_between_special_tokens", True)
         if self._has_redundant_end(token_ids):
-            model_output = model_output.removeprefix(self.end_token)
+            _, end = self._boundary_offsets(token_ids, 0, model_output)
+            model_output = model_output[end:]
         return super().extract_reasoning_with_token_ids(
             model_output, token_ids, request, prompt_token_ids
         )
@@ -111,9 +120,6 @@ class Qwen4ReasoningParser(Qwen3ReasoningParser):
         delta_token_ids: Sequence[int],
     ) -> DeltaMessage | None:
         if not self.thinking_enabled:
-            delta_text = self.prepare_content_delta(
-                delta_text, delta_token_ids, previous_token_ids
-            )
             return DeltaMessage(content=delta_text) if delta_text else None
         return super().extract_reasoning_streaming(
             previous_text,

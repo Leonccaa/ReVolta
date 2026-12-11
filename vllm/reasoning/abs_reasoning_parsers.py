@@ -205,10 +205,10 @@ class ReasoningParser:
         return request
 
     def prepare_content_delta(
-        self, text: str, token_ids: Sequence[int], previous_token_ids: Sequence[int]
-    ) -> str:
+        self, text: str, token_ids: list[int], previous_token_ids: Sequence[int]
+    ) -> tuple[str, list[int]]:
         """Prepare content when the prompt has already ended reasoning."""
-        return text
+        return text, token_ids
 
     def prepare_streaming(
         self, request: "ChatCompletionRequest | ResponsesRequest"

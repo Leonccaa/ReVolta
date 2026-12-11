@@ -711,7 +711,7 @@ class DelegatingParser(Parser):
                 state.reasoning_ended = True
 
         if state.reasoning_ended and self._reasoning_parser is not None:
-            delta_text = self._reasoning_parser.prepare_content_delta(
+            delta_text, delta_token_ids = self._reasoning_parser.prepare_content_delta(
                 delta_text, delta_token_ids, state.previous_token_ids
             )
 

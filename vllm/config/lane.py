@@ -281,15 +281,11 @@ class PrefillLaneConfig:
 
     peer_copy_staging: Literal["device", "host"] = "device"
     """With ``comm_backend="peer_copy"``: where the staging slots live.
-    ``device``: in GPU memory, each rank mapping the others' through CUDA IPC,
-    which needs peer access between the TP GPUs; without it the lane turns
-    itself off. ``host`` (experimental): in host shared memory (/dev/shm)
-    that every rank registers with CUDA, so a publish is a device-to-host
-    copy and a pull a host-to-device copy: no peer access needed, about twice
-    the PCIe traffic. Each rank's slots are placed on its GPU's NUMA node.
-    Host staging needs world x 2 slots of /dev/shm (256 MiB at TP2 with
-    64 MiB slots); containers may need ``--ipc=host`` or a larger
-    ``--shm-size``."""
+    ``device``: in GPU memory, which needs peer access between the TP GPUs;
+    without it the lane turns itself off. ``host`` (experimental): in host
+    shared memory, which needs no peer access. It takes world x 2 slots of
+    /dev/shm (256 MiB at TP2 with 64 MiB slots); containers may need
+    ``--ipc=host`` or a larger ``--shm-size``."""
 
     post_kv_reserve_mib: int | None = Field(default=None, ge=0)
     """GPU memory set aside before the KV cache is sized, for what the lane

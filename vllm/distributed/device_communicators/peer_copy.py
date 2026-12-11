@@ -81,9 +81,7 @@ def _gpu_numa_node(device: torch.device) -> int:
     say."""
     from cuda.bindings import runtime
 
-    err, bus_id = runtime.cudaDeviceGetPCIBusId(32, device.index)
-    if err != runtime.cudaError_t.cudaSuccess:
-        return -1
+    _, bus_id = runtime.cudaDeviceGetPCIBusId(32, device.index)
     name = bus_id.split(b"\0")[0].decode().lower()
     try:
         with open(f"/sys/bus/pci/devices/{name}/numa_node") as node:
@@ -202,14 +200,10 @@ class PeerCopyCommunicator(DeviceCommunicatorBase):
     ) -> None:
         super().__init__(cpu_group, device, device_group, unique_name)
         world = self.world_size
-        if staging not in ("device", "host"):
-            raise ValueError(
-                f"peer-copy staging must be device or host, not {staging!r}"
-            )
         # Host staging: the slots live in the shared file, registered with
         # CUDA by every rank. No rank reads another GPU's memory; every pull
         # is a host-to-device copy, and sums read local copies only.
-        self.host_staging = staging == "host" and self.device.type == "cuda"
+        self.host_staging = staging == "host"
         # Slot offsets must stay aligned for every element size.
         self.capacity = -(-capacity_bytes // 64) * 64
         # Per round: how long a rank waits for its peers to arrive.
@@ -226,12 +220,8 @@ class PeerCopyCommunicator(DeviceCommunicatorBase):
         # From this many bytes per peer on, the peers are read at the same
         # time, one copy stream each: over links that join every pair of
         # devices that takes several links at once. Negative: never.
-        # With host staging every pull crosses this GPU's one link to the
-        # host, so reading the peers at the same time gains nothing.
         self.concurrent_min_bytes = (
-            -1
-            if concurrent_min_bytes is None or self.host_staging
-            else concurrent_min_bytes
+            -1 if concurrent_min_bytes is None else concurrent_min_bytes
         )
         # world - 2 copy streams for reading the peers at the same time; the
         # native path gets their handles. They only ever carry copies.
@@ -308,80 +298,36 @@ class PeerCopyCommunicator(DeviceCommunicatorBase):
     def _register_host_staging(self) -> list[torch.Tensor]:
         """Register the shared file's staging part with CUDA (in this rank's
         device context) and wrap each rank's two slots as tensors of this
-        rank's device, through the mapped pointers. Every rank fails if one
-        does: a rank left out would only show as a timeout at the first
-        collective."""
+        rank's device, through the mapped pointer."""
         from cuda.bindings import runtime
 
-        world = self.world_size
-        nbytes = world * 2 * self.capacity
         host = np.frombuffer(self._shm, dtype=np.uint8).ctypes.data + _HEADER_BYTES
-        staging: list[torch.Tensor] = []
-        failure = ""
+        slot_bytes = 2 * self.capacity
         with torch.accelerator.device_index(self.device.index):
             (err,) = runtime.cudaHostRegister(
                 host,
-                nbytes,
+                self.world_size * slot_bytes,
                 runtime.cudaHostRegisterPortable | runtime.cudaHostRegisterMapped,
             )
             if err != runtime.cudaError_t.cudaSuccess:
-                failure = f"cudaHostRegister failed: {err}"
-            else:
-                self._registered = host
-                try:
-                    failure = self._wrap_host_staging(host, staging)
-                except Exception as error:  # reported by every rank below
-                    failure = repr(error)
-        failures: list[str] = [""] * world
-        dist.all_gather_object(failures, failure, group=self.cpu_group)
-        if any(failures):
-            if self._registered:
-                staging.clear()
-                runtime.cudaHostUnregister(self._registered)
-                self._registered = 0
-            reasons = "; ".join(
-                f"rank {rank}: {reason}"
-                for rank, reason in enumerate(failures)
-                if reason
-            )
-            raise RuntimeError(f"peer-copy host staging failed ({reasons})")
-        return staging
-
-    def _wrap_host_staging(self, host: int, staging: list[torch.Tensor]) -> str:
-        """Fill ``staging`` with each rank's two slots as tensors of this
-        rank's device; return why that failed, or an empty string."""
-        from cuda.bindings import runtime
-
-        err, pointer = runtime.cudaHostGetDevicePointer(host, 0)
-        if err != runtime.cudaError_t.cudaSuccess:
-            return f"cudaHostGetDevicePointer failed: {err}"
-        slot_bytes = 2 * self.capacity
-        for rank in range(self.world_size):
-            address = int(pointer) + rank * slot_bytes
-            tensor = torch.as_tensor(
-                _CudaBytes(address, slot_bytes), device=self.device
-            )
-            # A slot taken for another device would turn every copy into a
-            # cross-device one, which needs the peer access this mode avoids.
-            if tensor.device != self.device:
-                err, attributes = runtime.cudaPointerGetAttributes(address)
-                found = (
-                    f"type {attributes.type}, device {attributes.device}"
-                    if err == runtime.cudaError_t.cudaSuccess
-                    else str(err)
+                raise RuntimeError(f"peer-copy host staging: cudaHostRegister: {err}")
+            self._registered = host
+            err, pointer = runtime.cudaHostGetDevicePointer(host, 0)
+            if err != runtime.cudaError_t.cudaSuccess:
+                raise RuntimeError(
+                    f"peer-copy host staging: cudaHostGetDevicePointer: {err}"
                 )
-                return (
-                    f"slots map to {tensor.device}, not {self.device} "
-                    f"(pointer attributes: {found})"
+            return [
+                torch.as_tensor(
+                    _CudaBytes(int(pointer) + rank * slot_bytes, slot_bytes),
+                    device=self.device,
                 )
-            staging.append(tensor)
-        return ""
+                for rank in range(self.world_size)
+            ]
 
     def _map_shared_file(self, nbytes: int) -> mmap.mmap:
         """Map one zero-filled file in every rank, then drop its name."""
-        # The file's path, or why rank 0 could not make it: every rank
-        # waits for this broadcast, so rank 0 sends it on failure too.
-        path, error = [""], ""
+        path = [""]
         fd = -1
         # With host staging, each rank's slots go to its GPU's NUMA node.
         nodes: list[int] = [-1] * self.world_size
@@ -390,36 +336,31 @@ class PeerCopyCommunicator(DeviceCommunicatorBase):
                 nodes, _gpu_numa_node(self.device), group=self.cpu_group
             )
         if self.rank == 0:
+            fd, path[0] = tempfile.mkstemp(prefix="vllm-peer-copy-", dir="/dev/shm")
+            os.ftruncate(fd, nbytes)
+            if self.host_staging:
+                slot_bytes = 2 * self.capacity
+                _prefer_nodes(
+                    fd,
+                    nbytes,
+                    [
+                        (_HEADER_BYTES + rank * slot_bytes, slot_bytes, node)
+                        for rank, node in enumerate(nodes)
+                    ],
+                )
+            # tmpfs allocates lazily: a short /dev/shm would only show as a
+            # SIGBUS at the first write, so take the pages now.
             try:
-                fd, path[0] = tempfile.mkstemp(prefix="vllm-peer-copy-", dir="/dev/shm")
-                if self.host_staging:
-                    os.ftruncate(fd, nbytes)
-                    slot_bytes = 2 * self.capacity
-                    _prefer_nodes(
-                        fd,
-                        nbytes,
-                        [
-                            (_HEADER_BYTES + rank * slot_bytes, slot_bytes, node)
-                            for rank, node in enumerate(nodes)
-                        ],
-                    )
-                # tmpfs allocates lazily: a short /dev/shm would only show as
-                # a SIGBUS at the first write, so take the pages now.
                 os.posix_fallocate(fd, 0, nbytes)
-            except OSError as failure:
-                if fd >= 0:
-                    os.close(fd)
-                    os.unlink(path[0])
-                fd, path[0], error = -1, "", str(failure)
-        message = [path[0], error]
-        dist.broadcast_object_list(message, src=self.ranks[0], group=self.cpu_group)
-        path[0], error = message
-        if error:
-            raise RuntimeError(
-                f"peer-copy collectives need {nbytes >> 20} MiB of /dev/shm "
-                f"per group and could not get it ({error}). In a container, "
-                "run with --ipc=host or a larger --shm-size."
-            )
+            except OSError as error:
+                os.close(fd)
+                os.unlink(path[0])
+                raise RuntimeError(
+                    f"peer-copy collectives need {nbytes >> 20} MiB of /dev/shm "
+                    f"per group and could not get it ({error}). In a container, "
+                    "run with --ipc=host or a larger --shm-size."
+                ) from error
+        dist.broadcast_object_list(path, src=self.ranks[0], group=self.cpu_group)
         if self.rank != 0:
             fd = os.open(path[0], os.O_RDWR)
         try:
@@ -998,29 +939,24 @@ class PeerCopyCommunicator(DeviceCommunicatorBase):
 
         Every rank must have stopped issuing collectives on the group.
         """
-        if self._registered:
-            from cuda.bindings import runtime
+        if not (self._registered or self._device_pointers):
+            return
+        from cuda.bindings import runtime
 
-            torch.accelerator.synchronize(self.device)
-            if self.native:
-                torch.ops._C.peer_copy_close(self._header, self.rank)
-            self._staging = []
+        torch.accelerator.synchronize(self.device)
+        if self.native:
+            torch.ops._C.peer_copy_close(self._header, self.rank)
+        self._staging = []
+        for stream in self._copy_streams:
+            runtime.cudaStreamDestroy(stream.cuda_stream)
+        self._copy_streams = self._side_streams = []
+        self._side_stream_handles = []
+        if self._registered:
             runtime.cudaHostUnregister(self._registered)
             self._registered = 0
         if self._device_pointers:
             from vllm import _custom_ops as ops
 
-            torch.accelerator.synchronize(self.device)
-            if self.native:
-                torch.ops._C.peer_copy_close(self._header, self.rank)
-            self._staging = []
-            if self._copy_streams:
-                from cuda.bindings import runtime
-
-                for stream in self._copy_streams:
-                    runtime.cudaStreamDestroy(stream.cuda_stream)
-                self._copy_streams = self._side_streams = []
-                self._side_stream_handles = []
             # CUDA IPC: every importer unmaps before the exporter frees.
             for rank, pointer in enumerate(self._device_pointers):
                 if rank != self.rank:

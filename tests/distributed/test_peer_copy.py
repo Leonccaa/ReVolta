@@ -232,14 +232,12 @@ def test_collectives_on_cuda_host_staging(
         python_path=python_path,
         one_step_bytes=one_step_bytes,
         pairwise_min_bytes=pairwise_min_bytes,
-        concurrent_min_bytes=0,
         capacity_bytes=256,
     )
 
 
 def _host_staging_worker(comm: PeerCopyCommunicator) -> None:
     assert comm.host_staging and not comm._device_pointers
-    assert comm.concurrent_min_bytes == -1 and not comm._side_streams
     assert all(t.device == comm.device for t in comm._staging)
     _collectives_worker(comm)
     comm.destroy()
@@ -279,31 +277,6 @@ def test_abort_releases_waiting_peers():
     _run(_abort_worker, 2, timeout_s=100.0)
 
 
-def _short_shm_entry(rank: int, world_size: int, port: int) -> None:
-    """Rank 0 cannot take the shared file's pages: every rank must fail at
-    once with the reason, not wait for rank 0's path."""
-    import errno
-
-    dist.init_process_group(
-        backend="gloo",
-        init_method=f"tcp://127.0.0.1:{port}",
-        rank=rank,
-        world_size=world_size,
-    )
-    if rank == 0:
-
-        def short(fd: int, offset: int, length: int) -> None:
-            raise OSError(errno.ENOSPC, "No space left on device")
-
-        os.posix_fallocate = short
-    try:
-        PeerCopyCommunicator(dist.group.WORLD, capacity_bytes=1 << 20)
-    except RuntimeError as error:
-        assert "--shm-size" in str(error) and "No space left" in str(error)
-    else:
-        raise AssertionError("a short /dev/shm went unnoticed")
-
-
 @pytest.mark.skipif(os.uname().machine != "x86_64", reason="mbind number is x86_64")
 def test_prefer_nodes_sets_the_file_placement() -> None:
     # Set through a temporary mapping, the placement stays with the file. It
@@ -325,18 +298,6 @@ def test_prefer_nodes_sets_the_file_placement() -> None:
     for mapping in maps:
         mapping.close()
     assert [policy[start] for start in starts] == ["default", "prefer:0", "prefer:0"]
-
-
-def test_short_shm_fails_every_rank():
-    port = get_open_port()
-    processes = [
-        mp.Process(target=_short_shm_entry, args=(rank, 2, port)) for rank in range(2)
-    ]
-    for process in processes:
-        process.start()
-    for process in processes:
-        process.join(60)
-    assert [process.exitcode for process in processes] == [0, 0]
 
 
 def _group_coordinator_worker(rank: int, world_size: int, port: int) -> None:

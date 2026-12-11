@@ -21,7 +21,6 @@ from vllm.distributed.parallel_state import get_dp_group, get_tp_group
 from vllm.logger import init_logger
 from vllm.model_executor.kernels.ple.host_result import (
     HostResultRegion,
-    clear_host_flags,
     wait_host_results,
 )
 from vllm.model_executor.layers.ple_offload_layer import (
@@ -453,10 +452,11 @@ class _Channel:
             self._launch(num_reqs, num_tokens)
             return
         flags = [region.flag for region in self.host_result_regions.values()]
-        # A lane chunk that failed after its results arrived never released
-        # them; its stream has synchronized since, and the worker has nothing
-        # else in flight for this channel.
-        clear_host_flags(flags)
+        # No CPU reset of the flags here: TP rank 0 sends the request, and the
+        # worker may publish this rank's results before this rank gets here
+        # (the flags are 0 once its stream has released the previous chunk).
+        # A lane job that fails stops the engine, so no later chunk can find
+        # flags a failed chunk left set.
         self._launch(num_reqs, num_tokens)
         # A lane waits for the worker here, on the CPU: a wait on its stream
         # could hold back the main path where the two share a hardware queue.

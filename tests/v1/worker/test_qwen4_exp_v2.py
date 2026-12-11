@@ -204,6 +204,7 @@ def test_qsa_circular_group_uses_one_block_and_custom_slot_mapping(
     runner = mrv2.GPUModelRunner.__new__(mrv2.GPUModelRunner)
     runner.max_model_len = 262144
     runner.is_encoder_decoder = False
+    runner.supports_mm_inputs = False
     runner.dcp_size = 1
     runner.dcp_rank = 0
     runner.cp_interleave = 1

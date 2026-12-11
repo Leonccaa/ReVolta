@@ -50,15 +50,15 @@ def test_prompt_logprobs_do_not_read_unknown_next_tokens(
         query_start_loc=torch.tensor(cu, device="cuda"),
         query_start_loc_np=cu,
     )
-    expected_ids = [
-        p + 1 if p < 4 else 0 for p in range(start + 1, start + query_len + 1)
-    ]
-    if mixed:
-        expected_ids.append(0)
+    known_rows = min(query_len, 4 - start - 1)
+    expected_ids = list(range(start + 2, start + 2 + known_rows))
     real_compute = prompt_module.compute_prompt_logprobs_with_chunking
+    scored_ids = []
 
     def checked_compute(token_ids, *args):
-        assert token_ids.tolist() == expected_ids
+        ids = token_ids.tolist()
+        assert ids == expected_ids
+        scored_ids.append(ids)
         return real_compute(token_ids, *args)
 
     monkeypatch.setattr(
@@ -78,13 +78,14 @@ def test_prompt_logprobs_do_not_read_unknown_next_tokens(
         np.array([3, start], dtype=np.int32),
         torch.tensor([2, 4], dtype=torch.int32, device="cuda"),
     )
+    assert scored_ids == [expected_ids]
     if start + query_len < 4:
         assert output == {}
     else:
         assert list(output) == ["prompt"]
         result = output["prompt"]
-        assert result.logprob_token_ids[:, 0].tolist() == expected_ids[: query_len - 1]
-        expected = torch.log_softmax(logits[: query_len - 1], dim=-1).gather(
+        assert result.logprob_token_ids[:, 0].tolist() == expected_ids
+        expected = torch.log_softmax(logits[:known_rows], dim=-1).gather(
             1, result.logprob_token_ids.long()
         )
         torch.testing.assert_close(result.logprobs, expected, atol=2e-5, rtol=1e-5)

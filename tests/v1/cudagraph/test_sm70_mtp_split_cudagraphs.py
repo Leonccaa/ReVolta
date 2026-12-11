@@ -28,6 +28,7 @@ def _make_config(max_num_seqs: int, verifier_sizes: list[int]):
         parallel_config=SimpleNamespace(
             tensor_parallel_size=4,
             data_parallel_size=1,
+            pipeline_parallel_size=1,
         ),
         compilation_config=CompilationConfig(
             cudagraph_mode=CUDAGraphMode.FULL_AND_PIECEWISE,
@@ -137,6 +138,7 @@ def test_dflash_lookup_captures_b1_q8_and_q16(monkeypatch) -> None:
         parallel_config=SimpleNamespace(
             tensor_parallel_size=4,
             data_parallel_size=1,
+            pipeline_parallel_size=1,
         ),
         compilation_config=CompilationConfig(
             cudagraph_mode=CUDAGraphMode.FULL_DECODE_ONLY,

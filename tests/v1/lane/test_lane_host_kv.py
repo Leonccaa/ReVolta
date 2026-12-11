@@ -753,7 +753,9 @@ def test_start_up_turns_a_default_lane_off_when_the_region_is_too_small(mode):
 
 @pytest.mark.parametrize("mode", ["lend", "shared"])
 def test_start_up_fails_an_explicit_lane_when_the_region_is_too_small(mode):
-    with pytest.raises(ValueError, match="one row's working set"):
+    with pytest.raises(
+        ValueError, match="Prefill lane cannot run: the host KV hot region"
+    ):
         _start(mode, by_default=False, **_too_small(mode))
 
 

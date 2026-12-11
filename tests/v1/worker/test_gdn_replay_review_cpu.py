@@ -53,6 +53,7 @@ def _config(policy):
     return SimpleNamespace(
         speculative_config=SimpleNamespace(
             method="dflash",
+            gdn_deferred_commit_metadata=False,
             use_dflash=lambda: True,
             use_dflash_ddtree=lambda: False,
             sm70_dflash2=policy,

@@ -17,6 +17,7 @@ from vllm.model_executor.layers import ple_offload_layer
 from vllm.model_executor.layers.ple_offload_layer import CpuGpuSemaphore
 from vllm.models.qwen4_exp.nvidia.ple_layer import Qwen4ExpNGramEmbedding
 from vllm.v1.ple_offload.connector import PleOffloadConnector, _Channel
+from vllm.v1.ple_offload.protocol import MAIN_CHANNEL
 
 pytestmark = pytest.mark.skip_global_cleanup
 
@@ -93,6 +94,7 @@ def lane(monkeypatch):
     )
     # The connector's main channel holds the layer's own buffer and flag.
     channel = _Channel.__new__(_Channel)
+    channel.index = MAIN_CHANNEL
     channel.device = torch.device("cpu")
     channel.semaphores = [sem]
     channel.gpu_outputs = [layer._gpu_output_buffer]
@@ -195,9 +197,12 @@ def test_speculative_capture_release_then_kernel_warmup(
         scheduler_config=SimpleNamespace(
             max_num_seqs=num_reqs, max_num_batched_tokens=64
         ),
-        max_model_len=64,
+        # Fit a uniform prefill and decode without adding the mixed profile.
+        max_model_len=(steps + 2) + (steps + 1),
+        profile_num_tokens=64,
         compilation_config=SimpleNamespace(static_forward_context={}),
         kv_cache_config=SimpleNamespace(kv_cache_groups=[], num_blocks=64),
+        is_encoder_only=False,
         is_pooling_model=False,
         is_last_pp_rank=True,
         model_config=SimpleNamespace(get_vocab_size=lambda: 64),

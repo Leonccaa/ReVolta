@@ -3602,6 +3602,11 @@ class VllmConfig:
         else:
             self.compilation_config.cudagraph_mode = CUDAGraphMode.NONE
 
+        if revolta_profile_enabled:
+            # The graph reserve tier follows the largest capture size, which
+            # is only now final when it was not configured.
+            model_profile.refine_resolved_config(self, ctx)
+
         if self.cache_config.kv_sharing_fast_prefill:
             if (
                 self.speculative_config is not None

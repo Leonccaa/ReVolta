@@ -322,6 +322,8 @@ class MultiModalConfig:
     `mm_processor_cache_gb * (api_server_count + data_parallel_size)`.
 
     Set to `0` to disable this cache completely (not recommended)."""
+    mm_max_new_images: int = Field(default=8, ge=0)
+    """Maximum distinct images the frontend has not seen before per request."""
     mm_processor_cache_type: MMCacheType = "lru"
     """Type of cache to use for the multi-modal preprocessor/mapper. If `shm`,
     use shared memory FIFO cache. If `lru`, use mirrored LRU cache."""

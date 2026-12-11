@@ -18,6 +18,7 @@ from typing import TYPE_CHECKING, Any, Generic, overload
 import torch
 from typing_extensions import TypeVar
 
+from vllm.exceptions import VLLMValidationError
 from vllm.inputs import (
     EmbedsInput,
     EmbedsPrompt,
@@ -38,7 +39,9 @@ from vllm.inputs import (
 from vllm.logger import init_logger
 from vllm.multimodal import MULTIMODAL_REGISTRY as mm_registry
 from vllm.multimodal.cache import BaseMultiModalProcessorCache
+from vllm.multimodal.hasher import MultiModalHasher
 from vllm.multimodal.parse import (
+    ImageProcessorItems,
     MultiModalDataItems,
     MultiModalUUIDItems,
     parse_mm_uuids,
@@ -260,6 +263,7 @@ class BaseRenderer(ABC, Generic[_T]):
 
         self.mm_processor: BaseMultiModalProcessor | None = None
         self._readonly_mm_processor: BaseMultiModalProcessor | None = None
+        self._seen_images: dict[str, int] = {}
         self._mm_cache_stats: MultiModalCacheStats | None = None
         self._clear_mm_cache_async = make_async(
             self.clear_mm_cache, executor=self._mm_executor
@@ -932,6 +936,22 @@ class BaseRenderer(ABC, Generic[_T]):
             mm_processor = self.get_mm_processor()
 
         mm_data_items = mm_processor.info.parse_mm_data(mm_data)
+        images = mm_data_items.get("image")
+        new_images: dict[str, int] = {}
+        if isinstance(images, ImageProcessorItems):
+            for index, image in enumerate(images.data):
+                if image is not None:
+                    image_hash = MultiModalHasher.hash_kwargs(image=image)
+                    if image_hash not in self._seen_images:
+                        new_images[image_hash] = index
+
+            limit = self.model_config.get_multimodal_config().mm_max_new_images
+            if len(new_images) > limit:
+                raise VLLMValidationError(
+                    f"At most {limit} new images are allowed per request. "
+                    "Send the images over several turns."
+                )
+
         mm_uuid_items = parse_mm_uuids(mm_uuids)
 
         mm_uuid_items = self._process_mm_uuids(
@@ -949,6 +969,13 @@ class BaseRenderer(ABC, Generic[_T]):
 
         with set_default_torch_num_threads():
             mm_inputs = mm_processor.apply(mm_processor_inputs, mm_timing_ctx)
+
+        if new_images:
+            placeholders = mm_inputs["mm_placeholders"]["image"]
+            self._seen_images.update(
+                (image_hash, placeholders[index].length)
+                for image_hash, index in new_images.items()
+            )
 
         self.update_mm_cache_stats()
 

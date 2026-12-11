@@ -92,6 +92,21 @@ The count is checked when the request arrives, and it is the loosest of the limi
 
 The count does not change the GPU memory profile. With the ECCPUConnector it sizes the host region; see [Encoder output cache in host memory](#encoder-output-cache-in-host-memory).
 
+The frontend also allows **8 new images per request** by default. Set
+`--mm-max-new-images 16` to allow 16. It counts distinct image hashes the
+frontend process has yet to see. Earlier images still count toward
+`--limit-mm-per-prompt`, and are processed again if evicted from the
+processor cache. The frontend keeps their hashes and placeholder lengths
+until it restarts. Requests over the new-image limit return HTTP 400 with
+instructions to send the images over several turns.
+
+For Flash-Next, a 1080p image uses about 12 MiB of FP16 tensors at the
+default processor pixel budget. One new 1080p JPEG added about 35 MiB of
+peak RSS in a warmed CPU frontend, including those tensors, encoded
+media and temporary buffers. Concurrent requests add to the memory
+demand. Use a gateway queue if you need to bound concurrency across
+frontend processes.
+
 The rest of this section is about other models.
 
 For other models on V100, the engine allows only **1 image and no video** per request unless you set `--limit-mm-per-prompt`. This V100 default applies on pre-Ampere GPUs when the V100 attention path is active (`VLLM_SM70_FLASH_ATTN_V100=1`, the default) and the attention backend is unset, `FLASH_ATTN_V100` or `FLASHINFER_SM70`. The engine then logs `Using SM70 Flash-V100 multimodal default: image=1, video=0`, and a second image is rejected with `At most 1 image(s) may be provided in one prompt`.

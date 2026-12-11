@@ -1093,13 +1093,16 @@ class KernelConfig:
 
     sm70_sparse_target_sampling: bool | Literal["device_top64"] | None = None
     """Compact target sampling for SM70 MRv2 MTP verification with greedy
-    drafts, for batches whose requests sample with top_k=20 and any positive
-    temperature and top_p, at any batch size and draft count. The first 20 entries of
-    the exact compact window are sampled on device, also while a request is
-    still reasoning (its EOS IDs are masked in the window as in dense
-    sampling). True and "device_top64" select this same mode; False samples
-    densely. Floating-point exponentiation and accumulation can change the
-    boundary token versus dense sampling. Other batches sample densely.
+    drafts, for batches whose requests sample with a top_k of at most
+    compact_window (two less while a request is still reasoning) and any
+    positive temperature and top_p, at any batch size and draft count. Each
+    request samples on device from the first top_k entries of the exact
+    compact window, also while it is still reasoning (its EOS IDs are masked
+    in the window as in dense sampling). The route is chosen on the host from
+    the request parameters, so it adds no device-to-host synchronization.
+    True and "device_top64" select this same mode; False samples densely.
+    Floating-point exponentiation and accumulation can change the boundary
+    token versus dense sampling. Other batches sample densely.
     None (the default) leaves it to the ReVolta profile; a field no profile sets
     resolves to False.
     """

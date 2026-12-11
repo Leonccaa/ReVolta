@@ -91,9 +91,9 @@ def _interpreter_compact_full_support(
     target_stride,
     row,
     top_p,
+    limit_k,
     TOP_K: tl.constexpr,
     BLOCK_K: tl.constexpr,
-    LIMIT_K: tl.constexpr,
 ):
     # Same signature as _dflash2_compact_target_row, which no longer takes the
     # temperature. The smoke uses top_p=1 and the complete target shortlist.

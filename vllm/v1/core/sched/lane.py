@@ -172,6 +172,7 @@ class PrefillLaneScheduler:
         self._stopping = False
         # The last long prompt admit left to the main path, and why.
         self._main_path_reason: tuple[str, str] | None = None
+        self._last_main_path_reason: str | None = None
         self.config = vllm_config.prefill_lane_config
         assert self.config.min_prompt_tokens is not None
         self.min_prompt_tokens = self.config.min_prompt_tokens
@@ -359,7 +360,13 @@ class PrefillLaneScheduler:
         self._main_path_reason = None
         if noted is not None and noted[0] == request.request_id:
             counts = self.stats.main_path
-            counts[noted[1]] = counts.get(noted[1], 0) + 1
+            reason = noted[1]
+            counts[reason] = counts.get(reason, 0) + 1
+            if reason != self._last_main_path_reason:
+                logger.info(
+                    "Prefill lane left a long prompt on the main path: %s", reason
+                )
+                self._last_main_path_reason = reason
 
     def _full(self, encodes: bool) -> bool:
         """Whether a job (one with inputs to encode when ``encodes``) waits

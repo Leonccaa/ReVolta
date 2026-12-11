@@ -355,7 +355,7 @@ Allow extra disk space for compilation caches and the optional disk KV tier. Str
 
 ## Environment variable reference
 
-Every variable below is read once per process (deployment scope). Columns: type and default as registered in `vllm/envs.py`; *Since* is the first release with the variable (1Cat = inherited from 1Cat-vLLM); *Category* is configuration, tuning or experimental. Developer and deprecated variables are listed by name at the end.
+Every variable below is read once per process (deployment scope). Columns: type and default as registered in `vllm/envs.py`; *Since* is the first release with the variable (1Cat = inherited from 1Cat-vLLM); *Category* is configuration, tuning or experimental. Developer variables are listed by name at the end.
 
 ### Kernel and path switches
 
@@ -484,13 +484,6 @@ These variables log, dump or switch internal paths for development. Leave them u
 - `VLLM_SM70_MTP_DYNAMIC_DRAFT_VOCAB_TAIL_SIZE`, `VLLM_SM70_MTP_STATIC_DRAFT_VOCAB_RANKING`, `VLLM_SM70_MTP_STATIC_DRAFT_VOCAB_SIZE`: experimental MTP draft vocabulary shortlist, outside release acceptance; it needs a ranking file that ReVolta does not provide
 - `VLLM_SM70_QWEN_GDN_DISABLE_FULL_FORWARD`, `VLLM_SM70_QWEN_GDN_FULL_FORWARD`, `VLLM_SM70_QWEN_GDN_SPEC_CORE_OP`: GDN compile-boundary diagnostics; the image sets 0
 
-### Deprecated variables
-
-Still accepted; setting one logs a deprecation warning.
-
-- `VLLM_DFLASH_DDTREE_ATTN_COMPACT_BATCH`, `VLLM_DFLASH_DDTREE_COMPACT_DRAFTER_CONTEXT`, `VLLM_DFLASH_DDTREE_CONV_KERNEL`, `VLLM_DFLASH_DDTREE_DEBUG`, `VLLM_DFLASH_DDTREE_DISABLE_GDN_FAST_BUILD`, `VLLM_DFLASH_DDTREE_DISABLE_GDN_FAST_BUILD_CACHE`, `VLLM_DFLASH_DDTREE_ENABLE_GDN_FAST_BUILD`, `VLLM_DFLASH_DDTREE_ENABLE_GDN_FAST_BUILD_CACHE`, `VLLM_DFLASH_DDTREE_ENABLE_HYBRID_TREE_STATE`, `VLLM_DFLASH_DDTREE_ENGINE_PROFILE`, `VLLM_DFLASH_DDTREE_FAST_BUILD_DEBUG`, `VLLM_DFLASH_DDTREE_FORCE_MAMBA_COMPACT`, `VLLM_DFLASH_DDTREE_FUSED_GDN`, `VLLM_DFLASH_DDTREE_GDN_FAST_BUILD_TRITON`, `VLLM_DFLASH_DDTREE_GDN_SHARED_COMMON`, `VLLM_DFLASH_DDTREE_GPU_SAMPLER`, `VLLM_DFLASH_DDTREE_LINEAR_GDN`, `VLLM_DFLASH_DDTREE_MAMBA_COMPACT_BATCH`, `VLLM_DFLASH_DDTREE_METADATA_PROFILE`, `VLLM_DFLASH_DDTREE_PATH_PROBE`, `VLLM_DFLASH_DDTREE_PATH_PROBE_LAYER`, `VLLM_DFLASH_DDTREE_PATH_PROBE_MAX_REPORTS`, `VLLM_DFLASH_DDTREE_PATH_PROBE_NODE_LIMIT`, `VLLM_DFLASH_DDTREE_PROFILE`, `VLLM_DFLASH_DDTREE_QLA_GDN`, `VLLM_DFLASH_DDTREE_SERIAL_GDN`, `VLLM_DFLASH_DDTREE_SKIP_MAMBA_COMPACT`, `VLLM_DFLASH_DDTREE_STOCHASTIC_TOPK_LOGITS`, `VLLM_DFLASH_DDTREE_TARGET_FORWARD_NVTX`, `VLLM_DFLASH_DDTREE_TARGET_FORWARD_PROFILER_STEP`, `VLLM_DFLASH_DDTREE_TRACE_JSONL`, `VLLM_DFLASH_DDTREE_TRACE_KV_CACHE_DIFF`, `VLLM_DFLASH_DDTREE_TRITON_BRANCH_ATTN`, `VLLM_DFLASH_DDTREE_TRITON_BRANCH_ATTN_STRICT`, `VLLM_DFLASH_DDTREE_TRITON_SAMPLER`, `VLLM_DFLASH_DDTREE_VERIFY_ROW_TRACE`, `VLLM_DFLASH_DDTREE_VERIFY_ROW_TRACE_CONTEXT`, `VLLM_DFLASH_DDTREE_VERIFY_ROW_TRACE_TOPK`, `VLLM_DFLASH_DDTREE_WORKER_PROFILE` → no replacement: DDTree (the `dflash_ddtree` speculative method) is retired
-- `VLLM_DFLASH_DEBUG_COORD_TRACE`, `VLLM_DFLASH_DEBUG_PP_AUX_DUMP_LIMIT` → no replacement: glm5next is outside the supported models
-
 ### speculative_config.sm70_dflash2 keys
 
 Pass these inside `--speculative-config '{..., "sm70_dflash2": {...}}'` (see [DFlash2](dflash2.md)). `None` (unset) takes the built-in default when the DFlash2 verifier qualifies (Flash-Next on SM70 under the ReVolta serving profile), otherwise the value of the matching legacy `VLLM_SM70_DFLASH2_*` environment variable; shape, dtype and native checks still decide each dispatch.
@@ -507,6 +500,19 @@ Pass these inside `--speculative-config '{..., "sm70_dflash2": {...}}'` (see [DF
 | `verify_fastpath` | bool \| None | `None` | Fast metadata path for verify steps in the hybrid (GDN + attention) model state. |
 
 <!-- END GENERATED: tools/gen_env_docs.py -->
+
+## Removed in 0.3.0
+
+These variables are no longer read. Remove them from the startup environment: a removed `VLLM_*` variable is reported as unknown at startup (an error with `--fail-on-environ-validation`) and still enters the compile cache key.
+
+| Removed | Use instead |
+| --- | --- |
+| `REVOLTA_QSA_GROUPED_LPT` | `VLLM_SM70_QSA_GROUPED_LPT` |
+| `REVOLTA_RESEARCH_CHECKPOINT_CACHE_DROP` | `VLLM_SM70_CHECKPOINT_CACHE_DROP` |
+| `REVOLTA_RESEARCH_HOST_DECODE_FAST` | `VLLM_SM70_HOST_DECODE_FAST` |
+| `REVOLTA_RESEARCH_QSA_LOCAL_INPUTS_FUSED` | `VLLM_SM70_QSA_LOCAL_INPUTS_FUSED` |
+| `REVOLTA_SKINNY_MPLAN` | `VLLM_SM70_GDN_SKINNY_MPLAN` |
+| `VLLM_DFLASH_DDTREE_*` (39 variables), `VLLM_DFLASH_DEBUG_COORD_TRACE`, `VLLM_DFLASH_DEBUG_PP_AUX_DUMP_LIMIT` | None |
 
 ## See also
 

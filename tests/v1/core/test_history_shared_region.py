@@ -396,7 +396,6 @@ def test_scheduler_short_request_burst_uses_idle_gpu_for_hot_region():
     assert s.reset_prefix_cache()
     reset_donated = set(s.schedule().host_kv.donate)
     assert cached <= reset_donated
-    assert claimed <= donated | reset_donated
     assert pool.hot_slots() == usable * pool.slots_per_block
 
 

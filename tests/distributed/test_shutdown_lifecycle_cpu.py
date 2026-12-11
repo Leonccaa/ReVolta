@@ -887,3 +887,36 @@ def test_peer_banks_stay_allocated_when_a_rank_misses_the_barrier(monkeypatch):
         comm.destroy()
     assert order == ["hc_ll.unmap"]
     assert comm.sm70_hc_ll is owner
+
+
+@pytest.mark.parametrize("world_size", [2, 4])
+def test_disabled_custom_ar_logs_its_source(monkeypatch, world_size):
+    from vllm.distributed.device_communicators import cuda_communicator as cc
+
+    monkeypatch.setattr(ps, "_ENABLE_CUSTOM_ALL_REDUCE", False)
+    monkeypatch.setattr(cc, "is_symmetric_memory_enabled", lambda: False)
+    monkeypatch.setattr(pynccl, "PyNcclCommunicator", lambda **kwargs: Mock())
+    monkeypatch.setenv("VLLM_ALLREDUCE_USE_SYMM_MEM", "0")
+    monkeypatch.setattr(cc.current_platform, "is_cuda", lambda: True)
+    monkeypatch.setattr(
+        cc.current_platform, "is_device_capability", lambda capability: True
+    )
+    monkeypatch.setattr(
+        CudaCommunicator, "_log_all_reduce_backend_selection", lambda self: None
+    )
+    log = Mock()
+    monkeypatch.setattr(cc.logger, "info", log)
+    cpu_group = Mock()
+    cpu_group.rank.return_value = 0
+    cpu_group.size.return_value = world_size
+    comm = CudaCommunicator(
+        cpu_group,
+        unique_name="tp:0",
+        global_ranks=list(range(world_size)),
+        global_world_size=world_size,
+    )
+    assert comm.ca_comm is None
+    log.assert_any_call(
+        "SM70 interconnect=no_p2p source=disable-custom-all-reduce; "
+        "NVML: not queried; P2P: not checked; custom AR disabled by policy"
+    )

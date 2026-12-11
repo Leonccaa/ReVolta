@@ -233,6 +233,7 @@ def test_resident_only_cascade_h2d_selects_each_target_device(monkeypatch, num_t
         def __init__(self, rank, storage):
             self.device = torch.device("cuda", rank)
             self.storage = storage
+            self.shape = storage.shape
 
         def __getitem__(self, slices):
             return Destination(self.device.index, self.storage[slices])
@@ -255,7 +256,11 @@ def test_resident_only_cascade_h2d_selects_each_target_device(monkeypatch, num_t
         copies.append(rank)
         return (SimpleNamespace(value=0),)
 
-    monkeypatch.setattr(worker.cuda_driver, "cuMemcpyHtoDAsync", copy)
+    monkeypatch.setattr(
+        worker,
+        "cuda_driver",
+        SimpleNamespace(CUdeviceptr=int, CUstream=int, cuMemcpyHtoDAsync=copy),
+    )
 
     def target(rank):
         def signal_done(stream):

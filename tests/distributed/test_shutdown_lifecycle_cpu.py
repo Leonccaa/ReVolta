@@ -560,7 +560,7 @@ def _failed_entrypoint_child(ready, mode, events=None):
                 raise RuntimeError("partial construction")
             self.rpc_broadcast_mq = None
 
-            def wait_until_ready():
+            def wait_until_ready(should_abort=None):
                 if mode == "handshake":
                     raise RuntimeError("peer lost during handshake")
 

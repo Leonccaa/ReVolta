@@ -91,6 +91,7 @@ def test_standard_mtp_core_keeps_output_conv_and_ssm_bits(
         head_v_dim=128,
         conv1d=conv,
         activation="silu",
+        spec_state_replay=False,
         enable_packed_recurrent_decode=False,
         enable_sm70_dflash2_fused_qkv_pack=False,
         A_log=torch.randn(12, device=device, dtype=torch.float32),
@@ -103,9 +104,17 @@ def test_standard_mtp_core_keeps_output_conv_and_ssm_bits(
         for enabled in (False, True)
     ]
     for layer in layers:
-        layer.rearrange_mixed_qkv = MethodType(
-            mod.QwenGatedDeltaNetAttention.rearrange_mixed_qkv, layer
-        )
+        for name in (
+            "rearrange_mixed_qkv",
+            "_replay_reads_strided_qkv",
+            "_mixed_qkv_verify_geometry_supported",
+            "_mixed_qkv_verify_admits",
+        ):
+            setattr(
+                layer,
+                name,
+                MethodType(getattr(mod.QwenGatedDeltaNetAttention, name), layer),
+            )
 
     calls = [0, 0]
     for arm, name in enumerate(

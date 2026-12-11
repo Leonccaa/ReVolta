@@ -6,7 +6,7 @@ import runpy
 import sys
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import Mock, patch
+from unittest.mock import Mock, call, patch
 
 import pytest
 import torch
@@ -17,6 +17,8 @@ from vllm.model_executor.layers import ple_offload_layer
 from vllm.model_executor.layers.ple_offload_layer import CpuGpuSemaphore
 from vllm.models.qwen4_exp.nvidia.ple_layer import Qwen4ExpNGramEmbedding
 from vllm.v1.ple_offload.connector import PleOffloadConnector, _Channel
+from vllm.v1.ple_offload.protocol import MAIN_CHANNEL
+from vllm.v1.worker.gpu.cudagraph_utils import get_uniform_decode_token_count
 
 pytestmark = pytest.mark.skip_global_cleanup
 
@@ -93,6 +95,7 @@ def lane(monkeypatch):
     )
     # The connector's main channel holds the layer's own buffer and flag.
     channel = _Channel.__new__(_Channel)
+    channel.index = MAIN_CHANNEL
     channel.device = torch.device("cpu")
     channel.semaphores = [sem]
     channel.gpu_outputs = [layer._gpu_output_buffer]
@@ -196,8 +199,10 @@ def test_speculative_capture_release_then_kernel_warmup(
             max_num_seqs=num_reqs, max_num_batched_tokens=64
         ),
         max_model_len=64,
+        profile_num_tokens=64,
         compilation_config=SimpleNamespace(static_forward_context={}),
         kv_cache_config=SimpleNamespace(kv_cache_groups=[], num_blocks=64),
+        is_encoder_only=False,
         is_pooling_model=False,
         is_last_pp_rank=True,
         model_config=SimpleNamespace(get_vocab_size=lambda: 64),
@@ -211,37 +216,50 @@ def test_speculative_capture_release_then_kernel_warmup(
         num_tokens = output.total_num_scheduled_tokens
         if not num_tokens:
             return
-        # CPU facade for MRV2's dispatch: the uniform speculative decode
-        # matches a FULL capture; prefill exceeds its per-request query length.
-        full = bool(output.scheduled_spec_decode_tokens)
+        widths = output.num_scheduled_tokens.values()
+        # The CPU facade has one FULL capture width: uniform speculative decode.
+        full = (
+            get_uniform_decode_token_count(
+                len(widths), num_tokens, max(widths), has_prefill=False
+            )
+            == steps + 1
+        )
+        event_start = len(lane.events)
         lane.connector.prepare_forward(
-            num_reqs, num_tokens, False, use_local_model=full
+            len(widths), num_tokens, False, use_local_model=full
         )
         result = lane.forward(num_tokens, full)
         if full:
             assert lane.flag.item() == 0  # No producer is needed for this decode.
             torch.testing.assert_close(result[:, 0], torch.arange(num_tokens).float())
+        else:
+            assert torch.all(result == 42)
         lane.connector.release_outputs()
+        assert lane.events[event_start:] == (
+            [("write", 0)]
+            if full
+            else [("request", num_tokens), ("write", 1), ("wait", 1), ("write", 0)]
+        )
 
     monkeypatch.setattr(torch.accelerator, "synchronize", lambda: None)
     kernel_warmup(runner, execute, samples.append)
     assert capture_events == [("write", 1)]
-    assert [o.total_num_scheduled_tokens for o in outputs] == [
-        (steps + 2) * num_reqs,
-        (steps + 1) * num_reqs,
-        0,
-    ]
+    prefill, decode = steps + 2, steps + 1
+    expected_widths = [[prefill] * num_reqs, [decode] * num_reqs, []]
+    remote_batches = [(num_reqs, prefill * num_reqs)]
+    if num_reqs == 4:
+        expected_widths += [[2 * prefill, prefill], [decode, prefill], []]
+        remote_batches += [(2, 3 * prefill), (2, decode + prefill)]
+        assert [
+            len(tokens) for tokens in outputs[4].scheduled_spec_decode_tokens.values()
+        ] == [steps]
+    assert [list(o.num_scheduled_tokens.values()) for o in outputs] == expected_widths
     assert all(
         len(tokens) == steps
         for tokens in outputs[1].scheduled_spec_decode_tokens.values()
     )
-    assert len(samples) == 2
+    assert len(samples) == len(expected_widths) - expected_widths.count([])
     assert kv_disabled == [True, False]
-    lane.connector._launch.assert_called_once_with(num_reqs, (steps + 2) * num_reqs)
-    assert lane.events == [
-        ("request", (steps + 2) * num_reqs),
-        ("write", 1),
-        ("wait", 1),
-        ("write", 0),
-        ("write", 0),
+    assert lane.connector._launch.call_args_list == [
+        call(requests, tokens) for requests, tokens in remote_batches
     ]

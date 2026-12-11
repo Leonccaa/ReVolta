@@ -113,6 +113,7 @@ def nvfp4_layers():
     )
     skinny._w1_block_scales = skinny_layer.w13_weight_scale
     skinny._w2_block_scales = skinny_layer.w2_weight_scale
+    skinny._sm70_skinny_pf_prefill = False
     skinny._scale_mode = 0
     skinny._scale_caches = None
     skinny.process_weights_after_loading(skinny_layer)

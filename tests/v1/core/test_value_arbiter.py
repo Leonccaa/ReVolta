@@ -516,7 +516,7 @@ def test_real_engine_queue_feedback_deadline(depth, drop_last):
     """Use the real engine queue, scheduler hooks and one-step harvest."""
     from collections import deque
     from contextlib import nullcontext
-    from types import SimpleNamespace
+    from types import MethodType, SimpleNamespace
 
     import torch
 
@@ -599,6 +599,7 @@ def test_real_engine_queue_feedback_deadline(depth, drop_last):
         log_iteration_details=lambda _: nullcontext(),
         _process_aborts_queue=lambda: None,
     )
+    engine._has_scheduler_work = MethodType(EngineCore._has_scheduler_work, engine)
     for _ in range(110):
         EngineCore.step_with_batch_queue(engine)
     assert len(arb.decisions) == 3

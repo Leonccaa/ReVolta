@@ -153,6 +153,10 @@ def test_mm_cache_p0_p1_stay_mirrored(vllm_runner):
         disable_log_stats=False,
         # The cache holds three items.
         mm_processor_cache_gb=3.5 * item_size / GiB_bytes,
+        # The profiling dummy is larger than this cache (#657).
+        skip_mm_profiling=True,
+        # SM70 profiles default to one image and no video per prompt.
+        limit_mm_per_prompt={"image": 3, "video": 1},
     ) as runner:
         for requests, num_hits in sequences:
             runner.llm.reset_mm_cache()

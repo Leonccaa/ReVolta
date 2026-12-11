@@ -1,6 +1,6 @@
 # Qwen4-35B-A3B
 
-This page shows how to serve [Qwen/Qwen4-35B-A3B](https://huggingface.co/Qwen/Qwen4-35B-A3B) on four V100 32 GB GPUs, with text and image input.
+This page shows how to serve [Qwen/Qwen4-35B-A3B](https://huggingface.co/Qwen/Qwen4-35B-A3B) on four V100 32 GB GPUs, with text and image input. Two GPUs and, with the NVFP4 checkpoint, [one 32 GB GPU](#one-32-gb-card-tp1) are also covered.
 
 **Status.** Experimental from 0.2.2rc1. The model uses the architecture Qwen3.8 Flash-Next introduced, at smaller dimensions, and runs on the same implementation with Model Runner V2. From 0.2.2rc2 it has its own SM70 kernels for decode and prompt processing, covering verification batches of up to 64 rows (16 concurrent requests), and with MTP or DFlash2 the ReVolta profile selects them without any extra option. The configuration on this page (FP8 checkpoint with the BF16 MTP layer, MTP) was validated on 4 × Tesla V100-PCIE-32GB at TP4 with a functional smoke test (text, reasoning split and every way of turning thinking off, streamed and non-streamed tool calls on Chat Completions and Responses, one and several images, 4, 8 and 16 concurrent requests, retrieval from a long prompt, prefix caching), 30 GSM8K problems at 1, 8 and 16 requests and three log-likelihood texts, and on four V100-SXM2 cards with NVLink. There is no quality benchmark against a BF16 reference yet, and video input was not tested.
 
@@ -348,6 +348,76 @@ Smoke test, per card, on the simulated budget with the lane off and a 300 MiB gr
 
 **Four cards (TP4).** Not run. From the pool sizes measured on 32 GB cards, the NVFP4 checkpoint needs about 10.9 GiB per card outside the KV cache, which leaves about 3.3 GiB of a 16 GB card at `--gpu-memory-utilization 0.90`: about 0.50 million tokens with INT8 KV and 0.28 million with FP16, that is, about 3.8 and 2.2 requests at the full 131K context, with the prefill lane off. The lane, on by default, takes its memory from that remainder (about 1.6 GiB per card with FP8 on 32 GB cards; not measured with NVFP4 on 16 GB), so turn it off with `--prefill-lane-config '{"enabled": false}'` to keep these figures. `VLLM_SM70_QWEN38_GDN_NO_PACK=1` gives back about 0.36 GiB per card for under 2% of decode speed. The FP8 checkpoint does not fit.
 
+## One 32 GB card (TP1)
+
+**Not yet run on a GPU in this release.** One V100 32 GB card serves Qwen4-35B-A3B with the NVFP4 checkpoint at `--tensor-parallel-size 1`. It is the only checkpoint that runs on one card: the FP8 and BF16 weights do not fit, and with them startup stops with `Qwen4-35B-A3B runs on one GPU (--tensor-parallel-size 1) with the NVFP4 checkpoint only`. Other models keep their own tensor-parallel sizes. The main K/V history stays in host memory ([Host KV](#host-kv)), so four requests of up to 262,144 tokens run at once:
+
+```bash
+vllm serve /path/to/nvfp4 \
+  --trust-remote-code \
+  --tokenizer /path/to/native-tokenizer \
+  --tokenizer-mode qwen4 \
+  --served-model-name Qwen4-35B-A3B \
+  --dtype half \
+  --tensor-parallel-size 1 \
+  --gpu-memory-utilization 0.95 \
+  --max-model-len 262144 \
+  --max-num-seqs 4 \
+  --max-num-batched-tokens 1024 \
+  --enable-chunked-prefill \
+  --enable-prefix-caching \
+  --prefix-cache-retention-interval 0 \
+  --mamba-cache-mode align \
+  --no-language-model-only \
+  --limit-mm-per-prompt '{"image": 1, "video": 0}' \
+  --compilation-config '{"mode": 3, "cudagraph_mode": "FULL_AND_PIECEWISE", "cudagraph_capture_sizes": [4, 8, 16], "max_cudagraph_capture_size": 16}' \
+  --structured-outputs-config '{"backend": "xgrammar"}' \
+  --seed 0 \
+  --attention-backend FLASH_ATTN_V100 \
+  --prefill-pressure-token-budget 1024 \
+  --prefill-pressure-threshold 1 \
+  --long-prefill-token-threshold 0 \
+  --mixed-prefill-step-latency-ms 0 \
+  --kv-cache-dtype int8 \
+  --kernel-config '{"ple_disk_cascade": false, "long_context_kv": {"enabled": true, "host_store_gib": 28, "main_kv_placement": "host", "draft_main_placement": "host", "prefill_gather": "union"}}' \
+  --kv-transfer-config '{"kv_connector": "OffloadingConnector", "kv_role": "kv_both", "kv_connector_extra_config": {"spec_name": "TieringOffloadingSpec", "eviction_policy": "lru", "cpu.draft_offload": "window", "demote_superseded_states": true, "superseded_state_rule": "extend", "host_kv.ssd": {"enabled": false}}}' \
+  --speculative-config '{"method": "mtp", "num_speculative_tokens": 3, "draft_sample_method": "greedy", "attention_backend": "FLASH_ATTN_V100", "num_speculative_tokens_per_batch_size": [[1, 1, 3], [2, 4, 2]]}' \
+  --cpu-offload-gb 1 \
+  --cpu-offload-params embed_tokens \
+  --shutdown-timeout 30 \
+  --sanitize-control-tokens \
+  --enable-auto-tool-choice \
+  --tool-call-parser qwen4 \
+  --reasoning-parser qwen4 \
+  --default-chat-template-kwargs '{}' \
+  --enable-prompt-tokens-details \
+  --sse-keep-alive-interval 15 \
+  --host 0.0.0.0 --port 8000
+```
+
+- `--tokenizer`: a Qwen4-35B-A3B release whose root holds the native tokenizer files, as in [Launch](#launch).
+- `host_store_gib` 28 is the host memory for the four requests' K/V; give the container a `--shm-size` larger than it.
+- Without Host KV, the GPU KV cache holds far fewer tokens: leave out the `long_context_kv` key and `--kv-transfer-config`, and set `--max-model-len 65536`. At startup the engine refuses to start when the KV cache does not hold one `--max-model-len` request.
+- `--cpu-offload-gb 1 --cpu-offload-params embed_tokens` keeps the input embedding in host memory (about 0.9 GiB less on the card), as on [16 GB cards](#16-gb-cards-experimental).
+
+At `--tensor-parallel-size 1` the ReVolta profile applies the TP2 and TP4 values with these differences; each can be overridden:
+
+- **Packed weight copies off.** One 32 GB card has the memory of two 16 GB cards, where the packed copies did not fit. The profile sets `VLLM_SM70_QWEN38_GDN_NO_PACK=1`, `VLLM_SM70_QWEN38_BATCH_FASTPATH=0`, `VLLM_SM70_MTP_HC_BATCH=0`, `VLLM_SM70_MTP_ROUTER_BATCH=0`, `VLLM_SM70_MTP_SHARED_BATCH=0` and `VLLM_SM70_MTP_STATIC_DRAFT_VOCAB_RANKING=` (empty: the drafter reads the main `lm_head`). Setting one of them in the environment overrides it.
+- **CUDA graph reserve.** 700 MiB with capture sizes up to 16, as above, and 3000 MiB for larger or default sizes: the TP2 values doubled, since one card carries twice a TP2 card's width. An estimate, not measured; `VLLM_V2_CUDAGRAPH_MEM_MIB` overrides it.
+- **Prefill lane off.** The lane's memory comes from the KV budget, which is a few GiB here, as on 16 GB cards. With one GPU it has no collectives to wait on, so it would run; `--prefill-lane-config '{"enabled": true}'` turns it on (not measured; its CUDA graphs need TP4).
+
+Expected GPU memory, estimated from the TP2 measurements on 16 GB cards (one card holds what two TP2 cards hold, less the weights each TP2 card keeps a copy of):
+
+| Part | GiB |
+|---|---|
+| Budget at `--gpu-memory-utilization 0.95` | 30.2 |
+| Weights (packed copies off, embedding in host memory) | about 24 |
+| CUDA graph reserve | 0.7 |
+| Activations at `--max-num-batched-tokens 1024`, and memory outside PyTorch | about 0.7 |
+| Left for Host KV (state slots, history segment, hot pages) | about 4.5; TP2 on 16 GB cards ran the same four 262,144-token requests with 2.4 GiB over its two cards |
+
+At one GPU the shape-specific SM70 kernels measured at TP4 and TP2 do not apply: the per-GPU shapes are those of the whole model. Attention reads, the GDN prefill and MTP verification, the shared-expert batch and the NVFP4 expert routes all use their general kernels, so expect lower speed per request than at TP2. There is no all-reduce and no HyperConnection sequence parallelism.
+
 ## Host KV
 
 Host KV keeps every request's main K/V history in host RAM; the GPU keeps the weights, the attention index, the GDN states and a small pool of the pages it reads right now. The KV cache then no longer limits how many long requests run at once: host memory does. How it works and how to size it: [Host KV](host-kv.md).
@@ -381,6 +451,7 @@ Start from the command in Launch and change or add:
 | TP4 | 1 | BF16 | INT8 | Runs; not optimized |
 | TP2 | 1 | NVFP4; FP8 | INT8 (FP16 not run on this build); INT8, FP16 | Runs, not optimized: attention reads fall back to generic kernels |
 | TP2 | 2 | — | — | Not possible: with 2 KV heads, DCP can be at most TP ÷ 2 |
+| TP1 | 1 | NVFP4 | INT8 | Not yet run on a GPU; see [One 32 GB card](#one-32-gb-card-tp1) |
 
 MTP and DFlash2 both work with Host KV. Interconnect: PCIe, and NVLink (TP4 DCP1 FP8 INT8 and TP4 DCP2 FP8 INT8 with MTP; TP4 DCP2 NVFP4 FP16 with DFlash2).
 

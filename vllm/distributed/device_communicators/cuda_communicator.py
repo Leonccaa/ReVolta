@@ -464,7 +464,8 @@ class CudaCommunicator(DeviceCommunicatorBase):
             assert out is not None
             _trace_all_reduce_path(self, "custom", input_)
             return out
-        sm70_hmx8_ce = self.sm70_hmx8_ce
+        # Stand-in communicators in tests carry only the fields they exercise.
+        sm70_hmx8_ce = getattr(self, "sm70_hmx8_ce", None)
         if sm70_hmx8_ce is not None and sm70_hmx8_ce.should_use(input_):
             out = sm70_hmx8_ce.all_reduce(input_)
             _trace_all_reduce_path(self, "sm70_hmx8_ce", input_)

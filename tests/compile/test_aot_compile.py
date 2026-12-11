@@ -1026,7 +1026,7 @@ def test_aot_save_beside_a_writer_with_the_same_pid(
     artifact = mod._aot_compilation_path
     assert os.path.isfile(artifact)
     save = mod.aot_compiled_fn.save_compiled_function
-    other_writer_ran = []
+    other_writer_ran: list[bool] = []
 
     def save_while_another_writer_saves(tmp_file: str) -> None:
         save(tmp_file)

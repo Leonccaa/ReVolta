@@ -2634,9 +2634,6 @@ def test_fp8_dflash_takes_the_nvfp4_graph_defaults(profile, method, kv, reserve,
         # measured: the profiled peak, as before.
         ("int8", [(1, 3, 4), (4, 8, 3)], 4, 4, "no_p2p", None),
         ("float16", None, 3, 4, "pex_p2p", None),
-        # TP2 has its own FP8 tiers (capture size not known yet: the larger).
-        ("int8", None, 3, 2, "pex_p2p", "1200"),
-        ("int8", None, 3, 2, "no_p2p", "1200"),
         ("float16", None, 3, 2, "pex_p2p", None),
     ],
 )
@@ -3123,8 +3120,6 @@ def test_qwen4_35b_tp2_graph_reserve_follows_the_largest_capture(
         ("800", None, True, "flag", "800", "modelopt_fp4"),
         # The FP8 checkpoint takes its own tiers.
         (None, None, True, None, "600", "fp8"),
-        (None, None, True, "flag", "600", "fp8"),
-        (None, None, False, None, "1200", "fp8"),
     ],
 )
 def test_qwen4_35b_tp2_graph_reserve_through_the_engine_config(

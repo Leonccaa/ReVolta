@@ -16,6 +16,7 @@ from vllm.models.qwen4_exp.nvidia.host_kv.history import (
     HostHistoryStore,
     HostKVResourceError,
 )
+from vllm.utils import host_memory
 from vllm.v1.attention.kv_cache_view import pack_page_payload
 from vllm.v1.kv_offload.host.page_table import PageHandle, SealTicket
 from vllm.v1.kv_offload.host.region import HostRegionLayout, HostRegionOwner
@@ -73,6 +74,10 @@ def test_constructor_failure_closes_local_mapping_but_owner_unlinks(
             cudaHostUnregister=unregister,
         ),
     )
+    cleared = []
+    monkeypatch.setattr(
+        host_memory, "clear_torch_cuda_last_error", lambda: cleared.append(True)
+    )
     monkeypatch.setattr(torch.accelerator, "device_index", lambda _: nullcontext())
     monkeypatch.setattr(history, "get_accelerator_view_from_cpu_tensor", lambda t: t)
     try:
@@ -87,6 +92,7 @@ def test_constructor_failure_closes_local_mapping_but_owner_unlinks(
         assert region.fd is None and region.mmap_obj is None
         assert mappings[0].closed
         assert len(unregisters) == int(failure == "registered_metadata")
+        assert len(cleared) == int(failure == "registration")
         assert Path(region.mmap_path).exists()  # Worker never owns unlink.
     finally:
         for region in regions:

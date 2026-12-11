@@ -16,6 +16,7 @@ import vllm.model_executor.layers.vocab_parallel_embedding as embedding_module
 import vllm.model_executor.parameter as parameter_module
 import vllm.models.qwen4_exp.common.ple as ple_common
 import vllm.models.qwen4_exp.nvidia.ple_layer as ple_module
+import vllm.utils.host_memory as host_memory
 from tests.utils import set_lazy_env
 from vllm.config import VllmConfig, set_current_vllm_config
 from vllm.model_executor.kernels.ple.ngram import Sm70PLENgramCapability
@@ -480,6 +481,11 @@ def _patch_cudart(
 ) -> _FakeCudart:
     cudart = _FakeCudart(register_error)
     monkeypatch.setattr(ple_module.torch.cuda, "cudart", lambda: cudart)
+    monkeypatch.setattr(
+        host_memory,
+        "clear_torch_cuda_last_error",
+        lambda: cudart.calls.append(("clear",)),
+    )
     monkeypatch.setattr(torch.Tensor, "is_pinned", lambda self: pinned)
     return cudart
 
@@ -505,7 +511,7 @@ def test_exact_pin_raises_when_registration_fails(monkeypatch) -> None:
 
     with pytest.raises(RuntimeError, match="cudaHostRegister"):
         ple_module._pin_host_tensor_exact(host)
-    assert [call[0] for call in cudart.calls] == ["register"]
+    assert [call[0] for call in cudart.calls] == ["register", "clear"]
 
 
 def test_exact_pin_refuses_a_table_torch_does_not_see_as_pinned(monkeypatch) -> None:

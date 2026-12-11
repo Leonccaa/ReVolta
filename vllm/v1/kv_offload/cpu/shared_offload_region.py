@@ -9,10 +9,8 @@ from pathlib import Path
 
 import torch
 
-from vllm.distributed.device_communicators.cuda_wrapper import (
-    clear_torch_cuda_last_error,
-)
 from vllm.logger import init_logger
+from vllm.utils.host_memory import unregister_host_range
 
 logger = init_logger(__name__)
 _SHM_DIR = Path("/dev/shm")
@@ -271,15 +269,12 @@ class SharedOffloadRegion:
     def cleanup(self) -> None:
         if self.is_pinned and self._base is not None:
             base_ptr = self._base.data_ptr()
-            result = torch.cuda.cudart().cudaHostUnregister(base_ptr)
-            if result.value != 0:
-                # Clear CUDA's last error: a later kernel launch check would
-                # raise it as its own.
-                clear_torch_cuda_last_error()
+            err = unregister_host_range(base_ptr)
+            if err != 0:
                 logger.warning(
                     "cudaHostUnregister failed for rank=%d (code=%d)",
                     self.rank,
-                    result.value,
+                    err,
                 )
             self.is_pinned = False
         # Release views before _base: each view holds a _base reference and a

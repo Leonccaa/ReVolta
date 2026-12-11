@@ -138,6 +138,13 @@ class Qwen4_35BA3BProfile(RevoltaModelProfile):
         (16, 350),
         (None, 1500),
     )
+    # The same on NCCL (no_p2p, e.g. the custom all-reduce off): graphs of up
+    # to 16 tokens took about 369 MiB per rank on two V100s. Larger sizes
+    # were not measured on NCCL.
+    TP2_MTP_PLANAR_KV_NCCL_GRAPH_TIERS: tuple[tuple[int | None, int], ...] = (
+        (16, 400),
+        (None, 1500),
+    )
 
     @classmethod
     def prefill_lane_defaults(cls, ctx: RevoltaProfileContext) -> dict[str, Any]:
@@ -309,7 +316,9 @@ class Qwen4_35BA3BProfile(RevoltaModelProfile):
                 )
                 if tensor_parallel_size == 2:
                     tp2_graph_reserve = _graph_reserve_tier(
-                        cls.TP2_MTP_PLANAR_KV_GRAPH_TIERS,
+                        cls.TP2_MTP_PLANAR_KV_NCCL_GRAPH_TIERS
+                        if interconnect_mode == "no_p2p"
+                        else cls.TP2_MTP_PLANAR_KV_GRAPH_TIERS,
                         max_cudagraph_capture_size,
                     )
         elif quantization == "fp8" and speculative_method == "dflash":
@@ -352,10 +361,8 @@ class Qwen4_35BA3BProfile(RevoltaModelProfile):
             hybrid_serving=hybrid_serving,
         )
         if tp2_graph_reserve is not None:
-            # Kept under no_p2p too: two V100s on NCCL captured the same 0.29
-            # GiB with Host KV (graphs up to 16 tokens), where the profiled
-            # peak the reserve would fall back to was 0.10 GiB. Larger sizes
-            # were not measured on NCCL.
+            # Kept under no_p2p too, with the NCCL tiers: there the profiled
+            # peak the reserve would fall back to was 0.10 GiB.
             defaults["VLLM_V2_CUDAGRAPH_MEM_MIB"] = str(tp2_graph_reserve)
         return defaults
 
@@ -468,10 +475,11 @@ class Qwen4_35BA3BProfile(RevoltaModelProfile):
 
 
 def _explicit_max_capture_size(vllm_config: "VllmConfig") -> int | None:
-    """The largest CUDA graph size the user configured, if any.
+    """The largest CUDA graph capture size known so far, if any.
 
-    The profile's second pass runs before VllmConfig fills in the default
-    capture sizes, so only configured sizes are known here.
+    The first resolved pass runs before VllmConfig fills in the default
+    capture sizes and sees only configured ones; the pass after the sizer
+    sees the final size.
     """
     compilation = vllm_config.compilation_config
     if compilation.max_cudagraph_capture_size is not None:

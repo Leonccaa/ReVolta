@@ -3071,17 +3071,25 @@ def test_qwen4_35b_admits_tp2_with_the_tp4_defaults(profile):
     assert os.environ
 
 
-@pytest.mark.parametrize("mode", ["pex_p2p", "no_p2p"])
 @pytest.mark.parametrize(
-    ("size", "reserve"),
-    [(16, 350), (17, 1500), (None, 1500)],
+    ("mode", "size", "reserve"),
+    [
+        ("pex_p2p", 16, 350),
+        ("pex_p2p", 17, 1500),
+        ("pex_p2p", None, 1500),
+        ("nvlink", 16, 350),
+        # NCCL (no_p2p, e.g. the custom all-reduce off) has its own tiers:
+        # its profiled peak undercounts the graphs.
+        ("no_p2p", 16, 400),
+        ("no_p2p", 17, 1500),
+        ("no_p2p", None, 1500),
+    ],
 )
 def test_qwen4_35b_tp2_graph_reserve_follows_the_largest_capture(
     profile, size, reserve, mode
 ):
-    # Tiers by the largest configured capture size; a larger size, or one not
-    # known yet, takes the next larger tier. On NCCL too (no_p2p, e.g. the
-    # custom all-reduce off): its profiled peak undercounts the graphs.
+    # Tiers by the largest capture size; a larger size, or one not known
+    # yet, takes the next larger tier.
     defaults = Qwen4_35BA3BProfile.env_defaults(
         _qwen4_35b("modelopt_fp4"),
         2,
@@ -3097,28 +3105,37 @@ def test_qwen4_35b_tp2_graph_reserve_follows_the_largest_capture(
 
 @pytest.mark.skip_global_cleanup
 @pytest.mark.parametrize(
-    ("explicit", "captures", "reserve"),
+    ("explicit", "captures", "graphs", "nccl", "reserve"),
     [
-        (None, None, "1500"),
-        ("800", None, "800"),
+        (None, None, False, False, "1500"),
+        ("800", None, False, False, "800"),
         # The 16 GB recipe: graphs of up to 16 tokens.
-        (None, [4, 8, 16], "350"),
-        ("200", [4, 8, 16], "200"),
+        (None, [4, 8, 16], False, False, "350"),
+        ("200", [4, 8, 16], False, False, "200"),
+        (None, [4, 8, 16], False, True, "400"),
+        # Default capture sizes, resolved after the KV dtype: two requests
+        # with MTP3 capture up to 16 tokens.
+        (None, None, True, False, "350"),
+        (None, None, True, True, "400"),
+        ("800", None, True, True, "800"),
     ],
 )
 def test_qwen4_35b_tp2_graph_reserve_through_the_engine_config(
-    profile, monkeypatch, tmp_path, explicit, captures, reserve
+    profile, monkeypatch, tmp_path, explicit, captures, graphs, nccl, reserve
 ):
     # Both profile calls (EngineArgs, then VllmConfig with the resolved KV
     # dtype and speculative method) leave the TP2 reserve in the environment;
-    # explicit capture sizes select the tier, and an explicit value still wins.
+    # the largest capture size, configured or resolved, selects the tier,
+    # and an explicit value still wins.
     from vllm.platforms import current_platform
 
-    # A V100 pair with the custom all-reduce, as measured. Without a GPU the
-    # platform turns it off and VllmConfig resolves no_p2p, which keeps the
-    # same tier.
+    # A V100 pair with the custom all-reduce, as measured, or NCCL with it
+    # turned off.
     monkeypatch.setattr(current_platform, "use_custom_allreduce", lambda: True)
     monkeypatch.setattr(current_platform, "device_count", lambda: 2)
+    if graphs:
+        # The CPU platform captures no graphs and sizes none.
+        monkeypatch.setattr(current_platform, "support_static_graph_mode", lambda: True)
     if explicit is not None:
         monkeypatch.setenv(GRAPH_RESERVE, explicit)
     args, context = hybrid_serving_args(
@@ -3136,7 +3153,9 @@ def test_qwen4_35b_tp2_graph_reserve_through_the_engine_config(
             ]
             if captures
             else []
-        ),
+        )
+        + (["--max-num-seqs", "2"] if graphs else [])
+        + (["--disable-custom-all-reduce"] if nccl else []),
         {"num_speculative_tokens": 3},
         serving=False,
     )
@@ -3153,6 +3172,8 @@ def test_qwen4_35b_tp2_graph_reserve_through_the_engine_config(
     assert config.parallel_config.tensor_parallel_size == 2
     assert config.cache_config.cache_dtype == "int8"
     assert config.speculative_config.method == "mtp"
+    if graphs:
+        assert config.compilation_config.max_cudagraph_capture_size == 16
     assert os.environ[GRAPH_RESERVE] == reserve
 
 

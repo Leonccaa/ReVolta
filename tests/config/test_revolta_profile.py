@@ -1098,7 +1098,7 @@ def test_engineargs_profile_precedes_actual_mtp_defaults(profile, monkeypatch):
 def test_hybrid_serving_environment_overrides(profile, monkeypatch):
     overrides = {
         "VLLM_SM70_QSA_GROUPED_LPT": "0",
-        "REVOLTA_SKINNY_MPLAN": "0",
+        "VLLM_SM70_GDN_SKINNY_MPLAN": "0",
         "VLLM_SM70_DFLASH2_FUSED_QKV_PACK": "0",
         "VLLM_SM70_AWQ_MOE_INT4_ZERO": "0",
     }
@@ -1113,7 +1113,6 @@ def test_hybrid_serving_environment_overrides(profile, monkeypatch):
         speculative_method="dflash",
     )
     assert all(os.environ.get(name) == value for name, value in overrides.items())
-    assert "VLLM_SM70_GDN_SKINNY_MPLAN" not in os.environ
 
 
 @pytest.mark.parametrize(("method", "qkv_pack"), [("dflash", "1"), ("mtp", None)])

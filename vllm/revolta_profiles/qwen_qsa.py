@@ -6,7 +6,6 @@ Each model class references these tables and helpers; the values a model
 takes alone stay in its class. No profile class inherits from another.
 """
 
-import os
 from collections.abc import Callable
 from typing import TYPE_CHECKING, Any
 
@@ -163,7 +162,7 @@ def add_interconnect_and_serving_defaults(
     hybrid_serving: bool,
 ) -> None:
     """The defaults after the format and model tiers, in their order."""
-    from vllm import envs, revolta_profile
+    from vllm import revolta_profile
 
     if interconnect_mode == "no_p2p":
         revolta_profile.drop_custom_ar_graph_reserve(defaults)
@@ -175,9 +174,6 @@ def add_interconnect_and_serving_defaults(
         defaults.update(HYBRID_SERVING_DEFAULTS)
         if speculative_method == "dflash":
             defaults.update(DFLASH_SERVING_DEFAULTS)
-        for alias, name in envs.PROMOTED_RESEARCH_ENVS.items():
-            if alias in os.environ:
-                defaults.pop(name, None)
 
 
 def apply_serving_arguments(

@@ -62,6 +62,17 @@ NOTES: dict[str, dict[str, str]] = {
         ),
         "metrics": "",
     },
+    "VLLM_SM70_HMX8_CE_BITS": {
+        "section": "research",
+        "since": "unreleased",
+        "range": "6, 8",
+        "tradeoff": (
+            "Bits per element of the SM70 H-MX8-CE packets. 6 (H-MX6) sends "
+            "2.56x fewer bytes than FP16 instead of 1.94x, with about 12 dB "
+            "more quantization noise; check output quality before using it."
+        ),
+        "metrics": "",
+    },
     "VLLM_SM70_HMX8_CE_LANE": {
         "section": "research",
         "since": "unreleased",

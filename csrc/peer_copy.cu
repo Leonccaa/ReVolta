@@ -435,7 +435,8 @@ void check_out(const torch::Tensor& input, const torch::Tensor& out,
 // The rounds are those of the pairwise collectives, and so is the rule that
 // no kernel waits for a peer: a rank packs into its own slot, the ranks meet
 // on the CPU, and each then copies its peer's packet to local memory before a
-// kernel unpacks it. A packet is 66 bytes per 128 bytes of float16.
+// kernel unpacks it. A packet is 66 bytes per 128 bytes of float16, or 50
+// with 6 bits per element (hmx8::packet_bits()).
 //
 // A reduce-scatter result is written from float32 partial sums, so it is
 // rounded once. An all-gather writes this rank's own rows from the packet it
@@ -445,13 +446,19 @@ using Half = __half;
 
 constexpr int64_t kBlock = hmx8::kBlockElems;
 
+// Bytes of one block's elements in a packet; its scale adds two.
+int64_t block_q_bytes() {
+  return static_cast<int64_t>(hmx8::packet_q_bytes(hmx8::packet_bits()));
+}
+
 int64_t packet_bytes(int64_t blocks) {
-  return static_cast<int64_t>(hmx8::packet_bytes(static_cast<size_t>(blocks)));
+  return static_cast<int64_t>(
+      hmx8::packet_bytes(static_cast<size_t>(blocks), hmx8::packet_bits()));
 }
 
 // Blocks of one row that a round carries when it carries `rows` rows.
 int64_t hmx8_piece_blocks(const Group& g, int64_t rows) {
-  return (g.capacity / rows - 256) / 66;
+  return (g.capacity / rows - 256) / (block_q_bytes() + 2);
 }
 
 // Whether `rows` (the per-rank rows, `row_numel` elements each, read from
@@ -484,7 +491,7 @@ struct Packet {
 
 Packet packet_at(char* base, int64_t blocks) {
   return {reinterpret_cast<int8_t*>(base),
-          reinterpret_cast<Half*>(base + blocks * kBlock)};
+          reinterpret_cast<Half*>(base + blocks * block_q_bytes())};
 }
 
 char* staging_at(const Group& g, int64_t rank, int64_t offset) {
@@ -500,7 +507,8 @@ void copy_bytes(cudaStream_t stream, char* dst, const char* src,
 void hmx8_decode(cudaStream_t stream, char* packet, Half* dst, int64_t blocks) {
   const Packet p = packet_at(packet, blocks);
   hmx8::hmx8_decode_kernel<<<hmx8_grid(blocks), hmx8::kThreadsPerCta, 0,
-                             stream>>>(p.q, p.s, dst, static_cast<int>(blocks));
+                             stream>>>(p.q, p.s, dst, static_cast<int>(blocks),
+                                       hmx8::packet_bits());
   C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
@@ -538,14 +546,15 @@ void reduce_scatter_hmx8(const Group& g, const torch::Tensor& parts,
       const Round round = begin_round(g);
       const Packet send = packet_at(staging_at(g, g.rank, round.offset), n);
       hmx8::hmx8_encode_kernel<<<grid, hmx8::kThreadsPerCta, 0, stream>>>(
-          row(peer, block), send.q, send.s, blocks);
+          row(peer, block), send.q, send.s, blocks, hmx8::packet_bits());
       C10_CUDA_KERNEL_LAUNCH_CHECK();
       finish_round(g, round);
       copy_bytes(stream, recv, staging_at(g, peer, round.offset),
                  packet_bytes(n));
       const Packet theirs = packet_at(recv, n);
       hmx8::hmx8_scatter_tp2_kernel<<<grid, hmx8::kThreadsPerCta, 0, stream>>>(
-          row(g.rank, block), theirs.q, theirs.s, dst + block * kBlock, blocks);
+          row(g.rank, block), theirs.q, theirs.s, dst + block * kBlock, blocks,
+          hmx8::packet_bits());
       C10_CUDA_KERNEL_LAUNCH_CHECK();
       continue;
     }
@@ -554,10 +563,11 @@ void reduce_scatter_hmx8(const Group& g, const torch::Tensor& parts,
     const Round first = begin_round(g);
     Packet send = packet_at(staging_at(g, g.rank, first.offset), 2 * n);
     hmx8::hmx8_encode_kernel<<<grid, hmx8::kThreadsPerCta, 0, stream>>>(
-        row(near, block), send.q, send.s, blocks);
+        row(near, block), send.q, send.s, blocks, hmx8::packet_bits());
     C10_CUDA_KERNEL_LAUNCH_CHECK();
     hmx8::hmx8_encode_kernel<<<grid, hmx8::kThreadsPerCta, 0, stream>>>(
-        row(diagonal, block), send.q + n * kBlock, send.s + n, blocks);
+        row(diagonal, block), send.q + n * block_q_bytes(), send.s + n, blocks,
+        hmx8::packet_bits());
     C10_CUDA_KERNEL_LAUNCH_CHECK();
     finish_round(g, first);
     copy_bytes(stream, recv, staging_at(g, near, first.offset),
@@ -570,7 +580,7 @@ void reduce_scatter_hmx8(const Group& g, const torch::Tensor& parts,
     hmx8::hmx8_scatter_pix_tp4_kernel<<<hmx8_grid(2 * n), hmx8::kThreadsPerCta,
                                         0, stream>>>(
         row(g.rank, block), row(far, block), theirs.q, theirs.s,
-        partial.data_ptr<float>(), send.q, send.s, blocks);
+        partial.data_ptr<float>(), send.q, send.s, blocks, hmx8::packet_bits());
     C10_CUDA_KERNEL_LAUNCH_CHECK();
     finish_round(g, second);
     copy_bytes(stream, recv, staging_at(g, far, second.offset),
@@ -579,7 +589,7 @@ void reduce_scatter_hmx8(const Group& g, const torch::Tensor& parts,
     hmx8::hmx8_scatter_final_tp4_kernel<<<grid, hmx8::kThreadsPerCta, 0,
                                           stream>>>(
         partial.data_ptr<float>(), theirs.q, theirs.s, dst + block * kBlock,
-        blocks);
+        blocks, hmx8::packet_bits());
     C10_CUDA_KERNEL_LAUNCH_CHECK();
   }
 }
@@ -613,9 +623,9 @@ void gather_hmx8(const Group& g, const torch::Tensor& input,
     char* mine = staging_at(g, g.rank, first.offset);
     const Packet send = packet_at(mine, n);
     hmx8::hmx8_encode_local_kernel<<<hmx8_grid(n), hmx8::kThreadsPerCta, 0,
-                                     stream>>>(src + block * kBlock, send.q,
-                                               send.s, row(g.rank, block),
-                                               static_cast<int>(n));
+                                     stream>>>(
+        src + block * kBlock, send.q, send.s, row(g.rank, block),
+        static_cast<int>(n), hmx8::packet_bits());
     C10_CUDA_KERNEL_LAUNCH_CHECK();
     finish_round(g, first);
     if (world == 2) {

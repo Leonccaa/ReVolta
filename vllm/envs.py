@@ -21,6 +21,7 @@ if TYPE_CHECKING:
     VLLM_SM70_E4M3_LONG_ATTENTION: str | None = None
     VLLM_SM70_HMX8_CE_ALLREDUCE: bool = False
     VLLM_SM70_HMX8_CE_ALLOW_NVLINK: bool = False
+    VLLM_SM70_HMX8_CE_BITS: int = 8
     VLLM_SM70_HMX8_CE_LANE: bool = True
     VLLM_SM70_HMX8_CE_MIN_BYTES: int | None = None
     VLLM_SM70_HMX8_CE_PIX_ORDER: str | None = None
@@ -7970,6 +7971,22 @@ environment_variables: dict[str, Callable[[], Any]] = {
         declared_default="False",
         effective_default="False",
         automatic_conditions=("Never enabled automatically; opt-in only.",),
+        acceleration_paths=("SM70 collectives",),
+        user_visible=True,
+    ),
+    "VLLM_SM70_HMX8_CE_BITS": env_var(
+        lambda: 6 if os.getenv("VLLM_SM70_HMX8_CE_BITS", "8").strip() == "6" else 8,
+        description=(
+            "Bits per element of the SM70 H-MX8-CE packets: 8, or 6 (H-MX6: "
+            "2.56x instead of 1.94x fewer bytes on the link, about 12 dB "
+            "more quantization noise). Read by the native code as well."
+        ),
+        category="configuration",
+        declared_default="8",
+        effective_default="8",
+        automatic_conditions=(
+            "Active when SM70 H-MX8-CE is enabled (VLLM_SM70_HMX8_CE_ALLREDUCE=1).",
+        ),
         acceleration_paths=("SM70 collectives",),
         user_visible=True,
     ),
@@ -20846,6 +20863,7 @@ def compile_factors(speculative_config: Any = None) -> dict[str, object]:
         "VLLM_SM70_NVLINK_HC",
         "VLLM_SM70_HMX8_CE_ALLREDUCE",
         "VLLM_SM70_HMX8_CE_ALLOW_NVLINK",
+        "VLLM_SM70_HMX8_CE_BITS",
         "VLLM_SM70_HMX8_CE_LANE",
         "VLLM_SM70_HMX8_CE_MIN_BYTES",
         "VLLM_SM70_HMX8_CE_PIX_ORDER",

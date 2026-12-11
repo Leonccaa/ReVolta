@@ -49,6 +49,7 @@ import torch
 import torch.distributed as dist
 from torch.distributed import ProcessGroup
 
+import vllm.envs as envs
 from vllm.logger import init_logger
 
 from .base_device_communicator import DeviceCommunicatorBase
@@ -252,7 +253,9 @@ class PeerCopyCommunicator(DeviceCommunicatorBase):
             world,
             self.capacity >> 20,
             "native" if self.native else "Python",
-            f"from {self.hmx8_min_bytes} bytes" if self.hmx8_min_bytes >= 0 else "off",
+            f"from {self.hmx8_min_bytes} bytes, {envs.VLLM_SM70_HMX8_CE_BITS} bits"
+            if self.hmx8_min_bytes >= 0
+            else "off",
         )
 
     def _map_shared_file(self, nbytes: int) -> mmap.mmap:

@@ -203,8 +203,9 @@ class Sm70Hmx8CeCommunicator:
         self.disabled = False
         logger.info(
             "SM70 H-MX8-CE Copy-Engine all-reduce enabled "
-            "(TP%d, pix_order=%s, pcie=x%d, min_bytes=%d, "
+            "(%d bits, TP%d, pix_order=%s, pcie=x%d, min_bytes=%d, "
             "reduce_scatter/all_gather=%s, workspace=%.2f MiB/GPU).",
+            envs.VLLM_SM70_HMX8_CE_BITS,
             world_size,
             pix_order,
             link_width,

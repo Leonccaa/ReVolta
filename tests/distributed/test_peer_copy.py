@@ -4,6 +4,7 @@
 IPC transport when a GPU is present (every rank may share one GPU)."""
 
 import multiprocessing
+import os
 import time
 from typing import Any
 
@@ -227,6 +228,9 @@ def _hmx8_worker(comm: PeerCopyCommunicator) -> None:
     and reduced tensors are the same bits on every rank."""
     world, rank, device = comm.world_size, comm.rank, comm.device
     assert comm.native and comm.hmx8_min_bytes == 0
+    # 6 bits an element (H-MX6) is about 12 dB noisier than 8.
+    six = os.environ.get("VLLM_SM70_HMX8_CE_BITS") == "6"
+    close, reduced_close = (23, 20) if six else (35, 30)
     # With the small capacity the second shape takes several rounds a row.
     for rows, width in ((4, 256), (52, 320)):
         shape = (world * rows, width)
@@ -238,7 +242,7 @@ def _hmx8_worker(comm: PeerCopyCommunicator) -> None:
         got = comm.reduce_scatter(x, dim=0)
         assert got.shape == share.shape and got.dtype == torch.float16
         assert not torch.equal(got.cpu().double(), share)
-        assert _snr_db(got.cpu(), share) > 35
+        assert _snr_db(got.cpu(), share) > close
         out = torch.empty_like(got)
         comm.reduce_scatter_out(x, out, 0)
         assert torch.equal(out, got)
@@ -250,7 +254,7 @@ def _hmx8_worker(comm: PeerCopyCommunicator) -> None:
         every = torch.cat(inputs, dim=0)
         assert gathered.shape == every.shape
         assert not torch.equal(gathered.cpu(), every)
-        assert _snr_db(gathered.cpu(), every) > 35
+        assert _snr_db(gathered.cpu(), every) > close
         assert _same_on_every_rank(comm, gathered)
         out = torch.empty_like(gathered)
         comm.all_gather_out(x, out, 0)
@@ -259,7 +263,7 @@ def _hmx8_worker(comm: PeerCopyCommunicator) -> None:
         reduced = comm.all_reduce(x)
         assert reduced.shape == x.shape
         assert not torch.equal(reduced.cpu().double(), exact)
-        assert _snr_db(reduced.cpu(), exact) > 30
+        assert _snr_db(reduced.cpu(), exact) > reduced_close
         assert _same_on_every_rank(comm, reduced)
         out = torch.empty_like(reduced)
         comm.all_reduce_out(x, out)
@@ -285,7 +289,10 @@ def _hmx8_worker(comm: PeerCopyCommunicator) -> None:
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
 @pytest.mark.parametrize("world_size", [2, 4])
 @pytest.mark.parametrize("capacity_bytes", [8192, 1 << 20])
-def test_hmx8_packets_on_cuda(world_size, capacity_bytes):
+@pytest.mark.parametrize("bits", ["8", "6"])
+def test_hmx8_packets_on_cuda(monkeypatch, world_size, capacity_bytes, bits):
+    # The ranks' processes read it when they first pack.
+    monkeypatch.setenv("VLLM_SM70_HMX8_CE_BITS", bits)
     _run(
         _hmx8_worker,
         world_size,

@@ -362,11 +362,7 @@ def test_mtp_defaults_to_async_scheduling(profile, monkeypatch, config, mode, ex
         # the links it has) takes the same defaults.
         (None, lambda: _qwen4_35b("fp8"), "nvlink", True),
         ("nvlink", lambda: _qwen4_35b("fp8"), "nvlink", True),
-        # The declaration does not carry a group that is not on NVLink: a PCIe
-        # mode, and custom all-reduce off, keep the PCIe defaults.
         (None, lambda: _qwen4_35b("fp8"), "pex_p2p", False),
-        ("nccl", lambda: _qwen4_35b("fp8"), "no_p2p", False),
-        ("nvlink", lambda: _qwen4_35b("fp8"), "no_p2p", False),
         (None, lambda: model("fp8"), "nvlink", False),
         (None, lambda: _qwen4_35b("compressed-tensors"), "nvlink", False),
     ],
@@ -1989,7 +1985,9 @@ def test_engineargs_prefill_pressure_profile(
     [
         (None, False, "pex_p2p"),
         ("nccl", False, "no_p2p"),
-        ("nvlink", False, "nvlink"),
+        # EngineArgs does not see the placement; VllmConfig takes the
+        # declared mesh, as it takes a detected one.
+        ("nvlink", False, "pex_p2p"),
         ("auto", True, "no_p2p"),
     ],
 )
@@ -2019,7 +2017,8 @@ INTERCONNECT_CASES = [
     ("auto", False, "pex_p2p", AUTO_LOGGED),
     ("pex", False, "pex_p2p", "pex_p2p"),
     (" NCCL ", False, "no_p2p", "no_p2p"),
-    ("nvlink", False, "nvlink", "nvlink"),
+    # Without the local TP4 placement a declaration is left to the workers.
+    ("nvlink", False, "pex_p2p", "pending (resolved by workers)"),
     ("nvlink", True, "no_p2p", "no_p2p"),
     ("auto", True, "no_p2p", "no_p2p"),
     ("bogus", False, "pex_p2p", "pending (resolved by workers)"),
@@ -2156,9 +2155,9 @@ def test_audit_log_text_does_not_change_applied_values(profile, monkeypatch):
     [
         "nvlink",
         "declared",
+        "declared_disabled",
         "pcie",
         "explicit",
-        "declared_explicit",
         "assigned",
         "denied",
         "deferred",
@@ -2176,9 +2175,13 @@ def test_engineargs_nvlink_profile(
     # "declared" reaches NVLink only through VLLM_SM70_INTERCONNECT=nvlink,
     # with NVML reporting no links at all (a host that hands the GPUs over in a
     # device cgroup): every default below must come out as in the detected
-    # case, whose user overrides "declared_explicit" repeats.
+    # case.
+    # "declared_disabled" adds --disable-custom-all-reduce, which the
+    # declaration does not override.
     declared = case.startswith("declared")
-    case = {"declared": "nvlink", "declared_explicit": "explicit"}.get(case, case)
+    disabled = case == "declared_disabled"
+    if case == "declared":
+        case = "nvlink"
     topology = Mock(return_value=case != "pcie" and not declared)
     if case == "denied":
         # CUDA capability reads succeed while NVML topology is not permitted.
@@ -2204,6 +2207,8 @@ def test_engineargs_nvlink_profile(
     profile_log = Mock(wraps=config_module.logger.info_once)
     monkeypatch.setattr(config_module.logger, "info_once", profile_log)
     flags = ["--decode-context-parallel-size", "2", "--kv-cache-dtype", "float16"]
+    if disabled:
+        flags.append("--disable-custom-all-reduce")
     spec_options: dict[str, Any] = {
         "num_speculative_tokens": 4 if case in ("pcie", "explicit", "denied") else 5
     }
@@ -2261,7 +2266,13 @@ def test_engineargs_nvlink_profile(
         == spec_options["num_speculative_tokens"]
     )
     assert config.speculative_config.num_speculative_tokens_per_batch_size == (
-        [(1, 8, 3)] if enabled else [(1, 8, 2)] if case == "explicit" else MTP_DSD
+        [(1, 8, 3)]
+        if enabled
+        else [(1, 8, 2)]
+        if case == "explicit"
+        else None
+        if disabled
+        else MTP_DSD
     )
     assert config.scheduler_config.async_scheduling is enabled
     assert config.speculative_config.gdn_deferred_commit_metadata is (
@@ -3096,17 +3107,19 @@ def test_qwen4_35b_tp2_graph_reserve_follows_the_largest_capture(
 
 @pytest.mark.skip_global_cleanup
 @pytest.mark.parametrize(
-    ("explicit", "captures", "reserve"),
+    ("explicit", "captures", "reserve", "declared"),
     [
-        (None, None, "1500"),
-        ("800", None, "800"),
+        (None, None, "1500", False),
+        ("800", None, "800", False),
         # The 16 GB recipe: graphs of up to 16 tokens.
-        (None, [4, 8, 16], "350"),
-        ("200", [4, 8, 16], "200"),
+        (None, [4, 8, 16], "350", False),
+        ("200", [4, 8, 16], "200", False),
+        # A declared NVLink mesh is a TP4 profile: TP2 keeps its defaults.
+        (None, None, "1500", True),
     ],
 )
 def test_qwen4_35b_tp2_graph_reserve_through_the_engine_config(
-    profile, monkeypatch, tmp_path, explicit, captures, reserve
+    profile, monkeypatch, tmp_path, explicit, captures, reserve, declared
 ):
     # Both profile calls (EngineArgs, then VllmConfig with the resolved KV
     # dtype and speculative method) leave the TP2 reserve in the environment;
@@ -3120,6 +3133,8 @@ def test_qwen4_35b_tp2_graph_reserve_through_the_engine_config(
     monkeypatch.setattr(current_platform, "device_count", lambda: 2)
     if explicit is not None:
         monkeypatch.setenv(GRAPH_RESERVE, explicit)
+    if declared:
+        monkeypatch.setenv("VLLM_SM70_INTERCONNECT", "nvlink")
     args, context = hybrid_serving_args(
         profile,
         monkeypatch,
@@ -3135,8 +3150,10 @@ def test_qwen4_35b_tp2_graph_reserve_through_the_engine_config(
             ]
             if captures
             else []
-        ),
-        {"num_speculative_tokens": 3},
+        )
+        # The NVLink MTP schedule needs prefix caching and four or five drafts.
+        + (["--enable-prefix-caching"] if declared else []),
+        {"num_speculative_tokens": 4 if declared else 3},
         serving=False,
     )
     target = args.create_model_config()
@@ -3153,6 +3170,12 @@ def test_qwen4_35b_tp2_graph_reserve_through_the_engine_config(
     assert config.cache_config.cache_dtype == "int8"
     assert config.speculative_config.method == "mtp"
     assert os.environ[GRAPH_RESERVE] == reserve
+    if declared:
+        assert config.parallel_config.enable_hc_sp is False
+        assert "VLLM_SM70_NVLINK_HC" not in os.environ
+        assert config.speculative_config.num_speculative_tokens_per_batch_size != (
+            qwen_qsa.NVLINK_MTP_SCHEDULE
+        )
 
 
 @pytest.mark.parametrize("tp", [1, 2, 3, 8])

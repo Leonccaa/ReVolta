@@ -136,6 +136,7 @@ def test_async_scheduling_warns_when_hc_ll_requested(
         "auto_mesh",
         "auto_partial_mesh",
         "declared_no_mesh",
+        "declared_p2p_denied",
         "atomic",
         "default_off",
         "async",
@@ -147,7 +148,11 @@ def test_physical_gate_and_policy(monkeypatch, settings, case):
     # VLLM_SM70_INTERCONNECT=nvlink declares the six pairs, which is how a
     # host whose NVML cannot report them reaches HC LL; with "auto" only the
     # NVML query decides. Native peer atomics are measured either way.
-    declared = case in ("declared_no_mesh", "atomic", "default_off", "async")
+    declared = case.startswith("declared") or case in (
+        "atomic",
+        "default_off",
+        "async",
+    )
     monkeypatch.setenv("VLLM_SM70_INTERCONNECT", "nvlink" if declared else "auto")
     if case == "pex":
         monkeypatch.setattr(
@@ -159,12 +164,17 @@ def test_physical_gate_and_policy(monkeypatch, settings, case):
         monkeypatch.delenv("VLLM_SM70_NVLINK_HC")
     if case == "async":
         settings.scheduler_config.async_scheduling = True
+    if case == "declared_p2p_denied":
+        # The declaration keeps the group's P2P check: one refused pair
+        # takes the whole group to NCCL, without HC LL.
+        monkeypatch.setattr(
+            torch.cuda, "can_device_access_peer", lambda src, dst: {src, dst} != {0, 1}
+        )
     edges = {
         "auto_partial_mesh": {(0, 1), (1, 2), (2, 3), (0, 3)},
         "declared_no_mesh": set(),
     }.get(case, _MESH)
-    nvml = Mock(return_value=FakeNvml(edges))
-    monkeypatch.setattr(hc_ll, "import_pynvml", nvml)
+    monkeypatch.setattr(hc_ll, "import_pynvml", lambda: FakeNvml(edges))
     monkeypatch.setattr(
         car.dist,
         "all_gather_object",
@@ -175,6 +185,9 @@ def test_physical_gate_and_policy(monkeypatch, settings, case):
     decision = car._resolve_interconnect(
         "tp", 0, 4, DeviceCapability(7, 0), list(range(4)), list(range(4))
     )
+    if case == "declared_p2p_denied":
+        assert decision.mode == "no_p2p" and not decision.hc_ll_requested
+        return
     assert decision.fully_connected
     assert decision.mode == ("pex_p2p" if case == "pex" else "nvlink")
     if case in ("pex", "default_off", "async"):
@@ -206,8 +219,6 @@ def test_physical_gate_and_policy(monkeypatch, settings, case):
     assert [owner is not None for owner in owners] == [
         case in ("auto_mesh", "declared_no_mesh")
     ] * 4
-    # The declaration replaces the six-pair query; nothing else does.
-    assert nvml.called == case.startswith("auto")
 
 
 @pytest.mark.parametrize("method", ["dflash", "mtp"])

@@ -2226,7 +2226,7 @@ class VllmConfig:
                 ),
             )
             interconnect_mode = ctx.interconnect_mode
-            if device_ids or interconnect_mode == "nvlink":
+            if device_ids:
                 topology_mode = interconnect_mode
             if ctx.admitted:
                 revolta_profile_enabled = True

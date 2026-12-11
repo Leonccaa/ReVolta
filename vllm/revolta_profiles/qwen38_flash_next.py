@@ -141,7 +141,6 @@ class Qwen38FlashNextProfile(RevoltaModelProfile):
     def nvlink_auto_profile(cls, model_config: Any, mode: "InterconnectMode") -> bool:
         from vllm import revolta_profile
 
-        # A detected mesh or a declared one; see RevoltaModelProfile.
         return mode == "nvlink" and (
             getattr(model_config, "quantization", None) == "awq"
             or revolta_profile.has_nvfp4_weights(model_config)

@@ -234,7 +234,6 @@ class Qwen4_35BA3BProfile(RevoltaModelProfile):
     def nvlink_auto_profile(cls, model_config: Any, mode: "InterconnectMode") -> bool:
         from vllm import revolta_profile
 
-        # A detected mesh or a declared one; see RevoltaModelProfile.
         quantization = getattr(model_config, "quantization", None)
         return mode == "nvlink" and (
             quantization == "awq"

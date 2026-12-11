@@ -7979,14 +7979,14 @@ environment_variables: dict[str, Callable[[], Any]] = {
             "detects NVLink, then the narrow PIX/PXB PEX topology with fresh "
             "all-peer IPC validation; pex bypasses topology but still requires "
             "fresh P2P and retains the PCIe payload/graph limits; nccl disables "
-            "custom AR; nvlink forces the upstream fully-connected path, still "
-            "checks P2P, and takes the NVLink profile defaults. Auto preserves "
-            "the legacy PCIe-switch switch; explicit modes override it. "
-            "disable-custom-all-reduce wins. Use an explicit mode for "
-            "diagnostics or unavailable NVML; auto is the safe default. On "
-            "PCIe-only SM70 TP2, auto and pex require PIX/PXB and fresh IPC and "
-            "enable only captured FP16 push. The nccl mode also disables PCIe "
-            "push on SM70 TP2."
+            "custom AR; nvlink forces the upstream fully-connected path but "
+            "still checks P2P, and takes the NVLink profile on local TP4. "
+            "Auto preserves the legacy PCIe-switch switch; "
+            "explicit modes override it. disable-custom-all-reduce wins. "
+            "Use an explicit mode for diagnostics or unavailable NVML; auto "
+            "is the safe default. On PCIe-only SM70 TP2, auto and pex require "
+            "PIX/PXB and fresh IPC and enable only captured FP16 push. "
+            "The nccl mode also disables PCIe push on SM70 TP2."
         ),
         category="configuration",
         declared_default="auto",

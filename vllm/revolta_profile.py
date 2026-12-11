@@ -229,7 +229,9 @@ def frontend_interconnect_mode(
         # Workers honor the override on TP4 only; elsewhere they still use the
         # custom all-reduce where the topology allows it.
         return "no_p2p"
-    if requested == "nvlink":
+    if requested == "nvlink" and device_ids:
+        # A declared mesh takes the NVLink profile where auto could detect
+        # one: local, single-replica TP4.
         return "nvlink"
     if requested == "auto" and device_ids:
         try:

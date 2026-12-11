@@ -3127,10 +3127,6 @@ def test_qwen4_35b_tp2_graph_reserve_through_the_engine_config(
     monkeypatch.setattr(current_platform, "device_count", lambda: 2)
     if graphs:
         # The SM70 compile graph path, with the GPU checks stubbed.
-        monkeypatch.setenv("VLLM_SM70_FLASH_V100_0DOT3_COMPILE_GRAPH", "1")
-        monkeypatch.setenv("VLLM_SM70_FLASH_ATTN_V100", "1")
-        monkeypatch.setattr(current_platform, "is_cuda", lambda: True)
-        monkeypatch.setattr(current_platform, "support_static_graph_mode", lambda: True)
         monkeypatch.setattr(current_platform, "check_and_update_config", lambda _: None)
         monkeypatch.setattr(
             current_platform,

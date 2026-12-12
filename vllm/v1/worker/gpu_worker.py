@@ -66,6 +66,7 @@ from vllm.utils.gc_utils import freeze_gc_heap, maybe_attach_gc_debug_callback
 from vllm.utils.mem_constants import GiB_bytes
 from vllm.utils.mem_utils import MemorySnapshot, format_gib, memory_profiling
 from vllm.utils.torch_utils import (
+    current_stream,
     set_high_precision_cuda_matmul_defaults,
     set_random_seed,
 )
@@ -456,6 +457,8 @@ class Worker(WorkerBase):
 
             self.device = torch.device(f"cuda:{self.local_rank}")
             torch.accelerator.set_device_index(self.device)
+            # Select the dedicated stream before the runner caches its main stream.
+            current_stream()
 
             current_platform.check_if_supports_dtype(self.model_config.dtype)
 

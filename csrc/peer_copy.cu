@@ -186,22 +186,19 @@ torch::Tensor slot(const Group& g, int64_t rank, int64_t offset, int64_t numel,
       .view(like.scalar_type());
 }
 
-// Publish `payload` (at most one slot) and return the slot offset. On return
-// every rank's payload of this round is readable at that offset.
-int64_t exchange(const Group& g, const torch::Tensor& payload) {
-  const int64_t round = load(g.seq() + g.rank) + 1;
-  const int64_t offset = (round % 2) * g.capacity;
-  // The event is about to move to the current stream: the pulls of the
-  // previous round, if queued on another one, have to finish first.
-  const auto start = Clock::now();
+// The event is about to move to the current stream: the pulls of the
+// previous round, if queued on another one, have to finish first.
+void settle_stream(const Group& g) {
   if (g.cuda() && *g.event() != nullptr &&
       *g.event_stream() !=
           at::cuda::getCurrentCUDAStream(g.staging[0].get_device()).stream()) {
     wait_local(g);
   }
-  slot(g, g.rank, offset, payload.numel(), payload)
-      .view(payload.sizes())
-      .copy_(payload);
+}
+
+// Finish this rank's work queued on the current stream, then meet every rank
+// in `round`.
+void publish(const Group& g, int64_t round, Clock::time_point start) {
   mark(g);
   wait_local(g);
   g.stats()->local_ns += ns_since(start);
@@ -211,6 +208,19 @@ int64_t exchange(const Group& g, const torch::Tensor& payload) {
     confirm(g, round);
   }
   g.stats()->rounds += 1;
+}
+
+// Publish `payload` (at most one slot) and return the slot offset. On return
+// every rank's payload of this round is readable at that offset.
+int64_t exchange(const Group& g, const torch::Tensor& payload) {
+  const int64_t round = load(g.seq() + g.rank) + 1;
+  const int64_t offset = (round % 2) * g.capacity;
+  const auto start = Clock::now();
+  settle_stream(g);
+  slot(g, g.rank, offset, payload.numel(), payload)
+      .view(payload.sizes())
+      .copy_(payload);
+  publish(g, round, start);
   return offset;
 }
 
@@ -694,6 +704,28 @@ void reduce_scatter_out(int64_t header, int64_t rank, double timeout_s,
   reduce_scatter_rows(g, input.contiguous().view({world, -1}), out);
 }
 
+// A round with no payload: on return every rank's work queued on its current
+// stream before the call has finished. Returns the round.
+int64_t sync(int64_t header, int64_t rank, double timeout_s, int64_t capacity,
+             std::vector<torch::Tensor> staging) {
+  const std::vector<int64_t> no_side_streams;
+  const Group g{reinterpret_cast<char*>(header),
+                rank,
+                timeout_s,
+                capacity,
+                0,
+                -1,
+                -1,
+                staging,
+                no_side_streams};
+  const CallTimer timer{g.stats()};
+  const int64_t round = load(g.seq() + g.rank) + 1;
+  const auto start = Clock::now();
+  settle_stream(g);
+  publish(g, round, start);
+  return round;
+}
+
 // Wait for this rank's queued work on staging memory and drop its event.
 void close_group(int64_t header, int64_t rank) {
   auto* event = reinterpret_cast<cudaEvent_t*>(reinterpret_cast<char*>(header) +
@@ -748,5 +780,9 @@ TORCH_LIBRARY_FRAGMENT(_C, m) {
       "Tensor[] staging, int[] side_streams, Tensor input, "
       "Tensor(a!) out) -> ()",
       &reduce_scatter_out);
+  m.def(
+      "peer_copy_sync(int header, int rank, float timeout_s, int capacity, "
+      "Tensor[] staging) -> int",
+      &sync);
   m.def("peer_copy_close(int header, int rank) -> ()", &close_group);
 }

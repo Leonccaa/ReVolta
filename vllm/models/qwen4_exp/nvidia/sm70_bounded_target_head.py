@@ -36,9 +36,6 @@ from vllm.triton_utils import tl, triton
 
 logger = init_logger(__name__)
 KEEP = 128
-# On V100 the bounded search beats the dense head up to 12 rows; at 24 rows
-# it is already slower even when every row certifies.
-_MAX_BOUNDED_ROWS = 12
 
 
 @triton.jit
@@ -434,9 +431,10 @@ class MTPBoundedTargetHead(nn.Module):
     """Preserve the dense head while owning the QPN8 search weights."""
 
     @torch.inference_mode()
-    def __init__(self, head: nn.Module):
+    def __init__(self, head: nn.Module, max_rows: int):
         super().__init__()
         self.head = head
+        self.max_rows = max_rows
         self.shard_indices = head.shard_indices
         self.start = self.shard_indices.org_vocab_start_index
         codes, scales, coefficients = _prepare_proposal(head.weight.detach())
@@ -461,7 +459,7 @@ class MTPBoundedTargetHead(nn.Module):
 
     def maybe_get_sm70_lm_head_top1_pair(self, hidden_states, bias=None):
         # Larger batches keep the dense head, which is faster there.
-        if bias is not None or not 1 <= hidden_states.shape[0] <= _MAX_BOUNDED_ROWS:
+        if bias is not None or not 1 <= hidden_states.shape[0] <= self.max_rows:
             return None
         return _bounded_pair(
             hidden_states,
@@ -495,7 +493,8 @@ def prepare_mtp_bounded_target_head(
         or speculative.draft_sample_method == "probabilistic"
     ):
         return None
-    prepared = MTPBoundedTargetHead(head)
+    head_config = config.kernel_config.sm70_head
+    prepared = MTPBoundedTargetHead(head, head_config.mtp_bounded_max_rows)
     logger.info_once(
         "SM70 MTP bounded target head prepared with original FP16 scoring "
         "and device-side full-vocabulary fallback."

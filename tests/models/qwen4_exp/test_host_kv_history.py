@@ -25,9 +25,11 @@ import torch
 from vllm.models.qwen4_exp.nvidia.host_kv import LayerScales
 from vllm.models.qwen4_exp.nvidia.host_kv.attention import SparseAttentionPlan
 from vllm.models.qwen4_exp.nvidia.host_kv.history import (
+    HostHistoryRunnerView,
     HostHistoryShape,
     HostHistoryStore,
     for_each_pass,
+    for_each_union_window,
 )
 from vllm.models.qwen4_exp.nvidia.host_kv.pool import UnsupportedHostKVConfig
 
@@ -437,11 +439,13 @@ def test_m6b_leased_pages_restore_into_history_ids_without_transferring_ownershi
     assert not pool._leases
 
 
-def _planar_history_roundtrip(device, rank):
+def _planar_history_roundtrip(
+    device, rank, replicas=1, *, mtp=False, layer_id=1, lane=False
+):
     from uuid import uuid4
 
     from vllm.v1.attention.kv_codecs import INT8 as codec
-    from vllm.v1.kv_offload.host.region import HostRegionLayout
+    from vllm.v1.kv_offload.host.region import HostRegionLayout, HostRegionOwner
 
     shape = _shape(
         blocks=6,
@@ -451,21 +455,40 @@ def _planar_history_roundtrip(device, rank):
         kv_heads=2,
         head_dim=256,
         dtype=codec.storage_dtype,
-        dcp_world_size=2,
-        dcp_rank=rank,
+        dcp_world_size=2 if replicas == 1 else 1,
+        dcp_rank=rank if replicas == 1 else 0,
         interleave=2,
         layout_cache_dtype=codec.name,
+        staged_writethrough=replicas == 2,
     )
-    layout = HostRegionLayout(uuid4().hex, 8, 2, shape.page_bytes, (96,))
-    owner = layout.open(None)
+    subpage_bytes = shape.page_size_bytes(8)
+    physical_layers = 3 if mtp else 2
+    layer_slot = 2 if mtp and layer_id == 1 and rank % 2 else layer_id
+    layout = HostRegionLayout(
+        uuid4().hex,
+        8,
+        2 * replicas,
+        shape.kernel_blocks_per_block * physical_layers * subpage_bytes,
+        (96,),
+        replicas=replicas,
+        private_main_layers=(1,) if mtp else (),
+    )
+    owner = HostRegionOwner(layout)
     store = HostHistoryStore(
         shape,
-        ["l0", "l1"],
+        ["l0", "mtp.l1" if mtp else "l1"],
         device=device,
         region_layout=layout,
         rank=rank,
     )
-    layer = store.layer("l1")
+    # The prefill lane writes and gathers through its view of the store.
+    runner = HostHistoryRunnerView(store, store.shape.max_write_rows) if lane else store
+    layer = runner.layers[layer_id]
+    if lane:
+        main = store.layers[layer_id]
+        assert layer.host_slot == main.host_slot == layer_slot
+        assert layer.host_view.data_ptr() == main.host_view.data_ptr()
+        assert layer.host_view.stride() == main.host_view.stride()
 
     def compare(actual, expected):
         assert actual.shape == expected.shape, "INCOMPLETE"
@@ -476,14 +499,17 @@ def _planar_history_roundtrip(device, rank):
         expected_region = store.region._base.view(torch.uint8).clone()
         expected_host = expected_region.as_strided(
             layer.host_view.shape,
-            layer.host_view.stride(),
-            layer.host_view.storage_offset(),
+            (layout.row_bytes, physical_layers * subpage_bytes, 1),
+            rank // replicas * layout.worker_bytes + layer_slot * subpage_bytes,
         )
         store.bind_pages([(1, 4)])
         store.begin_blocks([1])
         expected_rows: dict[int, tuple[torch.Tensor, ...]] = {}
-        for step, length in enumerate((39, 39, 7)):
-            store.decode_fast = step > 0
+        long_length = 39 if replicas == 1 else 19
+        # The lane's job stops before the main store recycles the block.
+        lengths = (long_length, long_length) if lane else (long_length, long_length, 7)
+        for step, length in enumerate(lengths):
+            runner.decode_fast = step > 0
             if step == 2:
                 # Cancel/reuse: retire residency and readiness before a short tail.
                 store.bind_pages([(1, 2)])
@@ -491,19 +517,27 @@ def _planar_history_roundtrip(device, rank):
                 assert not store.ready[24:48].any()
                 assert (layer.group_to_slot[6:12] == -1).all()
                 expected_rows.clear()
-            positions = range(35, 39) if step == 1 else range(length)
+            positions = range(length - 4, length) if step == 1 else range(length)
             source = torch.arange(len(positions) * 512).reshape(-1, 2, 256)
             key = ((source % 997 - 498).float() * (step + 1) / 17).half().to(device)
             value = (key.float() * -0.375 + step).half()
             key[0].zero_()
-            slots = torch.tensor(
-                [
-                    24 + t // 4 * 2 + t % 2 if t % 4 // 2 == rank else -1
-                    for t in positions
-                ],
-                dtype=torch.int64,
-                device=device,
-            )
+            slot_ids = [
+                (24 + t // 4 * 2 + t % 2 if t % 4 // 2 == rank else -1)
+                if replicas == 1
+                else 24 + t
+                for t in positions
+            ]
+            slots = torch.tensor(slot_ids, dtype=torch.int64, device=device)
+            if replicas == 2 and step == 0:
+                runner.prepare_write(slot_ids)
+                assert runner.write_plan is not None
+                assert all(
+                    copy.destination // layout.row_bytes == 4
+                    for copy in runner.write_plan.copies
+                )
+            else:
+                runner.write_plan = None
             encoded = [*codec.encode(key.cpu()), *codec.encode(value.cpu())]
             layer.write(
                 key,
@@ -519,6 +553,12 @@ def _planar_history_roundtrip(device, rank):
                 event.synchronize()
             page = 2 if step == 2 else 4
             page_layout = shape.page_layout(8)
+            assert layer.host_view[page, 0].data_ptr() == (
+                store.region._base.data_ptr()
+                + page * layout.row_bytes
+                + rank // replicas * layout.worker_bytes
+                + layer_slot * subpage_bytes
+            )
             for row, slot in enumerate(slots.tolist()):
                 if slot < 0:
                     continue
@@ -547,13 +587,24 @@ def _planar_history_roundtrip(device, rank):
             )
             if nlocal < 5:
                 selection[0, 1] = 0
-            layer.gather(
-                selection,
-                torch.zeros(1, dtype=torch.int32, device=device),
-                torch.tensor([[3, 4, 5]], dtype=torch.int32, device=device),
-                torch.tensor([length], dtype=torch.int32, device=device),
-                decode=step > 0,
-            )
+            requests = torch.zeros(1, dtype=torch.int32, device=device)
+            table = torch.tensor([[3, 4, 5]], dtype=torch.int32, device=device)
+            lengths = torch.tensor([length], dtype=torch.int32, device=device)
+            if mtp and step == 0:
+                result = for_each_union_window(
+                    layer,
+                    selection,
+                    requests,
+                    table,
+                    lengths,
+                    (),
+                    lambda *_: None,
+                    lambda *_: pytest.fail("unexpected gather fallback"),
+                    capacity=shape.hot_slots,
+                )
+                assert result.windows == 1 and result.l3_groups == 0
+            else:
+                layer.gather(selection, requests, table, lengths, decode=step > 0)
             caches = (
                 layer.key_cache,
                 layer.value_cache,
@@ -588,3 +639,23 @@ def _planar_history_roundtrip(device, rank):
 @pytest.mark.parametrize("rank", [0, 1])
 def test_planar_write_gather_tail_and_recycle(rank):
     _planar_history_roundtrip("cpu", rank)
+
+
+def test_half_row_staged_uva_and_gather():
+    _planar_history_roundtrip("cpu", rank=3, replicas=2)
+
+
+@pytest.mark.parametrize("layer_id", [0, 1], ids=["target", "mtp"])
+def test_half_row_private_mtp_staged_uva_and_gather(layer_id):
+    _planar_history_roundtrip("cpu", rank=3, replicas=2, mtp=True, layer_id=layer_id)
+
+
+@pytest.mark.parametrize(
+    ("rank", "replicas", "mtp", "layer_id"),
+    [(0, 1, False, 1), (3, 2, False, 1), (3, 2, True, 0), (3, 2, True, 1)],
+    ids=["dedup-off", "dedup", "dedup-target", "dedup-mtp"],
+)
+def test_lane_view_writes_the_store_physical_slot(rank, replicas, mtp, layer_id):
+    _planar_history_roundtrip(
+        "cpu", rank, replicas, mtp=mtp, layer_id=layer_id, lane=True
+    )

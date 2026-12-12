@@ -4,6 +4,7 @@
  */
 
 #include <torch/all.h>
+#include <torch/library.h>
 #include <ATen/cuda/Exceptions.h>
 #include <c10/cuda/CUDAGuard.h>
 #include <ATen/cuda/CUDAContext.h>
@@ -7419,7 +7420,13 @@ int64_t sm70_gemm_export_cache(torch::Tensor device_hint,
               " for writing.");
 
   auto& gemm = vllm::awq_sm70::get_gemm(device);
-  return gemm.Export(ofs);
+  const int64_t exported = gemm.Export(ofs);
+  // A write or flush can fail after a good open (for example ENOSPC); report it
+  // instead of handing back a partial file with the full record count.
+  ofs.close();
+  TORCH_CHECK(!ofs.fail(), "sm70_gemm_export_cache: failed to write ", path,
+              ".");
+  return exported;
 }
 
 // ---------------------------------------------------------------------------
@@ -10108,15 +10115,12 @@ void fp8_moe_gemm_sm70_out_impl(
               "fp8_moe_gemm_sm70: A ld=0 broadcast is unsupported.");
   TORCH_CHECK(total_tokens >= 0,
               "fp8_moe_gemm_sm70: invalid logical token count.");
-  if (broadcast_a) {
+  const bool use_a_indices = a_indices.defined() && a_indices.numel() > 0;
+  if (broadcast_a && !use_a_indices) {
     TORCH_CHECK(input_tokens == 1,
                 "fp8_moe_gemm_sm70: broadcast input must have one row.");
-  } else {
-    TORCH_CHECK(input_tokens == total_tokens,
-                "fp8_moe_gemm_sm70: input rows must match logical rows.");
   }
   torch::Tensor a_indices_flat = a_indices;
-  const bool use_a_indices = a_indices.defined() && a_indices.numel() > 0;
   if (use_a_indices) {
     TORCH_CHECK(a_indices.is_cuda() && a_indices.scalar_type() == torch::kInt32,
                 "fp8_moe_gemm_sm70: A row indices must be CUDA int32.");
@@ -10263,6 +10267,38 @@ void fp8_moe_gemm_sm70_out_impl(
                           ? active_group_indices_flat.data_ptr<int>()
                           : nullptr;
 
+  if (gated_silu && use_a_indices && num_experts == 256 && k == 2048 &&
+      n == 256 && input_tokens > 16 && input_tokens <= 64 &&
+      total_tokens == input_tokens * 8) {
+    // A full decode batch uses the same indexed A and gated epilogue as
+    // the registered kernels, with one K partition and no split-K scratch.
+    using namespace turbomind::gemm;
+    using Config = sm70_s884::Config_E4M3<kColMajor, 0>;
+    using Default = turbomind::cache_policy::Default;
+    using Gemm = Config::Type<8, 128, 32, 1, 4, 1, Default, Default, 2, false,
+                              1, 128>::Kernel;
+    using Scheduler = Gemm::Scheduler;
+    constexpr int smem = sizeof(Gemm::SharedStorage);
+    static_assert(smem <= 48 * 1024);
+
+    Scheduler scheduler{{static_cast<int>(total_tokens), 256, 2048, 256}};
+    scheduler.offsets_ = desc_D.offsets;
+    const GemmParam param{
+        to_param(sorted_input.data_ptr(), desc_A),
+        to_param(strided_ptrs_w.data_ptr(), transpose(desc_B)),
+        to_param(nullptr, desc_U),
+        to_param(strided_ptrs_s.data_ptr(), transpose(desc_V))};
+    EpilogueParam epilogue{};
+    epilogue.c = to_param(out.data_ptr(), desc_D);
+    epilogue.combine_mat.alpha = 1.f;
+    epilogue.silu_act = true;
+    gemm_kernel<Gemm>
+        <<<scheduler.get_grid_shape(), Gemm::WARP_CNT * 32, smem, stream>>>(
+            param, epilogue, scheduler);
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+    return;
+  }
+
   turbomind::gemm::Operation op{};
   op.dispatch = vllm::awq_sm70::select_fp8_moe_dispatch_policy(
       device, static_cast<int>(total_tokens), static_cast<int>(n),
@@ -10322,6 +10358,301 @@ void fp8_moe_gemm_sm70_per_expert_dispatch_out(
       out, sorted_input, expert_offsets, strided_ptrs_w, strided_ptrs_s,
       num_experts, k, n, group_size, gated_silu, torch::Tensor(),
       torch::Tensor(), false, -1, -1, torch::Tensor(), torch::Tensor(), true);
+}
+
+namespace {
+
+void fp8_moe_indexed_gated_w13_sm70_out(torch::Tensor out, torch::Tensor input,
+                                        torch::Tensor input_rows,
+                                        torch::Tensor expert_offsets,
+                                        torch::Tensor strided_ptrs_w,
+                                        torch::Tensor strided_ptrs_s,
+                                        bool per_expert_dispatch) {
+  fp8_moe_gemm_sm70_out_impl(
+      out, input, expert_offsets, strided_ptrs_w, strided_ptrs_s, 256, 2048,
+      256, 128, true, torch::Tensor(), torch::Tensor(), false, out.size(0), -1,
+      input_rows, torch::Tensor(), per_expert_dispatch);
+}
+
+struct Fp8MoeSharedExpert {
+  const half* hidden;
+  const half* activation;
+  const half* down_weight;
+  const half* gate_weight;
+};
+
+// Adapt the four shared-expert warps of the Skinny W2 in 1Cat-vLLM
+// 7bab446f6d to the same HMMA_884 fragments as the FP8 W2.
+template <int MaxRows>
+__device__ __forceinline__ void fp8_moe_shared_down_gated(
+    const Fp8MoeSharedExpert& shared, half (&result)[MaxRows][32], int tokens,
+    int shared_warp) {
+  using MMA = turbomind::gemm::SM70_MMA_884;
+  constexpr int kHidden = 2048;
+  constexpr int kInter = 128;
+  constexpr int kSteps = kInter / (4 * MMA::K);
+  static_assert(kInter % (4 * MMA::K) == 0 &&
+                sizeof(MMA::FragB) == sizeof(uint4));
+  // The wide instance reads the activation from its existing global
+  // buffer so that the routed slots and shared expert fit in 48 KiB.
+  constexpr bool kStageAct = MaxRows <= 16;
+  __shared__ __align__(16) half act[kStageAct ? MaxRows : 1][kInter + 8];
+  __shared__ half gates[MaxRows];
+  __shared__ float partial[3][8][32];
+  const int lane = threadIdx.x % 32;
+  const int tid = shared_warp * 32 + lane;
+  const int mma_row = (lane & 3) + (lane / 16) * 4;
+  const int col = (lane & 12) * 2 + mma_row;
+
+  for (int row = shared_warp; row < tokens; row += 4) {
+    float dot = 0.f;
+  #pragma unroll
+    for (int chunk = 0; chunk < kHidden / 256; ++chunk) {
+      const int k = (chunk * 32 + lane) * 8;
+      const uint4 x = __ldg(
+          reinterpret_cast<const uint4*>(shared.hidden + row * kHidden + k));
+      const uint4 w =
+          __ldg(reinterpret_cast<const uint4*>(shared.gate_weight + k));
+      const half* xh = reinterpret_cast<const half*>(&x);
+      const half* wh = reinterpret_cast<const half*>(&w);
+  #pragma unroll
+      for (int j = 0; j < 8; ++j)
+        dot = __fmaf_rn(__half2float(xh[j]), __half2float(wh[j]), dot);
+    }
+  #pragma unroll
+    for (int off = 16; off > 0; off >>= 1)
+      dot += __shfl_down_sync(0xffffffffu, dot, off);
+    if (lane == 0) {
+      const float rounded = __half2float(__float2half_rn(dot));
+      gates[row] = __float2half_rn(1.f / (1.f + expf(-rounded)));
+    }
+  }
+  if constexpr (kStageAct) {
+    for (int i = tid * 8; i < tokens * kInter; i += 128 * 8) {
+      *reinterpret_cast<uint4*>(&act[i / kInter][i % kInter]) =
+          __ldg(reinterpret_cast<const uint4*>(shared.activation + i));
+    }
+  }
+
+  const int first_k = shared_warp * kSteps * MMA::K;
+  const half* down =
+      shared.down_weight + (blockIdx.x * MMA::N + col) * kInter + first_k;
+  uint4 weights[kSteps];
+  #pragma unroll
+  for (int k = 0; k < kSteps; ++k)
+    weights[k] = __ldcs(reinterpret_cast<const uint4*>(down + k * MMA::K));
+  asm volatile("bar.sync 1, 128;" ::: "memory");
+
+  for (int first = 0; first < tokens; first += MMA::M) {
+    const int row = first + mma_row;
+    MMA::FragC acc{};
+  #pragma unroll
+    for (int k = 0; k < kSteps; ++k) {
+      MMA::FragA a{};
+      if (row < tokens) {
+        const int offset = first_k + k * MMA::K;
+        const uint4 packed =
+            kStageAct ? *reinterpret_cast<const uint4*>(&act[row][offset])
+                      : __ldg(reinterpret_cast<const uint4*>(
+                            shared.activation + row * kInter + offset));
+        a = reinterpret_cast<const MMA::FragA&>(packed);
+      }
+      MMA::fma(acc, a, reinterpret_cast<const MMA::FragB&>(weights[k]), acc);
+    }
+    if (first > 0) asm volatile("bar.sync 1, 128;" ::: "memory");
+    if (shared_warp > 0) {
+  #pragma unroll
+      for (int i = 0; i < 8; ++i) partial[shared_warp - 1][i][lane] = acc[i];
+    }
+    asm volatile("bar.sync 1, 128;" ::: "memory");
+    if (shared_warp == 0) {
+      const int2 coord = MMA::thread_offset_C();
+      constexpr auto fragment_offsets = MMA::static_offset_C();
+  #pragma unroll
+      for (int i = 0; i < 4; ++i) {
+        const int r = first + coord.x + fragment_offsets[i].x;
+        const int c = coord.y + fragment_offsets[i].y;
+        if (r < tokens) {
+  #pragma unroll
+          for (int j = 0; j < 2; ++j) {
+            const int index = 2 * i + j;
+            float sum = acc[index];
+  #pragma unroll
+            for (int w = 0; w < 3; ++w) sum += partial[w][index][lane];
+            result[r][c + j] = __hmul(__float2half_rn(sum), gates[r]);
+          }
+        }
+      }
+    }
+  }
+}
+
+// The prepared FP8 W2 uses the SM70 HMMA_884 B and V converter layouts.
+// As in the NVFP4 grouped W2, one CTA owns a column tile for all routes.
+template <int MaxRows, bool WithShared = false>
+__global__ __launch_bounds__(1024, 1) void fp8_moe_w2_batch_reduce_sm70_kernel(
+    const half* input, const uint2* codes, const half* scales,
+    const int* offsets, const int* inverse, const float* topk, half* output,
+    int tokens, Fp8MoeSharedExpert shared) {
+  using MMA = turbomind::gemm::SM70_MMA_884;
+  using PackedB = turbomind::Array<turbomind::fp8_e4m3_t, MMA::K>;
+  constexpr int kExperts = 256;
+  constexpr int kHidden = 2048;
+  constexpr int kIntermediate = 128;
+  constexpr int kTopK = 8;
+  constexpr int kRoutedWarps = WithShared ? 28 : 32;
+  constexpr int kSteps = kIntermediate / MMA::K;
+  static_assert(kIntermediate % MMA::K == 0 && kHidden % MMA::N == 0);
+  static_assert(sizeof(PackedB) == sizeof(uint2));
+  __shared__ half values[MaxRows * kTopK][MMA::N];
+  __shared__ half shared_result[WithShared ? MaxRows : 1][MMA::N];
+
+  const int lane = threadIdx.x % 32;
+  const int warp = threadIdx.x / 32;
+  const int tile = blockIdx.x;
+  const int mma_row = (lane & 3) + (lane / 16) * 4;
+  const int col = (lane & 12) * 2 + mma_row;
+  if (!WithShared || warp < kRoutedWarps) {
+    for (int expert = warp; expert < kExperts; expert += kRoutedWarps) {
+      const int end = offsets[expert + 1];
+      const int first = offsets[expert];
+      if (first == end) continue;
+
+      const uint2* w =
+          codes + (expert * kHidden + tile * MMA::N) * kSteps + col;
+      const half scale = scales[expert * kHidden + tile * MMA::N + col];
+      const half2 scale2 = __halves2half2(scale, scale);
+      for (int begin = first; begin < end; begin += MMA::M) {
+        const int row = begin + mma_row;
+        MMA::FragC acc{};
+  #pragma unroll
+        for (int k = 0; k < kSteps; ++k) {
+          const uint2 q = w[k * MMA::N];
+          auto b = turbomind::gemm::Transform_HMMA_SIMT_B::decode<half>(
+              reinterpret_cast<const PackedB&>(q));
+  #pragma unroll
+          for (int i = 0; i < MMA::K; i += 2) {
+            auto& pair = reinterpret_cast<half2&>(b[i]);
+            pair = __hmul2(pair, scale2);
+          }
+          MMA::FragA a{};
+          if (row < end) {
+            const uint4 packed = *reinterpret_cast<const uint4*>(
+                input + row * kIntermediate + k * MMA::K);
+            a = reinterpret_cast<const MMA::FragA&>(packed);
+          }
+          MMA::fma(acc, a, b, acc);
+        }
+        const int2 coord = MMA::thread_offset_C();
+        constexpr auto fragment_offsets = MMA::static_offset_C();
+  #pragma unroll
+        for (int i = 0; i < 4; ++i) {
+          const int r = begin + coord.x + fragment_offsets[i].x;
+          const int c = coord.y + fragment_offsets[i].y;
+          if (r < end) {
+            values[r][c] = __float2half_rn(acc[2 * i]);
+            values[r][c + 1] = __float2half_rn(acc[2 * i + 1]);
+          }
+        }
+      }
+    }
+  } else if constexpr (WithShared) {
+    fp8_moe_shared_down_gated<MaxRows>(shared, shared_result, tokens,
+                                       warp - kRoutedWarps);
+  }
+  __syncthreads();
+
+  for (int i = threadIdx.x; i < tokens * MMA::N; i += blockDim.x) {
+    const int token = i / MMA::N;
+    const int c = i % MMA::N;
+    float sum = 0.f;
+  #pragma unroll
+    for (int k = 0; k < kTopK; ++k) {
+      const int slot = token * kTopK + k;
+      sum = fmaf(__half2float(values[inverse[slot]][c]), topk[slot], sum);
+    }
+    half result = __float2half_rn(sum);
+    if constexpr (WithShared) result = __hadd(result, shared_result[token][c]);
+    output[token * kHidden + tile * MMA::N + c] = result;
+  }
+}
+
+template <bool WithShared>
+void launch_fp8_moe_w2_batch_reduce(
+    const torch::Tensor& out, const torch::Tensor& input,
+    const torch::Tensor& packed_weight, const torch::Tensor& packed_scales,
+    const torch::Tensor& expert_offsets, const torch::Tensor& inverse,
+    const torch::Tensor& topk_weights, Fp8MoeSharedExpert shared) {
+  const c10::cuda::CUDAGuard guard(input.device());
+  const auto stream = at::cuda::getCurrentCUDAStream();
+  const int tokens = out.size(0);
+  auto kernel = tokens <= 8
+                    ? fp8_moe_w2_batch_reduce_sm70_kernel<8, WithShared>
+                    : fp8_moe_w2_batch_reduce_sm70_kernel<16, WithShared>;
+  if constexpr (WithShared) {
+    if (tokens > 16) kernel = fp8_moe_w2_batch_reduce_sm70_kernel<64, true>;
+  }
+  kernel<<<2048 / 32, 1024, 0, stream>>>(
+      reinterpret_cast<const half*>(input.data_ptr<at::Half>()),
+      reinterpret_cast<const uint2*>(packed_weight.data_ptr<uint8_t>()),
+      reinterpret_cast<const half*>(packed_scales.data_ptr<at::Half>()),
+      expert_offsets.data_ptr<int>(), inverse.data_ptr<int>(),
+      topk_weights.data_ptr<float>(),
+      reinterpret_cast<half*>(out.data_ptr<at::Half>()), tokens, shared);
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
+
+void fp8_moe_w2_batch_reduce_sm70_out(torch::Tensor out, torch::Tensor input,
+                                      torch::Tensor packed_weight,
+                                      torch::Tensor packed_scales,
+                                      torch::Tensor expert_offsets,
+                                      torch::Tensor inverse,
+                                      torch::Tensor topk_weights) {
+  launch_fp8_moe_w2_batch_reduce<false>(out, input, packed_weight,
+                                        packed_scales, expert_offsets, inverse,
+                                        topk_weights, {});
+}
+
+void fp8_moe_w2_batch_reduce_shared_sm70_out(
+    torch::Tensor out, torch::Tensor input, torch::Tensor packed_weight,
+    torch::Tensor packed_scales, torch::Tensor expert_offsets,
+    torch::Tensor inverse, torch::Tensor topk_weights, torch::Tensor hidden,
+    torch::Tensor shared_act, torch::Tensor shared_down_weight,
+    torch::Tensor shared_gate_weight) {
+  const Fp8MoeSharedExpert shared{
+      reinterpret_cast<const half*>(hidden.data_ptr<at::Half>()),
+      reinterpret_cast<const half*>(shared_act.data_ptr<at::Half>()),
+      reinterpret_cast<const half*>(shared_down_weight.data_ptr<at::Half>()),
+      reinterpret_cast<const half*>(shared_gate_weight.data_ptr<at::Half>())};
+  launch_fp8_moe_w2_batch_reduce<true>(out, input, packed_weight, packed_scales,
+                                       expert_offsets, inverse, topk_weights,
+                                       shared);
+}
+
+}  // namespace
+
+TORCH_LIBRARY_FRAGMENT(_C, m) {
+  m.def(
+      "fp8_moe_indexed_gated_w13_sm70_out(Tensor(a!) out, Tensor input, "
+      "Tensor input_rows, Tensor expert_offsets, Tensor strided_ptrs_w, "
+      "Tensor strided_ptrs_s, bool per_expert_dispatch) -> ()");
+  m.def(
+      "fp8_moe_w2_batch_reduce_sm70_out(Tensor(a!) out, Tensor input, "
+      "Tensor packed_weight, Tensor packed_scales, Tensor expert_offsets, "
+      "Tensor inverse, Tensor topk_weights) -> ()");
+  m.def(
+      "fp8_moe_w2_batch_reduce_shared_sm70_out(Tensor(a!) out, Tensor input, "
+      "Tensor packed_weight, Tensor packed_scales, Tensor expert_offsets, "
+      "Tensor inverse, Tensor topk_weights, Tensor hidden, Tensor shared_act, "
+      "Tensor shared_down_weight, Tensor shared_gate_weight) -> ()");
+}
+
+TORCH_LIBRARY_IMPL(_C, CUDA, m) {
+  m.impl("fp8_moe_indexed_gated_w13_sm70_out",
+         &fp8_moe_indexed_gated_w13_sm70_out);
+  m.impl("fp8_moe_w2_batch_reduce_sm70_out", &fp8_moe_w2_batch_reduce_sm70_out);
+  m.impl("fp8_moe_w2_batch_reduce_shared_sm70_out",
+         &fp8_moe_w2_batch_reduce_shared_sm70_out);
 }
 
 void fp8_moe_dense_stage_sm70_out(torch::Tensor out, torch::Tensor input,
@@ -10818,26 +11149,28 @@ void nvfp4_moe_indexed_dense_stage_sm70_out_impl(
     torch::Tensor expert_offsets, torch::Tensor dense_expert_ids,
     torch::Tensor ptrs_w, torch::Tensor ptrs_s, int64_t num_experts, int64_t k,
     int64_t n, int64_t group_size, bool fused_swiglu) {
-  constexpr int kQwen38TopK = 10;
   const char* split_w13_raw =
       std::getenv("VLLM_SM70_NVFP4_QWEN38_MOE_FAST_PREFILL");
   const bool split_w13_candidate =
       (!split_w13_raw || std::atoi(split_w13_raw) != 0) && fused_swiglu &&
       (n == 256 || n == 64);
-  TORCH_CHECK(input.dim() == 2 && input.size(0) > 0 && input.size(1) == 2560 &&
+  const bool qwen38_w13 =
+      num_experts == 512 && k == 2560 && (n == 320 || split_w13_candidate);
+  const bool qwen4_w13 = num_experts == 256 && k == 2048 && n == 256;
+  const int top_k = qwen4_w13 ? 8 : 10;
+  TORCH_CHECK(input.dim() == 2 && input.size(0) > 0 && input.size(1) == k &&
                   input.scalar_type() == torch::kFloat16 && input.is_cuda(),
-              "nvfp4_moe_indexed_dense_stage_sm70_out: exact Qwen3.8 CUDA "
-              "FP16 [tokens, 2560] input is required.");
-  TORCH_CHECK(num_experts == 512 && k == 2560 &&
-                  (n == 320 || split_w13_candidate) && group_size == 16,
-              "nvfp4_moe_indexed_dense_stage_sm70_out: exact Qwen3.8 TP4 W13 "
+              "nvfp4_moe_indexed_dense_stage_sm70_out: CUDA FP16 "
+              "[tokens, hidden] input is required.");
+  TORCH_CHECK((qwen38_w13 || qwen4_w13) && group_size == 16,
+              "nvfp4_moe_indexed_dense_stage_sm70_out: exact TP4 W13 "
               "contract is required.");
   TORCH_CHECK(input_row_indices.is_cuda() &&
                   input_row_indices.scalar_type() == torch::kInt32 &&
                   input_row_indices.is_contiguous() &&
-                  input_row_indices.numel() == input.size(0) * kQwen38TopK,
+                  input_row_indices.numel() == input.size(0) * top_k,
               "nvfp4_moe_indexed_dense_stage_sm70_out: input row indices must "
-              "contain exactly tokens*10 contiguous CUDA int32 entries.");
+              "contain exactly tokens*top_k contiguous CUDA int32 entries.");
   TORCH_CHECK(out.dim() == 2 && out.size(0) == input_row_indices.numel() &&
                   out.size(1) == (fused_swiglu ? n / 2 : n),
               "nvfp4_moe_indexed_dense_stage_sm70_out: output shape mismatch.");

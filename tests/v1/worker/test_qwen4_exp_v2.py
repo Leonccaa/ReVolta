@@ -204,6 +204,7 @@ def test_qsa_circular_group_uses_one_block_and_custom_slot_mapping(
     runner = mrv2.GPUModelRunner.__new__(mrv2.GPUModelRunner)
     runner.max_model_len = 262144
     runner.is_encoder_decoder = False
+    runner.supports_mm_inputs = False
     runner.dcp_size = 1
     runner.dcp_rank = 0
     runner.cp_interleave = 1
@@ -362,7 +363,9 @@ def test_mtp_local_argmax_preserves_explicit_choice(explicit):
     [
         ({}, True),
         ({"dtype": torch.bfloat16}, False),
-        ({"tp": 2}, False),
+        ({"tp": 1}, False),
+        ({"tp": 2}, True),
+        ({"tp": 8}, True),
         ({"greedy": False}, False),
         ({"sm70": False}, False),
         ({"architecture": "OtherMTP"}, False),

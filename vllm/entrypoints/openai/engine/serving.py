@@ -54,6 +54,8 @@ from vllm.inputs import EngineInput, PromptType
 from vllm.logger import init_logger
 from vllm.logprobs import Logprob, PromptLogprobs
 from vllm.lora.request import LoRARequest
+from vllm.outputs import CompletionOutput
+from vllm.reasoning.abs_reasoning_parsers import ReasoningParser
 from vllm.renderers import ChatParams, TokenizeParams
 from vllm.renderers.inputs.preprocess import (
     extract_prompt_components,
@@ -196,14 +198,20 @@ class OpenAIServing(BeamSearchOnlineMixin):
         )
         return json_str
 
-    def _raise_if_error(self, finish_reason: str | None, request_id: str) -> None:
+    def _raise_if_error(
+        self,
+        finish_reason: str | None,
+        request_id: str,
+        stop_reason: int | str | None = None,
+    ) -> None:
         """Raise GenerationError if finish_reason indicates an error."""
         if finish_reason == "error":
             logger.error(
                 "Request %s failed with an internal error during generation",
                 request_id,
             )
-            raise GenerationError("Internal server error")
+            message = stop_reason if isinstance(stop_reason, str) else None
+            raise GenerationError(message or "Internal server error")
 
     def _convert_generation_error_to_streaming_response(
         self, e: GenerationError
@@ -478,7 +486,9 @@ class OpenAIServing(BeamSearchOnlineMixin):
         tokenizer: TokenizerLike | None,
         enable_auto_tools: bool,
         tool_parser_cls: type[ToolParser] | None,
-        content: str | None = None,
+        content: str | None,
+        output: CompletionOutput,
+        reasoning_parser: ReasoningParser | None,
     ) -> tuple[list[FunctionCall] | None, str | None]:
         # When the Mistral grammar factory injected structured outputs,
         # let the parser handle the output.
@@ -567,9 +577,8 @@ class OpenAIServing(BeamSearchOnlineMixin):
             except RuntimeError as e:
                 logger.exception("Error in tool parser creation.")
                 raise e
-            tool_call_info = tool_parser.extract_tool_calls(
-                content if content is not None else "",
-                request=request,  # type: ignore
+            tool_call_info = tool_parser.extract_tool_calls_from_content(
+                content, request, output.text, output.token_ids, reasoning_parser
             )
             if tool_call_info is not None and tool_call_info.tools_called:
                 # extract_tool_calls() returns a list of tool calls.

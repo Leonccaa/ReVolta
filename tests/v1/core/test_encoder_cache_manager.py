@@ -7,6 +7,7 @@ from vllm.multimodal.inputs import MultiModalFeatureSpec, PlaceholderRange
 from vllm.v1.core.encoder_cache_manager import (
     EncoderCacheManager,
     EncoderDecoderCacheManager,
+    compute_mm_encoder_budget,
 )
 
 pytestmark = pytest.mark.cpu_test
@@ -50,6 +51,7 @@ def test_basic_allocate_and_reuse():
     cache.free_encoder_input(req, 0)
 
     assert not cache.cached["imgA"]
+    assert cache.get_cached_num_encoder_embeds(req, 0) == 4
     assert "imgA" in cache.freeable
     assert cache.num_freeable_slots == 10
     assert cache.num_free_slots == 6
@@ -108,6 +110,7 @@ def test_eviction_when_cache_is_full():
 
     # 'x' should have been evicted.
     assert "x" not in manager.cached
+    assert manager.get_cached_num_encoder_embeds(req1, 0) is None
     assert "x" in manager.get_freed_mm_hashes()
 
 
@@ -157,6 +160,25 @@ def test_get_freed_mm_hashes_clears_freed_list():
     freed = manager.get_freed_mm_hashes()
     assert "a" in freed
     assert manager.get_freed_mm_hashes() == []
+
+
+def test_reallocated_hash_is_not_reported_as_freed():
+    manager = EncoderCacheManager(cache_size=8)
+    req_a = MockRequest("reqA", ["a"], [4])
+    req_b = MockRequest("reqB", ["b"], [4])
+    req_c = MockRequest("reqC", ["c"], [4])
+
+    manager.allocate(req_a, 0)
+    manager.allocate(req_b, 0)
+    manager.free(req_a)
+    manager.free(req_b)
+
+    assert manager.can_allocate(req_c, 0, int(1e9), 0)
+    manager.allocate(req_c, 0)
+    assert manager.can_allocate(req_a, 0, int(1e9), 0)
+    manager.allocate(req_a, 0)
+
+    assert manager.get_freed_mm_hashes() == ["b"]
 
 
 def test_schedule_request_multi_images_respect_space_limit():
@@ -276,6 +298,7 @@ def test_reset_clears_all_state():
     manager.reset()
 
     assert len(manager.cached) == 0
+    assert manager.get_cached_num_encoder_embeds(req3, 0) is None
     assert len(manager.freeable) == 0
     assert len(manager.freed) == 0
     assert manager.num_free_slots == 20
@@ -421,3 +444,64 @@ def test_free_request_releases_duplicate_in_progress():
     assert manager.num_freeable_slots == 20
     manager.free(req)  # idempotent
     assert manager.num_freeable_slots == 20
+
+
+# ------------------ encoder_cache_size configuration ------------------ #
+def _scheduler_config(**kwargs):
+    from vllm.config.scheduler import SchedulerConfig
+
+    return SchedulerConfig(max_model_len=16384, is_encoder_decoder=False, **kwargs)
+
+
+def test_encoder_cache_size_defaults_to_max_num_batched_tokens():
+    config = _scheduler_config(max_num_batched_tokens=16384)
+    assert config.encoder_cache_size == 16384
+
+    compute_budget, cache_size = compute_mm_encoder_budget(config, {"image": 2048})
+    assert (compute_budget, cache_size) == (16384, 16384)
+
+
+def test_encoder_cache_size_is_independent_of_the_compute_budget():
+    config = _scheduler_config(max_num_batched_tokens=16384, encoder_cache_size=65536)
+
+    compute_budget, cache_size = compute_mm_encoder_budget(config, {"image": 2048})
+    # The per-step compute budget must not move with the cache capacity.
+    assert compute_budget == 16384
+    assert cache_size == 65536
+
+
+def test_encoder_cache_size_is_floored_to_the_largest_item():
+    config = _scheduler_config(max_num_batched_tokens=16384, encoder_cache_size=100)
+
+    _, cache_size = compute_mm_encoder_budget(config, {"image": 2048, "video": 512})
+    # Otherwise a single item could never be admitted.
+    assert cache_size == 2048
+
+
+def test_encoder_cache_size_rejects_non_positive_values():
+    with pytest.raises(ValueError):
+        _scheduler_config(max_num_batched_tokens=16384, encoder_cache_size=0)
+
+
+def test_capacity_decides_whether_reuse_survives_another_request():
+    """One item's encoder output is reusable by a later request only while it fits."""
+    req_a = MockRequest("r1", ["imgA"], [4])
+    req_b = MockRequest("r2", ["imgB"], [4])
+    req_a_again = MockRequest("r3", ["imgA"], [4])
+
+    # Room for both items: imgA survives imgB and the third request reuses it.
+    roomy = EncoderCacheManager(cache_size=8)
+    for req in (req_a, req_b):
+        assert roomy.can_allocate(req, 0, int(1e9), 0)
+        roomy.allocate(req, 0)
+        roomy.free_encoder_input(req, 0)
+    assert roomy.check_and_update_cache(req_a_again, 0)
+
+    # Room for one: admitting imgB evicts imgA, so the third request must re-encode.
+    tight = EncoderCacheManager(cache_size=4)
+    tight.allocate(req_a, 0)
+    tight.free_encoder_input(req_a, 0)
+    assert tight.can_allocate(req_b, 0, int(1e9), 0)
+    tight.allocate(req_b, 0)
+    tight.free_encoder_input(req_b, 0)
+    assert not tight.check_and_update_cache(req_a_again, 0)

@@ -23,6 +23,7 @@ from vllm.multimodal import MULTIMODAL_REGISTRY
 from vllm.platforms import current_platform
 from vllm.triton_utils import tl, triton
 from vllm.v1.kv_cache_interface import KVCacheConfig
+from vllm.v1.lane.scope import scoped_max_tokens
 from vllm.v1.spec_decode.static_draft_vocab import (
     StaticDraftVocabRuntime,
     initialize_static_draft_vocab,
@@ -123,8 +124,11 @@ class EagleSpeculator:
             max_num_tokens=self.max_num_tokens,
             device=device,
         )
+        # The target's hidden states (and embeddings) of a step: as many rows
+        # as the runner's largest step (vllm.v1.lane.scope.scoped_max_tokens).
+        self.max_step_tokens = scoped_max_tokens(vllm_config.main_step_buffer_rows())
         self.hidden_states = torch.zeros(
-            self.max_num_tokens, self.hidden_size, dtype=self.dtype, device=device
+            self.max_step_tokens, self.hidden_size, dtype=self.dtype, device=device
         )
         self.idx_mapping = torch.zeros(
             self.max_num_reqs, dtype=torch.int32, device=device
@@ -152,7 +156,7 @@ class EagleSpeculator:
         )
         if self.supports_mm_inputs:
             self.inputs_embeds = torch.zeros(
-                self.max_num_tokens, self.hidden_size, dtype=self.dtype, device=device
+                self.max_step_tokens, self.hidden_size, dtype=self.dtype, device=device
             )
 
         self.draft_logits: torch.Tensor | None = None
@@ -167,6 +171,7 @@ class EagleSpeculator:
 
         self.prefill_cudagraph_manager: PrefillEagleCudaGraphManager | None = None
         self.decode_cudagraph_manager: DecodeEagleCudaGraphManager | None = None
+        self.multistep_cudagraph_manager: DecodeEagleCudaGraphManager | None = None
 
     def init_cudagraph_manager(
         self,
@@ -199,6 +204,20 @@ class EagleSpeculator:
             cudagraph_mode,
             decode_query_len=1,
         )
+        # Optionally record every draft decode step in one graph, so the
+        # per-step host work (slot mappings, metadata) leaves the critical path.
+        self.multistep_cudagraph_manager = None
+        if (
+            cudagraph_mode == CUDAGraphMode.FULL_DECODE_ONLY
+            and self.num_speculative_steps > 2
+            and envs.VLLM_SM70_MTP_DRAFT_SINGLE_GRAPH
+        ):
+            self.multistep_cudagraph_manager = DecodeEagleCudaGraphManager(
+                self.vllm_config,
+                self.device,
+                cudagraph_mode,
+                decode_query_len=1,
+            )
 
         # These routines execute serially in the runner. Share the capture
         # stream's library workspaces; the draft graphs also use the target's
@@ -212,8 +231,10 @@ class EagleSpeculator:
             for manager in (
                 self.prefill_cudagraph_manager,
                 self.decode_cudagraph_manager,
+                self.multistep_cudagraph_manager,
             ):
-                manager.capture_context = capture_context
+                if manager is not None:
+                    manager.capture_context = capture_context
 
     def load_model(self, target_model: nn.Module) -> None:
         target_attn_layer_names = get_layers_from_vllm_config(
@@ -226,7 +247,7 @@ class EagleSpeculator:
         self._validate_local_argmax_reduction()
         if (
             self.speculative_config.draft_qpn8_head
-            and self._static_draft_vocab is None
+            and self._draft_vocab_tail is None
             and self.speculative_config.draft_sample_method == "greedy"
             and self.use_local_argmax_reduction
             and self.vllm_config.parallel_config.tensor_parallel_size > 1
@@ -235,7 +256,7 @@ class EagleSpeculator:
                 self.model, "prepare_sm70_mtp_draft_head", None
             )
             if prepare_draft_head is not None:
-                prepare_draft_head()
+                prepare_draft_head(self._static_draft_vocab)
 
         draft_hf_config = self.draft_model_config.hf_config
         self.share_mtp_topk_indices = (
@@ -690,6 +711,16 @@ class EagleSpeculator:
         num_speculative_tokens: int,
         is_dummy_batch: bool = False,
     ) -> None:
+        multistep = self.multistep_cudagraph_manager
+        if (
+            multistep is not None
+            and num_speculative_tokens == self.num_speculative_steps
+            and batch_desc.cg_mode == CUDAGraphMode.FULL
+            and batch_desc in multistep.graphs
+        ):
+            multistep.run_fullgraph(batch_desc)
+            return
+
         positions = self.input_buffers.positions[:num_reqs]
         query_start_loc = self.input_buffers.query_start_loc[: num_reqs + 1]
         idx_mapping = self.idx_mapping[:num_reqs]
@@ -734,6 +765,45 @@ class EagleSpeculator:
                     num_tokens_across_dp=num_tokens_across_dp,
                     cudagraph_runtime_mode=batch_desc.cg_mode,
                 )
+
+    def _generate_all_draft_steps(
+        self,
+        num_reqs: int,
+        num_tokens_padded: int,
+        attn_metadata: dict[str, Any] | None,
+        slot_mappings: dict[str, torch.Tensor] | None,
+        num_tokens_across_dp: torch.Tensor | None,
+        cudagraph_runtime_mode: CUDAGraphMode = CUDAGraphMode.NONE,
+    ) -> None:
+        """Every draft decode step with its own slot mappings and metadata."""
+        del attn_metadata, slot_mappings
+        positions = self.input_buffers.positions[:num_reqs]
+        query_start_loc = self.input_buffers.query_start_loc[: num_reqs + 1]
+        idx_mapping = self.idx_mapping[:num_reqs]
+        for step in range(1, self.num_speculative_steps):
+            step_slot_mappings = self.block_tables.compute_slot_mappings(
+                idx_mapping,
+                query_start_loc,
+                positions,
+                num_tokens_padded,
+            )
+            step_slot_mappings_by_layer = build_slot_mappings_by_layer(
+                step_slot_mappings, self.kv_cache_config
+            )
+            step_attn_metadata = self._build_draft_attn_metadata(
+                num_reqs=num_reqs,
+                num_reqs_padded=num_reqs,
+                num_tokens_padded=num_tokens_padded,
+            )
+            self.current_draft_step.fill_(step)
+            self.generate_draft(
+                num_reqs,
+                num_tokens_padded,
+                step_attn_metadata,
+                step_slot_mappings_by_layer,
+                num_tokens_across_dp,
+                cudagraph_runtime_mode,
+            )
 
     def generate_draft(
         self,
@@ -860,6 +930,26 @@ class EagleSpeculator:
             )
         finally:
             self._mtp_decode_end()
+
+        multistep = self.multistep_cudagraph_manager
+        if multistep is not None:
+            self._mtp_decode_begin()
+            try:
+                multistep.capture(
+                    self._generate_all_draft_steps,
+                    self.model_state,
+                    self.input_buffers,
+                    self.block_tables,
+                    self.attn_groups,
+                    self.kv_cache_config,
+                    progress_bar_desc="Capturing single-graph MTP draft decode",
+                )
+                logger.info(
+                    "Captured %d single-graph MTP draft decode shapes.",
+                    len(multistep.graphs),
+                )
+            finally:
+                self._mtp_decode_end()
 
     @torch.inference_mode()
     def propose(

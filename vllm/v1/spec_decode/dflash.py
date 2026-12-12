@@ -40,7 +40,7 @@ logger = init_logger(__name__)
 
 
 def _ddtree_debug_enabled() -> bool:
-    return os.getenv("VLLM_DFLASH_DDTREE_DEBUG", "0") == "1"
+    return False
 
 
 def _ddtree_debug_log(message: str, *args: object) -> None:
@@ -52,7 +52,7 @@ def _ddtree_debug_log(message: str, *args: object) -> None:
 
 
 def _ddtree_worker_profile_enabled() -> bool:
-    return os.getenv("VLLM_DFLASH_DDTREE_WORKER_PROFILE", "0") == "1"
+    return False
 
 
 class DFlashProposer(SpecDecodeBaseProposer):

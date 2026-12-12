@@ -5,6 +5,7 @@ import warnings
 from collections.abc import Mapping
 from typing import Literal
 
+import numpy as np
 import pytest
 import torch
 
@@ -13,10 +14,13 @@ from vllm.assets.image import ImageAsset
 from vllm.assets.video import VideoAsset
 from vllm.config import ModelConfig
 from vllm.entrypoints.chat_utils import (
+    _parse_metadata_array,
     parse_chat_messages,
     parse_chat_messages_async,
 )
+from vllm.exceptions import VLLMValidationError
 from vllm.inputs import MultiModalDataDict, MultiModalUUIDDict
+from vllm.multimodal import MULTIMODAL_REGISTRY
 from vllm.multimodal.utils import (
     encode_audio_url,
     encode_image_url,
@@ -2714,3 +2718,147 @@ async def test_parse_chat_messages_video_vision_chunk_with_uuid_async(
     assert conversation == expected_conversation
     _assert_mm_data_is_vision_chunk_input(mm_data, 1)
     _assert_mm_uuids(mm_uuids, 1, expected_uuids=[video_uuid], modality="vision_chunk")
+
+
+@pytest.mark.parametrize("values", [[1, 32, 48], [0.0, 0.12345678912345678]])
+def test_json_metadata_preserves_numeric_precision(values):
+    tensor = _parse_metadata_array("grid", values, {"grid"})
+    assert tensor.tolist() == values
+    assert tensor.dtype == (
+        torch.float64 if isinstance(values[0], float) else torch.int64
+    )
+
+
+@pytest.mark.parametrize(
+    "key,values",
+    [
+        ("image_embeds", [1, 2]),
+        ("grid", [True]),
+        ("grid", [float("nan")]),
+        ("grid", [float("inf")]),
+        ("grid", [[1, 2]]),
+        ("grid", [2**64]),
+    ],
+)
+def test_json_arrays_are_only_valid_numeric_metadata(key, values):
+    with pytest.raises(VLLMValidationError):
+        _parse_metadata_array(key, values, {"grid"})
+
+
+QWEN2VL_MODEL_ID = "Qwen/Qwen2-VL-2B-Instruct"
+
+
+@pytest.fixture(scope="function")
+def qwen2vl_ec_consumer_model_config():
+    config = ModelConfig(
+        QWEN2VL_MODEL_ID,
+        runner="generate",
+        limit_mm_per_prompt={"image": 2, "video": 2},
+    )
+    # What VllmConfig resolves for an EC consumer.
+    mm_config = config.get_multimodal_config()
+    mm_config.enable_mm_embeds = True
+    mm_config.allow_missing_mm_embeddings = True
+    return config
+
+
+def _metadata_only_messages():
+    return [
+        {
+            "role": "user",
+            "content": [
+                {
+                    "type": "image_embeds",
+                    "image_embeds": {"image_grid_thw": [1, 4, 6]},
+                    "uuid": "img-a",
+                },
+                {
+                    "type": "image_embeds",
+                    "image_embeds": {"image_grid_thw": [1, 8, 4]},
+                    "uuid": "img-b",
+                },
+                {
+                    "type": "video_embeds",
+                    "video_embeds": {"video_grid_thw": [2, 4, 4]},
+                    "uuid": "vid-a",
+                },
+                {"type": "text", "text": "Describe these"},
+            ],
+        }
+    ]
+
+
+def _assert_metadata_only_mm_data(mm_data, mm_uuids):
+    assert mm_data is not None
+    assert set(mm_data["image"]) == {"image_grid_thw"}
+    assert mm_data["image"]["image_grid_thw"].tolist() == [[1, 4, 6], [1, 8, 4]]
+    assert set(mm_data["video"]) == {"video_grid_thw"}
+    assert mm_data["video"]["video_grid_thw"].tolist() == [[2, 4, 4]]
+    _assert_mm_uuids(mm_uuids, 2, expected_uuids=["img-a", "img-b"])
+    _assert_mm_uuids(mm_uuids, 1, modality="video", expected_uuids=["vid-a"])
+
+
+def test_parse_chat_messages_metadata_only_media(
+    qwen2vl_ec_consumer_model_config,
+):
+    """An EC consumer takes images and videos as grid metadata only."""
+    _, mm_data, mm_uuids = parse_chat_messages(
+        _metadata_only_messages(),
+        qwen2vl_ec_consumer_model_config,
+        content_format="string",
+    )
+    _assert_metadata_only_mm_data(mm_data, mm_uuids)
+
+
+@pytest.mark.asyncio
+async def test_parse_chat_messages_metadata_only_media_async(
+    qwen2vl_ec_consumer_model_config,
+):
+    _, mm_data, mm_uuids = await parse_chat_messages_async(
+        _metadata_only_messages(),
+        qwen2vl_ec_consumer_model_config,
+        content_format="string",
+    )
+    _assert_metadata_only_mm_data(mm_data, mm_uuids)
+
+
+def test_parse_chat_messages_metadata_only_needs_consumer():
+    """Elsewhere a request without the embedding tensor still fails."""
+    config = ModelConfig(
+        QWEN2VL_MODEL_ID,
+        runner="generate",
+        limit_mm_per_prompt={"image": 2, "video": 2},
+        enable_mm_embeds=True,
+    )
+    _, mm_data, _ = parse_chat_messages(
+        _metadata_only_messages(), config, content_format="string"
+    )
+    info = MULTIMODAL_REGISTRY.create_processor(config).info
+    with pytest.raises(ValueError, match="image_embeds"):
+        info.parse_mm_data(mm_data)
+
+
+def test_parse_chat_messages_video_and_video_embeds_mixed(
+    qwen2vl_ec_consumer_model_config,
+):
+    with pytest.raises(ValueError, match="Mixing raw video"):
+        parse_chat_messages(
+            [
+                {
+                    "role": "user",
+                    "content": [
+                        {
+                            "type": "video_url",
+                            "video_url": {
+                                "url": encode_video_url(
+                                    np.zeros((2, 32, 32, 3), dtype=np.uint8)
+                                )
+                            },
+                        },
+                        {"type": "video_embeds", "video_embeds": None, "uuid": "x"},
+                    ],
+                }
+            ],
+            qwen2vl_ec_consumer_model_config,
+            content_format="string",
+        )

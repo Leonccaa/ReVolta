@@ -7,14 +7,17 @@ import pytest
 import torch
 
 from vllm.config import ModelConfig, ParallelConfig, VllmConfig
+from vllm.config.multimodal import MultiModalConfig
 from vllm.multimodal import MULTIMODAL_REGISTRY
 from vllm.multimodal.cache import (
     BaseMultiModalProcessorCache,
     BaseMultiModalReceiverCache,
     MultiModalCache,
+    MultiModalCacheMissError,
     MultiModalProcessorCacheInItem,
     MultiModalProcessorCacheItem,
     MultiModalProcessorCacheItemMetadata,
+    MultiModalProcessorOnlyCache,
     MultiModalProcessorSenderCache,
     MultiModalReceiverCache,
     ShmObjectStoreReceiverCache,
@@ -22,6 +25,7 @@ from vllm.multimodal.cache import (
 )
 from vllm.multimodal.hasher import MultiModalHasher
 from vllm.multimodal.inputs import (
+    MultiModalBatchedField,
     MultiModalFeatureSpec,
     MultiModalFieldElem,
     MultiModalKwargsItem,
@@ -588,3 +592,167 @@ def test_sleep_wake_preserves_mm_cache_consistency():
     llm.wake_up()
     output2 = llm.generate([prompt], sampling_params)
     assert output2[0].outputs[0].text
+
+
+class _MetadataStubModelConfig:
+    """Only what the receiver cache reads from a model config."""
+
+    def __init__(self, allow_missing_mm_embeddings: bool, cache_gb: float = 1) -> None:
+        self._mm_config = MultiModalConfig(mm_processor_cache_gb=cache_gb)
+        self._mm_config.allow_missing_mm_embeddings = allow_missing_mm_embeddings
+
+    def get_multimodal_config(self) -> MultiModalConfig:
+        return self._mm_config
+
+
+@pytest.mark.skip_global_cleanup
+def test_oversized_item_bypasses_lru_caches():
+    config = _MetadataStubModelConfig(False, cache_gb=8 / GiB_bytes)
+    local = MultiModalProcessorOnlyCache(config)
+    sender = MultiModalProcessorSenderCache(config)
+    receiver = MultiModalReceiverCache(config)
+    fits = _dummy_item({"pixels": 8})
+    oversized = _dummy_item({"pixels": 9})
+
+    for key, item in [("large", oversized), ("fits", fits), ("large", oversized)]:
+        assert local.get_and_update_item((item, []), key)[0] is item
+        payload, _ = sender.get_and_update_item((item, []), key)
+        assert payload is item
+        assert receiver.get_and_update_item(payload, key) is item
+
+    assert not local.is_cached_item("large")
+    assert not sender.is_cached_item("large")
+    assert "large" not in receiver._cache
+    assert local.get_and_update_item(None, "fits")[0] is fits
+    assert sender.get_and_update_item(None, "fits")[0] is None
+    assert receiver.get_and_update_item(None, "fits") is fits
+
+
+def _image_feature(
+    data: MultiModalKwargsItem | None, mm_hash: str, modality: str = "image"
+):
+    return MultiModalFeatureSpec(
+        data=data,
+        modality=modality,
+        identifier=mm_hash,
+        mm_position=PlaceholderRange(offset=0, length=4),
+        mm_hash=mm_hash,
+    )
+
+
+def _grid_item() -> MultiModalKwargsItem:
+    return MultiModalKwargsItem(
+        {
+            "image_grid_thw": MultiModalFieldElem(
+                data=torch.tensor([1, 2, 2]), field=MultiModalBatchedField()
+            )
+        }
+    )
+
+
+def test_receiver_cache_takes_duplicate_payload_from_any_copy():
+    """A duplicate's payload can come on a later copy in the prompt, as with
+    `<|image_2|>` before `<|image_1|>`."""
+    model_config = ModelConfig(
+        model="llava-hf/llava-onevision-qwen2-0.5b-ov-hf", mm_processor_cache_gb=1
+    )
+    p1 = MultiModalReceiverCache(model_config)
+    item = MultiModalKwargsItem.dummy(nbytes=64)
+    features = [
+        MultiModalFeatureSpec(
+            data=data,
+            modality="image",
+            identifier="A",
+            mm_position=PlaceholderRange(offset=offset, length=1),
+            mm_hash="A",
+        )
+        for offset, data in ((0, None), (1, item))
+    ]
+    p1.get_and_update_features(features)
+    assert [feature.data for feature in features] == [item, item]
+
+
+@pytest.mark.skip_global_cleanup
+def _metadata_receiver(cache_gb: float = 1) -> MultiModalReceiverCache:
+    from vllm.distributed.ec_transfer.ec_connector.utils import (
+        PlaceholderMetadataResolver,
+    )
+
+    model_config = _MetadataStubModelConfig(True, cache_gb)
+    p1 = MultiModalReceiverCache(model_config)
+    resolver = PlaceholderMetadataResolver(model_config)
+    resolver._cache["image"] = {"image_grid_thw"}
+    resolver._cache["video"] = {"video_grid_thw"}
+    p1._metadata_resolver = resolver
+    return p1
+
+
+@pytest.mark.skip_global_cleanup
+def test_receiver_cache_keeps_metadata_only_features_out():
+    """An EC consumer's metadata-only item must not replace a cached item the
+    encoder can run on, nor be cached to stand in for one later."""
+    p1 = _metadata_receiver()
+
+    pixels = MultiModalKwargsItem.dummy(nbytes=64)
+    p1.get_and_update_features([_image_feature(pixels, "seen")])
+    grid = _grid_item()
+    (served,) = p1.get_and_update_features([_image_feature(grid, "seen")])
+    assert served.data is grid
+    assert p1.get_and_update_item(None, "seen") is pixels
+
+    p1.get_and_update_features([_image_feature(_grid_item(), "fresh")])
+    assert "fresh" not in p1._cache
+    with pytest.raises(MultiModalCacheMissError):
+        p1.get_and_update_item(None, "fresh")
+
+
+@pytest.mark.skip_global_cleanup
+def test_receiver_cache_skips_requests_with_metadata_only_items():
+    """The sender skips its cache for any request with embedding inputs, so
+    the receiver skips such a request whole: caching its raw items here alone
+    would evict an item the sender still sends without data."""
+    item_bytes = 4096
+    # Room for one raw item.
+    p1 = _metadata_receiver(cache_gb=1.5 * item_bytes / GiB_bytes)
+    sender = MultiModalProcessorSenderCache(
+        _MetadataStubModelConfig(True, 1.5 * item_bytes / GiB_bytes)
+    )
+
+    def send(features):
+        """What the sender transmits: no data for an item it holds."""
+        if any(feature.modality == "video" for feature in features):
+            return features  # bypassed, as for any request with embeddings
+        for feature in features:
+            if sender.is_cached_item(feature.mm_hash):
+                sender.touch_sender_cache_item(feature.mm_hash)
+                feature.data = None
+            else:
+                sender.get_and_update_item((feature.data, []), feature.mm_hash)
+        return features
+
+    a = MultiModalKwargsItem.dummy(nbytes=item_bytes)
+    b = MultiModalKwargsItem.dummy(nbytes=item_bytes)
+    p1.get_and_update_features(send([_image_feature(a, "A")]))
+    video = MultiModalKwargsItem(
+        {
+            "video_grid_thw": MultiModalFieldElem(
+                data=torch.tensor([2, 2, 2]), field=MultiModalBatchedField()
+            )
+        }
+    )
+    p1.get_and_update_features(
+        send([_image_feature(b, "B"), _image_feature(video, "V", "video")])
+    )
+    (served,) = p1.get_and_update_features(send([_image_feature(a, "A")]))
+    assert served.data is a
+
+
+@pytest.mark.skip_global_cleanup
+def test_receiver_cache_caches_everything_off_ec_consumers():
+    p1 = MultiModalReceiverCache(
+        _MetadataStubModelConfig(allow_missing_mm_embeddings=False)
+    )
+    grid = _grid_item()
+    p1.get_and_update_features([_image_feature(grid, "h")])
+    assert p1._metadata_resolver is None
+    assert p1.get_and_update_item(None, "h") is grid

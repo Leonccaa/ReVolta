@@ -101,18 +101,15 @@ def test_owner_merge_matches_full_gather(monkeypatch, device, use_triton, world,
     pad = owner_rows * world - rows
     padded = F.pad(all_candidates, (0, 0, 0, pad), value=qsa._INDEX_SHARD_PAD_ID)
     padded_result = F.pad(oracle, (0, 0, 0, pad), value=-1)
-    device_group = object()
-    monkeypatch.setattr(
-        distributed, "get_tp_group", lambda: SimpleNamespace(device_group=device_group)
-    )
+    tp_group = SimpleNamespace()
+    monkeypatch.setattr(distributed, "get_tp_group", lambda: tp_group)
 
     def check_owner(rank):
         lo, hi = rank * owner_rows, (rank + 1) * owner_rows
         calls = []
 
-        def exchange(recv, send, *, group):
+        def exchange(recv, send):
             calls.append("a2a")
-            assert group is device_group
             assert send.shape == (world, owner_rows, 2 * k)
             assert send.dtype == torch.int32
             assert torch.equal(send.flatten(0, 1), padded[rank])
@@ -124,7 +121,7 @@ def test_owner_merge_matches_full_gather(monkeypatch, device, use_triton, world,
             assert torch.equal(result, padded_result[lo:hi])
             return padded_result
 
-        monkeypatch.setattr(torch.distributed, "all_to_all_single", exchange)
+        tp_group.all_to_all = exchange
         assert torch.equal(merge(rank, gather, owner=True), baseline)
         assert calls == ["a2a", "ag"]
 
@@ -181,7 +178,7 @@ def test_prefill_chunk_dispatch(monkeypatch, split_requests, world, chunk_rows):
     starts = [0, 5, 263, 274]
     q, cache, table, owners, positions, lengths = _inputs(starts)
     monkeypatch.setattr(qsa, "_SM70_INDEXER_CUBLAS", split_requests)
-    monkeypatch.setattr(qsa, "_SM70_INDEXER_CUBLAS_MIN_ROWS", 128)
+    monkeypatch.setattr(qsa.envs, "VLLM_SM70_QSA_INDEXER_CUBLAS_MIN_ROWS", "128")
     monkeypatch.setattr(qsa, "_SM70_QSA_MTP_TOPK", False)
     monkeypatch.setattr(
         qsa.current_platform, "is_device_capability", lambda cc: cc == 70

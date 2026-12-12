@@ -74,7 +74,7 @@ class IncrementalDetokenizer:
         # grammar activation and may be True merely because reasoning is hidden;
         # use the actual template switch and prompt state for stop matching.
         if (
-            reasoning_parser_name == "qwen3"
+            reasoning_parser_name in ("qwen3", "qwen4")
             and request.sampling_params.stop
             and (
                 request.reasoning_ended is False
@@ -83,9 +83,12 @@ class IncrementalDetokenizer:
         ):
             from vllm.reasoning.qwen3_reasoning_parser import Qwen3ReasoningParser
 
-            parser = Qwen3ReasoningParser(
-                tokenizer, **(request.reasoning_parser_kwargs or {})
-            )
+            parser_cls = Qwen3ReasoningParser
+            if reasoning_parser_name == "qwen4":
+                from vllm.reasoning.qwen4_reasoning_parser import Qwen4ReasoningParser
+
+                parser_cls = Qwen4ReasoningParser
+            parser = parser_cls(tokenizer, **(request.reasoning_parser_kwargs or {}))
             if parser.thinking_enabled and not parser.is_reasoning_end(
                 request.prompt_token_ids or []
             ):

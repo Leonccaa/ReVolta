@@ -15,7 +15,7 @@ from PIL import Image
 from torch import nn
 from transformers import AutoTokenizer
 
-from vllm.config import ModelConfig
+from vllm.config import ModelConfig, SchedulerConfig
 from vllm.forward_context import set_forward_context
 from vllm.model_executor.models.registry import ModelRegistry
 from vllm.models.hy_v4_flash.configs import (
@@ -24,14 +24,14 @@ from vllm.models.hy_v4_flash.configs import (
     HYV4FlashConfig,
     HYV4FlashVLConfig,
 )
-from vllm.models.hy_v4_flash.nvidia import vl_model
+from vllm.models.hy_v4_flash.nvidia import mm_preprocess, vl_model
 from vllm.models.hy_v4_flash.nvidia.engram import FlashNgramHashState
 from vllm.models.hy_v4_flash.nvidia.mm_preprocess import HYV4VLMultiModalProcessor
 from vllm.models.hy_v4_flash.nvidia.model import HYV4FlashForCausalLM
 from vllm.models.hy_v4_flash.nvidia.vl_model import HYV4FlashVLForConditionalGeneration
 from vllm.models.hy_v4_flash.sm70.attention import HYV4FlashAttention
 from vllm.models.hy_v4_flash.sm70.capture import SelectionCapture
-from vllm.multimodal import MULTIMODAL_REGISTRY
+from vllm.multimodal import MULTIMODAL_REGISTRY, pixel_limits
 from vllm.multimodal.inputs import (
     MultiModalFeatureSpec,
     MultiModalFieldConfig,
@@ -43,6 +43,7 @@ from vllm.multimodal.processing import ProcessorInputs, TimingContext
 from vllm.multimodal.processing.processor import apply_token_matches
 from vllm.renderers.base import BaseRenderer
 from vllm.transformers_utils.processors.hy_v4 import HYV4VLProcessor, smart_resize
+from vllm.v1.core.encoder_cache_manager import compute_mm_encoder_budget
 from vllm.v1.worker.gpu import buffer_utils
 from vllm.v1.worker.gpu.mm.encoder_cache import EncoderCache
 from vllm.v1.worker.gpu.spec_decode.dfly2 import DFly2Speculator
@@ -239,6 +240,7 @@ def test_checkpoint_mrope_reaches_runner_and_dfly2(
     spec.device, spec.dtype = device, torch.float32
     spec.max_num_reqs = 1
     spec.block_size = 4
+    spec.use_graphs = False
     spec.offsets = torch.arange(spec.block_size)
     spec.draft_tokens = torch.empty(1, 3, dtype=torch.long)
     spec.draft_model_config = mm_model_config
@@ -273,12 +275,270 @@ def test_text_checkpoint_has_no_mrope(checkpoint_assets, tmp_path):
     assert not text.uses_mrope
 
 
-def test_video_processor_config(mm_model_config):
-    processor = MULTIMODAL_REGISTRY.create_processor(mm_model_config)
-    hf = processor.info.get_hf_processor()
+def _limits(info, request=None):
+    merged = info._merge_and_resolve_mm_processor_kwargs(request or {})
+    images, videos = merged["images_kwargs"], merged["videos_kwargs"]
+    return images["max_pixels"], videos["max_frames"], videos["max_pixels"]
+
+
+def _capture_logs(monkeypatch):
+    logged = []
+    for module in (mm_preprocess, pixel_limits):
+        monkeypatch.setattr(
+            module.logger,
+            "info_once",
+            lambda msg, *args: logged.append(msg % args),
+        )
+    return logged
+
+
+def _config(checkpoint_assets, kwargs):
+    return ModelConfig(
+        model=str(checkpoint_assets),
+        dtype="half",
+        max_model_len=4096,
+        mm_processor_kwargs=kwargs,
+    )
+
+
+def _apply(processor, modality, data, kwargs):
+    prompt = processor.info.get_hf_processor().get_placeholder(modality)
+    result = processor.apply(
+        ProcessorInputs(
+            prompt=prompt,
+            mm_data_items=processor.info.parse_mm_data({modality: [data]}),
+            hf_processor_mm_kwargs=kwargs,
+        ),
+        TimingContext(enabled=False),
+    )
+    item = result["mm_kwargs"][modality][0]
+    embeds = result["mm_placeholders"][modality][0].get_num_embeds()
+    return item[f"{modality}_grid_thw"].data.tolist(), embeds
+
+
+def _video(frames, side=64):
+    pixels = np.zeros((frames, side, side, 3), dtype=np.uint8)
+    metadata = {
+        "fps": 2.0,
+        "total_num_frames": frames,
+        "frames_indices": list(range(frames)),
+    }
+    return pixels, metadata
+
+
+def _admitted(info, embeds):
+    # Image-only launch: the encoder cache is sized from the image estimate.
+    limits = info.get_mm_max_tokens_per_item(4096, {"image": 1})
+    scheduler = SchedulerConfig(
+        max_num_batched_tokens=1024,
+        max_num_seqs=8,
+        max_model_len=4096,
+        is_encoder_decoder=False,
+    )
+    _, cache_size = compute_mm_encoder_budget(scheduler, {"image": limits["image"]})
+    return embeds <= cache_size
+
+
+def test_video_processor_config(mm_model_config, monkeypatch):
+    logged = _capture_logs(monkeypatch)
+    info = MULTIMODAL_REGISTRY.create_processor(mm_model_config).info
+    # The checkpoint limits stay on the loaded processor.
+    hf = info.get_hf_processor()
     assert hf.video_processor.max_frames == 2048
     assert hf.video_processor.max_pixels == 61_440_000
     assert hf.image_processor.size["longest_edge"] == 4_194_304
+    assert _limits(info) == (1_048_576, 16, 12_582_912)
+    assert logged == [
+        "HYV4 image max_pixels=1048576 source=default",
+        "HYV4 video max_pixels=12582912 source=default",
+        "HYV4 video max_frames=16 source=default",
+    ]
+
+    # The startup profile uses the same defaults.
+    config = info.get_hf_config().vision_config
+    limits = info.get_mm_max_tokens_per_item(524288, {"image": 1, "video": 1})
+    extra = 2 * 16 * int(bool(config.cat_extra_token))
+    assert limits["video"] == 2 * (12_582_912 // 32**2 + 16) + extra
+    assert limits["image"] == 1500
+    assert info.get_dummy_video_shape(524288, {"video": 1})[0] == 16
+    assert info.get_max_frames_per_video() == 16
+
+
+def test_operator_processor_limits(checkpoint_assets, monkeypatch):
+    logged = _capture_logs(monkeypatch)
+    kwargs = {
+        "images_kwargs": {"max_pixels": 4_194_304},
+        "videos_kwargs": {"max_frames": 2048, "max_pixels": 61_440_000},
+    }
+    info = MULTIMODAL_REGISTRY.create_processor(_config(checkpoint_assets, kwargs)).info
+    assert _limits(info) == (4_194_304, 2048, 61_440_000)
+    assert logged == [
+        "HYV4 image max_pixels=4194304 source=operator",
+        "HYV4 video max_pixels=61440000 source=operator",
+        "HYV4 video max_frames=2048 source=operator",
+    ]
+    limits = info.get_mm_max_tokens_per_item(524288, {"image": 1, "video": 1})
+    assert limits["image"] == 4914
+    assert limits["video"] >= 2 * (61_440_000 // 32**2 + 2048)
+
+
+def test_request_processor_limits(mm_model_config, monkeypatch):
+    processor = MULTIMODAL_REGISTRY.create_processor(mm_model_config)
+    info = processor.info
+    logged = _capture_logs(monkeypatch)
+    request = {
+        "videos_kwargs": {"max_frames": 32, "max_pixels": 2**24},
+        "images_kwargs": {"max_pixels": 4_194_304},
+    }
+    assert _limits(info, request) == (4_194_304, 32, 2**24)
+    assert logged == [
+        "HYV4 image max_pixels=4194304 source=request",
+        "HYV4 video max_pixels=16777216 source=request",
+        "HYV4 video max_frames=32 source=request",
+    ]
+    # images_kwargs only changes the image budget.
+    assert _limits(info, {"images_kwargs": {"max_pixels": 2**21}}) == (
+        2**21,
+        16,
+        12_582_912,
+    )
+    # A request value applies to that request only.
+    image = Image.new("RGB", (2048, 2048))
+    assert _apply(processor, "image", image, request)[0] == [1, 128, 128]
+    assert _apply(processor, "image", image, {})[0] == [1, 64, 64]
+    assert _limits(info) == (1_048_576, 16, 12_582_912)
+
+
+@pytest.mark.parametrize(
+    "operator,request_kwargs,expected",
+    [
+        # Operator top-level pixels and 20 frames; the request changes only the
+        # nested video pixel budget.
+        (
+            {"max_pixels": 2**23, "videos_kwargs": {"max_frames": 20}},
+            {"videos_kwargs": {"max_pixels": 61_440_000}},
+            (2**23, 20, 61_440_000),
+        ),
+        # A request top-level value beats an operator nested one.
+        (
+            {"videos_kwargs": {"max_frames": 20, "max_pixels": 2**23}},
+            {"max_pixels": 2**24},
+            (2**24, 20, 2**24),
+        ),
+        # As upstream, HYV4 does not complete size aliases: within one source
+        # the processor lets max_pixels win over size.longest_edge.
+        (
+            {
+                "max_pixels": 4_194_304,
+                "images_kwargs": {"size": {"longest_edge": 2**21}},
+            },
+            {},
+            (4_194_304, 16, 4_194_304),
+        ),
+        (
+            {},
+            {
+                "max_pixels": 4_194_304,
+                "images_kwargs": {"size": {"longest_edge": 2**21}},
+            },
+            (4_194_304, 16, 4_194_304),
+        ),
+    ],
+)
+def test_flat_and_scoped_precedence(
+    checkpoint_assets, operator, request_kwargs, expected
+):
+    processor = MULTIMODAL_REGISTRY.create_processor(
+        _config(checkpoint_assets, operator)
+    )
+    assert _limits(processor.info, request_kwargs) == expected
+    frames = expected[1]
+    grid, _ = _apply(processor, "video", _video(frames), request_kwargs)
+    assert grid == [frames, 4, 4]
+
+
+def test_long_image_fits_startup_budget(mm_model_config):
+    processor = MULTIMODAL_REGISTRY.create_processor(mm_model_config)
+    # Rounding turns this 199.5:1 image into a 64x15,968 grid of 1,497 tokens.
+    grid, embeds = _apply(processor, "image", Image.new("RGB", (80, 15_960)), {})
+    assert (grid, embeds) == ([1, 998, 4], 1497)
+    assert _admitted(processor.info, embeds)
+
+
+def test_no_resize_long_image_fits_startup_budget(checkpoint_assets):
+    config = _config(checkpoint_assets, {"images_kwargs": {"do_resize": False}})
+    processor = MULTIMODAL_REGISTRY.create_processor(config)
+    assert _limits(processor.info)[0] == 1_048_576
+    for size in ((64, 16_384), (32, 32_768)):
+        grid, embeds = _apply(processor, "image", Image.new("RGB", size), {})
+        assert grid == [1, size[1] // 16, size[0] // 16]
+        assert _admitted(processor.info, embeds)
+    assert (
+        processor.info.get_mm_max_tokens_per_item(4096, {"image": 1})["image"] == 2048
+    )
+
+
+def test_no_resize_keeps_image_max_pixels(checkpoint_assets):
+    # The HYV4 image processor still checks max_pixels without resizing, so a
+    # larger image needs an explicit max_pixels as well.
+    config = _config(checkpoint_assets, {"images_kwargs": {"do_resize": False}})
+    processor = MULTIMODAL_REGISTRY.create_processor(config)
+    image = Image.new("RGB", (2048, 2048))
+    with pytest.raises(ValueError) as error:
+        _apply(processor, "image", image, {})
+    assert "Image exceeds max_pixels with resizing disabled" in str(
+        error.value.__cause__
+    )
+    kwargs = {"images_kwargs": {"do_resize": False, "max_pixels": 4_194_304}}
+    processor = MULTIMODAL_REGISTRY.create_processor(_config(checkpoint_assets, kwargs))
+    grid, embeds = _apply(processor, "image", image, {})
+    assert grid == [1, 128, 128]
+    assert _admitted(processor.info, embeds)
+
+
+def test_min_pixels_and_do_resize_keep_default_budget(mm_model_config):
+    processor = MULTIMODAL_REGISTRY.create_processor(mm_model_config)
+    info = processor.info
+    default = _apply(processor, "video", _video(16, 1024), {})
+    assert default[1] == 11_232
+    kwargs = {"videos_kwargs": {"min_pixels": 32_768}}
+    assert _apply(processor, "video", _video(16, 1024), kwargs) == default
+    overrides: list[dict] = [
+        {"videos_kwargs": {"do_resize": False}},
+        {"images_kwargs": {"min_pixels": 8192}, "do_resize": False},
+    ]
+    for override in overrides:
+        assert _limits(info, override) == (1_048_576, 16, 12_582_912)
+    # Without resizing, the default budget still rejects 16 frames of 1024x1024.
+    with pytest.raises(ValueError) as error:
+        _apply(processor, "video", _video(16, 1024), {"do_resize": False})
+    assert "total max_pixels budget" in str(error.value.__cause__)
+
+
+@pytest.mark.parametrize(
+    "operator,request_kwargs",
+    [
+        ({"min_pixels": 65_536}, {}),
+        ({"images_kwargs": {"min_pixels": 65_536}}, {}),
+        ({}, {"min_pixels": 65_536}),
+        ({}, {"images_kwargs": {"min_pixels": 65_536}}),
+    ],
+)
+def test_explicit_min_pixels(checkpoint_assets, operator, request_kwargs):
+    # An explicit min_pixels upscales a small image as the equivalent
+    # size.shortest_edge does, rather than falling back to the default.
+    image = Image.new("RGB", (64, 64))
+    size_form = MULTIMODAL_REGISTRY.create_processor(
+        _config(
+            checkpoint_assets, {"images_kwargs": {"size": {"shortest_edge": 65_536}}}
+        )
+    )
+    expected = _apply(size_form, "image", image, {})
+    processor = MULTIMODAL_REGISTRY.create_processor(
+        _config(checkpoint_assets, operator)
+    )
+    assert expected[1] == 72
+    assert _apply(processor, "image", image, request_kwargs) == expected
 
 
 def test_video_apply_preserves_timestamps(mm_model_config):
@@ -338,10 +598,14 @@ def test_disable_mm_with_zero_limits(checkpoint_assets, mm_model_config, monkeyp
         vl_model, "HYV4FlashForCausalLM", Mock(return_value=language_model)
     )
     model = HYV4FlashVLForConditionalGeneration(
-        vllm_config=SimpleNamespace(model_config=disabled)
+        vllm_config=SimpleNamespace(
+            model_config=disabled, is_ec_consumer_only=False, is_encoder_only=False
+        )
     )
     tower.assert_not_called()
-    assert model.visual is None and hashes.visual_token_ids is None
+    assert model.visual is None
+    config = disabled.hf_config
+    assert hashes.visual_token_ids == (config.image_token_id, config.video_token_id)
 
 
 @pytest.mark.skip_global_cleanup

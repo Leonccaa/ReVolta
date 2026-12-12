@@ -23,6 +23,10 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         "FlashAttention-2 Backward Pass (Volta)");
   m.def("decode_paged_fwd", &flash_attention_decode_paged,
         "FlashAttention decode over paged KV cache (Volta)");
+  m.def("dflash_draft_gqa4_decode_fwd",
+        &flash_attention_dflash_draft_gqa4_decode,
+        "Tensor-core causal sliding-window DFlash draft decode, D128 GQA4, "
+        "eight rows per request (Volta)");
   m.def("decode_paged_xqa_fwd", &flash_attention_decode_paged_xqa,
         "FlashAttention XQA decode over paged KV cache (Volta)");
   m.def("decode_paged_xqa_staged_fwd", &flash_attention_decode_paged_xqa_staged,

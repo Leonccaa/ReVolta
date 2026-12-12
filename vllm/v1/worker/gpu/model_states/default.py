@@ -10,9 +10,13 @@ from vllm.config.compilation import CUDAGraphMode
 from vllm.tasks import GenerationTask
 from vllm.v1.core.sched.output import NewRequestData
 from vllm.v1.kv_cache_interface import KVCacheConfig
+from vllm.v1.lane.scope import scoped_max_tokens
 from vllm.v1.worker.gpu.attn_utils import build_attn_metadata
 from vllm.v1.worker.gpu.input_batch import InputBatch
-from vllm.v1.worker.gpu.mm.encoder_cache import EncoderCache
+from vllm.v1.worker.gpu.mm.encoder_cache import (
+    EncoderCache,
+    uses_host_encoder_cache,
+)
 from vllm.v1.worker.gpu.mm.encoder_runner import EncoderRunner
 from vllm.v1.worker.gpu.mm.rope import get_rope_state
 from vllm.v1.worker.gpu.model_states.interface import ModelState
@@ -50,11 +54,13 @@ class DefaultModelState(ModelState):
             self.encoder_cache = encoder_cache
             self.encoder_runner = EncoderRunner(
                 model=self.model,
-                max_num_tokens=self.max_num_tokens,
+                # A step's embeddings: the runner's largest step.
+                max_num_tokens=scoped_max_tokens(vllm_config.main_step_buffer_rows()),
                 hidden_size=self.inputs_embeds_size,
                 encoder_cache=encoder_cache,
                 dtype=self.dtype,
                 device=self.device,
+                host_encoder_cache=uses_host_encoder_cache(vllm_config),
             )
 
         self.rope_state = get_rope_state(
@@ -108,15 +114,7 @@ class DefaultModelState(ModelState):
         input_batch: InputBatch,
         req_states: RequestState,
     ) -> torch.Tensor:
-        mm_hashes, mm_kwargs = self.encoder_runner.prepare_mm_inputs(
-            scheduled_encoder_inputs
-        )
-        if mm_kwargs:
-            # Execute the multimodal encoder.
-            encoder_outputs = self.encoder_runner.execute_mm_encoder(mm_kwargs)
-            # Cache the encoder outputs by mm_hash
-            self.encoder_cache.encoder_outputs.update(zip(mm_hashes, encoder_outputs))
-
+        self.execute_mm_encoder(scheduled_encoder_inputs)
         mm_embeds, is_mm_embed = self.encoder_runner.gather_mm_embeddings(
             input_batch.req_ids,
             input_batch.num_tokens,

@@ -36,6 +36,14 @@ def test_nixl_side_channel_host_is_not_compile_factor(
     assert "VLLM_NIXL_SIDE_CHANNEL_HOST" not in envs.compile_factors()
 
 
+def test_api_key_is_not_compile_factor(monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setenv("VLLM_API_KEY", "test-key-one")
+    factors = envs.compile_factors()
+    assert "VLLM_API_KEY" not in factors
+    monkeypatch.setenv("VLLM_API_KEY", "test-key-two")
+    assert envs.compile_factors() == factors
+
+
 def test_sm70_gemm_lut_path_is_not_compile_factor(
     monkeypatch: pytest.MonkeyPatch,
 ):
@@ -74,6 +82,24 @@ def test_sm70_qsa_request_segments_is_not_compile_factor(
 
     assert name not in envs.compile_factors()
     assert envs.compile_factors() == baseline
+
+
+def test_host_memory_preflight_settings_do_not_change_compile_factors(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    monkeypatch.delenv("VLLM_HOST_MEMORY_PREFLIGHT", raising=False)
+    monkeypatch.delenv("VLLM_HOST_MEMORY_WORKER_RESERVE_GIB", raising=False)
+    monkeypatch.delenv("VLLM_HOST_MEMORY_LIMIT_GIB", raising=False)
+    baseline = envs.compile_factors()
+
+    monkeypatch.setenv("VLLM_HOST_MEMORY_PREFLIGHT", "warn")
+    monkeypatch.setenv("VLLM_HOST_MEMORY_WORKER_RESERVE_GIB", "2")
+    monkeypatch.setenv("VLLM_HOST_MEMORY_LIMIT_GIB", "2")
+    factors = envs.compile_factors()
+    assert "VLLM_HOST_MEMORY_PREFLIGHT" not in factors
+    assert "VLLM_HOST_MEMORY_WORKER_RESERVE_GIB" not in factors
+    assert "VLLM_HOST_MEMORY_LIMIT_GIB" not in factors
+    assert factors == baseline
 
 
 def test_unregistered_vllm_env_vars_are_compile_factors(

@@ -7,9 +7,11 @@ import io
 import shutil
 import subprocess
 from pathlib import Path
+from unittest.mock import Mock
 
 import pytest
 
+from vllm.distributed.device_communicators import cuda_wrapper as wrapper
 from vllm.distributed.device_communicators.cuda_wrapper import CudaRTLibrary
 from vllm.utils.system_utils import find_loaded_library
 
@@ -91,29 +93,70 @@ def test_cudart_ignores_loaded_partial_stub(tmp_path, monkeypatch, env_fallback)
     stub = ctypes.CDLL(stub_path)
     assert hasattr(stub, "cudaSetDevice")
     assert not hasattr(stub, "cudaDeviceReset")
-    import vllm.distributed.device_communicators.cuda_wrapper as wrapper
-
     mock_maps(monkeypatch, [stub_path] if env_fallback else [stub_path, runtime])
+    monkeypatch.setattr(wrapper.torch.version, "cuda", None)
     monkeypatch.setattr(wrapper.envs, "VLLM_CUDART_SO_PATH", runtime)
     # Isolate the class caches without changing any other process's state.
     monkeypatch.setattr(CudaRTLibrary, "path_to_library_cache", {})
-    monkeypatch.setattr(CudaRTLibrary, "path_to_dict_mapping", {})
+    monkeypatch.setattr(CudaRTLibrary, "handle_to_dict_mapping", {})
     lib = CudaRTLibrary()
     assert lib.lib._name == runtime
     assert set(lib.funcs) == {func.name for func in lib.exported_functions}
 
 
-def test_loaded_runtime_keeps_function_bindings(monkeypatch):
-    """Ordinary discovery still chooses and caches the identical library."""
-    import vllm.distributed.device_communicators.cuda_wrapper as wrapper
+@pytest.mark.parametrize("soname_available", [True, False])
+def test_cudart_default_runtime(monkeypatch, request, soname_available):
+    soname = "libcudart.so.12"
+    torchvision_path = "/torchvision.libs/libcudart-abc123.so.12"
+    torch_runtime = Mock(_handle=1)
+    torchvision_runtime = Mock(_handle=2)
+    torch_path = "/torch/lib/libcudart.so.12"
+    torch_runtime_by_path = Mock(_handle=1)
 
-    path = find_loaded_library("libcudart")
-    if path is None:
-        pytest.skip("requires torch's CUDA runtime library, but no GPU")
-    explicit = CudaRTLibrary(path)
+    def open_library(name, mode=ctypes.DEFAULT_MODE):
+        if name == soname:
+            assert mode == wrapper.os.RTLD_NOLOAD
+            if not soname_available:
+                raise OSError("runtime not loaded by soname")
+            return torch_runtime
+        assert mode == ctypes.DEFAULT_MODE
+        if name == torch_path:
+            return torch_runtime_by_path
+        assert name == torchvision_path
+        return torchvision_runtime
+
+    load = Mock(side_effect=open_library)
+    find = Mock(return_value=torchvision_path)
+    monkeypatch.setattr(wrapper.torch.version, "cuda", "12.8")
+    monkeypatch.setattr(wrapper.ctypes, "CDLL", load)
+    monkeypatch.setattr(wrapper, "find_loaded_library", find)
+    monkeypatch.setattr(CudaRTLibrary, "path_to_library_cache", {})
+    monkeypatch.setattr(CudaRTLibrary, "handle_to_dict_mapping", {})
+    wrapper._load_torch_cudart.cache_clear()
+    request.addfinalizer(wrapper._load_torch_cudart.cache_clear)
+
+    explicit = CudaRTLibrary(torchvision_path)
+    assert explicit.lib is torchvision_runtime
+    load.assert_called_once_with(torchvision_path)
+    find.assert_not_called()
+
     automatic = CudaRTLibrary()
-    assert automatic.lib is explicit.lib
-    assert automatic.funcs is explicit.funcs
-    for function in wrapper.CudaRTLibrary.exported_functions:
+    load.assert_called_with(soname, mode=wrapper.os.RTLD_NOLOAD)
+    if soname_available:
+        assert automatic.lib is torch_runtime
+        assert automatic.funcs["cudaMalloc"] is torch_runtime.cudaMalloc
+        assert automatic.funcs["cudaMalloc"] is not explicit.funcs["cudaMalloc"]
+        find.assert_not_called()
+        assert CudaRTLibrary().funcs is automatic.funcs
+        assert load.call_count == 2
+        # Another CDLL object for the same loaded library shares the bindings.
+        by_path = CudaRTLibrary(torch_path)
+        assert by_path.lib is not torch_runtime
+        assert by_path.funcs is automatic.funcs
+    else:
+        assert automatic.lib is torchvision_runtime
+        assert automatic.funcs is explicit.funcs
+        find.assert_called_once_with("libcudart")
+    for function in CudaRTLibrary.exported_functions:
         assert automatic.funcs[function.name].argtypes == function.argtypes
         assert automatic.funcs[function.name].restype == function.restype

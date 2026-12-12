@@ -12,6 +12,7 @@ from types import SimpleNamespace as NS
 import pytest
 import torch
 
+from vllm.config import VllmConfig, set_current_vllm_config
 from vllm.model_executor.layers.fused_moe.activation import MoEActivation
 from vllm.model_executor.layers.fused_moe.experts.skinny_sm70_moe import (
     Nvfp4SkinnySm70Experts,
@@ -66,7 +67,8 @@ def awq_layer():
             param.random_(-(2**31), 2**31, generator=rng)
         else:
             param.uniform_(0.01, 0.04, generator=rng)
-    method.process_weights_after_loading(layer)
+    with set_current_vllm_config(VllmConfig()):
+        method.process_weights_after_loading(layer)
     assert layer.sm70_awq_hy4_grouped_decode
     return method, layer
 
@@ -111,6 +113,7 @@ def nvfp4_layers():
     )
     skinny._w1_block_scales = skinny_layer.w13_weight_scale
     skinny._w2_block_scales = skinny_layer.w2_weight_scale
+    skinny._sm70_skinny_pf_prefill = False
     skinny._scale_mode = 0
     skinny._scale_caches = None
     skinny.process_weights_after_loading(skinny_layer)
@@ -167,7 +170,9 @@ def _compare(a, b):
 def test_awq_grouped_vs_turbomind(awq_layer, m):
     method, layer = awq_layer
     x, weights, ids = _inputs(m)
-    assert _hy4_grouped_chunks(x, weights, ids)
+    assert _hy4_grouped_chunks(
+        x, weights, ids, layer.sm70_grouped_moe_tuning.hy4_max_chunks
+    )
 
     def grouped():
         layer.sm70_awq_hy4_grouped_decode = True

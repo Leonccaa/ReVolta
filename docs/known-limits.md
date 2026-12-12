@@ -12,8 +12,11 @@ ReVolta is built for four or more V100 32 GB GPUs and validated on four. We reco
 | --- | --- |
 | 4 × V100 32 GB PCIe under one PCIe switch (PIX/PXB in `nvidia-smi topo -m`), P2P enabled | Reference system, with a 128 GiB container memory limit. Release acceptance runs here. |
 | 4 × V100-SXM2 32 GB, all six pairs directly connected by NVLink | Passed [0.2.0 acceptance](performance.md#nvlink-tp4-acceptance). Also tested by the community: [@jttdev](https://github.com/jttdev) ([#2](https://github.com/Leonccaa/ReVolta/issues/2)): speed, retrieval to about 490K tokens, vision (0.1.2); also [#37](https://github.com/Leonccaa/ReVolta/issues/37) and [#38](https://github.com/Leonccaa/ReVolta/issues/38) |
+| 4 × V100-SXM2 32 GB with all six NVLink pairs, on a host whose NVML does not report them (for example GPUs handed over through a device cgroup), with `VLLM_SM70_INTERCONNECT=nvlink` | Experimental: takes the NVLink TP4 profile; not yet run on such a host ([#623](https://github.com/Leonccaa/ReVolta/issues/623)) |
 | The reference system with P2P disabled | Correct output; about 30–55% of P2P throughput (0.1.0 release test) |
-| V100 16 GB, TP2, TP8, other GPU counts | Not tested |
+| Qwen4-35B-A3B on two V100 16 GB, TP2 | Experimental: a smoke test on two V100 32 GB cards limited to a 16 GB budget, not on 16 GB cards; the prefill lane is off there. See [16 GB cards (experimental)](qwen4-35b-a3b.md#16-gb-cards-experimental) |
+| Qwen4-35B-A3B on one V100 32 GB, TP1 | Runs, not optimized: the NVFP4 checkpoint with Host KV or GPU KV; the prefill lane is off. See [One 32 GB card](qwen4-35b-a3b.md#one-32-gb-card-tp1) |
+| Qwen3.8 Flash-Next on V100 16 GB, other 16 GB setups, TP8, other GPU counts | Not tested |
 
 The release builds for SM70 only. Other GPU architectures, ROCm, CPU, XPU, TPU and GGUF are outside the build. There is no GPU CI. The 0.2.0 package was tested on both the PCIe reference system and the fully connected NVLink system.
 
@@ -29,6 +32,7 @@ The supported model is Qwen3.8 Flash-Next. Checkpoints and their test status are
 | `revolta_fs` disk tier below the CPU KV pool | Supported; the production form in the acceptance table below runs it. The on-disk format can change between releases, and pages are reused only by the same configuration; see [Disk tier](kv-offload.md#disk-tier-revolta_fs) |
 | Host KV (Active Host KV) with MTP | Supported, off by default; tested with AWQ + MTP5 on PCIe and NVFP4 + MTP5 on NVLink |
 | Host KV with DFlash2 | Supported combination; not tested separately in the 0.2.0 release acceptance |
+| Host KV with DCP1 (experimental) | TP4 with decode context parallel 1; replica dedup is on by default. Tested on Qwen3.8 Flash-Next (PCIe), not part of a release acceptance; Qwen4-35B-A3B is not part of 0.2.0 (below); see [DCP1 replica dedup](host-kv.md#dcp1-replica-dedup) |
 
 The modes are described in [KV offload](kv-offload.md).
 
@@ -53,7 +57,11 @@ The PCIe FP4-Local + MTP5 smoke test also passed; it did not run the full accept
 | AWQ g32 | DFlash2, 7 drafts with DSD | GPU KV, INT8 | Passed output speed, cold TTFT, quality and RevBench checks |
 | NVFP4 | MTP, 5 drafts with DSD | Host KV, INT8 and FP16 | Startup, capacity and short-prompt timing; no separate quality gate or SSD-backed restart test |
 
+A community report ran FP4-Local with MTP, 4 drafts, and Host KV with INT8 and asynchronous scheduling on this hardware at 200 W, 256K context ([#377](https://github.com/Leonccaa/ReVolta/issues/377)): output speed at one, four and eight requests, cold prefill to about 131K tokens, a 187K-token prompt, a coherence check with sampled concurrent requests and a one-hour mixed soak with no errors. This combination is outside the release acceptance.
+
 Hy4-flash is supported from 0.2.1rc2 on four V100 GPUs (AWQ and NVFP4, text, image and video input); its status and limits are in [Hy4-flash](hy4-flash.md).
+
+Qwen4-35B-A3B is experimental (from 0.2.2rc1); the validated configuration, its speed and its limits are in [Qwen4-35B-A3B](qwen4-35b-a3b.md). Host KV is supported for it with TP4 at DCP1 or DCP2 and runs, not optimized, with TP2; one 32 GB GPU (TP1) runs the NVFP4 checkpoint with Host KV or GPU KV ([One 32 GB card](qwen4-35b-a3b.md#one-32-gb-card-tp1)); the tested configurations are in [its Host KV section](qwen4-35b-a3b.md#host-kv).
 
 ## Known limits
 
@@ -82,8 +90,19 @@ Instead of pinned host memory, the whole PLE table can stay as file-backed mappi
 - Add `--safetensors-load-strategy lazy`.
 - Keep `"ple_disk_cascade": false` in `--kernel-config`.
 - CPU KV offload (`--kv-transfer-config`) can stay on, with a smaller pool.
+- Run the container with `--cap-add SYS_PTRACE`, or set the host's `kernel.yama.ptrace_scope` to 0. This applies to `VLLM_PLE_CPU_OFFLOAD=1` with or without the disk. With `expandable_segments:True` in `PYTORCH_CUDA_ALLOC_CONF`, the PLE process receives the workers' GPU buffers by file descriptor (`pidfd_getfd`), and the kernel allows that only with ptrace rights over the worker. Without them, startup fails with `pidfd_getfd: Operation not permitted`. This was seen at tensor parallel 2 in 0.3.0; other layouts were not rechecked. A way of sharing these buffers that does not need ptrace rights, for example plain CUDA IPC handles or no expandable segments for these buffers, is follow-up work.
 
 Measured in 0.1.4 (Uncensored AWQ, DFlash2, E4M3 KV, 250 W, table on a local NVMe or SATA SSD): the engine started and served under 64 GiB and 32 GiB container memory limits, also with a 32 GiB CPU KV pool under 64 GiB, and greedy outputs matched the pinned-memory path. Single-request decoding was about 23–25% slower (101.5–104.9 against 135.5 tokens/s), and a cold first token took 1.6–2.3 times as long; once the table pages for a prompt had been read, the first token was within 2–8% of the pinned path. Peak memory of the serving container was about 57 GiB under the 64 GiB limit and 30 GiB under 32 GiB. Not measured: a machine with little physical RAM (the limits were set on the container) and long-running stability.
+
+With the prefill lane and the PLE CPU offload worker (experimental in 0.3.0): the lane runs with the table on disk as above. Before it queues each chunk, it waits on the CPU for the PLE process's results. The same code serves `VLLM_PLE_CPU_OFFLOAD=1` without the disk, where the PLE process holds the table in its memory. Tested on Qwen4-35B-A3B NVFP4 at TP2 with MTP, one run per arm, with the PLE files dropped from the page cache before each arm: first with the checkpoint on a network file system, then with the PLE shards on a local SSD.
+
+- Greedy outputs of nine fixed prompts matched the pinned-memory path text for text.
+- Long-prompt retrieval passed 8/8.
+- 32 lane jobs: none hung or failed.
+- An idle 64K-token prompt took 14–14.5 s to its first token from the local SSD and 24–27 s from the network file system, with or without the lane, against 11.6 s with the table in pinned memory. The PLE pages are read from disk as the prompt needs them; the same prompt again took 11.7 s.
+- While the lane prefilled a 44K-token prompt, four decoding requests averaged about 85 tokens/s each from the network file system (81–147 from the local SSD), against about 21 with the lane off.
+
+Known limit: the PLE process serves one request at a time. A lane chunk's lookup (up to 8192 tokens) runs to its end before the next decoding step's lookup, so a decoding step can stall for about half a second. With the table on disk the longest gap was 0.40 s with the lane, against 0.61–0.70 s with it off, on either disk. With the table in the PLE process's memory it was 0.55 s, against 0.28 s. Not tested: the PLE cascade, other models and TP sizes, and long-running stability.
 
 ### Long context
 
@@ -116,11 +135,23 @@ Release retrieval was tested at 211K tokens, and the production build retrieved 
 
 ### Multimodal input
 
-- On V100 with FlashAttention-V100, a launch without `--limit-mm-per-prompt` allows 1 image and no video per request; set the option and include `"video"`, as in the [reference launch](getting-started.md#4-launch). The model has no audio input.
-- Large images are resized to at most 1,048,576 pixels, so small text can become blurry; video sampling defaults to 16 frames. Limits, budgets and how to change them are in [Multimodal input limits](multimodal.md).
+- A launch without `--limit-mm-per-prompt` allows 128 images and 1 video per request, as in the [reference launch](getting-started.md#4-launch); the count includes images resent with earlier chat messages, and the context and media budgets usually bound a request first ([Item counts per request](multimodal.md#item-counts-per-request)). The model has no audio input.
+- Large images are resized to at most 1,048,576 pixels, so small text can become blurry; video sampling defaults to 8 frames of about 0.5 MP each on Flash-Next and Qwen4-35B-A3B (16 frames on Hy4-flash). Limits, budgets and how to change them are in [Multimodal input limits](multimodal.md).
+- With a [separate vision encoder](encoder-disaggregation.md), both instances must use the same media processing options, a CPU encoder takes seconds per image, and its libmtmd backend works with the shared-directory connector only; see [its known limits](encoder-disaggregation.md#known-limits).
+- Prefill lane with images and video. While the lane runs, a prompt with images or video left to encode takes the lane whatever its length, and waits for the lane when it is full or already runs `multimodal_max_jobs` prompts with inputs to encode (default 1, so fewer prompts with images or video prefill at once than with text) instead of taking the main path. Inputs inside the prefix cache hit are not encoded again, so a prompt whose images all lie there is treated as text. The lane encodes the inputs each chunk reaches, at most the main path's per-step encoder budget at a time, and keeps an output until the job has passed its last place. On an `ec_both` instance with the ECCPUConnector the lane is the instance's encoder: it writes the outputs to the connector's host region, from which the main path copies each step's rows, and a prompt the lane does not prefill (fewer than 257 tokens past the prefix hit, no state checkpoint before the end, a resumed or preempted request, prompt logprobs, pooling or prompt embeddings) waits for a lane job that only encodes into that region. Otherwise the main path encodes the inputs it computes itself. How images and video are encoded with the lane on, off or turned off, and with an encoder instance, is in [Images and video](prefill-lane.md#images-and-video). With an encoder connector other than the ECCPUConnector and the shared-directory `ECExampleConnector`, prompts with images or video take the main path. A prompt waiting for a lane slot to prefill fetches nothing from the encoder instance before it takes the lane (on an `ec_both` instance, a prompt the lane only encodes for fetches before it waits), so, as for any waiting prompt, the instance may evict an output meanwhile and a consumer without a local encoder then fails the request. Not for models with DeepStack features or with `disable_chunked_mm_input`: their prompts with images or video take the main path.
+- Qwen3.8 Flash-Next and Qwen4-35B-A3B: with `videos_kwargs.do_resize: false`, the video processor does not apply the pixel budget, so the startup estimate for video can be smaller than what it produces: 16 unresized 1536 × 1280 frames give 15,360 tokens against an encoder cache of 12,288 tokens with the reference 8,192-token batch, and such a request is rejected. Sample fewer or smaller frames, or raise `--max-num-batched-tokens`.
+
+### Prefill lane
+
+- On by default for Qwen4-35B-A3B and Qwen3.8 Flash-Next; `--prefill-lane-config '{"enabled": false}'` turns it off. Where it cannot run (no CUDA peer access and the other cases in [Prefill lane](prefill-lane.md#on-by-default)), or where the KV cache would not hold one `--max-model-len` request with it, it turns itself off at start-up and logs why. Turned on explicitly with `'{"enabled": true}'`, start-up fails there instead, with the reason and what to change.
+- A lane job that fails while serving stops the engine; see [Prefill lane](prefill-lane.md#a-lane-job-that-fails-stops-the-server).
+- With the PLE CPU offload worker it is experimental; see [Whole PLE table on disk](#whole-ple-table-on-disk-experimental).
+- On NVLink, the turn-taking lane has run in one external test: 0.3.0.dev20261210, Qwen4-35B-A3B NVFP4, TP4 with MTP and the lane's CUDA graphs on, six cold starts, each with two bursts of five ~149K-token prompts sent at once, with no lane failure. Its speed there against the lane off has not been measured, and the lane has not been measured on 16 GB cards; see [Prefill lane](prefill-lane.md#pcie-and-nvlink).
+- Some long prompts stay on the main path (multimodal ones the multimodal lane does not take, prompt embeddings, pooling, prompt logprobs, a shared prefix that ends inside the prompt before it is cached, a retention-interval checkpoint inside it, no chunk plan); they are prefilled correctly but in main-path steps, so their first token comes later than through the lane. When the lane turns itself off at start-up, the main path keeps its step limit. See [Prefill lane](prefill-lane.md#options).
 
 ## See also
 
+- [Prefill lane](prefill-lane.md)
 - [Reference launch tutorial](getting-started.md)
 - [Configuration reference](configuration.md)
 - [Checkpoints, KV scales and MTP drafts](checkpoints.md)

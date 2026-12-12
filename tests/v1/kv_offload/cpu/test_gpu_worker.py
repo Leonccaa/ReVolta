@@ -90,9 +90,13 @@ def test_load_waits_for_destination_zeroing(default_vllm_config, strided):
 @pytest.mark.parametrize("seed", SEEDS)
 @pytest.mark.parametrize("device", DEVICES)
 @pytest.mark.parametrize("use_shared_memory", [False, True])
+@pytest.mark.skipif(
+    not current_platform.is_cuda_alike(), reason="transfer handlers use CUDA streams"
+)
 @torch.inference_mode()
 def test_transfer(
     default_vllm_config,
+    request,
     gpu_to_cpu: bool,
     num_mappings: int,
     gpu_page_size_bytes: int,
@@ -148,6 +152,8 @@ def test_transfer(
             num_workers=1,
             cpu_page_size=cpu_page_size,
         )
+        # Removes the pool file in /dev/shm even when the test fails midway.
+        request.addfinalizer(mmap_region.cleanup)
 
     handlers = CpuGpuOffloadingHandlers(
         kv_caches=kv_caches,
@@ -268,6 +274,9 @@ def test_transfer(
 @pytest.mark.parametrize("num_cpu_blocks", NUM_CPU_BLOCKS)
 @pytest.mark.parametrize("seed", SEEDS)
 @pytest.mark.parametrize("device", DEVICES)
+@pytest.mark.skipif(
+    not current_platform.is_cuda_alike(), reason="transfer handlers use CUDA streams"
+)
 @torch.inference_mode()
 def test_transfer_multi_group(
     default_vllm_config,
@@ -487,7 +496,6 @@ def test_store_of_reused_block_finishes_before_zeroing(
     from vllm.distributed.kv_transfer.kv_connector.v1.offloading.worker import (
         OffloadingConnectorWorker,
     )
-    from vllm.v1.kv_offload.worker.worker import OffloadingWorker
 
     page_size = 8192
     gpu = torch.full((8, page_size), 19, dtype=torch.int8, device="cuda")
@@ -495,8 +503,7 @@ def test_store_of_reused_block_finishes_before_zeroing(
     handler = SingleDirectionOffloadingHandler(
         [gpu], [cpu], 1, [[CanonicalKVCacheRef(0, page_size)]], True
     )
-    connector = OffloadingConnectorWorker.__new__(OffloadingConnectorWorker)
-    connector.worker = OffloadingWorker()
+    connector = OffloadingConnectorWorker(SimpleNamespace(vllm_config=None))
     connector.worker.register_handler(GPULoadStoreSpec, CPULoadStoreSpec, handler)
     # Step k queued a store of GPU block 2 into CPU block 0; in step k+1
     # block 2 is handed out again, so the scheduler lists the job to flush.

@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """CPU checks for the 1Cat TP4 QSA prefill row partition."""
 
+import os
 import sys
 from types import SimpleNamespace as NS
 from unittest.mock import Mock
@@ -146,6 +147,88 @@ def _packed_indexer(monkeypatch, raw, compressed, group=None):
     )
 
 
+def test_indexer_projects_only_owned_q_rows_on_peer_prefill(monkeypatch):
+    from vllm.model_executor.layers.linear import UnquantizedLinearMethod
+    from vllm.models.qwen4_exp.nvidia import sm70_hc_prefill_peer
+
+    rows, rank = 4096, 1
+    positions = torch.arange(rows)
+    rope_positions = torch.stack((positions, positions + 1, positions + 3))
+    table = torch.arange(16, dtype=torch.int32).view(1, 16)
+    raw = NS(
+        num_actual_tokens=rows,
+        slot_mapping=None,
+        block_table=table,
+        query_start_loc=None,
+        logical_positions=positions,
+    )
+    compressed = NS(
+        slot_mapping=None,
+        k_work_metadata=None,
+        block_table=table,
+        token_to_req=torch.zeros(rows, dtype=torch.int32),
+        logical_positions=positions,
+        seq_lens=torch.tensor([rows]),
+        query_start_loc_cpu=torch.tensor([0, rows]),
+        max_seq_len=rows,
+        seq_lens_cpu_upper_bound=None,
+        index_dcp_world_size=1,
+        index_dcp_rank=0,
+        prefill_ranges=((0, rows),),
+    )
+    group = NS(world_size=4, rank_in_group=rank)
+    indexer = _packed_indexer(monkeypatch, raw, compressed, group)
+    indexer.prefix = "model.layers.0.self_attn.indexer"
+    proj = nn.Linear(2048, 640, bias=False, dtype=torch.float16)
+    proj.requires_grad_(False)
+    proj.weight.copy_(torch.randint(-2, 3, proj.weight.shape))
+    proj.output_size = 640
+    proj.quant_method = UnquantizedLinearMethod()
+    indexer.index_qk_proj = proj
+    monkeypatch.setattr(
+        indexer_qsa, "get_forward_context", lambda: NS(is_uniform_decode=False)
+    )
+    monkeypatch.setattr(
+        indexer_qsa, "hc_prefill_input_linear", lambda x, layer: layer(x)
+    )
+    _route_setup(monkeypatch)
+    monkeypatch.setattr(
+        qsa.envs, "VLLM_SM70_QSA_INDEXER_CUBLAS_MIN_SCORE_ELEMENTS", str(1024**2)
+    )
+
+    prepare = Mock()
+    select = Mock(side_effect=lambda *args, **kw: args[8])
+    monkeypatch.setattr(indexer_qsa, "qsa_pre_indexer", prepare)
+    monkeypatch.setattr(qsa, "qsa_select_paged_tokens", select)
+    x = torch.randint(-2, 3, (rows, 2048)).to(torch.float16)
+    out = torch.empty((rows, 2051), dtype=torch.int32)
+    indexer_qsa.QSAIndexer.forward(indexer, x, rope_positions, out)
+    full_q, full_k, full_positions = prepare.call_args.args[:3]
+    assert full_q.shape == (rows, 512)
+    assert prepare.call_args.kwargs["q_positions"] is None
+    assert not select.call_args.kwargs["q_already_folded8"]
+
+    peer = NS(rank=rank, wait_ag_peers_ready=Mock())
+    mm = Mock(wraps=torch.mm)
+    monkeypatch.setattr(torch, "mm", mm)
+    with sm70_hc_prefill_peer.hc_prefill_peer_context(peer):
+        indexer_qsa.QSAIndexer.forward(indexer, x, rope_positions, out)
+    peer.wait_ag_peers_ready.assert_called_once_with()
+    assert [call.args[0].shape[0] for call in mm.call_args_list] == [512, 512]
+    folded_q, full_height_k, k_positions = prepare.call_args.args[:3]
+    folded_rows = torch.cat((positions[512:1024], positions[3072:3584]))
+    torch.testing.assert_close(folded_q, full_q[folded_rows], rtol=0, atol=0)
+    torch.testing.assert_close(full_height_k, full_k, rtol=0, atol=0)
+    assert torch.equal(k_positions, full_positions)
+    assert torch.equal(
+        prepare.call_args.kwargs["q_positions"], rope_positions[:, folded_rows]
+    )
+    assert select.call_args.kwargs["q_already_folded8"]
+    assert select.call_args.args[0].shape == (rows // 4, 4, 128)
+    assert select.call_args.args[4] is positions
+    assert select.call_args.args[8] is out
+
+
 def test_sharded_mtp_draft_mixed_prefill_routes_all_rows(monkeypatch):
     from vllm.config import CUDAGraphMode
     from vllm.models.qwen4_exp.nvidia.ops import qsa_int8
@@ -232,6 +315,7 @@ def test_sharded_mtp_draft_mixed_prefill_routes_all_rows(monkeypatch):
     speculator.supports_mm_inputs = False
     speculator.vllm_config = NS(
         parallel_config=NS(data_parallel_size=1),
+        kernel_config=KernelConfig(),
         compilation_config=NS(
             fast_moe_cold_start=False,
             static_forward_context={},
@@ -305,7 +389,9 @@ def test_real_select_route_boundaries(monkeypatch, rows, split, folded):
 
 def _route_setup(monkeypatch, min_rows=512):
     monkeypatch.setattr(qsa, "_SM70_INDEXER_CUBLAS", True)
-    monkeypatch.setattr(qsa, "_SM70_INDEXER_CUBLAS_MIN_ROWS", min_rows)
+    monkeypatch.setattr(
+        qsa.envs, "VLLM_SM70_QSA_INDEXER_CUBLAS_MIN_ROWS", str(min_rows)
+    )
     monkeypatch.setattr(qsa.current_platform, "is_device_capability", lambda *_: True)
     monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
     monkeypatch.setattr(
@@ -313,6 +399,64 @@ def _route_setup(monkeypatch, min_rows=512):
         "_qsa_gather_single_request_keys",
         lambda *a: (torch.empty(0), torch.empty(0)),
     )
+
+
+@pytest.mark.parametrize("reject_gate", ["shape", "work"])
+def test_prefolded_q_bypasses_cublas_gates(monkeypatch, reject_gate):
+    _route_setup(monkeypatch)
+    shape_gate = Mock(return_value=reject_gate != "shape")
+    work_gate = Mock(return_value=False)
+    monkeypatch.setattr(qsa, "_use_sm70_qsa_indexer_cublas", shape_gate)
+    monkeypatch.setattr(qsa, "_qsa_indexer_cublas_work_supported", work_gate)
+    monkeypatch.setattr(qsa, "_use_sm70_qsa_request_segments", lambda *a: False)
+    monkeypatch.setattr(qsa, "_qsa_visible_blocks", lambda _r, p, *_a: p)
+
+    class Paged(Exception):
+        pass
+
+    monkeypatch.setattr(qsa, "qsa_mqa_paged", Mock(side_effect=Paged))
+    rows = 4096
+    positions = torch.arange(rows)
+    local = torch.cat((positions[512:1024], positions[3072:3584]))
+    full = positions[:, None, None].expand(-1, 4, 128).to(torch.float16)
+    folded = full[local].contiguous()
+
+    def score(q, keys, valid, visible):
+        assert torch.equal(q, folded)
+        raise Scored(visible)
+
+    monkeypatch.setattr(qsa, "_qsa_mqa_cublas", score)
+    group = NS(world_size=4, rank_in_group=1)
+    cache = torch.empty(16, 64, 1, 128, dtype=torch.float16)
+    table = torch.arange(16, dtype=torch.int32).view(1, 16)
+    out = torch.empty((rows, 2051), dtype=torch.int32)
+
+    def select(q, already_folded):
+        return qsa.qsa_select_paged_tokens(
+            q,
+            cache,
+            table,
+            torch.zeros(rows, dtype=torch.int32),
+            positions,
+            torch.tensor([rows]),
+            2048,
+            4,
+            out=out,
+            max_seq_len=rows,
+            tp_group=group,
+            q_already_folded8=already_folded,
+        )
+
+    with pytest.raises(Scored) as exc:
+        select(folded, True)
+    assert torch.equal(exc.value.visible, local)
+    shape_gate.assert_not_called()
+    work_gate.assert_not_called()
+
+    with pytest.raises(Paged):
+        select(full, False)
+    shape_gate.assert_called_once()
+    assert work_gate.call_count == int(reject_gate == "work")
 
 
 def _select(rows, group=None, world=1, requests=1, columns=8192):
@@ -410,8 +554,9 @@ def test_mixed_batch_request_split_keeps_replicated_scoring(monkeypatch):
     assert exc.value.visible.numel() == 2048
 
 
+@pytest.mark.parametrize("tp", [4, 2])
 @pytest.mark.parametrize("rows,folded", [(2048, True), (2049, False)])
-def test_real_selector_gathers_all_chunks(monkeypatch, rows, folded):
+def test_real_selector_gathers_all_chunks(monkeypatch, tp, rows, folded):
     _route_setup(monkeypatch, min_rows=256)
     monkeypatch.setattr(qsa, "_LOGITS_WORKSPACE_BYTES", 170 * 8192 * 4)
     monkeypatch.setattr(
@@ -427,40 +572,44 @@ def test_real_selector_gathers_all_chunks(monkeypatch, rows, folded):
         out[:, 0] = logits[:, 0]
 
     monkeypatch.setattr(qsa, "_sm70_qsa_lexicographic_topk_op", lambda: topk)
-    step = (rows + 3) // 4
+    monkeypatch.setattr(
+        torch.ops._C,
+        "qsa_lexicographic_topk",
+        lambda logits, visible, out, k, mtp: topk(logits, visible, out, k),
+        raising=False,
+    )
+    step = (rows + tp - 1) // tp
     expected = []
-    for rank in range(4):
+    for rank in range(tp):
         if folded:
-            h = rows // 8
-            indices = torch.cat(
-                (
-                    torch.arange(rank * h, (rank + 1) * h),
-                    torch.arange((7 - rank) * h, (8 - rank) * h),
-                )
-            )
+            segments = torch.arange(rows).chunk(2 * tp)
+            indices = torch.cat((segments[rank], segments[-1 - rank]))
         else:
             indices = torch.arange(rank * step, min((rank + 1) * step, rows))
         blocks = torch.full((step, 512), -1, dtype=torch.int32)
         blocks[: len(indices), 0] = indices.int()
         expected.append(blocks)
 
-    def expand(blocks, positions, lengths, requests, ratio, topk, out, *, folded8):
-        assert folded8 == folded
+    def expand(
+        blocks, positions, lengths, requests, ratio, topk, out, *, folded8, folded4
+    ):
+        assert folded8 == (folded and tp == 4)
+        assert folded4 == (folded and tp == 2)
         assert torch.equal(blocks, torch.cat(expected)[:rows])
         return out
 
     monkeypatch.setattr(qsa, "expand_qsa_block_indices_cuda", expand)
-    for rank in range(4):
+    for rank in range(tp):
 
         def gather(blocks, dim, rank=rank):
             assert dim == 0
             assert torch.equal(blocks, expected[rank])
             return torch.cat(expected)
 
-        _select(rows, NS(world_size=4, rank_in_group=rank, all_gather=gather))
+        _select(rows, NS(world_size=tp, rank_in_group=rank, all_gather=gather))
 
 
-def test_folded8_expansion_and_small_geometry_topk(monkeypatch):
+def _interpret_bool_comparisons(monkeypatch):
     # This Triton interpreter version incorrectly retains the integer operand
     # dtype for comparisons. Restore boolean comparison results for CPU only.
     import numpy as np
@@ -485,6 +634,10 @@ def test_folded8_expansion_and_small_geometry_topk(monkeypatch):
             f"create_icmp{name}",
             lambda self, lhs, rhs, op=op: TensorHandle(op(lhs.data, rhs.data), tl.int1),
         )
+
+
+@pytest.mark.parametrize("tp", [4, 2])
+def test_folded_expansion_and_small_geometry_topk(monkeypatch, tp):
     # Exact tied scores deliberately exercise lower-column tie breaking.
     torch.manual_seed(4)
     rows, heads, dim, columns, k = 16, 2, 4, 12, 4
@@ -504,19 +657,42 @@ def test_folded8_expansion_and_small_geometry_topk(monkeypatch):
     whole = select(queries)
     assert whole[0].tolist() == list(range(k))
     assert bool(((whole == 0).any(dim=1) & (whole == 1).any(dim=1)).any())
-    contiguous = torch.cat([select(chunk) for chunk in queries.chunk(4)])
+    contiguous = torch.cat([select(chunk) for chunk in queries.chunk(tp)])
     assert torch.equal(contiguous, whole)
-    h = rows // 8
-    shards = [
-        select(
-            torch.cat(
-                (queries[r * h : (r + 1) * h], queries[(7 - r) * h : (8 - r) * h])
-            )
-        )
-        for r in range(4)
-    ]
+    segments = queries.chunk(2 * tp)
+    shards = [select(torch.cat((segments[r], segments[-1 - r]))) for r in range(tp)]
     gathered = torch.cat(shards)
+    assert not torch.equal(gathered, whole)
+
+    def expand(
+        blocks,
+        _positions,
+        _lengths,
+        _requests,
+        out,
+        *_,
+        COMPRESS_RATIO,
+        FOLD_COUNT,
+        **_launch_options,
+    ):
+        # All selected blocks are complete in this geometry. Undo the gathered
+        # rank pairs before expanding their block IDs into token IDs.
+        segments = blocks.chunk(FOLD_COUNT)
+        logical = torch.cat(segments[::2] + segments[1::2][::-1])
+        offsets = torch.arange(COMPRESS_RATIO, dtype=blocks.dtype)
+        tokens = (logical[..., None] * COMPRESS_RATIO + offsets).flatten(1)
+        out.fill_(-1)
+        out[:, : tokens.shape[1]] = tokens
+
     monkeypatch.setattr(torch.Tensor, "is_cuda", property(lambda _: True))
+    if os.environ.get("TRITON_INTERPRET") == "1" and qsa.HAS_TRITON:
+        # The interpreter runs the real expansion kernel on these CPU tensors.
+        _interpret_bool_comparisons(monkeypatch)
+    else:
+        # Otherwise the CPU tensors cannot reach the GPU kernel, and Triton is
+        # disabled on a host without an active driver.
+        monkeypatch.setattr(qsa, "HAS_TRITON", True)
+        monkeypatch.setattr(qsa, "_expand_qsa_indices_kernel", {(rows, 1): expand})
     positions = torch.full((rows,), 4 * k - 1, dtype=torch.int64)
     lengths = torch.full((1,), 4 * columns, dtype=torch.int32)
     req = torch.zeros(rows, dtype=torch.int32)
@@ -524,7 +700,7 @@ def test_folded8_expansion_and_small_geometry_topk(monkeypatch):
         whole, positions, lengths, req, 4, 4 * k
     )
     restored = qsa.expand_qsa_block_indices_cuda(
-        gathered, positions, lengths, req, 4, 4 * k, folded8=True
+        gathered, positions, lengths, req, 4, 4 * k, folded8=tp == 4, folded4=tp == 2
     )
     assert torch.equal(restored, baseline)
     assert torch.equal(restored[:, : 4 * k : 4] // 4, whole)

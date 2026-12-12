@@ -2,14 +2,45 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """SM70 interconnect policy shared by the frontend and workers."""
 
+import os
 from dataclasses import dataclass
 
 from vllm import envs
+from vllm.config.kernel import sm70_pcie_custom_ar_limits
 from vllm.logger import init_logger
 from vllm.platforms import current_platform
 from vllm.platforms.interface import DeviceCapability
 
 logger = init_logger(__name__)
+
+
+def _tp4_nvml_ids(
+    physical_ids: list[int], *, visible_ids: list[int] | None = None
+) -> list[int]:
+    """Resolve numeric subsets by PCI. Only workers have a visible ID table."""
+    visible = os.environ.get("CUDA_VISIBLE_DEVICES", "").split(",")
+    order = os.environ.get("CUDA_DEVICE_ORDER")
+    if order == "PCI_BUS_ID" or all(v.strip().startswith("GPU-") for v in visible):
+        return physical_ids
+    numeric = all(v.strip().isdigit() for v in visible)
+    if visible_ids is not None and not numeric:
+        return physical_ids
+    pci_by_id = current_platform.get_all_gpu_pci_bus_ids()
+    if sorted(physical_ids) == sorted(pci_by_id):
+        return physical_ids
+    if not numeric:
+        raise RuntimeError("cannot match unordered CUDA ordinals to NVML")
+
+    from vllm.platforms.cuda_pci import cuda_pci_bus_ids, probe_cuda_pci_bus_ids
+    from vllm.v1.executor.vllm_net_devices import normalize_pci
+
+    if visible_ids is None:
+        # The frontend knows placement only for local single-replica TP4.
+        buses = probe_cuda_pci_bus_ids(list(range(len(physical_ids))))
+    else:
+        buses = cuda_pci_bus_ids([visible_ids.index(i) for i in physical_ids])
+    nvml = {normalize_pci(bus): i for i, bus in pci_by_id.items()}
+    return [nvml[normalize_pci(bus)] for bus in buses]
 
 
 def _sm70_pcie_switch_tp4_mode(
@@ -109,6 +140,34 @@ def _select_interconnect(
         return _InterconnectDecision("nvlink", True, source, nvml)
     if fully_connected and not (scoped and requested == "pex"):
         return _InterconnectDecision("nvlink", True, source, nvml)
+    if (
+        world_size == 2
+        and capability == DeviceCapability(7, 0)
+        and current_platform.is_cuda()
+    ):
+        if (
+            not disable_custom_all_reduce
+            and requested in ("auto", "pex")
+            and (requested == "pex" or envs.VLLM_SM70_PCIE_SWITCH_CUSTOM_AR != "0")
+            and envs.VLLM_SM70_TP4_PUSH_ALLREDUCE
+        ):
+            pex = current_platform.is_pcie_switch_connected(physical_device_ids)
+            nvml += f"; PIX/PXB={pex}"
+            if pex:
+                return _InterconnectDecision(
+                    "tp2_pex_p2p",
+                    True,
+                    f"env:{requested}" if requested != "auto" else "auto",
+                    nvml,
+                    max_bytes=sm70_pcie_custom_ar_limits()[0],
+                    graph_only=True,
+                )
+        return _InterconnectDecision(
+            "no_p2p",
+            source=source,
+            nvml=nvml,
+            reason="TP2 PCIe push requires an enabled SM70 PIX/PXB pair",
+        )
     if scoped:
         pex = requested == "pex" or _sm70_pcie_switch_tp4_mode(
             world_size, capability, physical_device_ids
@@ -120,13 +179,14 @@ def _select_interconnect(
         else:
             nvml += f"; PIX/PXB={pex}"
         if pex:
+            max_bytes, graph_only = sm70_pcie_custom_ar_limits()
             return _InterconnectDecision(
                 "pex_p2p",
                 True,
                 source,
                 nvml,
-                max_bytes=envs.VLLM_SM70_PCIE_SWITCH_CAR_MAX_BYTES,
-                graph_only=envs.VLLM_SM70_PCIE_SWITCH_CAR_GRAPH_ONLY,
+                max_bytes=max_bytes,
+                graph_only=graph_only,
             )
     if (
         world_size == 8
@@ -134,6 +194,13 @@ def _select_interconnect(
         and envs.VLLM_SM70_TP8_HIERARCHICAL_CUSTOM_AR
     ):
         return _InterconnectDecision("tp8_hierarchical", False, "upstream", nvml)
+    if world_size == 2 and capability is not None and capability.major == 7:
+        return _InterconnectDecision(
+            "no_p2p",
+            source=source,
+            nvml=nvml,
+            reason="custom AR is not used on two PCIe-only SM70 GPUs",
+        )
     if world_size <= 2:
         return _InterconnectDecision("upstream", False, "upstream", nvml)
     return _InterconnectDecision(

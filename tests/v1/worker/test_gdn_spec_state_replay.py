@@ -199,13 +199,14 @@ def _replay_config(**overrides):
         gdn_deferred_commit_metadata=False,
         use_dflash=lambda: True,
         use_dflash_ddtree=lambda: False,
+        use_qwen4_exp_mtp=lambda: False,
         sm70_dflash2=policy,
     )
     config = SimpleNamespace(
         speculative_config=spec,
         model_config=SimpleNamespace(is_hybrid=True),
         use_v2_model_runner=True,
-        cache_config=SimpleNamespace(mamba_cache_mode="align"),
+        cache_config=SimpleNamespace(mamba_cache_mode="align", kv_offloading_size=None),
         scheduler_config=SimpleNamespace(async_scheduling=False),
         parallel_config=SimpleNamespace(pipeline_parallel_size=1),
     )
@@ -274,6 +275,7 @@ def test_async_mtp_admits_only_the_native_next_round_path(sm70, deferred):
             "speculative_config.method": "mtp",
             "speculative_config.gdn_state_replay": True,
             "speculative_config.gdn_deferred_commit_metadata": deferred,
+            "speculative_config.use_dflash": lambda: False,
             "speculative_config.use_qwen4_exp_mtp": lambda: True,
             "speculative_config.num_speculative_state_tokens": lambda: 5,
             "cache_config.mamba_ssm_cache_dtype": "float32",
@@ -310,6 +312,7 @@ def _gdn_spec(sm70, method, num_tokens):
         spec.method = method
         spec.num_speculative_tokens = num_tokens
         spec.use_dflash = lambda: method == "dflash"
+        spec.use_qwen4_exp_mtp = lambda: method == "mtp"
         spec.num_speculative_state_tokens = (
             lambda: SpeculativeConfig.num_speculative_state_tokens(spec)  # type: ignore[arg-type]
         )
@@ -380,50 +383,57 @@ def test_dflash_replay_gdn_allocation(sm70):
 def test_replay_alone_widens_the_mixed_qkv_verifier_admission(
     monkeypatch, wide, num_tokens
 ):
+    from vllm.config.kernel import Sm70GdnTuningConfig
     from vllm.model_executor.layers.mamba.gdn import qwen_gdn_linear_attn as gdn
 
     _patch_env_flag(monkeypatch, "VLLM_SM70_QWEN38_WIDE_M_GDN", wide)
     _patch_env_flag(monkeypatch, "VLLM_SM70_GDN_TAIL_COPY", False)
     admits = gdn.QwenGatedDeltaNetAttention._mixed_qkv_verify_admits
     # Replay off (MTP, no speculation, DFlash with replay off): the band as before.
-    off = SimpleNamespace(spec_state_replay=False)
-    assert admits(off, num_tokens) == gdn._sm70_mixed_qkv_verify_tokens_ok(num_tokens)  # type: ignore[arg-type]
+    tuning = Sm70GdnTuningConfig()
+    off = SimpleNamespace(spec_state_replay=False, sm70_gdn_tuning=tuning)
+    band = gdn._sm70_mixed_qkv_verify_tokens_ok(num_tokens, tuning)
+    assert admits(off, num_tokens) == band  # type: ignore[arg-type]
     expected_band = 1 < num_tokens <= 16 or (wide and 2 <= num_tokens <= 64)
-    assert gdn._sm70_mixed_qkv_verify_tokens_ok(num_tokens) == expected_band
+    assert band == expected_band
     # Replay on: every verify batch, up to 8 requests x 8 tokens.
     assert admits(SimpleNamespace(spec_state_replay=True), num_tokens)  # type: ignore[arg-type]
 
 
-def _qkvz_rows(num_tokens):
+def _qkvz_rows(num_tokens, value_heads=48):
     # The q/k/v/z projection output; q/k/v is its row-strided leading slice.
-    qkvz = torch.zeros(num_tokens, 2560 + 1536, dtype=torch.float16)
-    return qkvz[:, :2560]
+    z_cols = value_heads // 4 * 128
+    qkv_cols = 2 * 4 * 128 + z_cols
+    qkvz = torch.zeros(num_tokens, qkv_cols + z_cols, dtype=torch.float16)
+    return qkvz[:, :qkv_cols]
 
 
-def _strided_layer(replay):
+def _strided_layer(replay, value_heads=48):
     return SimpleNamespace(
         spec_state_replay=replay,
         enable_sm70_fused_sigmoid_mixed_qkv=True,
         num_k_heads=16,
-        num_v_heads=48,
+        num_v_heads=value_heads,
         tp_size=4,
     )
 
 
-@pytest.mark.parametrize("num_tokens", [8, 24, 40, 64])
-def test_replay_verifier_reads_row_strided_qkv(num_tokens):
+@pytest.mark.parametrize(
+    "num_tokens,value_heads", [(8, 48), (24, 48), (40, 48), (64, 48), (8, 32)]
+)
+def test_replay_verifier_reads_row_strided_qkv(num_tokens, value_heads):
     # Batches outside the fused input projection hand the verifier a strided
     # view; without this the replay layer reached the split verifier and raised.
     from vllm.model_executor.layers.mamba.gdn import qwen_gdn_linear_attn as gdn
 
     reads = gdn.QwenGatedDeltaNetAttention._replay_reads_strided_qkv
-    qkv = _qkvz_rows(num_tokens)
+    qkv = _qkvz_rows(num_tokens, value_heads)
     assert not qkv.is_contiguous()
-    assert reads(_strided_layer(True), qkv)  # type: ignore[arg-type]
+    assert reads(_strided_layer(True, value_heads), qkv)  # type: ignore[arg-type]
     # Replay off: no input is admitted by this path, so the original
     # contiguity and tail-copy conditions alone decide, as before.
-    assert not reads(_strided_layer(False), qkv)  # type: ignore[arg-type]
-    assert not reads(_strided_layer(False), qkv.contiguous())  # type: ignore[arg-type]
+    assert not reads(_strided_layer(False, value_heads), qkv)  # type: ignore[arg-type]
+    assert not reads(_strided_layer(False, value_heads), qkv.contiguous())  # type: ignore[arg-type]
 
 
 def test_replay_verifier_rejects_layouts_the_kernel_cannot_read():
@@ -677,16 +687,20 @@ def test_replay_graphs_capture_on_the_second_full_step(monkeypatch):
     assert eager == [1, 1] and replays == [1]
 
 
-@pytest.mark.parametrize("general", [False, True])
-@pytest.mark.parametrize("geometry", [(4, 12, 128), (16, 48, 128), (1, 2, 16)])
-def test_mixed_qkv_verify_geometry_policy(general, geometry):
+@pytest.mark.parametrize("replay", [False, True])
+@pytest.mark.parametrize(
+    "geometry", [(4, 12, 128), (4, 8, 128), (16, 48, 128), (1, 2, 16)]
+)
+def test_mixed_qkv_verify_geometry_policy(replay, geometry):
+    # Replay raises on the split verifier, so MTP and DFlash alike take the
+    # mixed-QKV verifier for every geometry; (4, 8, 128) is Qwen4-35B-A3B on TP4.
     from vllm.model_executor.layers.mamba.gdn.qwen_gdn_linear_attn import (
         QwenGatedDeltaNetAttention,
     )
 
     key_heads, value_heads, head_dim = geometry
     layer = SimpleNamespace(
-        _replay_general_geometry=general,
+        spec_state_replay=replay,
         num_k_heads=key_heads,
         num_v_heads=value_heads,
         head_k_dim=head_dim,
@@ -694,5 +708,5 @@ def test_mixed_qkv_verify_geometry_policy(general, geometry):
         tp_size=1,
     )
     assert QwenGatedDeltaNetAttention._mixed_qkv_verify_geometry_supported(layer) == (
-        general or geometry == (4, 12, 128)
+        replay or geometry == (4, 12, 128)
     )

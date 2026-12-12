@@ -61,6 +61,7 @@ def test_align_warmup_skips_logical_state_blocks(
         ),
         vllm_config=SimpleNamespace(num_lookahead_tokens=spec_tail),
         model_state=SimpleNamespace(max_encoder_len=0),
+        is_encoder_only=False,
         is_pooling_model=False,
         is_last_pp_rank=False,
         kv_connector=SimpleNamespace(set_disabled=lambda disabled: None),

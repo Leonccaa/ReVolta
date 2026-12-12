@@ -184,6 +184,7 @@ class Parser:
         enable_auto_tools: bool = False,
         tool_call_id_type: str = "random",
         logprobs: list[Logprob] | None = None,
+        prompt_token_ids: Sequence[int] | None = None,
     ) -> list[ResponseOutputItem]:
         """
         Extract reasoning, content, and tool calls from a complete
@@ -361,12 +362,13 @@ class DelegatingParser(Parser):
         enable_auto_tools: bool = False,
         tool_call_id_type: str = "random",
         logprobs: list[Logprob] | None = None,
+        prompt_token_ids: Sequence[int] | None = None,
     ) -> list[ResponseOutputItem]:
         # First extract reasoning
         if self._reasoning_parser is not None:
             reasoning, content = (
                 self._reasoning_parser.extract_reasoning_with_token_ids(
-                    model_output, model_output_token_ids, request
+                    model_output, model_output_token_ids, request, prompt_token_ids
                 )
             )
         else:
@@ -377,6 +379,8 @@ class DelegatingParser(Parser):
             request=request,
             content=content,
             enable_auto_tools=enable_auto_tools,
+            model_output=model_output,
+            model_output_token_ids=model_output_token_ids,
         )
 
         # Build output items
@@ -452,6 +456,8 @@ class DelegatingParser(Parser):
         request: ResponsesRequest,
         content: str | None,
         enable_auto_tools: bool,
+        model_output: str,
+        model_output_token_ids: Sequence[int],
     ) -> tuple[list[FunctionCall], str | None]:
         """
         TODO(qandrew): merge _parse_tool_calls_from_content
@@ -499,9 +505,12 @@ class DelegatingParser(Parser):
             and (request.tool_choice == "auto" or request.tool_choice is None)
         ):
             # Automatic Tool Call Parsing
-            tool_call_info = self._tool_parser.extract_tool_calls(
-                content if content is not None else "",
-                request=request,  # type: ignore
+            tool_call_info = self._tool_parser.extract_tool_calls_from_content(
+                content,
+                request,
+                model_output,
+                model_output_token_ids,
+                self._reasoning_parser,
             )
             if tool_call_info is not None and tool_call_info.tools_called:
                 function_calls.extend(
@@ -700,6 +709,11 @@ class DelegatingParser(Parser):
                 prompt_token_ids
             ):
                 state.reasoning_ended = True
+
+        if state.reasoning_ended and self._reasoning_parser is not None:
+            delta_text, delta_token_ids = self._reasoning_parser.prepare_content_delta(
+                delta_text, delta_token_ids, state.previous_token_ids
+            )
 
         current_text = state.previous_text + delta_text
         current_token_ids = state.previous_token_ids + delta_token_ids

@@ -1,13 +1,14 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import contextlib
+import os
 from collections.abc import Callable
-from dataclasses import asdict, fields
+from dataclasses import asdict, dataclass, fields
 from typing import TYPE_CHECKING, Annotated, Any, Literal
 
-from pydantic import Field, ModelWrapValidatorHandler, field_validator, model_validator
-from pydantic_core import ArgsKwargs
+from pydantic import Field, field_validator
 
+from vllm import envs
 from vllm.config.utils import config, get_hash_factors, hash_factors
 from vllm.logger import init_logger
 
@@ -15,6 +16,68 @@ if TYPE_CHECKING:
     from vllm.config import VllmConfig
 
 logger = init_logger(__name__)
+
+
+def sm70_pcie_custom_ar_limits() -> tuple[int, bool]:
+    """Legacy outer limit for PCIe custom AR, also used by TP2."""
+    return (
+        envs.VLLM_SM70_PCIE_SWITCH_CAR_MAX_BYTES,
+        envs.VLLM_SM70_PCIE_SWITCH_CAR_GRAPH_ONLY,
+    )
+
+
+@dataclass(frozen=True)
+class Sm70Tp4PushPolicy:
+    """Per-group configuration after the TP4 interconnect is confirmed."""
+
+    max_bytes: int
+    sum2_max_bytes: int
+    hidden_size: int | None
+    small_messages: bool
+    concurrency: bool
+    sum2_m1: bool
+    mtp5: bool
+    batch: bool
+    batch_fastpath: bool
+    batch_blocks: int
+
+    @classmethod
+    def resolve(
+        cls,
+        kernel: "KernelConfig | None",
+        interconnect: str,
+        hidden_size: int | None,
+    ) -> "Sm70Tp4PushPolicy":
+        from vllm.revolta_profile import sm70_tp4_push_defaults
+
+        max_bytes, sum2_max_bytes = sm70_tp4_push_defaults(interconnect)
+        if kernel is not None:
+            if kernel.sm70_tp4_push_max_bytes is not None:
+                max_bytes = kernel.sm70_tp4_push_max_bytes
+            if kernel.sm70_tp4_push_sum2_max_bytes is not None:
+                sum2_max_bytes = kernel.sm70_tp4_push_sum2_max_bytes
+        if (
+            interconnect == "pex_p2p"
+            and "VLLM_SM70_PCIE_SWITCH_CAR_MAX_BYTES" in os.environ
+        ):
+            max_bytes, _ = sm70_pcie_custom_ar_limits()
+            sum2_max_bytes = max_bytes
+        blocks = envs.VLLM_SM70_TP4_PUSH_ALLREDUCE_QWEN38_BATCH_BLOCKS
+        return cls(
+            max_bytes=max_bytes,
+            sum2_max_bytes=sum2_max_bytes,
+            hidden_size=hidden_size,
+            small_messages=envs.VLLM_SM70_TP4_PUSH_ALLREDUCE_SMALL_MESSAGES,
+            concurrency=interconnect == "pex_p2p"
+            or envs.VLLM_SM70_TP4_PUSH_ALLREDUCE_CONCURRENCY,
+            sum2_m1=os.getenv("VLLM_SM70_TP4_PUSH_ALLREDUCE_SUM2_M1", "1") == "1",
+            mtp5=os.getenv("VLLM_SM70_TP4_PUSH_ALLREDUCE_MTP5", "1") == "1",
+            batch=os.getenv("VLLM_SM70_TP4_PUSH_ALLREDUCE_QWEN38_BATCH", "1") == "1",
+            # This path historically requires the raw opt-in, even though
+            # the Python model fastpath has a separate enabled default.
+            batch_fastpath=os.getenv("VLLM_SM70_QWEN38_BATCH_FASTPATH") == "1",
+            batch_blocks=int(blocks) if blocks else 0,
+        )
 
 
 @config
@@ -250,6 +313,56 @@ class Sm70AwqConfig:
 
 
 @config
+class Sm70GroupedMoeConfig:
+    """Row bands and chunk budgets for the grouped AWQ MoE routes."""
+
+    qfn_grouped_min_rows: int = Field(default=9, ge=2, le=48)
+    """First row count for the QFN grouped TurboMind dispatch."""
+    qfn_grouped_max_rows: int | None = Field(default=None, ge=2)
+    """Last row count for QFN grouped TurboMind dispatch. None uses the
+    legacy VLLM_SM70_AWQ_QWEN38_MOE_GROUPED_DECODE_MAX_TOKENS (default 20)."""
+    qfn_dflash_max_chunks: int = Field(default=2, ge=1)
+    """Maximum grouped QPN calls per QFN DFlash verification batch.
+    At 64 rows (eight requests with seven draft tokens), two 32-row grouped
+    calls took about 23 ms per step versus 66 ms on the TurboMind route."""
+    hy4_max_chunks: int = Field(default=2, ge=1)
+    """Maximum grouped calls per Hy4 batch, each at most 32 rows."""
+
+
+_PositiveSize = Annotated[int, Field(ge=1)]
+_DFlashTailWidth = Annotated[int, Field(ge=1, le=7)]
+
+
+@config
+class Sm70HeadConfig:
+    """Row tuning for the MTP target head."""
+
+    mtp_bounded_max_rows: int = Field(default=12, ge=1)
+    """Largest batch for bounded MTP head search before dense scoring.
+    On V100 the bounded search beats the dense head up to 12 rows; at 24
+    rows it is already slower even when every row certifies."""
+
+
+@config
+class Sm70GraphSizesConfig:
+    """Automatic CUDA graph buckets; explicit compilation sizes still win."""
+
+    decode_request_sizes: tuple[_PositiveSize, ...] = (1, 2, 4, 8, 16, 32)
+    """Non-speculative decode request buckets (automatic graphs stop at B32)."""
+    speculative_request_sizes: tuple[_PositiveSize, ...] = (1, 2, 3, 4, 6, 8, 12, 16)
+    """Verifier request buckets before multiplication by query length.
+    The existing maximum request count is also captured."""
+    speculative_aux_token_sizes: tuple[_PositiveSize, ...] = (1, 2, 4, 8, 9, 18)
+    """Auxiliary token buckets for the shared speculative graph table."""
+    mixed_prefill_token_sizes: tuple[_PositiveSize, ...] = (64, 96, 128, 160, 192, 256)
+    """Extra token buckets for mixed prefill with piecewise CUDA graphs."""
+    dfly2_draft_request_sizes: tuple[_PositiveSize, ...] = (1, 2, 4, 8, 16, 32)
+    """DFly2 draft buckets, clipped to and always including scheduler capacity."""
+    dflash2_tail_query_sizes: tuple[_DFlashTailWidth, ...] = (7, 6, 5, 4, 3, 2, 1)
+    """Single-request target tail widths for the SM70 DFlash2 q8 path."""
+
+
+@config
 class Sm70Fp8Config:
     """Per-engine serialized block-FP8 variants; native tuning stays unchanged.
 
@@ -386,6 +499,84 @@ class Sm70SparseConfig:
     """Startup capability rejection; individual calls also check tensor layouts."""
 
 
+@config(frozen=True)
+class Sm70PleTuningConfig:
+    """Batch-size bands of the SM70 Qwen PLE fast paths.
+
+    These n-gram thresholds have no native upper bounds. Defaults preserve
+    the original dispatch bands; other batches take the generic PyTorch path.
+    """
+
+    ngram_max_tokens: int = Field(default=32, ge=1)
+    """Token cap for the fused Triton n-gram route. Default 32 (1CatAI #914)."""
+
+    ngram_wide_max_tokens: int = Field(default=48, ge=1)
+    """Token cap under VLLM_SM70_QWEN38_WIDE_M_PLE. Default 48."""
+
+    ngram_max_requests: int = Field(default=32, ge=1)
+    """Request cap for the fused n-gram route. Default 32 (1CatAI #914)."""
+
+    ngram_cpu_max_tokens: int = Field(default=16, ge=1)
+    """Token cap for the PLE offload scalar n-gram loop. Default 16."""
+
+
+@config(frozen=True)
+class Sm70GdnTuningConfig:
+    """Token-count bands of the SM70 Qwen GDN verify routes.
+
+    These thresholds have no native total-token cap. Defaults preserve the
+    original dispatch bands; other batches take the generic route. State
+    replay keeps its own verifier admission.
+    """
+
+    tail_copy_tokens: tuple[Annotated[int, Field(ge=2)], ...] = (5, 20)
+    """Tail-copy and direct-output token counts. Default (5, 20)
+    (1CatAI #927/#928/#929/#936)."""
+
+    mixed_qkv_verify_max_tokens: int = Field(default=16, ge=1)
+    """Token cap for the fused mixed-QKV verifier. Default 16."""
+
+    mixed_qkv_verify_tail_copy_tokens: tuple[Annotated[int, Field(ge=2)], ...] = (20,)
+    """Extra mixed-QKV verifier token counts with VLLM_SM70_GDN_TAIL_COPY.
+    Default (20,)."""
+
+    wide_max_tokens: int = Field(default=64, ge=2)
+    """Tail-copy and verifier token cap under VLLM_SM70_QWEN38_WIDE_M_GDN.
+    Default 64."""
+
+
+@config
+class Sm70QsaTuningConfig:
+    """SM70 Qwen QSA routing thresholds, with legacy env overrides."""
+
+    score_tile_mb: int = Field(default=64, ge=1)
+    """cuBLAS score workspace per column tile in MiB (at least 256 columns)."""
+
+    cublas_min_rows: int = Field(default=512, ge=1)
+    """Minimum query rows per request for cuBLAS scoring."""
+
+    cublas_min_score_elements: int = Field(default=1024**2, ge=1)
+    """Minimum score elements (rows × columns) for cuBLAS scoring."""
+
+    xqa_page4_min_rows: int = Field(default=64, ge=1)
+    """Minimum H6 query rows for page4 XQA; scalar E4M3 also routes above 16."""
+
+    device_history_nonuniform_max_rows: int = Field(default=16, ge=1)
+    """H4 GPU-history and fused prepare row threshold for non-uniform batches."""
+
+    fused_prepare_eager_max_rows: int = Field(default=16, ge=1, le=64)
+    """Eager fused prepare row threshold; the native launcher takes up to 64."""
+
+    request_segments_min_rows_per_request: int = Field(default=2, ge=1)
+    """Minimum average query rows per request for request-segmented scoring."""
+
+    shared_key_min_rows: int = Field(default=2, ge=1)
+    """Minimum query rows for shared-key scoring."""
+
+    shared_key_single_request_max_rows: int = Field(default=8, ge=1, le=64)
+    """Shared-key crossover from single- to multi-request; native limit is 64."""
+
+
 @config
 class LongContextKVConfig:
     """Active Host KV long-context mode for compressed-sparse (QSA) models.
@@ -454,6 +645,16 @@ class LongContextKVConfig:
     hot-page pool. ``gpu``: in the GPU history segment next to the
     compressed index (the same-plan reference arm); the host and hot pools
     then only budget admission."""
+    host_kv_dedup_replicas: bool = True
+    """Share target MAIN host layers between same-head DCP1 replicas: the two
+    ranks that hold one KV head keep one half-row host copy instead of two full
+    rows, so the same host budget holds more MAIN pages. Applies only with
+    ``main_kv_placement="host"``, DCP1 and a tensor-parallel size of twice the
+    model's KV heads; other configurations are unaffected. MTP data stays
+    rank-private and STATE pages keep full rows. Validated with four-rank
+    Flash-Next and Qwen4-35B-A3B on PCIe, and Qwen4-35B-A3B on NVLink.
+    Changing it changes the persistent page layout: SSD pages written with
+    the other value are not read back."""
     draft_main_placement: Literal["gpu", "host"] = "host"
     """Where an MTP draft's main K/V lives when it has the target's sharded
     geometry (``qsa_dcp_index_shard`` with DCP). ``host`` (default): one more
@@ -479,6 +680,15 @@ class LongContextKVConfig:
     prefill_insert_age: Literal["old", "recent"] = "old"
     """``union`` only: hot groups that only prefill rows want are inserted
     as old (first evicted) or recent."""
+    host_hot_mode: Literal["lend", "shared"] = "lend"
+    """Hot slots of the prefill lane with the shared GPU region. ``lend``
+    (default): the lane keeps a private hot map over the history IDs lent
+    to each job and drops it when the job ends. ``shared``: main path and
+    lane share one hot map; lent IDs only move a partition boundary, a
+    group the other side holds is copied device to device, and the main
+    path adopts the lane's resident groups when a job ends.
+    ``VLLM_SM70_HOST_KV_HOT_MODE`` overrides it. Runtime only; excluded from
+    the compile hash."""
     value_arbitration: bool = True
     """Host placement with the shared GPU region only: move the boundary
     between the GPU prefix-index cache and the hot pages by bounded value
@@ -491,12 +701,19 @@ class LongContextKVConfig:
     placeholder cost weights (``bw_uva``, ``bw_h2d``, ``w_async``,
     ``w_ttft``) for measurement runs. ``busy_time`` defaults to true and
     uses the union of dispatch-to-output busy spans; false restores the
-    historical step-to-step wall clock. Excluded from the compile hash."""
+    historical step-to-step wall clock. ``fixed_index_cache_target`` is a
+    non-negative integer that pins T_idx subject to available capacity and
+    requires ``value_arbitration``. Excluded from the compile hash."""
 
     def validate_settings(self) -> None:
-        """Reject contradictory sizes; called only when the mode is enabled."""
+        """Reject contradictory settings for the enabled mode."""
         if not self.enabled:
             return
+        if (
+            not self.value_arbitration
+            and "fixed_index_cache_target" in self.value_arbiter_settings
+        ):
+            raise ValueError("fixed_index_cache_target requires value_arbitration=True")
         if (
             sum(
                 x is not None
@@ -537,6 +754,15 @@ class TopologyAllReduceConfig:
 @config
 class KernelConfig:
     """Configuration for kernel selection and warmup behavior."""
+
+    sm70_tp4_push_max_bytes: int | None = Field(default=None, ge=0)
+    """SM70 TP4 ordinary push cap. Unset uses the confirmed topology's
+    ReVolta profile. Zero allows the entire IPC slot. On PCIe an explicit
+    VLLM_SM70_PCIE_SWITCH_CAR_MAX_BYTES overrides both push caps."""
+
+    sm70_tp4_push_sum2_max_bytes: int | None = Field(default=None, ge=0)
+    """SM70 TP4 fused sum2 push cap. Unset uses the confirmed topology's
+    ReVolta profile. Zero allows the entire IPC slot."""
 
     topology_all_reduce: TopologyAllReduceConfig = Field(
         default_factory=TopologyAllReduceConfig
@@ -621,6 +847,15 @@ class KernelConfig:
     sm70_awq: Sm70AwqConfig = Field(default_factory=Sm70AwqConfig)
     """SM70 dense AWQ policy, resolved per engine."""
 
+    sm70_grouped_moe: Sm70GroupedMoeConfig = Field(default_factory=Sm70GroupedMoeConfig)
+    """Grouped AWQ MoE tuning."""
+
+    sm70_head: Sm70HeadConfig = Field(default_factory=Sm70HeadConfig)
+    """MTP target head tuning."""
+
+    sm70_graph_sizes: Sm70GraphSizesConfig = Field(default_factory=Sm70GraphSizesConfig)
+    """SM70 and DFly2 automatic graph tables."""
+
     sm70_fp8: Sm70Fp8Config = Field(default_factory=Sm70Fp8Config)
     """SM70 serialized block-FP8 variant policy, resolved per engine."""
 
@@ -630,8 +865,20 @@ class KernelConfig:
     sm70_sparse: Sm70SparseConfig = Field(default_factory=Sm70SparseConfig)
     """SM70 sparse attention policy; admission uses actual tensor capabilities."""
 
-    sm70_skinny_moe: bool = True
-    """Admit compatible NVFP4/MXFP4 skinny MoE kernels on SM70/SM75."""
+    sm70_ple_tuning: Sm70PleTuningConfig | None = None
+    """Batch bands of the SM70 Qwen PLE fast paths. Unset uses
+    the model profile or the original dispatch bands."""
+
+    sm70_gdn_tuning: Sm70GdnTuningConfig | None = None
+    """Token bands of the SM70 Qwen GDN verify routes. Unset uses the model
+    profile or the original dispatch bands."""
+
+    sm70_skinny_moe: bool | None = None
+    """Admit compatible NVFP4/MXFP4 skinny MoE kernels on SM70/SM75. Unset
+    admits them, except under the ReVolta profile with NVFP4 weights."""
+
+    sm70_skinny_pf_prefill: bool = False
+    """Use the QPN prefill kernels for Qwen4 NVFP4 skinny MoE."""
 
     sm70_skinny_moe_applicable: bool = Field(default=False, init=False)
     """Whether a loaded MoE family consults the skinny kernel policy."""
@@ -663,15 +910,47 @@ class KernelConfig:
     """Share FP16 indexer keys across M2..8 queries of one request on SM70
     (1CatAI #1127; opt-in here, also VLLM_SM70_QSA_SHARED_KEY=1)."""
 
-    sm70_hc_down_fixed_order: bool = False
+    sm70_hc_down_fixed_order: bool | None = None
     """Compute the SM70 prefill HyperConnection down projection with a fixed
     two-segment FP32 kernel whose per-row result does not depend on the chunk
     size (cuBLAS changes its split-K with M). Used only for batches that contain
-    prefill rows; decode paths keep their own projections. Off by default."""
+    prefill rows; decode paths keep their own projections. Off by default.
+    None (the default) leaves it to the ReVolta profile; a field no profile sets
+    resolves to False."""
+
+    sm70_hc_single_copy: bool | None = None
+    """Keep only the replicated batch packs of the SM70 Qwen4 HyperConnection
+    projections resident, and rebuild the checkpoint layout in a shared
+    workspace for the prefill and fallback paths that read it. Saves the size
+    of those weights (about 0.65 GiB per GPU for Qwen4-35B-A3B) for a copy per
+    prefill step. In-place weight reload is not available while it is on; turn
+    it off to reload weights. Off by default; the Qwen4 profile turns it on.
+    None (the default) leaves it to the ReVolta profile; a field no profile sets
+    resolves to False."""
+
+    sm70_hc_chain_max_rows: int = Field(default=48, ge=2, le=64)
+    """Largest batch, in rows, that the Qwen3.8 Flash-Next SM70 TP4 FP32
+    concurrent HyperConnection chain takes; larger batches use the dense
+    projections. The chain sends every row's output over the TP links, so its
+    cost grows with the row count. On four PCIe V100s with MTP5 it was faster
+    than the dense projections at 32 and 48 rows (8 and 12 requests: 367
+    against 359 and 418 against 412 tokens per second) and slower at 64 (16
+    requests: 458 against 472). 64 is the kernel's row capacity."""
+
+    sm70_mtp_graph_max_requests: int | None = Field(default=None, ge=1)
+    """Largest number of requests for which the SM70 Flash-V100 compile graph
+    captures the split MTP verifier and draft CUDA graphs when no capture sizes
+    are given; larger batches run without these graphs. The captured counts are
+    taken from sm70_graph_sizes.speculative_request_sizes up to this value,
+    plus the value itself, at most max_num_seqs. Unset means 16."""
 
     sm70_qsa_fused_topk: bool = False
     """Use native fused scoring and exact Top-512 for replicated SM70 QSA
     decode and verification batches."""
+
+    sm70_qsa_tuning: Sm70QsaTuningConfig | None = None
+    """SM70 Qwen QSA routing thresholds. None (the default) leaves them to the
+    ReVolta profile; without a profile the class defaults apply."""
 
     sm70_qsa_paged_fp16_h12: bool = True
     """Use the native FP16 paged QSA reader for eligible TP4/DCP2 target
@@ -680,7 +959,7 @@ class KernelConfig:
 
     sm70_qsa_paged_int8_h12: bool | None = None
     """Use native planar INT8 paged QSA on SM70 for eligible TP4/DCP2 target
-    decode (H12) and replicated MTP draft decode graphs (H6). Both readers
+    decode (H8/H12) and replicated MTP draft decode graphs (H6). These readers
     can use the hot pool when main K/V is placed on the host. When unset,
     enable it in the ReVolta SM70 TP4/DCP2 profile with INT8 main KV and
     Model Runner V2. Explicit True/False overrides the profile default."""
@@ -690,13 +969,27 @@ class KernelConfig:
     on SM70. When unset, enable it in the SM70 TP4/DCP2 NVFP4 profile with
     async MTP and FP16 GPU KV. Its reduction and probability rounding differ."""
 
-    sm70_qsa_device_history: bool = False
-    """Use native SM70 QSA GPU-cache reads for eligible TP4/DCP2 decode
-    and verification batches. This changes the local attention arithmetic."""
+    sm70_qsa_paged_h6_dcp1: bool | None = None
+    """Use the SM70 paged H6 reader for eligible DCP1 target and draft decode
+    with FP16 or INT8 GPU or host main K/V. This changes the local attention
+    arithmetic. None (the default) leaves it to the ReVolta profile, which
+    turns it on for Qwen3.8 Flash-Next with DCP1; elsewhere it resolves to
+    False."""
 
-    sm70_qsa_input_batch: bool = False
+    sm70_qsa_device_history: bool | None = None
+    """Use native SM70 QSA GPU-cache reads for eligible TP4/DCP2 decode
+    and verification batches. This changes the local attention arithmetic.
+    None (the default) leaves it to the ReVolta profile; a field no profile sets
+    resolves to False."""
+
+    sm70_qsa_input_batch: bool | None = None
     """Pack and fuse the two checkpoint-FP16 QSA input projections in the
-    SM70 TP4 NVFP4 target MTP decode graph."""
+    SM70 TP4 NVFP4 target MTP decode graph.
+    None (the default) leaves it to the ReVolta profile; a field no profile sets
+    resolves to False."""
+
+    sm70_qsa_prefill_page4: bool = False
+    """Use the SM70 Qwen4 TP4 FP16 KV prefill page4 planner and HMMA reader."""
 
     sm70_mtp_draft_qpn8: bool = True
     """Requantize the Qwen4Exp native MTP drafter's decoder projections to
@@ -709,6 +1002,10 @@ class KernelConfig:
     decoding. Applies to AWQ g32 and standard NVFP4 FP16 projections, not
     FP4-Local or QAD MXFP8 projections. Changes reduction order. When unset,
     enable only for the validated ReVolta AWQ MTP4 profile."""
+
+    sm70_gdn_prefill_roofline: bool = False
+    """Use the SM70 Qwen4 long-prefill sigmoid norm and the wider native
+    recurrence tile for multiple sequences with eight local value heads."""
 
     sm70_gdn_input_skinny_k4: bool = False
     """Use four K warps in the SM70 row-major FP16 GDN input projection.
@@ -786,23 +1083,46 @@ class KernelConfig:
     with a bias keep the dense head. Shares the FP8 copy of the head with the
     draft QPN8 head, else adds it (about 0.16 GB per rank at TP4)."""
 
-    sm70_sparse_target_sampling: bool | Literal["device_top64"] = False
-    """Compact target sampling for SM70 MRv2 with uniform MTP3-5,
-    greedy drafts and target temperature=1, top_k=20, top_p=0.95.
-    False keeps the existing fallback; True uses guarded compact sampling
-    with dense reference sampling for ambiguous cutoffs. "device_top64"
-    applies the rank-20 score cutoff, including ties, within the existing
-    FP32 Top64 on device, then applies top-p. Support is deliberately bounded
-    at 64 even if unseen vocabulary entries tie at the cutoff. FP32 top-p
-    CDF rounding near the cutoff can change the retained boundary token
-    versus dense sampling; this mode does not fall back for these cutoffs.
-    Unsupported batches keep the existing fallback in either compact mode.
+    sm70_qwen4_qpn8_split_k: bool = False
+    """Use six K partitions for 33..40 row Qwen4 INT8 QPN8 input projections
+    on SM70 TP4 NVLink. Requires sm70_qwen4_qpn8_projections."""
+
+    sm70_qwen4_qpn8_projections: bool = False
+    """Run the SM70 Qwen4 H=2048 GDN/QSA input and output projections for
+    1..40 decode rows from load-time per-row K=128 signed-INT8 QPN8 copies of
+    their FP16 weights (the GDN b/a projection stays FP16). This changes the
+    projection math to an INT8 approximation. 41..64 rows and prefill keep the
+    FP16 weights, which stay resident; the copies add about 0.34 GB per rank
+    at TP4."""
+
+    sm70_sparse_target_sampling: bool | Literal["device_top64"] | None = None
+    """Compact target sampling for SM70 MRv2 MTP verification with greedy
+    drafts, for batches whose requests sample with a top_k of at most
+    compact_window (two less while the request is still reasoning) and any
+    positive temperature and top_p, at any batch size and draft count. Each
+    request samples on device from the first top_k entries of the exact
+    compact window, also while it is still reasoning (its EOS IDs are masked
+    in the window as in dense sampling). The route is chosen on the host from
+    the request parameters, so it adds no device-to-host synchronization.
+    True and "device_top64" select this same mode; False samples densely.
+    Floating-point exponentiation and accumulation can change the boundary
+    token versus dense sampling. Other batches sample densely.
+    None (the default) leaves it to the ReVolta profile; a field no profile sets
+    resolves to False.
     """
+    # The DFlash2 sparse rejection launcher accepts at most 64 target lanes.
+    compact_window: int = Field(default=64, ge=1, le=64)
+    """Width of the SM70 compact target probe for MTP and wide DFlash2.
+    Sampling with top-k larger than the window uses the dense path.
+    """
+
     sm70_nvlink_hc_active: bool = Field(default=False, init=False)
     """Resolved TP hardware admission, which changes the compiled HC graph."""
 
-    sm70_hc_ll_async: bool = False
-    """Allow the usual SM70 NVLink HC LL admission under async scheduling."""
+    sm70_hc_ll_async: bool | None = None
+    """Allow the usual SM70 NVLink HC LL admission under async scheduling.
+    None (the default) leaves it to the ReVolta profile; a field no profile sets
+    resolves to False."""
 
     sm70_nvlink_mtp_fc_peer: bool = False
     """Fuse the Flash-Next MTP draft FC residual add and feature all-gather
@@ -826,26 +1146,13 @@ class KernelConfig:
     sm70_hcx_active: bool = Field(default=False, init=False)
     """HCX operator/weight preparation changed the target compiler graph."""
 
-    _nvlink_profile_fields: tuple[str, ...] = Field(default=(), init=False, repr=False)
-    """Explicit kernel inputs used when resolving NVLink profile defaults."""
-
-    @model_validator(mode="wrap")
-    @classmethod
-    def _record_nvlink_profile_fields(
-        cls, data: Any, handler: ModelWrapValidatorHandler["KernelConfig"]
-    ) -> "KernelConfig":
-        result = handler(data)
-        raw = (data.kwargs or {}) if isinstance(data, ArgsKwargs) else data
-        if isinstance(raw, dict):
-            result._nvlink_profile_fields = tuple(
-                name
-                for name in (
-                    "sm70_hc_ll_async",
-                    "sm70_sparse_target_sampling",
-                )
-                if name in raw
-            )
-        return result
+    _profile_applied: tuple[str, ...] = Field(default=(), init=False, repr=False)
+    """Fields a profile filled in, so a later resolution keeps their source."""
+    _profile_values: dict[str, Any] = Field(
+        default_factory=dict, init=False, repr=False
+    )
+    """Values apply_kernel_defaults filled in. A field still holding its filled
+    value is the profile's; a later assignment makes it the user's."""
 
     ple_result_transport: Literal["auto", "cuda", "mapped"] = "auto"
     """Select CPU PLE result transport by local operator/resource capability."""
@@ -882,9 +1189,13 @@ class KernelConfig:
         Any future fields that don't affect compilation should be excluded.
         """
         ignored_factors = {
-            "_nvlink_profile_fields",
+            "_profile_applied",
+            "_profile_values",
             "topology_all_reduce",  # Include enabled math policy below, not cache path.
             "enable_flashinfer_autotune",
+            # These caps select the collective at CUDA graph capture time.
+            "sm70_tp4_push_max_bytes",
+            "sm70_tp4_push_sum2_max_bytes",
             "ir_op_priority",  # handled separately below
             "linear_kernel_selections",
             "moe_kernel_selections",
@@ -901,18 +1212,52 @@ class KernelConfig:
             "sm70_mtp_bounded_target_head",
             "sm70_top1x",
             "sm70_sparse_target_sampling",
+            "compact_window",
             "sm70_hc_ll_async",  # Compiled model uses sm70_nvlink_hc_active.
+            # Read inside runtime prefill operators.
+            "sm70_gdn_prefill_roofline",
+            "sm70_qsa_prefill_page4",
             # Scheduler-only prefix-hit check; no compiled graph changes.
             "qsa_cross_group_hit_check",
         }
         if not self.sm70_qsa_fused_topk:
             ignored_factors.add("sm70_qsa_fused_topk")
+        if (
+            self.sm70_qsa_tuning is None
+            or self.sm70_qsa_tuning == Sm70QsaTuningConfig()
+        ):
+            ignored_factors.add("sm70_qsa_tuning")
+        if (
+            self.sm70_ple_tuning is None
+            or self.sm70_ple_tuning == Sm70PleTuningConfig()
+        ):
+            ignored_factors.add("sm70_ple_tuning")
+        if (
+            self.sm70_gdn_tuning is None
+            or self.sm70_gdn_tuning == Sm70GdnTuningConfig()
+        ):
+            ignored_factors.add("sm70_gdn_tuning")
+        # At their defaults the sizing groups keep the hash of earlier builds,
+        # so existing compile caches stay valid; other values are hashed.
+        for name, default in (
+            ("sm70_grouped_moe", Sm70GroupedMoeConfig()),
+            ("sm70_head", Sm70HeadConfig()),
+            ("sm70_graph_sizes", Sm70GraphSizesConfig()),
+        ):
+            if getattr(self, name) == default:
+                ignored_factors.add(name)
         if not self.sm70_qsa_paged_int8_h12:
             ignored_factors.add("sm70_qsa_paged_int8_h12")
         if not self.sm70_qsa_paged_fp16_h6:
             ignored_factors.add("sm70_qsa_paged_fp16_h6")
+        if not self.sm70_qsa_paged_h6_dcp1:
+            ignored_factors.add("sm70_qsa_paged_h6_dcp1")
         if not self.sm70_gdn_input_skinny_k4:
             ignored_factors.add("sm70_gdn_input_skinny_k4")
+        if not self.sm70_qwen4_qpn8_split_k:
+            ignored_factors.add("sm70_qwen4_qpn8_split_k")
+        if not self.sm70_qwen4_qpn8_projections:
+            ignored_factors.add("sm70_qwen4_qpn8_projections")
         if not self.sm70_skinny_moe_applicable:
             ignored_factors.add("sm70_skinny_moe")
         if not self.sm70_dflash2_fp16_m8:
@@ -971,10 +1316,15 @@ class KernelConfig:
                         "superseded_keep_ssd",
                         "enable_junction_evidence",
                         "staged_writethrough",
+                        "host_hot_mode",
                     )
                     and not (
                         item[0] == "host_store_gib"
                         and self.long_context_kv.host_store_gib is None
+                    )
+                    and not (
+                        item[0] == "host_kv_dedup_replicas"
+                        and self.long_context_kv.host_kv_dedup_replicas
                     )
                 ),
             )

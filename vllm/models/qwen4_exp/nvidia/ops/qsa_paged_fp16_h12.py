@@ -15,21 +15,29 @@ H12_MAX_ROWS = 64
 H12_MAX_WIDTH = 4096
 
 
-def load_qsa_paged_h12(kv_dtype: str) -> None:
-    importlib.import_module("vllm._sm70_qsa_indexer_C")
+def _paged_op(kv_dtype: str, heads: int):
     ops = torch.ops.vllm_sm70_qsa_indexer
-    _ = ops.paged_int8_h12 if kv_dtype == "int8" else ops.paged_fp16_h12
+    dtype = "int8" if kv_dtype == "int8" else "fp16"
+    return getattr(ops, f"paged_{dtype}_h{heads}")
+
+
+def load_qsa_paged_h12(kv_dtype: str, heads: int = 12) -> None:
+    importlib.import_module("vllm._sm70_qsa_indexer_C")
+    _paged_op(kv_dtype, heads)
     logger.info_once(
-        "SM70 QSA paged %s H12 enabled for eligible DCP2 decode.",
+        "SM70 QSA paged %s H%d enabled for eligible DCP2 decode.",
         "INT8" if kv_dtype == "int8" else "FP16",
+        heads,
     )
 
 
-def qsa_paged_h12_workspace(rows: int, width: int) -> list[torch.Tensor]:
+def qsa_paged_h12_workspace(
+    rows: int, width: int, heads: int = 12
+) -> list[torch.Tensor]:
     splits = cdiv(width, 64)
     return current_workspace_manager().get_simultaneous(
-        ((rows, 12, splits, 256), torch.float32),
-        ((rows, 12, splits, 2), torch.float32),
+        ((rows, heads, splits, 256), torch.float32),
+        ((rows, heads, splits, 2), torch.float32),
     )
 
 
@@ -46,12 +54,14 @@ def qsa_paged_h12(
     k_scale_cache: torch.Tensor | None = None,
     v_scale_cache: torch.Tensor | None = None,
 ) -> None:
-    partial, state = qsa_paged_h12_workspace(q.shape[0], indices.shape[1])
-    ops = torch.ops.vllm_sm70_qsa_indexer
+    rows, heads, _ = q.shape
+    partial, state = qsa_paged_h12_workspace(rows, indices.shape[1], heads)
     if k_scale_cache is None:
-        ops.paged_fp16_h12(q, k, v, indices, table, requests, out, lse, partial, state)
+        _paged_op("fp16", heads)(
+            q, k, v, indices, table, requests, out, lse, partial, state
+        )
     else:
-        ops.paged_int8_h12(
+        _paged_op("int8", heads)(
             q,
             k,
             v,

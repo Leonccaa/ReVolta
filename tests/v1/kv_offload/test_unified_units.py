@@ -49,10 +49,9 @@ def manager(pages=32, workers=4):
 
 
 def publish(table, k, kind=PageKind.MAIN):
-    h = table.reserve()
+    h = table.reserve(kind=kind)
     assert h is not None
     table.start_io(h, 100000)
-    table.get(h).kind = kind
     table.producer_result(h, compute=Result.OK, seal=Result.OK)
     assert table.publish(h, k)
     table.finish_io(h, 100000)
@@ -398,6 +397,21 @@ def test_normal_finish_keeps_accepted_dma_in_draining_until_success():
     assert_conserved(m)
 
 
+def test_rejected_store_can_be_reoffered_next_step():
+    m = manager()
+    ctx = ReqContext("r")
+    blocked = key(1, 2)
+    m.rejected_step.add(("r", blocked))
+    out = m.prepare_store([blocked], ctx)
+    assert not out.keys_to_store
+    assert out.keys_to_retry == [blocked]
+
+    m.rejected_step.clear()
+    retry = m.prepare_store(out.keys_to_retry, ctx)
+    assert retry.keys_to_store == [blocked]
+    assert not retry.keys_to_retry
+
+
 def test_optional_extras_cannot_refuse_an_already_accepted_boundary():
     m = manager(pages=5)
     b = m.begin_boundary("r", sha256(1), [key(1, 1), key(1, 2)])
@@ -406,6 +420,7 @@ def test_optional_extras_cannot_refuse_an_already_accepted_boundary():
         m.table.pin(h, 99)
     # No surplus for optional window pages; the two accepted frames exist.
     out = m.prepare_store([*b.handles, key(7, 2)], ReqContext("r"))
+    assert out.keys_to_retry == [key(7, 2)]
     assert set(out.keys_to_store) == set(b.handles)
     m.bind_job(1, "r", out.store_spec, True)
     m.receipt(1, out.store_spec.gen, 15, 0)

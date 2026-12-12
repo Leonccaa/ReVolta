@@ -257,6 +257,14 @@ def dispatch_cpu_unquantized_gemm(
     layer: torch.nn.Module,
     remove_weight: bool,
 ) -> None:
+    from vllm.config import get_current_vllm_config_or_none
+
+    vllm_config = get_current_vllm_config_or_none()
+    if vllm_config is not None and vllm_config.is_encoder_only:
+        # Encoder-only workers can run without the native CPU kernels.
+        layer.cpu_linear = torch.nn.functional.linear
+        return
+
     # skip for missing layers
     if layer.weight.is_meta:
         layer.cpu_linear = torch.nn.functional.linear

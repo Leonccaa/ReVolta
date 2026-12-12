@@ -130,7 +130,11 @@ class ActiveKVConnector(KVConnector):
             self.kv_connector.handle_preemptions(kv_connector_metadata)
         self._handled_metadata = None
         self._host_step = getattr(scheduler_output, "host_kv", None)
-        shadow = getattr(getattr(self, "_host_store", None), "shadow", None)
+        store = getattr(self, "_host_store", None)
+        replica_debug = getattr(store, "replica_debug", None)
+        if replica_debug is not None and self._host_step is not None:
+            replica_debug.begin_step()
+        shadow = getattr(store, "shadow", None)
         epoch = getattr(self._host_step, "arbiter_epoch", None)
         if shadow is not None and epoch is not None:
             # Forward stream, before this step's gathers (outside graphs).
@@ -212,7 +216,8 @@ class ActiveKVConnector(KVConnector):
         if meta is None:
             meta = OffloadingWorkerMetadata()
         assert isinstance(meta, OffloadingWorkerMetadata)
-        rank = 1 << get_world_group().rank_in_group
+        worker_rank = get_world_group().rank_in_group
+        rank = 1 << worker_rank
         if late is not None:
             # The previous step's seal, queued after its draft proposal; with
             # the draft in the host store, that step retires here as well.
@@ -257,6 +262,12 @@ class ActiveKVConnector(KVConnector):
                 meta.value_counters[lagged[0]] = (rank, tuple(lagged[1]))
         output.kv_connector_worker_meta = meta
         store = getattr(self, "_host_store", None)
+        replica_debug = getattr(store, "replica_debug", None)
+        if replica_debug is not None:
+            meta.replica_write_hashes = {
+                (step.step, worker_rank): replica_debug.finish_step()
+            }
+            meta.replica_write_dropped = replica_debug.dropped
         hot_metrics = getattr(store, "hot_metrics", None)
         if hot_metrics is not None:
             assert store is not None

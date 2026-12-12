@@ -242,6 +242,8 @@ class OpenAIServingChat(OpenAIServing):
     async def render_chat_request(
         self,
         request: ChatCompletionRequest,
+        *,
+        skip_mm_cache: bool = False,
     ) -> tuple[list[ConversationMessage], list[EngineInput]] | ErrorResponse:
         """
         Validate the model and preprocess a chat completion request.
@@ -264,7 +266,9 @@ class OpenAIServingChat(OpenAIServing):
         if self.engine_client.errored:
             raise self.engine_client.dead_error
 
-        return await self.openai_serving_render.render_chat(request)
+        return await self.openai_serving_render.render_chat(
+            request, skip_mm_cache=skip_mm_cache
+        )
 
     async def create_chat_completion(
         self,
@@ -644,7 +648,9 @@ class OpenAIServingChat(OpenAIServing):
 
                 for output in res.outputs:
                     i = output.index
-                    self._raise_if_error(output.finish_reason, request_id)
+                    self._raise_if_error(
+                        output.finish_reason, request_id, output.stop_reason
+                    )
                     parser = parsers[i]
                     tool_parser = parser.tool_parser if parser is not None else None
 
@@ -1125,7 +1131,7 @@ class OpenAIServingChat(OpenAIServing):
         for output in final_res.outputs:
             # check for error finish reason and raise GenerationError
             # finish_reason='error' indicates a retryable request-level internal error
-            self._raise_if_error(output.finish_reason, request_id)
+            self._raise_if_error(output.finish_reason, request_id, output.stop_reason)
             token_ids = output.token_ids
             out_logprobs = output.logprobs
             tool_call_info = None
@@ -1214,7 +1220,10 @@ class OpenAIServingChat(OpenAIServing):
                 # If the reasoning parser is enabled,
                 # tool calls are extracted exclusively from the content.
                 reasoning, content = reasoning_parser.extract_reasoning_with_token_ids(
-                    output.text, output.token_ids, request=request
+                    output.text,
+                    output.token_ids,
+                    request=request,
+                    prompt_token_ids=final_res.prompt_token_ids,
                 )
                 if not request.include_reasoning:
                     reasoning = None
@@ -1231,6 +1240,8 @@ class OpenAIServingChat(OpenAIServing):
                 content=content,
                 enable_auto_tools=self.enable_auto_tools,
                 tool_parser_cls=self.tool_parser,
+                output=output,
+                reasoning_parser=reasoning_parser,
             )
             if is_mistral_tokenizer(tokenizer):
                 from vllm.tool_parsers.mistral_tool_parser import MistralToolCall
@@ -1494,6 +1505,7 @@ class OpenAIServingChat(OpenAIServing):
             ),
             prompt_text=prompt_text,
             kv_transfer_params=final_res.kv_transfer_params,
+            ec_transfer_params=final_res.ec_transfer_params,
         )
 
         # Log complete response if output logging is enabled

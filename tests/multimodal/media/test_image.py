@@ -178,8 +178,10 @@ def test_image_media_io_broken_png_rejected():
         "7e000000144944415478da63fccfc0c0c0c0c0c0c0c0c0c000000e0001ff02ab"
         "ce36890000000049454e44ae426082"
     )
+    # The header parses; the pixels are decoded on the first `.media` access.
+    image = ImageMediaIO().load_bytes(data)
     with pytest.raises(ValueError, match="Failed to load image") as exc_info:
-        ImageMediaIO().load_bytes(data)
+        _ = image.media
     assert isinstance(exc_info.value.__cause__, SyntaxError)
 
 

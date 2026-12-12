@@ -53,18 +53,20 @@ def test_single_item_without_umbrella(wide):
 @pytest.mark.parametrize("tail_copy", [False, True])
 @pytest.mark.parametrize("on", [False, True])
 def test_gdn_token_bands(wide, monkeypatch, tail_copy, on):
+    from vllm.config.kernel import Sm70GdnTuningConfig
     from vllm.model_executor.layers.mamba.gdn import qwen_gdn_linear_attn as gdn
 
+    tuning = Sm70GdnTuningConfig()
     monkeypatch.setenv("VLLM_SM70_GDN_TAIL_COPY", "1" if tail_copy else "0")
     if on:
         wide("VLLM_SM70_QWEN38_WIDE_M_GDN")
     for t in range(0, 70):
         default_verify = 1 < t <= 16 or (tail_copy and t == 20)
         expected = default_verify or (on and 2 <= t <= 64)
-        assert gdn._sm70_mixed_qkv_verify_tokens_ok(t) == expected, t
+        assert gdn._sm70_mixed_qkv_verify_tokens_ok(t, tuning) == expected, t
         default_tail = t in (5, 20)
         expected = default_tail or (on and 2 <= t <= 64)
-        assert gdn._sm70_gdn_tail_copy_tokens_ok(t) == expected, t
+        assert gdn._sm70_gdn_tail_copy_tokens_ok(t, tuning) == expected, t
 
 
 @pytest.mark.parametrize("on", [False, True])
@@ -93,12 +95,12 @@ def test_fp8_moe_persistent_tokens(wide, on):
 
 @pytest.mark.parametrize("on", [False, True])
 def test_ple_bounds(wide, on):
-    from vllm.model_executor.kernels.ple.ngram import SM70_PLE_NGRAM
+    from vllm.model_executor.kernels.ple.ngram import Sm70PLENgramCapability
     from vllm.models.qwen4_exp.nvidia import model_state
 
     if on:
         wide("VLLM_SM70_QWEN38_WIDE_M_PLE")
-    assert SM70_PLE_NGRAM.max_tokens() == (48 if on else 32)
+    assert Sm70PLENgramCapability().max_tokens() == (48 if on else 32)
     assert model_state._ple_input_prepare_max_padded_requests() == (8 if on else 4)
 
 
@@ -112,21 +114,29 @@ def test_ple_bounds(wide, on):
     ],
 )
 def test_mtp_capture_sizes(wide, max_num_seqs, default, widened):
+    from vllm.config.kernel import Sm70GraphSizesConfig
     from vllm.config.vllm import (
         _sm70_mtp_cudagraph_capture_sizes,
         _sm70_speculative_cudagraph_capture_sizes,
     )
 
-    assert _sm70_mtp_cudagraph_capture_sizes(max_num_seqs, 5) == default
+    tables = Sm70GraphSizesConfig()
+    assert (
+        _sm70_mtp_cudagraph_capture_sizes(max_num_seqs, 5, graph_sizes=tables)
+        == default
+    )
     aux = {1, 2, 4, 8, 9, 18}
-    assert _sm70_speculative_cudagraph_capture_sizes(max_num_seqs, 5) == sorted(
-        aux | set(default)
-    )
+    assert _sm70_speculative_cudagraph_capture_sizes(
+        max_num_seqs, 5, graph_sizes=tables
+    ) == sorted(aux | set(default))
     wide("VLLM_SM70_QWEN38_WIDE_M_CAPTURE")
-    assert _sm70_mtp_cudagraph_capture_sizes(max_num_seqs, 5) == widened
-    assert _sm70_speculative_cudagraph_capture_sizes(max_num_seqs, 5) == sorted(
-        aux | set(widened)
+    assert (
+        _sm70_mtp_cudagraph_capture_sizes(max_num_seqs, 5, graph_sizes=tables)
+        == widened
     )
+    assert _sm70_speculative_cudagraph_capture_sizes(
+        max_num_seqs, 5, graph_sizes=tables
+    ) == sorted(aux | set(widened))
 
 
 @pytest.mark.skipif(
@@ -137,10 +147,9 @@ def test_mtp_capture_sizes(wide, max_num_seqs, default, widened):
 )
 @pytest.mark.parametrize("silu", [False, True])
 def test_native_gated_norm_wide_rows_match_row_slices(silu):
-    """Rows above the former 192 bound compute exactly what <=192-row calls
-    compute (one warp per row), up to the new 576-row bound."""
+    """The native op matches row slices even above Python's 576-row limit."""
     torch.manual_seed(7)
-    rows = 576
+    rows = 577
     x = torch.randn(rows, 128, device="cuda").half()
     z = torch.randn(rows, 128, device="cuda").half()
     weight = (torch.rand(128, device="cuda") + 0.5).half()
@@ -157,14 +166,9 @@ def test_native_gated_norm_wide_rows_match_row_slices(silu):
             silu,
         )
         assert torch.equal(part, full[start : start + 192]), start
-    for size in (193, 480):
+    for size in (193, 480, 576):
         out = torch.empty_like(x[:size])
         torch.ops._C.sm70_rmsnorm_gated_exact_out(
             out, x[:size].contiguous(), z[:size].contiguous(), weight, 1e-6, silu
         )
         assert torch.equal(out, full[:size]), size
-    big = torch.zeros(rows + 1, 128, device="cuda").half()
-    with pytest.raises(RuntimeError):
-        torch.ops._C.sm70_rmsnorm_gated_exact_out(
-            torch.empty_like(big), big, big.clone(), weight, 1e-6, silu
-        )

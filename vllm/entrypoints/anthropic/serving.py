@@ -424,6 +424,7 @@ class AnthropicServingMessages(OpenAIServingChat):
             frequency_penalty=anthropic_request.frequency_penalty,
             repetition_penalty=anthropic_request.repetition_penalty,
             kv_transfer_params=anthropic_request.kv_transfer_params,
+            ec_transfer_params=anthropic_request.ec_transfer_params,
             chat_template_kwargs=anthropic_request.chat_template_kwargs,
         )
 
@@ -572,6 +573,7 @@ class AnthropicServingMessages(OpenAIServingChat):
                 **_cache_usage_fields(generator.usage),
             ),
             kv_transfer_params=generator.kv_transfer_params,
+            ec_transfer_params=generator.ec_transfer_params,
         )
         choice = generator.choices[0]
         tool_inputs = []
@@ -976,7 +978,10 @@ class AnthropicServingMessages(OpenAIServingChat):
     ) -> AnthropicCountTokensResponse | ErrorResponse:
         """Implements Anthropic's messages.count_tokens endpoint."""
         chat_req = self._convert_anthropic_to_openai_request(request)
-        result = await self.render_chat_request(chat_req)
+        # Counting only renders the prompt and never sends it to the engine, so
+        # it must not mark multimodal items as already sent in the generation
+        # path's sender cache.
+        result = await self.render_chat_request(chat_req, skip_mm_cache=True)
         if isinstance(result, ErrorResponse):
             return result
 

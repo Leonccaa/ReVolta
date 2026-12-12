@@ -30,6 +30,7 @@ from vllm.model_executor.layers.linear import (
     UnquantizedLinearMethod,
 )
 from vllm.model_executor.layers.quantization.base_config import QuantizationConfig
+from vllm.model_executor.layers.sm70_topk_gather import _try_custom_ar_topk_gather
 from vllm.model_executor.layers.vocab_parallel_embedding import (
     UnquantizedEmbeddingMethod,
 )
@@ -424,6 +425,23 @@ class CandidateSelector(nn.Module):
         param.data[: rows.shape[0]].copy_(rows)
 
 
+class _Qwen4ContextProjection(ColumnParallelLinear):
+    def forward(self, input_: torch.Tensor) -> torch.Tensor:
+        from vllm.distributed import get_tp_group
+        from vllm.v1.lane.scope import in_lane
+
+        local = super().forward(input_)
+        assert isinstance(local, torch.Tensor)  # return_bias=False
+        group = get_tp_group()
+        if not in_lane():
+            ca = getattr(group.device_communicator, "ca_comm", None)
+            if ca is not None:
+                result = ca.try_sm70_dflash2_context_gather(local)
+                if result is not None:
+                    return result
+        return group.all_gather(local, dim=-1)
+
+
 class DFlash2Qwen3Model(DFlashQwen3Model):
     decoder_layer_cls = DFlash2Qwen3DecoderLayer
 
@@ -435,19 +453,26 @@ class DFlash2Qwen3Model(DFlashQwen3Model):
         output_size: int,
         prefix: str,
     ) -> nn.Module:
-        use_sharded_fc = (
-            sm70_dflash2_enabled(
-                "sharded_context_fc", capture_sm70_dflash2_config(vllm_config)
+        policy = capture_sm70_dflash2_config(vllm_config)
+        shape = (input_size, output_size)
+        qwen4 = shape == (10240, 2048)
+        if qwen4:
+            enabled = (
+                policy is not None
+                and policy.qwen4_sharded_context_fc
+                and vllm_config.model_config.dtype == torch.float16
+                and vllm_config.kernel_config.sm70_nvlink_hc_active
             )
+        else:
+            enabled = shape in {(25600, 5120), (20480, 4096)} and sm70_dflash2_enabled(
+                "sharded_context_fc", policy
+            )
+        use_sharded_fc = (
+            enabled
             and self.quant_config is None
             and current_platform.is_cuda()
             and current_platform.is_device_capability(70)
             and vllm_config.parallel_config.tensor_parallel_size == 4
-            and (input_size, output_size)
-            in {
-                (25600, 5120),
-                (20480, 4096),
-            }
         )
         if not use_sharded_fc:
             return super()._make_context_projection(
@@ -457,11 +482,13 @@ class DFlash2Qwen3Model(DFlashQwen3Model):
                 prefix=prefix,
             )
 
-        projection = ColumnParallelLinear(
+        push = qwen4 and policy is not None and policy.qwen4_context_push
+        linear = _Qwen4ContextProjection if push else ColumnParallelLinear
+        projection = linear(
             input_size=input_size,
             output_size=output_size,
             bias=False,
-            gather_output=True,
+            gather_output=not push,
             params_dtype=vllm_config.model_config.dtype,
             quant_config=None,
             prefix=prefix,
@@ -599,8 +626,17 @@ class DFlash2Qwen3ForCausalLM(DFlashQwen3ForCausalLM):
             values, ids = local_candidates
 
         if get_tensor_model_parallel_world_size() > 1:
-            values = tensor_model_parallel_all_gather(values, dim=-1)
-            ids = tensor_model_parallel_all_gather(ids, dim=-1)
+            packed = _try_custom_ar_topk_gather(
+                values,
+                ids,
+                vocab_size=self.lm_head.num_embeddings_padded,
+                tp_size=get_tensor_model_parallel_world_size(),
+            )
+            if packed is None:
+                values = tensor_model_parallel_all_gather(values, dim=-1)
+                ids = tensor_model_parallel_all_gather(ids, dim=-1)
+            else:
+                values, ids = packed
 
         if values.shape[-1] > selector.top_k:
             values, selected = _topk(values, selector.top_k)

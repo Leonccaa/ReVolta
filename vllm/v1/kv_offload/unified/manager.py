@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Long-context component adapter over the MAIN allocator and pinned region."""
 
+import os
 from collections import Counter, deque
 from collections.abc import Collection, Iterable
 from dataclasses import dataclass, field, replace
@@ -24,6 +25,7 @@ from vllm.v1.kv_offload.host.page_table import (
     PageState,
     Result,
 )
+from vllm.v1.kv_offload.tiering.fs.config import host_kv_ssd_config
 from vllm.v1.kv_offload.unified.ledger import HostReservationLedger
 from vllm.v1.kv_offload.unified.units import Component, UnitId, UnitIndex, VariantOffer
 from vllm.v1.kv_offload.unified.value import UnitValuePolicy
@@ -274,7 +276,9 @@ class UnifiedStoreManager(OffloadingManager):
         marker = id(handles)
         for h in (*protected, *already_owned):
             self.table.pin(h, marker)
-        fresh = self.ledger.reserve_frames(len(new), "build")
+        fresh = self.ledger.reserve_frames(
+            len(new), "build", kinds=[self.kind(k) for k in new]
+        )
         if fresh is None:
             for h in (*protected, *already_owned):
                 self.table.release(h, marker)
@@ -568,7 +572,7 @@ class UnifiedStoreManager(OffloadingManager):
         prior = self._lookup_holds.get(req_id)
         if prior == concrete:
             return True
-        cost = sum(self.table.reclaimable(self.table.get(h)) for h in concrete)
+        cost = sum(self.table.reclaimable_slots(self.table.get(h)) for h in concrete)
         if self.table.net_headroom() < cost:
             self.events["receive_reserve_rejected"] += 1
             return False
@@ -632,19 +636,24 @@ class UnifiedStoreManager(OffloadingManager):
         self, keys: Collection[OffloadKey], req_context: ReqContext
     ) -> PrepareStoreOutput | None:
         ordered = tuple(sorted(dict.fromkeys(keys), key=get_offload_group_idx))
-        ordered = tuple(
-            k
-            for k in ordered
-            if (req_context.req_id, k) not in self.rejected_step or k in self.pending
-        )
         missing = tuple(k for k in ordered if not self.is_ready_resident(k))
+        rejected = {
+            k
+            for k in missing
+            if (req_context.req_id, k) in self.rejected_step and k not in self.pending
+        }
+        if rejected:
+            missing = tuple(k for k in missing if k not in rejected)
         if any(k not in self.pending for k in missing):
             # Window/all-policy extras can use the remaining net surplus.
             extra = [k for k in missing if k not in self.pending]
-            fresh = self.ledger.reserve_frames(len(extra), "optional_store")
+            fresh = self.ledger.reserve_frames(
+                len(extra), "optional_store", kinds=[self.kind(k) for k in extra]
+            )
             if fresh is None:
                 self.events["optional_store_rejected"] += len(extra)
-                missing = tuple(k for k in missing if k not in extra)
+                rejected.update(extra)
+                missing = tuple(k for k in missing if k not in rejected)
                 fresh = []
             for k, h in zip(extra, fresh):
                 self.table.describe(h, self.kind(k), get_offload_group_idx(k))
@@ -654,8 +663,10 @@ class UnifiedStoreManager(OffloadingManager):
         # Optional window extras have no Build, but still have exactly one
         # physical producer. Deduplicate them just like shared build keys.
         ready = tuple(k for k in missing if k not in self._dispatched)
+        # The scheduler stops each group at its first rejected offer.
+        retry = [k for k in ordered if k in rejected] if rejected else []
         if not ready:
-            return PrepareStoreOutput([], ComponentTransferSpec((), 0), [])
+            return PrepareStoreOutput([], ComponentTransferSpec((), 0), [], retry)
         gen = self._next()
         handles = tuple(self.pending[k][0] for k in ready)
         for k, h in zip(ready, handles):
@@ -667,7 +678,9 @@ class UnifiedStoreManager(OffloadingManager):
             if build is None:
                 self.table.finish_io(h, id(h))
         self._prepared[gen] = (ready, handles, True)
-        return PrepareStoreOutput(list(ready), ComponentTransferSpec(handles, gen), [])
+        return PrepareStoreOutput(
+            list(ready), ComponentTransferSpec(handles, gen), [], retry
+        )
 
     def bind_job(
         self, job_id: int, req_id: str, spec: ComponentTransferSpec, store: bool
@@ -871,6 +884,25 @@ class UnifiedStoreManager(OffloadingManager):
             for status in STATUSES
         }
 
+    def revolta_fs_disabled(self) -> dict[str, str | None]:
+        """Disable reason (None while enabled) per SSD tier name.
+
+        A main tier that disabled itself is closed before attach, so its
+        reason comes from the configured root; components go with it.
+        """
+        if self.ssd is not None:
+            return {
+                "main": self.ssd._tier.disabled_reason,
+                "component": self.ssd._component_tier.disabled_reason,
+            }
+        vllm_config = getattr(self.spec, "vllm_config", None)
+        options = host_kv_ssd_config(getattr(vllm_config, "kv_transfer_config", None))
+        if options is None:
+            return {}
+        roots = getattr(vllm_config, "_revolta_fs_disabled_roots", {})
+        reason = roots.get(os.path.realpath(options["root_dir"]))
+        return {} if reason is None else {"main": reason, "component": reason}
+
     def snapshot(self) -> dict[str, int]:
         occupancy: Counter[str] = Counter(
             {
@@ -882,7 +914,9 @@ class UnifiedStoreManager(OffloadingManager):
         frame_bytes = getattr(self.spec, "unified_frame_bytes", 0)
         for page in self.table.pages[1:]:
             if page.state != PageState.FREE:
-                occupancy[f"allocated_{page.kind.value}_bytes"] += frame_bytes
+                occupancy[f"allocated_{page.kind.value}_bytes"] += (
+                    frame_bytes * self.table.page_slots(page.kind)
+                )
                 occupancy[f"payload_{page.kind.value}_bytes"] += (
                     frame_bytes
                     if page.kind == PageKind.MAIN
@@ -913,6 +947,10 @@ class UnifiedStoreManager(OffloadingManager):
                 if self.ssd is not None and self.ssd.unit_store is not None
                 else {}
             ),
+            **{
+                f"revolta_fs_enabled_{name}": int(reason is None)
+                for name, reason in self.revolta_fs_disabled().items()
+            },
         }
 
     def shutdown(self) -> None:

@@ -1,6 +1,6 @@
 # Getting started
 
-This tutorial installs ReVolta 0.2.1, prepares the default checkpoint and launches the reference configuration, then checks that the server answers.
+This tutorial installs ReVolta 0.3.0, prepares the default checkpoint and launches the reference configuration, then checks that the server answers.
 
 You need:
 
@@ -14,23 +14,23 @@ The reference configuration is Uncensored AWQ g32 with tensor parallelism of fou
 
 ## 1. Install
 
-The distribution is `revolta` (version `0.2.1`). The Python import name and the CLI stay **`vllm`** (`import vllm`, `vllm serve`). The build contains only compute capability 7.0 (V100), with CUDA 12.8, Python 3.12 and PyTorch 2.10.
+The distribution is `revolta` (version `0.3.0`). The Python import name and the CLI stay **`vllm`** (`import vllm`, `vllm serve`). The build contains only compute capability 7.0 (V100), with CUDA 12.8, Python 3.12 and PyTorch 2.10.
 
 From PyPI:
 
 ```bash
 python3.12 -m venv /data/revolta/venv
 . /data/revolta/venv/bin/activate
-pip install revolta==0.2.1
-vllm --version          # 0.2.1
+pip install revolta==0.3.0
+vllm --version          # 0.3.0
 ```
 
-The wheel pins `torch==2.10.0` (the CUDA 12.8 build on PyPI) with the matching `torchaudio` and `torchvision`. The first start compiles kernels, so a pip install needs the CUDA 12.8 Toolkit on the serving host: check that `nvcc --version` reports CUDA 12.8. The wheel attached to the [GitHub release](https://github.com/Leonccaa/ReVolta/releases/tag/v0.2.1) has the same files and installs the same PyTorch versions from `download.pytorch.org`.
+The wheel pins `torch==2.10.0` (the CUDA 12.8 build on PyPI) with the matching `torchaudio` and `torchvision`. The first start compiles kernels, so a pip install needs the CUDA 12.8 Toolkit on the serving host: check that `nvcc --version` reports CUDA 12.8. The wheel attached to the [GitHub release](https://github.com/Leonccaa/ReVolta/releases/tag/v0.3.0) has the same files and installs the same PyTorch versions from `download.pytorch.org`.
 
 Or use the Docker image, which includes the compiler tools for the first start:
 
 ```bash
-docker pull ghcr.io/leonccaa/revolta:0.2.1
+docker pull ghcr.io/leonccaa/revolta:0.3.0
 ```
 
 ReVolta does not report to the upstream vLLM statistics server. It sends its own anonymous usage report; see [Anonymous usage statistics](usage-stats.md) for what it contains and how to turn it off.
@@ -121,8 +121,8 @@ vllm serve /data/revolta/views/target-512k \
   --no-async-scheduling \
   --kv-cache-dtype auto \
   --no-language-model-only \
-  --limit-mm-per-prompt '{"image": 16, "video": 1}' \
-  --media-io-kwargs '{"video": {"num_frames": 16}}' \
+  --limit-mm-per-prompt '{"image": 128, "video": 1}' \
+  --media-io-kwargs '{"video": {"num_frames": 8}}' \
   --compilation-config '{"mode": 3, "cudagraph_mode": "FULL_AND_PIECEWISE"}' \
   --structured-outputs-config '{"backend": "xgrammar"}' \
   --seed 0 \
@@ -164,7 +164,9 @@ Notes:
 - **CPU KV pool.** `cpu_bytes_to_use` is the total for all four workers: 48 GiB, 12 GiB per worker. See [KV offload](kv-offload.md) for SSD tiers and other pool sizes.
 - **NVLink.** If all six GPU pairs have direct NVLink, remove `--no-async-scheduling` from either MTP launch on this page. The [NVLink profile](configuration.md#nvlink-tp4-auto-configuration) can then enable async scheduling without manual NVLink flags. DFlash2 remains synchronous with its default draft schedule. See the [0.2.0 measurements](performance.md#nvlink-tp4-acceptance).
 - **Wide verifier.** On a system whose GPUs share one PCIe switch with P2P, the profile also turns on the [AWQ MTP4 wide verifier](configuration.md#awq-mtp4-wide-verifier) for this configuration; the CPU KV pool does not prevent it. NVLink systems keep the standard verifier.
+- **HC sequence parallelism.** On PCIe, as on NVLink, the profile turns on `--enable-hc-sp` for these launches (local single-replica TP4): prompt chunks of at least 4,096 tokens without decode rows split the HyperConnection and PLE rows across the GPUs. With the NVFP4 checkpoint, MTP5, DCP2 and Host KV on four PCIe V100s, it took the first token of an idle 16K and 64K prompt from 4.04 and 16.12 s to 3.77 and 14.82 s. Decode at 4 to 16 requests, a fixed mixed load of long prompts and decoding requests, GSM8K, GPU memory and the KV pool were unchanged; decode at one request was about 1% lower in both comparisons. `--no-enable-hc-sp` turns it off.
 - **Cold startup** took 693 s (about 12 minutes) to reach readiness in the PCIe AWQ + MTP4 acceptance. This includes weight and PLE loading, `torch.compile` and CUDA graph capture. Later starts reuse the compile cache. The first start after an upgrade recompiles.
+- **A start that fails.** If the engine cannot start, for example because the KV cache does not hold one `--max-model-len` request, the log shows `EngineCore failed to start.` followed by a traceback, and the exception at the end of that traceback is the cause. Since 0.3.1 the worker processes stop with the engine core and the server exits with status 1; its last log line is `RuntimeError: Engine core initialization failed. See root cause above.` Before 0.3.1 the server could stay up without printing anything after that error. A script that waits for the server (`curl http://localhost:8000/v1/models` answers once it is ready) should give up when the process or container has exited, and after a time limit that allows for the cold start above.
 
 See [Launch options](configuration.md#launch-options) for the meaning of each option.
 
@@ -209,7 +211,7 @@ docker run --rm --gpus all \
   -e VLLM_PLE_OFFLOAD_READY_TIMEOUT=1200 \
   -e TILELANG_CACHE_DIR=/data/revolta/cache/tilelang \
   -e VLLM_CACHE_ROOT=/data/revolta/cache/vllm \
-  ghcr.io/leonccaa/revolta:0.2.1 \
+  ghcr.io/leonccaa/revolta:0.3.0 \
   /data/revolta/views/target-512k \
   --served-model-name Qwen3.8-Flash-Next \
   --dtype half \
@@ -226,8 +228,8 @@ docker run --rm --gpus all \
   --no-async-scheduling \
   --kv-cache-dtype auto \
   --no-language-model-only \
-  --limit-mm-per-prompt '{"image": 16, "video": 1}' \
-  --media-io-kwargs '{"video": {"num_frames": 16}}' \
+  --limit-mm-per-prompt '{"image": 128, "video": 1}' \
+  --media-io-kwargs '{"video": {"num_frames": 8}}' \
   --compilation-config '{"mode": 3, "cudagraph_mode": "FULL_AND_PIECEWISE"}' \
   --structured-outputs-config '{"backend": "xgrammar"}' \
   --seed 0 \

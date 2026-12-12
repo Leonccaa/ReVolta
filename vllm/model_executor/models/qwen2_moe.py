@@ -118,8 +118,8 @@ def _sm70_fused_shared_expert_gate_shape_supported(
         and out.ndim == 2
         and 0 < x.shape[0] <= _SM70_FUSED_SHARED_GATE_MAX_TOKENS
         and out.shape[0] == x.shape[0]
-        and x.shape[1] == 2560
-        and out.shape[1] == 2560
+        and x.shape[1] in (2560, 2048)
+        and out.shape[1] == x.shape[1]
         and x.is_contiguous()
         and out.is_contiguous()
         and x.dtype == torch.float16
@@ -131,12 +131,15 @@ def _sm70_fused_shared_expert_gate_module_supported(
     gate_up_proj: torch.nn.Module,
     down_proj: torch.nn.Module,
 ) -> bool:
-    """Match the local TP projection shape used by the native gate kernel."""
+    """Match the local TP projection shapes used by the native gate kernels:
+    Flash-Next (hidden 2560, TP4 shared 160) and Qwen4-35B-A3B (2048, 128)."""
+    hidden = int(getattr(gate_up_proj, "input_size_per_partition", 0))
+    shared = {2560: 160, 2048: 128}.get(hidden)
     return bool(
-        int(getattr(gate_up_proj, "input_size_per_partition", 0)) == 2560
-        and tuple(getattr(gate_up_proj, "output_partition_sizes", ())) == (160, 160)
-        and int(getattr(down_proj, "input_size_per_partition", 0)) == 160
-        and int(getattr(down_proj, "output_size_per_partition", 0)) == 2560
+        shared is not None
+        and tuple(getattr(gate_up_proj, "output_partition_sizes", ())) == (shared,) * 2
+        and int(getattr(down_proj, "input_size_per_partition", 0)) == shared
+        and int(getattr(down_proj, "output_size_per_partition", 0)) == hidden
     )
 
 
@@ -202,8 +205,51 @@ class Qwen2MoeMLP(nn.Module):
 
             self._sm70_batch_shared_expert_gate = _batch_runtime_contract()
 
+    @torch.no_grad()
+    def prepare_sm70_hc_prefill_shared_weight(self) -> None:
+        from vllm.models.qwen4_exp.nvidia.sm70_fp16_gemv import (
+            Qwen38SM70FP16LinearMethod,
+        )
+
+        gate = self.expert_gate
+        if gate is None or torch.backends.cuda.matmul.allow_fp16_accumulation:
+            return
+        if not all(
+            type(getattr(layer, "quant_method", None))
+            in (UnquantizedLinearMethod, Qwen38SM70FP16LinearMethod)
+            and layer.bias is None
+            for layer in (self.gate_up_proj, self.down_proj, gate)
+        ):
+            return
+        gate_up = self.gate_up_proj.weight
+        down = self.down_proj.weight
+        gate_weight = gate.weight
+        if (
+            gate_up.shape != (256, 2048)
+            or down.shape != (2048, 128)
+            or gate_weight.shape != (1, 2048)
+            or not (gate_up.dtype == down.dtype == gate_weight.dtype == torch.float16)
+        ):
+            return
+        packed = gate_up.new_zeros((264, 2048))
+        packed[:256].copy_(gate_up)
+        packed[256:257].copy_(gate_weight)
+        gate_up.data = packed[:256]
+        gate_weight.data = packed[256:257]
+        self.register_buffer("_sm70_hc_prefill_shared_weight", packed, persistent=False)
+
     def forward(self, x):
         x = _sm70_dump_qwen_mlp_tensor("mlp_input", self.layer_idx, x)
+        packed = getattr(self, "_sm70_hc_prefill_shared_weight", None)
+        if packed is not None and x.shape[0] > 64:
+            from vllm.models.qwen4_exp.nvidia.sm70_hc_prefill_peer import (
+                hc_prefill_peer_active,
+            )
+
+            if hc_prefill_peer_active():
+                return torch.ops.vllm.sm70_hc_prefill_shared_expert(
+                    x, packed, self.down_proj.weight
+                )
         fused_act = getattr(self.gate_up_proj, "forward_fused_silu_and_mul", None)
         out = fused_act(x) if fused_act is not None else None
         if out is None:

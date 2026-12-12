@@ -16,6 +16,7 @@ from typing import TYPE_CHECKING, Any, NamedTuple, NewType, TypeAlias, cast, ove
 from vllm import envs
 from vllm.config import KVTransferConfig, VllmConfig
 from vllm.logger import init_logger
+from vllm.models.qwen4_exp.common.qsa_cache import is_mtp_draft_prefix
 from vllm.utils.hashing import sha256_cbor, xxhash_cbor
 from vllm.utils.math_utils import cdiv, round_up
 from vllm.utils.mem_utils import format_gib
@@ -30,6 +31,7 @@ from vllm.v1.core.long_context_kv import (
     LongContextCapacityPlan,
     LongContextGeometry,
     plan_long_context_capacity,
+    union_gather_bytes,
     validate_long_context_plan,
 )
 from vllm.v1.kv_cache_interface import (
@@ -2417,7 +2419,7 @@ def _get_kv_cache_groups_csa_linear(
     # The long-context mode allocates MTP draft caches as separate GPU history
     # tensors, so only the target's main K/V shapes the state segment owners.
     owner_tuples = (
-        [cache for cache in tuples if not _is_mtp_layer(cache.main_kv[0])]
+        [cache for cache in tuples if not is_mtp_draft_prefix(cache.main_kv[0])]
         if _long_context_settings(vllm_config) is not None
         else tuples
     )
@@ -2621,10 +2623,6 @@ def _fit_csa_linear_auxiliary_specs(
     }
 
 
-def _is_mtp_layer(name: str) -> bool:
-    return "mtp" in name.split(".")
-
-
 def _get_csa_linear_tensor_layout(
     kv_cache_groups: list[KVCacheGroupSpec],
     *,
@@ -2681,7 +2679,7 @@ def _get_csa_linear_tensor_layout(
             (
                 s
                 for n, s in compressed_sparse.items()
-                if not _is_mtp_layer(n) and type(s) is FullAttentionSpec
+                if not is_mtp_draft_prefix(n) and type(s) is FullAttentionSpec
             ),
             None,
         )
@@ -2690,17 +2688,17 @@ def _get_csa_linear_tensor_layout(
                 main_kv={
                     n: cast(FullAttentionSpec, s)
                     for n, s in compressed_sparse.items()
-                    if _is_mtp_layer(n) and type(s) is FullAttentionSpec
+                    if is_mtp_draft_prefix(n) and type(s) is FullAttentionSpec
                 },
                 compressed={
                     n: cast(MLAAttentionSpec, s)
                     for n, s in compressed_sparse.items()
-                    if _is_mtp_layer(n) and type(s) is MLAAttentionSpec
+                    if is_mtp_draft_prefix(n) and type(s) is MLAAttentionSpec
                 },
                 compressor_state={
                     n: cast(CircularBufferSpec, s)
                     for n, s in compressor_state.items()
-                    if _is_mtp_layer(n)
+                    if is_mtp_draft_prefix(n)
                 },
                 mamba={},
                 auxiliary={},
@@ -2718,10 +2716,10 @@ def _get_csa_linear_tensor_layout(
                 )
             )
         compressed_sparse = {
-            n: s for n, s in compressed_sparse.items() if not _is_mtp_layer(n)
+            n: s for n, s in compressed_sparse.items() if not is_mtp_draft_prefix(n)
         }
         compressor_state = {
-            n: s for n, s in compressor_state.items() if not _is_mtp_layer(n)
+            n: s for n, s in compressor_state.items() if not is_mtp_draft_prefix(n)
         }
 
     # QSA's main K/V is full attention; Hy4's is its uncompressed MLA layer.
@@ -3370,6 +3368,46 @@ def _long_context_settings(vllm_config: VllmConfig) -> "LongContextKVConfig | No
     return settings if settings is not None and settings.enabled else None
 
 
+def long_context_host_kv_layers(
+    vllm_config: VllmConfig, kv_cache_spec: dict[str, KVCacheSpec]
+) -> set[str]:
+    """The layers whose main K/V the long-context mode places in the host
+    store (``KVCacheConfig.host_kv_layers``), from one worker's specs, before
+    the KV cache exists. The other layers read their K/V from the GPU."""
+    settings = _long_context_settings(vllm_config)
+    if settings is None or settings.main_kv_placement != "host":
+        return set()
+    layout = _get_csa_linear_tensor_layout(
+        get_kv_cache_groups(vllm_config, kv_cache_spec),
+        separate_mtp=True,
+        host_mtp=settings.draft_main_placement == "host",
+    )
+    return set() if layout is None else set(layout.main_kv_names)
+
+
+def long_context_fixed_kv_grouped_plan_bytes(
+    vllm_config: VllmConfig, kv_cache_spec: dict[str, KVCacheSpec]
+) -> int:
+    """What a KV cache size fixed by kv_cache_memory_bytes bills for the
+    main path's grouped plan (selection-union gather, main K/V on the host;
+    see plan_long_context_capacity), from one worker's specs. profile_run
+    made that plan before the KV cache, so it is no future allocation."""
+    settings = _long_context_settings(vllm_config)
+    if (
+        settings is None
+        or settings.main_kv_placement == "gpu"
+        or settings.prefill_gather != "union"
+    ):
+        return 0
+    geometry = get_long_context_geometry(
+        vllm_config, get_kv_cache_groups(vllm_config, kv_cache_spec)
+    )
+    num_seqs = vllm_config.scheduler_config.max_num_seqs
+    return union_gather_bytes(geometry, num_seqs) - union_gather_bytes(
+        geometry, num_seqs, grouped_plan=False
+    )
+
+
 def get_long_context_geometry(
     vllm_config: VllmConfig, kv_cache_groups: list[KVCacheGroupSpec]
 ) -> LongContextGeometry:
@@ -3602,9 +3640,36 @@ def get_long_context_geometry(
     workers = getattr(parallel, "tensor_parallel_size", 1) * (
         parallel.pipeline_parallel_size
     )
+    host_kv_replicas = (
+        2
+        if settings is not None
+        and settings.host_kv_dedup_replicas
+        and settings.main_kv_placement == "host"
+        and not is_mla
+        and dcp == 1
+        and workers == 2 * vllm_config.model_config.get_total_num_kv_heads()
+        else 1
+    )
     # MTP draft pages live on the GPU for every history ID and travel in the
     # host row with the target's index pages (host_region_layout).
     mtp_bytes = sum(page for _, page in layout.mtp_tensors)
+    host_mtp_bytes = 0
+    if host_kv_replicas > 1:
+        host_mtp_bytes = (
+            mtp_bytes
+            + sum(
+                page
+                for name, page in zip(layout.main_kv_names, layout.main_kv_page_sizes)
+                if is_mtp_draft_prefix(name)
+            )
+            + sum(
+                page
+                for name, page in zip(
+                    layout.compressed_names, layout.compressed_page_sizes
+                )
+                if is_mtp_draft_prefix(name)
+            )
+        )
     geometry = LongContextGeometry(
         block_tokens=block_tokens,
         num_workers=workers,
@@ -3626,12 +3691,14 @@ def get_long_context_geometry(
         group_domains=tuple(group_domains),
         dcp_world_size=main_kv_dcp,
         hot_layers=len(layout.main_kv_names),
-        hot_max_write_rows=vllm_config.scheduler_config.max_num_batched_tokens,
+        hot_max_write_rows=vllm_config.main_step_max_tokens(),
         hot_query_heads=vllm_config.model_config.get_num_attention_heads(parallel),
         hot_head_dim=hot_head_dim,
         hot_kv_heads=hot_kv_heads,
         hot_layout_cache_dtype=hot_layout_cache_dtype,
         dcp_interleave=getattr(parallel, "cp_kv_cache_interleave_size", 1),
+        host_kv_replicas=host_kv_replicas,
+        host_mtp_bytes_per_block=host_mtp_bytes,
     )
     settings = _long_context_settings(vllm_config)
     if settings is not None and settings.main_kv_placement == "host":
@@ -3704,11 +3771,12 @@ def _plan_long_context_kv(
             if legacy_cpu is not None:
                 raise ValueError("host_store_gib conflicts with cpu_bytes_to_use")
         elif legacy_cpu is not None:
-            # legacy-budget conversion: only host placement has two physical legacy
-            # budgets.
-            # Do not mutate configuration or compound this conversion across
-            # worker planning calls. Token-sized legacy pools use the same ABI.
+            # Preserve the allocation of the two legacy pools in full rows,
+            # then let the planner divide those bytes using the active layout.
             geometry = next(iter(geometries))
+            legacy_row_bytes = replace(
+                geometry, host_kv_replicas=1
+            ).host_bytes_per_block
             assert (
                 settings.host_pool_gib is not None
                 or settings.host_pool_tokens is not None
@@ -3717,19 +3785,42 @@ def _plan_long_context_kv(
                 int(settings.host_pool_gib * (1 << 30))
                 if settings.host_pool_gib is not None
                 else ((settings.host_pool_tokens or 0) // geometry.block_tokens)
-                * geometry.host_bytes_per_block
+                * legacy_row_bytes
+            )
+            legacy_bytes = (
+                (legacy_host + legacy_cpu) // legacy_row_bytes * legacy_row_bytes
             )
             settings = replace(
                 settings,
                 host_pool_gib=None,
                 host_pool_tokens=None,
-                host_store_gib=(legacy_host + int(legacy_cpu)) / (1 << 30),
+                host_store_gib=legacy_bytes / (1 << 30),
             )
+    from vllm.v1.lane import prefill_lane_chunk_limits, prefill_lane_chunk_tokens
+
+    lane_config = vllm_config.prefill_lane_config
+    lane_chunk_tokens = prefill_lane_chunk_tokens(vllm_config)
     plan = plan_long_context_capacity(
         settings,
         geometries.pop(),
         min(memory for _, memory in workers),
         vllm_config.scheduler_config.max_num_seqs,
+        lane_chunk_tokens=lane_chunk_tokens,
+        # As PrefillLane.tiers_ran_before_kv: each restricted tier then ran
+        # before the KV budget and made its readers' buffers; else each of
+        # them makes its own after it, for chunks of the restricted limit.
+        lane_reader_streams=(
+            0
+            if lane_config.post_kv_reserve_mib is not None
+            and not vllm_config.cache_config.kv_cache_memory_bytes
+            else len(lane_config.sm_tiers or ())
+        ),
+        lane_tier_chunk_tokens=(
+            prefill_lane_chunk_limits(vllm_config)[0] if lane_chunk_tokens else None
+        ),
+        # A fixed KV cache size (kv_cache_memory_bytes; 0 is profiled) did
+        # not take what profiling left allocated.
+        reader_reserved=not vllm_config.cache_config.kv_cache_memory_bytes,
     )
     validate_long_context_plan(plan)
     return plan

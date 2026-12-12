@@ -14,7 +14,7 @@ import numpy as np
 import pytest
 import torch
 
-from vllm.triton_utils import tl, tldevice, triton
+from vllm.triton_utils import HAS_TRITON, tl, tldevice, triton
 from vllm.v1.worker.gpu.sample.gumbel import gumbel_sample
 from vllm.v1.worker.gpu.spec_decode import rejection_sampler_utils
 from vllm.v1.worker.gpu.spec_decode.dflash2.lookup import (
@@ -28,6 +28,13 @@ from vllm.v1.worker.gpu.spec_decode.rejection_sampler_utils import (
 )
 
 pytestmark = pytest.mark.skip_global_cleanup
+
+_cpu_without_interpreter = not HAS_TRITON or os.environ.get("TRITON_INTERPRET") != "1"
+requires_test_device = pytest.mark.skipif(
+    torch.device(os.environ.get("W21_TEST_DEVICE", "cpu")).type == "cpu"
+    and _cpu_without_interpreter,
+    reason="CPU sampling kernels require Triton with TRITON_INTERPRET=1",
+)
 
 
 def make_selector_trial(n, device, speculator_class=DFlash2Speculator, steps=7):
@@ -91,9 +98,9 @@ def _interpreter_compact_full_support(
     target_stride,
     row,
     top_p,
+    limit_k,
     TOP_K: tl.constexpr,
     BLOCK_K: tl.constexpr,
-    LIMIT_K: tl.constexpr,
 ):
     # Same signature as _dflash2_compact_target_row, which no longer takes the
     # temperature. The smoke uses top_p=1 and the complete target shortlist.
@@ -381,6 +388,10 @@ def distribution_suite(n, device, output):
     return results
 
 
+@pytest.mark.skipif(
+    _cpu_without_interpreter,
+    reason="CPU distribution smoke requires Triton with TRITON_INTERPRET=1",
+)
 @pytest.mark.parametrize("sparse", [False, True])
 def test_cpu_distribution_smoke(sparse):
     correct = run_distribution(64, torch.device("cpu"), sparse)
@@ -405,6 +416,7 @@ def test_cpu_distribution_smoke(sparse):
 
 @pytest.mark.parametrize("sparse", [False, True])
 @pytest.mark.parametrize("valid", [2, 7])
+@requires_test_device
 def test_full_accept_and_bonus(sparse, valid):
     device = torch.device(os.environ.get("W21_TEST_DEVICE", "cpu"))
     with interpreter_math(device):
@@ -452,6 +464,7 @@ def test_full_accept_and_bonus(sparse, valid):
         ),
     ],
 )
+@requires_test_device
 def test_compact_rejection_preserves_resampling_support(
     target_scores, draft_tokens, draft_scores, expected_support
 ):
@@ -652,6 +665,7 @@ def compatibility_trial(mode, device, speculator_class=DFlash2Speculator):
 
 
 @pytest.mark.parametrize("mode", ["off", "legacy_host", "legacy_gpu"])
+@requires_test_device
 def test_closed_and_legacy_match_fixed_main(mode):
     import importlib.util
     import os

@@ -1319,3 +1319,32 @@ def test_sanitize_control_tokens_tool_result():
         marker_id = tokenizer.convert_tokens_to_ids(marker)
         assert ids.count(marker_id) == baseline_ids.count(marker_id)
     assert content in tokenizer.decode(ids)
+
+
+@pytest.mark.parametrize(
+    ("multimodal", "custom", "expected"),
+    [(True, True, "openai"), (True, False, "string"), (False, True, "string")],
+)
+def test_content_format_without_jinja_template(
+    monkeypatch, multimodal, custom, expected
+):
+    from types import SimpleNamespace
+
+    from transformers.tokenization_utils_base import PreTrainedTokenizerBase
+
+    from vllm.renderers import hf
+
+    class Custom(PreTrainedTokenizerBase):
+        def apply_chat_template(self, *args, **kwargs):
+            return ""
+
+    tokenizer = object.__new__(Custom if custom else PreTrainedTokenizerBase)
+    monkeypatch.setattr(hf, "resolve_chat_template", lambda *a, **k: None)
+    monkeypatch.setattr(hf, "load_chat_template", lambda *a, **k: None)
+    model_config = SimpleNamespace(is_multimodal_model=multimodal)
+    assert (
+        hf._resolve_chat_template_content_format(
+            None, None, tokenizer, model_config=model_config
+        )
+        == expected
+    )

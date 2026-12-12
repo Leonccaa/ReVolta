@@ -7,9 +7,8 @@ from vllm/envs.py metadata (type, default, category, description) plus these
 notes. Table sections need: section, since (first release with the variable;
 "1Cat" for variables inherited from 1Cat-vLLM), range, tradeoff (what the
 setting does and when to change it, in one or two sentences) and metrics
-(related /metrics series, or ""). The compact sections (lookup, developer,
-retiring) need only section and tradeoff; for retiring, tradeoff names the
-replacement. Add a variable here to document it, then run
+(related /metrics series, or ""). The compact sections (lookup, developer)
+need only section and tradeoff. Add a variable here to document it, then run
 `python tools/gen_env_docs.py`.
 """
 
@@ -21,7 +20,6 @@ SECTIONS = {
     "usage": "Anonymous usage statistics",
     "lookup": "DFlash2 legacy lookup",
     "developer": "Developer diagnostics",
-    "retiring": "Deprecated variables",
 }
 
 # Sections rendered as a short list or table instead of the full table.
@@ -37,14 +35,10 @@ COMPACT_SECTIONS = {
         "These variables log, dump or switch internal paths for development. "
         "Leave them unset when serving."
     ),
-    "retiring": (
-        "Still accepted in 0.2.0; setting one logs a deprecation warning. For a "
-        "renamed variable the new name wins when both are set."
-    ),
 }
 
 PROFILE_NOTE = (
-    "The ReVolta profile (`vllm/revolta_profile.py`) sets these on SM70 + TP4 + "
+    "The ReVolta profiles (`vllm/revolta_profiles/`) set these on SM70 + TP4 + "
     "FP16 + QSA models when they are unset; explicit values win. The profile "
     "column shows the value it applies (AWQ-only and NVFP4-only entries apply to "
     "that checkpoint family only)."
@@ -104,6 +98,30 @@ NOTES: dict[str, dict[str, str]] = {
         ),
         metrics="",
     ),
+    "VLLM_SM70_HOST_KV_COMPARE_REPLICAS": dict(
+        section="developer",
+        tradeoff=(
+            "Set 1 to log mismatches between encoded K/V and scale rows from "
+            "same-head DCP1 Host KV replicas. Works with either host layout. "
+            "The readback adds latency."
+        ),
+    ),
+    "VLLM_SM70_HOST_KV_HOT_MODE": dict(
+        section="developer",
+        tradeoff=(
+            "`lend` or `shared`: overrides "
+            "`kernel_config.long_context_kv.host_hot_mode`, the prefill lane's "
+            "hot map with the shared GPU region."
+        ),
+    ),
+    "VLLM_SM70_HOST_KV_SHARED_CHECK": dict(
+        section="developer",
+        tradeoff=(
+            "Set 1 with `host_hot_mode=shared` to check the shared hot map's "
+            "invariants at every main step head and log violations (the lane "
+            "side is not checked). Adds one synchronization per step."
+        ),
+    ),
     "VLLM_SM70_MTP_KV_ONLY_PREFILL": dict(
         section="promoted",
         since="0.2.0",
@@ -155,6 +173,53 @@ NOTES: dict[str, dict[str, str]] = {
         tradeoff=(
             "How long startup waits for the PLE offload worker. Raise it on slow "
             "storage; the reference deployment uses 1200."
+        ),
+        metrics="",
+    ),
+    "VLLM_HOST_MEMORY_LIMIT_GIB": dict(
+        section="deployment",
+        since="0.3.1",
+        range="non-negative GiB or unset",
+        tradeoff=(
+            "Caps the host memory budget for the service cgroup. "
+            "Preflight subtracts visible usage and still honors tighter limits."
+        ),
+        metrics="",
+    ),
+    "VLLM_HOST_MEMORY_PREFLIGHT": dict(
+        section="deployment",
+        since="0.2.2",
+        range="error, warn, off",
+        tradeoff=(
+            "Checks the CPU KV pool, explicit PLE host budget, and reserves "
+            "before workers start. `error` stops startup on shortage, `warn` "
+            "logs it, and `off` skips the combined check. The separate "
+            "automatic full-table PLE check still applies."
+        ),
+        metrics="",
+    ),
+    "VLLM_HOST_MEMORY_WORKER_RESERVE_GIB": dict(
+        section="deployment",
+        since="0.2.2",
+        range="non-negative GiB per local worker",
+        tradeoff=(
+            "Adds host-memory headroom for each local worker's runtime growth "
+            "in the combined startup check. The default 0 adds no reserve."
+        ),
+        metrics="",
+    ),
+    "VLLM_WORKER_MALLOC_MMAP_THRESHOLD": dict(
+        section="deployment",
+        since="0.3.0",
+        range="bytes, up to 2147483647; 0 = glibc default",
+        tradeoff=(
+            "Host allocations of at least this size in a multiprocessing GPU "
+            "worker get their own mapping, returned to the system when "
+            "freed; each such allocation pays its page faults again. Over 40 "
+            "turns of a 300-image dialogue (Qwen3.8 Flash-Next, TP4) the TP "
+            "rank 0 worker's RSS grew by 477 MiB at 1 MiB against 1,513 MiB "
+            "with glibc's default. The Qwen QSA profiles set 1 MiB; set 0 for "
+            "glibc's behaviour."
         ),
         metrics="",
     ),
@@ -399,6 +464,24 @@ NOTES: dict[str, dict[str, str]] = {
         ),
         metrics="",
     ),
+    "VLLM_SM70_MOE_GEMM_LAUNCHES": dict(
+        section="profile",
+        since="0.2.2",
+        range=(
+            "`;`-separated `desc|cta_m x cta_n x cta_k:splits:swizzle:mgroup` entries"
+        ),
+        tradeoff=(
+            "Fixes the TurboMind launch of the listed grouped (MoE) GEMM descriptors "
+            "instead of measuring them at startup; dense GEMMs keep their own "
+            "selection. An explicit value replaces the whole "
+            "table, so copy the entries you want to keep. Set `TM_GEMM_TRACE=1` "
+            "to see each descriptor string and the chosen launch. The fused "
+            "Qwen4 FP8 MoE W13 decode goes through TurboMind up to 16 rows and "
+            "launches 17 to 64 rows directly; its indexed prefill uses a usable "
+            "entry when it is dispatched with more than one group."
+        ),
+        metrics="",
+    ),
     "VLLM_SM70_GREEDY_VERIFY": dict(
         section="profile",
         since="0.1.0",
@@ -625,6 +708,17 @@ NOTES: dict[str, dict[str, str]] = {
         ),
         metrics="",
     ),
+    "VLLM_SM70_MTP_DRAFT_SINGLE_GRAPH": dict(
+        section="research",
+        since="0.2.2",
+        range="0, 1",
+        tradeoff=(
+            "Replays all MTP draft decode steps of a full-width round (three or"
+            " more drafts) as one CUDA graph. Adds one graph per draft decode"
+            " size to the pool."
+        ),
+        metrics="",
+    ),
     "VLLM_SM70_NVFP4_RAW_GROUPED_NARROW_V154": dict(
         section="research",
         since="0.2.0",
@@ -835,268 +929,6 @@ NOTES: dict[str, dict[str, str]] = {
     "VLLM_SM70_MTP_DYNAMIC_DRAFT_VOCAB_PREFILL_TOPK": dict(
         section="developer",
         tradeoff="Model Runner V1 only; setting one with Model Runner V2 is an error",
-    ),
-    "REVOLTA_RESEARCH_CHECKPOINT_CACHE_DROP": dict(
-        section="retiring",
-        tradeoff="`VLLM_SM70_CHECKPOINT_CACHE_DROP`",
-    ),
-    "REVOLTA_RESEARCH_HOST_DECODE_FAST": dict(
-        section="retiring",
-        tradeoff="`VLLM_SM70_HOST_DECODE_FAST`",
-    ),
-    "REVOLTA_RESEARCH_QSA_LOCAL_INPUTS_FUSED": dict(
-        section="retiring",
-        tradeoff="`VLLM_SM70_QSA_LOCAL_INPUTS_FUSED`",
-    ),
-    "REVOLTA_QSA_GROUPED_LPT": dict(
-        section="retiring",
-        tradeoff="`VLLM_SM70_QSA_GROUPED_LPT`",
-    ),
-    "REVOLTA_SKINNY_MPLAN": dict(
-        section="retiring",
-        tradeoff="`VLLM_SM70_GDN_SKINNY_MPLAN`",
-    ),
-    "VLLM_DFLASH_DDTREE_ATTN_COMPACT_BATCH": dict(
-        section="retiring",
-        tradeoff=(
-            "no replacement: DDTree (the `dflash_ddtree` speculative method) is retired"
-        ),
-    ),
-    "VLLM_DFLASH_DDTREE_COMPACT_DRAFTER_CONTEXT": dict(
-        section="retiring",
-        tradeoff=(
-            "no replacement: DDTree (the `dflash_ddtree` speculative method) is retired"
-        ),
-    ),
-    "VLLM_DFLASH_DDTREE_CONV_KERNEL": dict(
-        section="retiring",
-        tradeoff=(
-            "no replacement: DDTree (the `dflash_ddtree` speculative method) is retired"
-        ),
-    ),
-    "VLLM_DFLASH_DDTREE_DEBUG": dict(
-        section="retiring",
-        tradeoff=(
-            "no replacement: DDTree (the `dflash_ddtree` speculative method) is retired"
-        ),
-    ),
-    "VLLM_DFLASH_DDTREE_DISABLE_GDN_FAST_BUILD": dict(
-        section="retiring",
-        tradeoff=(
-            "no replacement: DDTree (the `dflash_ddtree` speculative method) is retired"
-        ),
-    ),
-    "VLLM_DFLASH_DDTREE_DISABLE_GDN_FAST_BUILD_CACHE": dict(
-        section="retiring",
-        tradeoff=(
-            "no replacement: DDTree (the `dflash_ddtree` speculative method) is retired"
-        ),
-    ),
-    "VLLM_DFLASH_DDTREE_ENABLE_GDN_FAST_BUILD": dict(
-        section="retiring",
-        tradeoff=(
-            "no replacement: DDTree (the `dflash_ddtree` speculative method) is retired"
-        ),
-    ),
-    "VLLM_DFLASH_DDTREE_ENABLE_GDN_FAST_BUILD_CACHE": dict(
-        section="retiring",
-        tradeoff=(
-            "no replacement: DDTree (the `dflash_ddtree` speculative method) is retired"
-        ),
-    ),
-    "VLLM_DFLASH_DDTREE_ENABLE_HYBRID_TREE_STATE": dict(
-        section="retiring",
-        tradeoff=(
-            "no replacement: DDTree (the `dflash_ddtree` speculative method) is retired"
-        ),
-    ),
-    "VLLM_DFLASH_DDTREE_ENGINE_PROFILE": dict(
-        section="retiring",
-        tradeoff=(
-            "no replacement: DDTree (the `dflash_ddtree` speculative method) is retired"
-        ),
-    ),
-    "VLLM_DFLASH_DDTREE_FAST_BUILD_DEBUG": dict(
-        section="retiring",
-        tradeoff=(
-            "no replacement: DDTree (the `dflash_ddtree` speculative method) is retired"
-        ),
-    ),
-    "VLLM_DFLASH_DDTREE_FORCE_MAMBA_COMPACT": dict(
-        section="retiring",
-        tradeoff=(
-            "no replacement: DDTree (the `dflash_ddtree` speculative method) is retired"
-        ),
-    ),
-    "VLLM_DFLASH_DDTREE_FUSED_GDN": dict(
-        section="retiring",
-        tradeoff=(
-            "no replacement: DDTree (the `dflash_ddtree` speculative method) is retired"
-        ),
-    ),
-    "VLLM_DFLASH_DDTREE_GDN_FAST_BUILD_TRITON": dict(
-        section="retiring",
-        tradeoff=(
-            "no replacement: DDTree (the `dflash_ddtree` speculative method) is retired"
-        ),
-    ),
-    "VLLM_DFLASH_DDTREE_GDN_SHARED_COMMON": dict(
-        section="retiring",
-        tradeoff=(
-            "no replacement: DDTree (the `dflash_ddtree` speculative method) is retired"
-        ),
-    ),
-    "VLLM_DFLASH_DDTREE_GPU_SAMPLER": dict(
-        section="retiring",
-        tradeoff=(
-            "no replacement: DDTree (the `dflash_ddtree` speculative method) is retired"
-        ),
-    ),
-    "VLLM_DFLASH_DDTREE_LINEAR_GDN": dict(
-        section="retiring",
-        tradeoff=(
-            "no replacement: DDTree (the `dflash_ddtree` speculative method) is retired"
-        ),
-    ),
-    "VLLM_DFLASH_DDTREE_MAMBA_COMPACT_BATCH": dict(
-        section="retiring",
-        tradeoff=(
-            "no replacement: DDTree (the `dflash_ddtree` speculative method) is retired"
-        ),
-    ),
-    "VLLM_DFLASH_DDTREE_METADATA_PROFILE": dict(
-        section="retiring",
-        tradeoff=(
-            "no replacement: DDTree (the `dflash_ddtree` speculative method) is retired"
-        ),
-    ),
-    "VLLM_DFLASH_DDTREE_PATH_PROBE": dict(
-        section="retiring",
-        tradeoff=(
-            "no replacement: DDTree (the `dflash_ddtree` speculative method) is retired"
-        ),
-    ),
-    "VLLM_DFLASH_DDTREE_PATH_PROBE_LAYER": dict(
-        section="retiring",
-        tradeoff=(
-            "no replacement: DDTree (the `dflash_ddtree` speculative method) is retired"
-        ),
-    ),
-    "VLLM_DFLASH_DDTREE_PATH_PROBE_MAX_REPORTS": dict(
-        section="retiring",
-        tradeoff=(
-            "no replacement: DDTree (the `dflash_ddtree` speculative method) is retired"
-        ),
-    ),
-    "VLLM_DFLASH_DDTREE_PATH_PROBE_NODE_LIMIT": dict(
-        section="retiring",
-        tradeoff=(
-            "no replacement: DDTree (the `dflash_ddtree` speculative method) is retired"
-        ),
-    ),
-    "VLLM_DFLASH_DDTREE_PROFILE": dict(
-        section="retiring",
-        tradeoff=(
-            "no replacement: DDTree (the `dflash_ddtree` speculative method) is retired"
-        ),
-    ),
-    "VLLM_DFLASH_DDTREE_QLA_GDN": dict(
-        section="retiring",
-        tradeoff=(
-            "no replacement: DDTree (the `dflash_ddtree` speculative method) is retired"
-        ),
-    ),
-    "VLLM_DFLASH_DDTREE_SERIAL_GDN": dict(
-        section="retiring",
-        tradeoff=(
-            "no replacement: DDTree (the `dflash_ddtree` speculative method) is retired"
-        ),
-    ),
-    "VLLM_DFLASH_DDTREE_SKIP_MAMBA_COMPACT": dict(
-        section="retiring",
-        tradeoff=(
-            "no replacement: DDTree (the `dflash_ddtree` speculative method) is retired"
-        ),
-    ),
-    "VLLM_DFLASH_DDTREE_STOCHASTIC_TOPK_LOGITS": dict(
-        section="retiring",
-        tradeoff=(
-            "no replacement: DDTree (the `dflash_ddtree` speculative method) is retired"
-        ),
-    ),
-    "VLLM_DFLASH_DDTREE_TARGET_FORWARD_NVTX": dict(
-        section="retiring",
-        tradeoff=(
-            "no replacement: DDTree (the `dflash_ddtree` speculative method) is retired"
-        ),
-    ),
-    "VLLM_DFLASH_DDTREE_TARGET_FORWARD_PROFILER_STEP": dict(
-        section="retiring",
-        tradeoff=(
-            "no replacement: DDTree (the `dflash_ddtree` speculative method) is retired"
-        ),
-    ),
-    "VLLM_DFLASH_DDTREE_TRACE_JSONL": dict(
-        section="retiring",
-        tradeoff=(
-            "no replacement: DDTree (the `dflash_ddtree` speculative method) is retired"
-        ),
-    ),
-    "VLLM_DFLASH_DDTREE_TRACE_KV_CACHE_DIFF": dict(
-        section="retiring",
-        tradeoff=(
-            "no replacement: DDTree (the `dflash_ddtree` speculative method) is retired"
-        ),
-    ),
-    "VLLM_DFLASH_DDTREE_TRITON_BRANCH_ATTN": dict(
-        section="retiring",
-        tradeoff=(
-            "no replacement: DDTree (the `dflash_ddtree` speculative method) is retired"
-        ),
-    ),
-    "VLLM_DFLASH_DDTREE_TRITON_BRANCH_ATTN_STRICT": dict(
-        section="retiring",
-        tradeoff=(
-            "no replacement: DDTree (the `dflash_ddtree` speculative method) is retired"
-        ),
-    ),
-    "VLLM_DFLASH_DDTREE_TRITON_SAMPLER": dict(
-        section="retiring",
-        tradeoff=(
-            "no replacement: DDTree (the `dflash_ddtree` speculative method) is retired"
-        ),
-    ),
-    "VLLM_DFLASH_DDTREE_VERIFY_ROW_TRACE": dict(
-        section="retiring",
-        tradeoff=(
-            "no replacement: DDTree (the `dflash_ddtree` speculative method) is retired"
-        ),
-    ),
-    "VLLM_DFLASH_DDTREE_VERIFY_ROW_TRACE_CONTEXT": dict(
-        section="retiring",
-        tradeoff=(
-            "no replacement: DDTree (the `dflash_ddtree` speculative method) is retired"
-        ),
-    ),
-    "VLLM_DFLASH_DDTREE_VERIFY_ROW_TRACE_TOPK": dict(
-        section="retiring",
-        tradeoff=(
-            "no replacement: DDTree (the `dflash_ddtree` speculative method) is retired"
-        ),
-    ),
-    "VLLM_DFLASH_DDTREE_WORKER_PROFILE": dict(
-        section="retiring",
-        tradeoff=(
-            "no replacement: DDTree (the `dflash_ddtree` speculative method) is retired"
-        ),
-    ),
-    "VLLM_DFLASH_DEBUG_COORD_TRACE": dict(
-        section="retiring",
-        tradeoff="no replacement: glm5next is outside the supported models",
-    ),
-    "VLLM_DFLASH_DEBUG_PP_AUX_DUMP_LIMIT": dict(
-        section="retiring",
-        tradeoff="no replacement: glm5next is outside the supported models",
     ),
 }
 

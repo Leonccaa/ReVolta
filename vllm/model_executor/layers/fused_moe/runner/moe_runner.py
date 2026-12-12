@@ -9,6 +9,11 @@ import torch
 import torch.nn.functional as F
 
 import vllm.envs as envs
+from vllm._sm70_flashnext_prefill_ops import (
+    _linear_with_ag_overlap,
+    hc_prefill_input_linear,
+    wait_hc_ag_peers_if_needed,
+)
 from vllm.compilation.sm70_decode_graph import use_sm70_decode_graph_semantics
 from vllm.distributed import (
     get_ep_group,
@@ -827,6 +832,19 @@ class MoERunner(MoERunnerInterface):
         #        separate cuda stream)
         if self._shared_experts is not None:
             assert shared_experts_input is not None
+            from vllm.models.qwen4_exp.nvidia.sm70_hc_prefill_peer import (
+                hc_prefill_peer_active,
+            )
+
+            if (
+                hc_prefill_peer_active()
+                and self._shared_experts._determine_shared_experts_order(
+                    shared_experts_input
+                )
+                == SharedExpertsOrder.MULTI_STREAM_OVERLAPPED
+            ):
+                # The aux stream takes its dependency from the current stream.
+                wait_hc_ag_peers_if_needed()
             self._shared_experts.maybe_sync_shared_experts_stream(shared_experts_input)
 
     def _maybe_add_zero_expert_output(
@@ -847,8 +865,12 @@ class MoERunner(MoERunnerInterface):
 
     def can_defer_tp_reduce(self) -> bool:
         """Whether the HC consumer can perform this MoE's remaining TP sum."""
+        return self.moe_config.tp_size == 4 and self.has_local_tp_output()
+
+    def has_local_tp_output(self) -> bool:
+        """Whether the MoE runner produces a rank-local result before TP sum."""
         return (
-            self.moe_config.tp_size == 4
+            self.moe_config.tp_size > 1
             and self.moe_config.ep_size == 1
             and self.moe_config.pcp_size == 1
             and not self.moe_config.is_sequence_parallel
@@ -1108,14 +1130,19 @@ class MoERunner(MoERunnerInterface):
         if self.gate is not None:
             if self._fse_fuse_gate:
                 self._maybe_fuse_gate_weights()
-                router_logits = F.linear(hidden_states, self._combined_gate_weight)
+                assert self._combined_gate_weight is not None
+                router_logits = _linear_with_ag_overlap(
+                    hidden_states, self._combined_gate_weight
+                )
             else:
-                router_logits, _ = self.gate(hidden_states)
+                router_logits = hc_prefill_input_linear(hidden_states, self.gate)
             router_logits = _sm70_dump_moe_runner_tensor(
                 router_logits,
                 "moe_router_logits",
                 self.layer_name,
             )
+        else:
+            wait_hc_ag_peers_if_needed()
 
         with self._sequence_parallel_context():
             # TODO(bnell): parts of the dispatch/combine steps will go away once

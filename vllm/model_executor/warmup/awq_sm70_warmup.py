@@ -17,7 +17,6 @@ from vllm.logger import init_logger
 from vllm.model_executor.layers.quantization import sm70_turbomind as sm70_tm
 from vllm.model_executor.layers.quantization.awq_sm70_moe import (
     _QWEN38_GROUPED_DECODE20_MAX_TOKENS,
-    _QWEN38_GROUPED_DECODE20_MIN_TOKENS,
     _QWEN38_GROUPED_QPN_MAX_TOKENS,
     _QWEN38_GROUPED_QPN_MIN_TOKENS,
     _get_int4_zero_workspace,
@@ -166,12 +165,20 @@ def _run_coordinated_dense_warmup(
         return warmup()
 
     is_leader = tp_group.rank_in_group == 0
+    payload: bytes | None = None
     if is_leader:
         warmup()
         torch.accelerator.synchronize(device)
-        payload, _ = _export_lut_bytes(device)
-    else:
-        payload = None
+        try:
+            payload, _ = _export_lut_bytes(device)
+        except (OSError, RuntimeError) as exc:
+            # Still reach the broadcast: the followers are already waiting in it.
+            logger.warning(
+                "SM70 %s coordinated tuning could not export the rank0 LUT (%s); "
+                "every rank falls back to local tuning.",
+                label,
+                exc,
+            )
 
     payload = tp_group.broadcast_object(payload, src=0)
     if payload is None:
@@ -194,7 +201,19 @@ def _run_coordinated_dense_warmup(
     # silently remeasure a batch-tail shape after the broadcast.  All TP ranks
     # therefore remain on the same authoritative plan for the whole service
     # lifetime.
-    imported_records = _import_lut_bytes(device, payload)
+    try:
+        imported_records = _import_lut_bytes(device, payload)
+    except (OSError, RuntimeError) as exc:
+        # Still reach the barrier the other ranks wait in; this rank then
+        # measures its own plan in the replay below.
+        logger.warning(
+            "SM70 %s coordinated tuning could not import the rank0 LUT on "
+            "rank %d (%s); this rank falls back to local tuning.",
+            label,
+            tp_group.rank_in_group,
+            exc,
+        )
+        imported_records = 0
     # The leader must not start the next warmup phase while followers are
     # still importing the plan.  This also keeps CUDA graph capture setup
     # deterministic across TP workers.
@@ -749,7 +768,9 @@ def _warmup_moe_dense_stage_layers(
                 )
             )
             layer_token_counts.update(
-                range(_QWEN38_GROUPED_DECODE20_MIN_TOKENS, max_tokens + 1)
+                range(
+                    layer.sm70_grouped_moe_tuning.qfn_grouped_min_rows, max_tokens + 1
+                )
             )
         for num_tokens in sorted(layer_token_counts):
             total_slots = num_tokens * top_k
@@ -792,7 +813,9 @@ def _warmup_moe_dense_stage_layers(
                 device=device,
             )
 
-            if _use_qwen38_grouped_decode20(layer, num_tokens, top_k):
+            if not active_grouped and _use_qwen38_grouped_decode20(
+                layer, num_tokens, top_k
+            ):
                 # VLLM_SM70_AWQ_QWEN38_MOE_GROUPED_DECODE20: measure/select the
                 # grouped (512-group) launch specs before graph capture.
                 for out, src, ptr_w, ptr_s, k, n in (

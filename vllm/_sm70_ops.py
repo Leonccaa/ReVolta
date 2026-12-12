@@ -936,7 +936,7 @@ def fp8_qpn8_prepare_sm70(
     qweight: torch.Tensor,
     scales: torch.Tensor,
 ) -> list[torch.Tensor]:
-    """Pack block/channel FP8 or draft channel INT8 into QPN8 layout."""
+    """Pack block/channel FP8, draft channel INT8 or row-group INT8 into QPN8."""
     return _qwen38_qpn8_op("fp8_qpn8_prepare_sm70")(qweight, scales)
 
 
@@ -949,9 +949,16 @@ if hasattr(torch.ops._C, "fp8_qpn8_prepare_sm70"):
     ) -> list[torch.Tensor]:
         n = qweight.size(0)
         k = qweight.size(1)
-        code_dtype = torch.int8 if qweight.dtype == torch.int8 else torch.uint8
+        channel = scales.shape == (n, 1)
+        # INT8 with [N, K/128] scales: offset-binary codes, [K/128, N] scales.
+        row_group = qweight.dtype == torch.int8 and not channel
+        code_dtype = (
+            torch.int8 if qweight.dtype == torch.int8 and channel else torch.uint8
+        )
         codes = torch.empty((k, n), dtype=code_dtype, device=qweight.device)
-        scale_shape = (1, n) if scales.shape == (n, 1) else (k // 128, n // 32)
+        scale_shape = (
+            (1, n) if channel else (k // 128, n) if row_group else (k // 128, n // 32)
+        )
         group_scales = torch.empty(
             scale_shape, dtype=torch.float16, device=scales.device
         )
@@ -3030,6 +3037,20 @@ if hasattr(torch.ops._C, "sm70_glm53_fp16_gemv_out"):
         output: torch.Tensor,
         input: torch.Tensor,
         weight: torch.Tensor,
+    ) -> None:
+        return None
+
+
+if hasattr(torch.ops._C, "qwen38_moe_permute_dense_sm70_out"):
+
+    @register_fake("_C::qwen38_moe_permute_dense_sm70_out")
+    def _qwen38_moe_permute_dense_sm70_out_fake(
+        input: torch.Tensor,
+        topk_ids: torch.Tensor,
+        permuted_input: torch.Tensor,
+        expert_offsets: torch.Tensor,
+        sorted_row_idx: torch.Tensor,
+        inv_permuted_idx: torch.Tensor,
     ) -> None:
         return None
 
@@ -5148,5 +5169,47 @@ if hasattr(torch.ops._C, "gguf_lattice_blas_sm70_out"):
         source_type: int,
         scratch: torch.Tensor,
         group_size: int,
+    ) -> None:
+        return None
+
+
+if hasattr(torch.ops._C, "fp8_moe_w2_batch_reduce_sm70_out"):
+
+    @register_fake("_C::fp8_moe_w2_batch_reduce_sm70_out")
+    def _fp8_moe_w2_batch_reduce_sm70_out_fake(
+        out: torch.Tensor,
+        input: torch.Tensor,
+        packed_weight: torch.Tensor,
+        packed_scales: torch.Tensor,
+        expert_offsets: torch.Tensor,
+        inverse: torch.Tensor,
+        topk_weights: torch.Tensor,
+    ) -> None:
+        return None
+
+
+if hasattr(torch.ops._C, "fp8_moe_indexed_gated_w13_sm70_out"):
+
+    @register_fake("_C::fp8_moe_indexed_gated_w13_sm70_out")
+    def _fp8_moe_indexed_gated_w13_sm70_out_fake(
+        out: torch.Tensor,
+        input: torch.Tensor,
+        input_rows: torch.Tensor,
+        expert_offsets: torch.Tensor,
+        strided_ptrs_w: torch.Tensor,
+        strided_ptrs_s: torch.Tensor,
+        per_expert_dispatch: bool,
+    ) -> None:
+        return None
+
+
+if hasattr(torch.ops._C, "qwen4_fp8_moe_indexed_plan_sm70_out"):
+
+    @register_fake("_C::qwen4_fp8_moe_indexed_plan_sm70_out")
+    def _qwen4_fp8_moe_indexed_plan_sm70_out_fake(
+        topk_ids: torch.Tensor,
+        expert_offsets: torch.Tensor,
+        input_rows: torch.Tensor,
+        inverse: torch.Tensor,
     ) -> None:
         return None

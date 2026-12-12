@@ -7,6 +7,7 @@ import os
 from dataclasses import asdict
 
 import pytest
+import torch
 
 from vllm import envs
 from vllm.config import (
@@ -23,6 +24,34 @@ from vllm.config import (
 from vllm.config.sm70_dflash2 import Sm70DFlash2Config
 
 pytestmark = [pytest.mark.cpu_test, pytest.mark.skip_global_cleanup]
+
+
+def _simulate_cuda_fa_utils(monkeypatch) -> None:
+    """Give fa_utils the entry points it binds when imported on CUDA.
+
+    fa_utils binds the FlashAttention entry points at import time, and only on
+    CUDA, XPU and ROCm, but ``is_flash_attn_varlen_func_available`` asks the
+    platform at call time. If an earlier test in this process imported fa_utils
+    on the real CPU platform, the simulated CUDA worker would then find the
+    check true and the names missing when it imports the attention backend.
+    Call this after the platform reports CUDA.
+    """
+    from vllm.v1.attention.backends import fa_utils
+
+    if hasattr(fa_utils, "flash_attn_varlen_func"):
+        return
+    from vllm import _custom_ops
+
+    def flash_attn_varlen_func(*args, **kwargs):
+        raise ImportError("FlashAttention is not available in this CPU test")
+
+    # Same as the CUDA branch of fa_utils without the vllm_flash_attn extension.
+    for name, value in (
+        ("flash_attn_varlen_func", flash_attn_varlen_func),
+        ("get_scheduler_metadata", lambda *args, **kwargs: None),
+        ("reshape_and_cache_flash", _custom_ops.reshape_and_cache_flash),
+    ):
+        monkeypatch.setattr(fa_utils, name, value, raising=False)
 
 
 @pytest.fixture
@@ -56,6 +85,14 @@ def engine_config(monkeypatch, tmp_path):
         "is_device_capability",
         lambda capability, device_id=0: capability in (70, (7, 0)),
     )
+    # The simulated worker owns device 0. Platform checks that ask torch for
+    # the current device (is_exact_sm70_cuda_platform) must not need a GPU.
+    monkeypatch.setattr(torch.accelerator, "current_device_index", lambda: 0)
+    # A simulated CUDA worker has Triton. vLLM turns Triton off on a host
+    # without a GPU driver unless CUDA_VISIBLE_DEVICES is set (even to empty),
+    # which would make the Model Runner V2 config refuse to build.
+    monkeypatch.setattr(config_module, "HAS_TRITON", True)
+    _simulate_cuda_fa_utils(monkeypatch)
 
     def build(
         hidden_size=5120,
@@ -215,6 +252,7 @@ def engine_config(monkeypatch, tmp_path):
         "dflash",
         "explicit_off",
         "nvlink",
+        "nvlink_subset",
         "dp2",
         "auto_nccl",
         "async_deferred",
@@ -222,6 +260,7 @@ def engine_config(monkeypatch, tmp_path):
 )
 def test_awq_mtp_wide_verify_defaults(engine_config, monkeypatch, case):
     from vllm import revolta_profile
+    from vllm.config import model as model_config_module
     from vllm.model_executor.layers import quantization
     from vllm.model_executor.layers.quantization.awq import AWQConfig
     from vllm.model_executor.model_loader import weight_utils
@@ -230,16 +269,40 @@ def test_awq_mtp_wide_verify_defaults(engine_config, monkeypatch, case):
     # The CPU environment omits unrelated optional quantization backends.
     monkeypatch.setattr(quantization, "get_quantization_config", lambda _: AWQConfig)
     monkeypatch.setattr(weight_utils, "get_quantization_config", lambda _: AWQConfig)
+    # ModelConfig reads the lookup through its lazy `me_quant` handle, which
+    # keeps a copy of the module's attributes once an earlier test loaded it.
+    # Point the handle at the module for this test; undo restores the handle.
+    monkeypatch.setattr(model_config_module, "me_quant", quantization)
     monkeypatch.setattr(revolta_profile, "_PROFILE_VALUES", {})
     monkeypatch.setattr(revolta_profile, "_INITIAL_ENV", {})
     monkeypatch.setattr(current_platform, "use_custom_allreduce", lambda: True)
     monkeypatch.setattr(
         current_platform, "is_pcie_switch_connected", lambda ids: True, raising=False
     )
+    count = 8 if case == "nvlink_subset" else 4
+    monkeypatch.setattr(
+        current_platform,
+        "get_all_gpu_pci_bus_ids",
+        lambda: {i: f"0000:{i:02x}:00.0" for i in range(count)},
+    )
+    if case == "nvlink_subset":
+        from vllm.platforms import cuda_pci
+
+        monkeypatch.delenv("CUDA_DEVICE_ORDER", raising=False)
+        monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "4,5,6,7")
+        monkeypatch.setattr(
+            current_platform, "device_id_to_physical_device_id", lambda i: i + 4
+        )
+        monkeypatch.setattr(
+            cuda_pci,
+            "probe_cuda_pci_bus_ids",
+            lambda ids: [f"0000:{i:02x}:00.0" for i in ids],
+        )
     monkeypatch.setattr(
         current_platform,
         "is_fully_connected",
-        lambda ids: case == "nvlink",
+        lambda ids: case == "nvlink"
+        or (case == "nvlink_subset" and ids == [0, 1, 2, 3]),
         raising=False,
     )
     method = "dflash" if case == "dflash" else "mtp"
@@ -498,7 +561,13 @@ def test_mtp_replay_worker_transport_and_graph_policy(engine_config, graph):
     assert spec.gdn_spec_state_replay
     assert spec.gdn_replay_graph_enabled() is (graph is not False)
     payload = spec.to_worker_payload()
-    assert "mtp_expert_quantization" not in payload["input"]
+    # The input keeps what the user set (nothing here); the engine-resolved
+    # expert default travels separately as a derived field.
+    assert payload["input"].get("mtp_expert_quantization") is None
+    assert spec.mtp_expert_quantization is not None
+    assert payload["derived"]["mtp_expert_quantization"] == (
+        spec.mtp_expert_quantization
+    )
     rebuilt = SpeculativeConfig.from_worker_payload(
         json.loads(json.dumps(payload)),
         target_model_config=spec.target_model_config,
@@ -507,6 +576,7 @@ def test_mtp_replay_worker_transport_and_graph_policy(engine_config, graph):
     assert rebuilt.gdn_state_replay is True
     assert rebuilt.gdn_spec_state_replay
     assert rebuilt.gdn_replay_graph_enabled() is (graph is not False)
+    assert rebuilt.mtp_expert_quantization == spec.mtp_expert_quantization
     assert rebuilt.compute_hash() == spec.compute_hash()
     assert rebuilt.to_worker_payload() == payload
     from vllm.config import replace

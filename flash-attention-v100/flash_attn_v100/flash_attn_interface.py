@@ -1115,6 +1115,87 @@ def flash_attn_decode_paged(
     )
 
 
+_DFLASH_DRAFT_GQA4_PARTITION = 256
+_DFLASH_DRAFT_GQA4_ROWS = 8
+_DFLASH_DRAFT_GQA4_ROW_CAPACITY = 64
+_dflash_draft_gqa4_workspace_cache = {}
+
+
+def flash_attn_dflash_draft_gqa4_available() -> bool:
+    return hasattr(flash_attn_v100_cuda, "dflash_draft_gqa4_decode_fwd")
+
+
+def flash_attn_dflash_draft_gqa4_num_partitions(window_size_left: int) -> int:
+    """Partitions that cover one draft block's union of causal windows."""
+    span = int(window_size_left) + _DFLASH_DRAFT_GQA4_ROWS
+    return (span + _DFLASH_DRAFT_GQA4_PARTITION - 1) // _DFLASH_DRAFT_GQA4_PARTITION
+
+
+def flash_attn_dflash_draft_gqa4_decode(
+    q: torch.Tensor,
+    k_cache: torch.Tensor,
+    v_cache: torch.Tensor,
+    block_table: torch.Tensor,
+    seq_lens: torch.Tensor,
+    *,
+    softmax_scale: float,
+    out: torch.Tensor,
+    window_size_left: int,
+) -> torch.Tensor:
+    """Causal sliding-window decode for DFlash draft blocks.
+
+    ``q`` is [rows, 4 * kv_heads, 128] with eight consecutive rows per request;
+    ``block_table`` and ``seq_lens`` are the per-row small-query metadata.
+    """
+    num_partitions = flash_attn_dflash_draft_gqa4_num_partitions(window_size_left)
+    rows, num_heads, head_dim = q.shape
+    capacity = max(_DFLASH_DRAFT_GQA4_ROW_CAPACITY, rows)
+    key = (
+        q.device.index if q.device.index is not None else -1,
+        _workspace_stream_id(q.device),
+        num_heads,
+        num_partitions,
+    )
+    workspace = (
+        _dflash_draft_gqa4_workspace_cache.get(key) if _can_cache_workspace(q) else None
+    )
+    if workspace is None or workspace[0].size(0) < rows:
+        workspace = (
+            torch.empty(
+                (capacity, num_heads, num_partitions, head_dim),
+                dtype=torch.float32,
+                device=q.device,
+            ),
+            torch.empty(
+                (capacity, num_heads, num_partitions),
+                dtype=torch.float32,
+                device=q.device,
+            ),
+            torch.empty(
+                (capacity, num_heads, num_partitions),
+                dtype=torch.float32,
+                device=q.device,
+            ),
+        )
+        if _can_cache_workspace(q):
+            _dflash_draft_gqa4_workspace_cache[key] = workspace
+    tmp_out, max_logits, exp_sums = workspace
+    return flash_attn_v100_cuda.dflash_draft_gqa4_decode_fwd(
+        q,
+        k_cache,
+        v_cache,
+        out,
+        block_table,
+        seq_lens,
+        tmp_out,
+        max_logits,
+        exp_sums,
+        float(softmax_scale),
+        int(window_size_left),
+        num_partitions,
+    )
+
+
 def flash_attn_decode_paged_xqa_available() -> bool:
     return hasattr(flash_attn_v100_cuda, "decode_paged_xqa_fwd")
 

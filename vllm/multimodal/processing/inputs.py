@@ -6,7 +6,12 @@ from dataclasses import dataclass, field
 from vllm.inputs import MultiModalHashes
 
 from ..hasher import MultiModalHasher
-from ..parse import MultiModalDataItems, MultiModalUUIDItems
+from ..parse import (
+    DictEmbeddingItems,
+    EmbeddingItems,
+    MultiModalDataItems,
+    MultiModalUUIDItems,
+)
 
 
 @dataclass
@@ -22,7 +27,12 @@ class ProcessorInputs:
     hf_processor_mm_kwargs: Mapping[str, object] = field(default_factory=dict)
     tokenization_kwargs: Mapping[str, object] = field(default_factory=dict)
 
-    def get_mm_hashes(self, model_id: str) -> MultiModalHashes:
+    def get_mm_hashes(
+        self, model_id: str, embedding_uuids_are_keys: bool = False
+    ) -> MultiModalHashes:
+        """`embedding_uuids_are_keys`: on a disaggregated consumer the uuid of
+        a pre-computed-embedding item is the producer's cache key, which
+        already covers the producer's processing options; use it verbatim."""
         mm_data_items = self.mm_data_items
         mm_uuid_items = self.mm_uuid_items or {}
         hf_processor_mm_kwargs = self.hf_processor_mm_kwargs
@@ -33,6 +43,9 @@ class ProcessorInputs:
         for modality, data_items in mm_data_items.items():
             if modality in mm_uuid_items:
                 uuid_items = mm_uuid_items[modality]
+                uuids_are_keys = embedding_uuids_are_keys and isinstance(
+                    data_items, (EmbeddingItems, DictEmbeddingItems)
+                )
 
                 # For None entries, compute a hash; otherwise, use provided ID.
                 hashes: list[str] = []
@@ -43,7 +56,9 @@ class ProcessorInputs:
                     # if `hf_processor_mm_kwargs` is provided.
                     # This is because the processed multimodal inputs can be different
                     # depending on the processor kwargs.
-                    if uuid_item is None or hf_processor_mm_kwargs:
+                    if uuid_item is None or (
+                        hf_processor_mm_kwargs and not uuids_are_keys
+                    ):
                         # NOTE: use provided hash string to hash with kwargs
                         # if available for better performance.
                         item = uuid_item if uuid_item is not None else item

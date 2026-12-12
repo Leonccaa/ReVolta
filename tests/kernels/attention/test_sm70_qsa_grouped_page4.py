@@ -86,3 +86,123 @@ def test_sm70_qsa_grouped_page4_calibrated_kv(kv_cache_dtype: str) -> None:
     probabilities = torch.softmax(scores, dim=-1)
     reference = torch.matmul(probabilities, reference_value)
     torch.testing.assert_close(output.float(), reference, atol=3e-2, rtol=3e-2)
+
+
+@pytest.mark.parametrize("tokens", [128, 1024, 1536, 4096, 8192])
+@torch.inference_mode()
+def test_sm70_qsa_hmma_page4_q16(tokens: int) -> None:
+    from vllm._sm70_flashnext_prefill_ops import has_sm70_flashnext_prefill_ops
+
+    if not (
+        torch.cuda.is_available()
+        and torch.cuda.get_device_capability() == (7, 0)
+        and has_sm70_flashnext_prefill_ops()
+    ):
+        pytest.skip("Requires the SM70 prefill extension")
+
+    page_size = 400
+    seq_lengths = (tokens - 1, 1) if tokens == 128 else (tokens,)
+    history = 8192 if tokens == 8192 else 0
+    req = torch.repeat_interleave(
+        torch.arange(len(seq_lengths), device="cuda", dtype=torch.int32),
+        torch.tensor(seq_lengths, device="cuda"),
+    )
+    positions = torch.cat(
+        [
+            torch.arange(history, history + length, device="cuda")
+            for length in seq_lengths
+        ]
+    )
+    lengths = torch.tensor(seq_lengths, device="cuda", dtype=torch.int32) + history
+    block_cols = math.ceil((max(seq_lengths) + history) / page_size)
+    blocks = len(seq_lengths) * block_cols
+    table = (
+        torch.arange(blocks, device="cuda", dtype=torch.int32)
+        .reshape(-1, block_cols)
+        .flip(1)
+    )
+    kv = (
+        torch.randn(blocks, 2, page_size, 1, 256, device="cuda", dtype=torch.float16)
+        * 0.3
+    )
+    key, value = kv[:, 0], kv[:, 1]
+    q = torch.randn(tokens, 4, 256, device="cuda", dtype=torch.float16) * 0.2
+    out = torch.empty_like(q)
+    cols = torch.arange(2051, device="cuda")[None, :]
+    visible = positions[:, None] + 1
+    complete = (visible // 4 * 4).clamp(max=2048)
+    tail = visible % 4
+    selected = torch.where(
+        cols < complete,
+        cols,
+        torch.where(cols < complete + tail, visible - tail + cols - complete, -1),
+    ).to(torch.int32)
+    max_pages = math.ceil((max(seq_lengths) + history) / 4) * len(seq_lengths)
+    groups = tokens // 16
+    pages = torch.empty((groups, max_pages), device="cuda", dtype=torch.int32)
+    masks = torch.empty_like(pages, dtype=torch.int64)
+    union_lengths = torch.empty(groups, device="cuda", dtype=torch.int32)
+    native = torch.ops.vllm_sm70_fn_prefill
+
+    def launch() -> None:
+        native.qsa_sparse_page4_plan_sm70(
+            selected,
+            table,
+            req,
+            positions,
+            lengths,
+            pages,
+            masks,
+            union_lengths,
+            page_size,
+            blocks,
+            16,
+            max_pages <= 3584,
+        )
+        native.qsa_sparse_page4_fwd_d256_sm70(
+            out, q, key, value, pages, masks, union_lengths, 256**-0.5
+        )
+
+    launch()
+    if tokens == 1024:
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            launch()
+        q.mul_(2)
+        out.zero_()
+        graph.replay()
+
+    # Expand the final group's mask back to physical token slots.
+    page_count = union_lengths[-1].item() // 4
+    page_ids = pages[-1, :page_count].tolist()
+    page_masks = masks[-1, :page_count].tolist()
+    physical_table = table.tolist()
+    for local_row, (selection, request) in enumerate(
+        zip(selected[-16:].tolist(), req[-16:].tolist())
+    ):
+        expected = {
+            physical_table[request][t // page_size] * page_size + t % page_size
+            for t in selection
+            if t >= 0
+        }
+        actual = {
+            (page // 128) * page_size + (page % 128) * 4 + offset
+            for page, mask in zip(page_ids, page_masks)
+            for offset in range(4)
+            if mask & (1 << (local_row * 4 + offset))
+        }
+        assert actual == expected
+
+    # Torch reference uses the same selections and physical table.
+    for start in range(0, tokens, 64):
+        rows = slice(start, start + 64)
+        ids = selected[rows].long()
+        safe = ids.clamp_min(0)
+        phys = table[req[rows, None].long(), safe // page_size].long()
+        offsets = safe % page_size
+        ks = key[phys, offsets, 0].float()
+        vs = value[phys, offsets, 0].float()
+        scores = (q[rows].float() @ ks.transpose(-1, -2)) * (256**-0.5)
+        scores.masked_fill_(ids[:, None, :] < 0, float("-inf"))
+        reference = scores.softmax(dim=-1) @ vs
+        torch.testing.assert_close(out[rows].float(), reference, atol=3e-2, rtol=3e-2)

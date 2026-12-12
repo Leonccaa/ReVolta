@@ -2,12 +2,12 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """get_manager removes the CPU offload region name right after mapping (#51)."""
 
-from pathlib import Path
+import logging
 from types import SimpleNamespace
-from uuid import uuid4
 
 import pytest
 
+from vllm.v1.kv_offload.cpu import shared_offload_region as shared
 from vllm.v1.kv_offload.cpu.shared_offload_region import SharedOffloadRegion
 
 pytestmark = pytest.mark.cpu_test
@@ -16,8 +16,10 @@ BLOCKS = 4
 CPU_PAGE = 4096
 
 
-def _path(instance_id: str) -> str:
-    return f"/dev/shm/vllm_offload_{instance_id}.mmap"
+@pytest.fixture
+def shm_dir(tmp_path, monkeypatch):
+    monkeypatch.setattr(shared, "_SHM_DIR", tmp_path)
+    return tmp_path
 
 
 def _region(instance_id: str, rank: int) -> SharedOffloadRegion:
@@ -42,11 +44,12 @@ def _spec(instance_id: str, partition_by_group: bool):
     spec._scheduler_mmap = None
     spec.vllm_config = SimpleNamespace(
         instance_id=instance_id,
-        parallel_config=SimpleNamespace(world_size=WORLD),
+        parallel_config=SimpleNamespace(world_size=WORLD, rank=0),
         kv_events_config=None,
     )
     spec.cpu_page_size_per_worker = CPU_PAGE
     spec.num_blocks = BLOCKS
+    spec.block_size_factor = 1
     spec.eviction_policy = "lru"
     spec.secondary_tier_configs = []
     spec.extra_config = {}
@@ -58,25 +61,28 @@ def _spec(instance_id: str, partition_by_group: bool):
 
 
 @pytest.mark.parametrize("partition_by_group", [False, True])
-def test_get_manager_unlinks_regions_immediately(partition_by_group):
-    """After get_manager the /dev/shm names are gone and the worker-side
+def test_get_manager_unlinks_regions_immediately(shm_dir, partition_by_group):
+    """After get_manager the backing names are gone and the worker-side
     mappings still read data the scheduler side wrote."""
-    instance_id = f"unlink-mgr-{uuid4().hex}"
+    instance_id = "unlink-mgr"
     spec = _spec(instance_id, partition_by_group)
     if partition_by_group:
         workers = [spec._create_group_regions(rank) for rank in range(WORLD)]
-        paths = [_path(f"{instance_id}_g{group}") for group in (0, 1)]
+        paths = [
+            shm_dir / f"vllm_offload_{instance_id}_g{group}.mmap" for group in (0, 1)
+        ]
     else:
         workers = [
             {0: _region(instance_id, rank)}
             for rank in range(WORLD)  # type: ignore[dict-item]
         ]
-        paths = [_path(instance_id)]
+        paths = [shm_dir / f"vllm_offload_{instance_id}.mmap"]
     try:
+        assert all(path.exists() for path in paths)
         manager = spec.get_manager()
         try:
             for path in paths:
-                assert not Path(path).exists()
+                assert not path.exists()
             for group in (0, 1) if partition_by_group else (0,):
                 page = (
                     spec.cpu_group_page_sizes[group] if partition_by_group else CPU_PAGE
@@ -101,4 +107,43 @@ def test_get_manager_unlinks_regions_immediately(partition_by_group):
             for region in regions.values():
                 region.cleanup()
         for path in paths:
-            Path(path).unlink(missing_ok=True)
+            path.unlink(missing_ok=True)
+
+
+def test_startup_warns_and_keeps_existing_backings(shm_dir, monkeypatch, caplog):
+    from vllm.v1.kv_offload.tiering import spec as tiering
+
+    # A name left by a process killed before the scheduler unlinked it.
+    stale_path = shm_dir / "vllm_offload_interrupted.mmap"
+    stale_path.write_bytes(b"\x01" * 8192)
+    live_path = shm_dir / "vllm_offload_other.mmap"
+    live = _region("other", 0)
+    # A peer can map the current engine's region before rank 0 starts.
+    peer = _region("current", 1)
+    monkeypatch.setattr(shared.logger, "propagate", True)
+    caplog.set_level(logging.WARNING, logger=shared.logger.name)
+    caplog.clear()
+    monkeypatch.setattr(tiering.torch.accelerator, "current_device_index", lambda: 0)
+    monkeypatch.setattr(
+        tiering, "CpuGpuOffloadingHandlers", lambda **kw: kw["mmap_region"]
+    )
+    try:
+        used_bytes = (stale_path.stat().st_blocks + live_path.stat().st_blocks) * 512
+        assert used_bytes > 0
+        worker = _spec("current", False).create_handlers(None)
+        try:
+            assert stale_path.exists()
+            assert live_path.exists()
+            assert len(caplog.records) == 1
+            message = caplog.messages[0]
+            assert str(shm_dir) in message
+            assert f"{used_bytes:,} bytes" in message
+            assert "rm --" in message
+            assert stale_path.name in message
+            assert live_path.name in message
+            assert "vllm_offload_current" not in message
+        finally:
+            worker.cleanup()
+    finally:
+        peer.cleanup()
+        live.cleanup()

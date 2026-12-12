@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Capability-gated shared-key scoring for small QSA verification batches."""
+"""Capability-gated shared-key scoring for small QSA verification batches and
+multi-request decode batches of up to 64 rows."""
 
 import importlib
 from functools import lru_cache
@@ -9,6 +10,7 @@ import torch
 
 from vllm import _custom_ops as ops
 from vllm.logger import init_logger
+from vllm.models.qwen4_exp.nvidia.ops.sm70_qsa_tuning import sm70_qsa_tuning
 from vllm.platforms import current_platform
 
 logger = init_logger(__name__)
@@ -37,6 +39,8 @@ def _load_operators():
         return None
 
     torch.library.register_fake("vllm_sm70_qsa_indexer::run_batch")(fake)
+    if hasattr(torch.ops.vllm_sm70_qsa_indexer, "run_batch_for_topk"):
+        torch.library.register_fake("vllm_sm70_qsa_indexer::run_batch_for_topk")(fake)
     batched = getattr(torch.ops.vllm_sm70_qsa_indexer, "run_batched_decode", None)
     if batched is not None:
         torch.library.register_fake("vllm_sm70_qsa_indexer::run_batched_decode")(fake)
@@ -52,9 +56,16 @@ def shared_key_reason(q, cache, table, requests, positions, lengths):
         return "requires_SM70"
     if q.dtype != torch.float16 or cache.dtype not in (torch.float16, torch.int8):
         return "requires_FP16_query_and_FP16_or_INT8_indexer_cache"
-    if not (2 <= q.shape[0] <= 8 and q.shape[1:] == (4, 128)):
-        return "requires_M2_8_H4_D128"
-    if table.shape[0] != 1:
+    # One request: 2-8 rows. Several requests: 9-64 rows, mapped to requests
+    # through `requests` (one CTA column per request). The native launcher
+    # in qsa_indexer_sm70_v154.cu takes at most 64 rows.
+    tuning = sm70_qsa_tuning()
+    single_max = tuning.shared_key_single_request_max_rows
+    if not (tuning.shared_key_min_rows <= q.shape[0] <= 64 and q.shape[1:] == (4, 128)):
+        return "requires_M2_64_H4_D128"
+    if table.shape[0] == 1 and q.shape[0] > single_max:
+        return "single_request_M9_64"
+    if table.shape[0] != 1 and q.shape[0] <= single_max:
         return "multiple_requests"
     if not all(x.dtype == torch.int32 for x in (table, requests, lengths)):
         return "requires_int32_request_metadata"
@@ -68,7 +79,16 @@ def shared_key_reason(q, cache, table, requests, positions, lengths):
 
 
 def maybe_shared_key_scores(
-    q, cache, table, requests, positions, lengths, compress, columns, divisor
+    q,
+    cache,
+    table,
+    requests,
+    positions,
+    lengths,
+    compress,
+    columns,
+    divisor,
+    skip_full_selection=False,
 ):
     reason = shared_key_reason(q, cache, table, requests, positions, lengths)
     if reason is not None:
@@ -77,7 +97,11 @@ def maybe_shared_key_scores(
     scores = torch.empty((q.shape[0], columns), dtype=torch.float32, device=q.device)
     visible = torch.empty(q.shape[0], dtype=torch.int32, device=q.device)
     # One request's rows form a contiguous span in the QSA metadata.
-    torch.ops.vllm_sm70_qsa_indexer.run_batch(
+    native = torch.ops.vllm_sm70_qsa_indexer
+    scorer = native.run_batch
+    if skip_full_selection:
+        scorer = getattr(native, "run_batch_for_topk", scorer)
+    scorer(
         scores,
         visible,
         q,
@@ -97,7 +121,8 @@ def maybe_batched_decode_scores(q, cache, table, starts, positions, lengths, com
     """Use MRv2 request offsets after request-segments admission."""
     rows, nreq = q.shape[0], table.shape[0]
     if (
-        rows > min(64, 8 * nreq)
+        nreq > 32  # Native batched-decode launcher request limit.
+        or rows > min(64, 8 * nreq)
         or starts.shape != (nreq + 1,)
         or starts.dtype != torch.int32
         or not all(x.is_contiguous() for x in (starts, positions, lengths))

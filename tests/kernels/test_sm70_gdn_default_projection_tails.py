@@ -1,10 +1,12 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-from types import SimpleNamespace
+from types import MethodType, SimpleNamespace
 
 import pytest
 import torch
+
+from vllm.config.kernel import Sm70GdnTuningConfig
 
 
 @pytest.fixture(autouse=True)
@@ -38,9 +40,16 @@ def test_default_forward_tail_route(monkeypatch, m):
         key_dim=2048,
         value_dim=6144,
         tp_size=4,
+        sm70_gdn_tuning=Sm70GdnTuningConfig(),
+        spec_state_replay=False,
+        _sm70_direct_verify_norm=False,
+        _sm70_fused_verify_norm=False,
         num_v_heads=48,
         head_v_dim=128,
-        _output_projection=lambda core, z, out, count: outputs.append(z),
+        _output_projection=lambda core, z, out, count, defer: outputs.append(z),
+    )
+    layer._dispatch_output_projection = MethodType(
+        gdn.QwenGatedDeltaNetAttention._dispatch_output_projection, layer
     )
     for name in (
         "VLLM_SM70_QWEN_GDN_INPUT_CORE_OP",

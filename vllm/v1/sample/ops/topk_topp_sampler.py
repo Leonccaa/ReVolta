@@ -388,26 +388,22 @@ def apply_top_k_top_p_pytorch(
             # Avoid sorting vocab for top-k only case.
             return apply_top_k_only(logits, k)
 
-    logits_sort, logits_idx = logits.sort(dim=-1, descending=False)
+    # Stable descending order gives equal scores to the lowest vocabulary IDs.
+    logits_sort, logits_idx = logits.sort(dim=-1, descending=True, stable=True)
 
     if k is not None:
-        # Apply top-k.
-        top_k_mask = logits_sort.size(1) - k.to(torch.long)  # shape: B
-        # Get all the top_k values.
-        top_k_mask = logits_sort.gather(1, top_k_mask.unsqueeze(dim=1))
-        top_k_mask = logits_sort < top_k_mask
-        logits_sort.masked_fill_(top_k_mask, -float("inf"))
+        ranks = torch.arange(logits.size(1), device=logits.device)
+        logits_sort.masked_fill_(ranks >= k.unsqueeze(1), -float("inf"))
 
     if p is not None:
-        # Apply top-p.
-        probs_sort = logits_sort.softmax(dim=-1)
-        probs_sum = torch.cumsum(probs_sort, dim=-1, out=probs_sort)
-        top_p_mask = probs_sum <= 1 - p.unsqueeze(dim=1)
-        # at least one
-        top_p_mask[:, -1] = False
-        logits_sort.masked_fill_(top_p_mask, -float("inf"))
+        # FP32 normalization can leave the final CDF below p near one.
+        weights = (logits_sort - logits_sort[:, :1]).exp_()
+        cumulative = weights.cumsum(dim=-1, dtype=torch.float64)
+        threshold = cumulative[:, -1:] * p.unsqueeze(1)
+        # Keep the first token to reach p. Rows with p=1 keep the whole top-k.
+        remove = (p.unsqueeze(1) < 1.0) & (cumulative[:, :-1] >= threshold)
+        logits_sort[:, 1:].masked_fill_(remove, -float("inf"))
 
-    # Re-sort the probabilities.
     return logits.scatter_(dim=-1, index=logits_idx, src=logits_sort)
 
 
@@ -431,7 +427,12 @@ def apply_top_k_only(logits: torch.Tensor, k: torch.Tensor) -> torch.Tensor:
     top_k_mask = logits.topk(max_top_k, dim=1).values.gather(1, k_index.long())
     # Handle non-topk rows.
     top_k_mask.masked_fill_(no_top_k_mask.unsqueeze(1), -float("inf"))
-    return logits.masked_fill_(logits < top_k_mask, -float("inf"))
+    above = logits > top_k_mask
+    tied = logits == top_k_mask
+    tie_budget = k_index + 1 - above.sum(dim=1, keepdim=True)
+    keep = above | (tied & (tied.cumsum(dim=1, dtype=torch.int32) <= tie_budget))
+    keep |= no_top_k_mask.unsqueeze(1)
+    return logits.masked_fill_(~keep, -float("inf"))
 
 
 def random_sample(

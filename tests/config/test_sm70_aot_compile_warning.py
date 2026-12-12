@@ -20,6 +20,7 @@ _WARNING = "explicit VLLM_USE_AOT_COMPILE=0 is a diagnostic-only"
 
 def _model():
     return SimpleNamespace(
+        architectures=["Qwen4ExpForConditionalGeneration"],
         quantization="awq",
         dtype=torch.float16,
         hf_text_config=SimpleNamespace(
@@ -31,6 +32,23 @@ def _model():
             layer_types=["linear_attention", "full_attention"],
         ),
     )
+
+
+def apply_profile(module, config, tp, *, is_sm70, **kwargs):
+    """The common gate, then the model class's environment defaults."""
+    from vllm.revolta_profiles import get_revolta_model_profile
+
+    profile = get_revolta_model_profile(config)
+    if not (
+        is_sm70
+        and tp == 4
+        and profile is not None
+        and profile.has_qsa_capability(config)
+        and config.dtype == torch.float16
+    ):
+        return False
+    module._apply_profile_defaults(profile.env_defaults(config, tp, **kwargs))
+    return True
 
 
 @pytest.fixture
@@ -52,7 +70,7 @@ def _warned(logger: Mock) -> bool:
 
 
 def test_profile_set_aot_compile_off_does_not_warn(logger):
-    assert profile.apply_revolta_profile(_model(), 4, is_sm70=True)
+    assert apply_profile(profile, _model(), 4, is_sm70=True)
     assert os.environ["VLLM_USE_AOT_COMPILE"] == "0"
     assert profile.value_source("VLLM_USE_AOT_COMPILE") == "profile"
 
@@ -79,10 +97,7 @@ def test_profile_value_inherited_by_a_child_process_does_not_warn(logger):
 def test_explicit_aot_compile_off_warns(logger, profile_enabled):
     os.environ["VLLM_USE_AOT_COMPILE"] = "0"
     tp_size = 4 if profile_enabled else 2
-    assert (
-        profile.apply_revolta_profile(_model(), tp_size, is_sm70=True)
-        == profile_enabled
-    )
+    assert apply_profile(profile, _model(), tp_size, is_sm70=True) == profile_enabled
     assert os.environ["VLLM_USE_AOT_COMPILE"] == "0"
     assert profile.value_source("VLLM_USE_AOT_COMPILE") != "profile"
 

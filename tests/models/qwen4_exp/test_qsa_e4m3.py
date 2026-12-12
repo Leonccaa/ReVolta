@@ -176,7 +176,7 @@ def test_qsa_xqa_page4_receives_calibrated_e4m3_scales(monkeypatch) -> None:
         **kwargs,
     )
     monkeypatch.setattr(qsa_ops, "_SM70_QSA_XQA_PAGE4", True)
-    monkeypatch.setattr(qsa_ops, "_SM70_QSA_XQA_PAGE4_MIN_ROWS", 1)
+    monkeypatch.setattr(qsa_ops.envs, "VLLM_SM70_QSA_XQA_PAGE4_MIN_ROWS", "1")
     monkeypatch.setattr(qsa_ops, "_SM70_QSA_GROUPED_PAGE4", False)
     actual = qsa_sparse_paged_attention(
         query,
@@ -250,7 +250,7 @@ def test_qsa_e4m3_mixed_batch_split_matches_triton(monkeypatch) -> None:
         **kwargs,
     )
     monkeypatch.setattr(qsa_ops, "_SM70_QSA_XQA_PAGE4", True)
-    monkeypatch.setattr(qsa_ops, "_SM70_QSA_XQA_PAGE4_MIN_ROWS", 4096)
+    monkeypatch.setattr(qsa_ops.envs, "VLLM_SM70_QSA_XQA_PAGE4_MIN_ROWS", "4096")
     monkeypatch.setattr(qsa_ops, "_SM70_QSA_GROUPED_PAGE4", True)
     actual = qsa_sparse_paged_attention(
         query,
@@ -309,7 +309,7 @@ def test_qsa_xqa_page4_large_e4m3_key_accumulates_in_fp32(monkeypatch) -> None:
         **kwargs,
     )
     monkeypatch.setattr(qsa_ops, "_SM70_QSA_XQA_PAGE4", True)
-    monkeypatch.setattr(qsa_ops, "_SM70_QSA_XQA_PAGE4_MIN_ROWS", 1)
+    monkeypatch.setattr(qsa_ops.envs, "VLLM_SM70_QSA_XQA_PAGE4_MIN_ROWS", "1")
     monkeypatch.setattr(qsa_ops, "_SM70_QSA_GROUPED_PAGE4", False)
     actual = qsa_sparse_paged_attention(
         query,
@@ -415,7 +415,7 @@ def test_qsa_grouped_page4_null_block_padding_no_nan(monkeypatch, pad_fix) -> No
 
     # Grouped route with the pad-fix in the requested state.
     monkeypatch.setattr(qsa_ops, "_SM70_QSA_XQA_PAGE4", True)
-    monkeypatch.setattr(qsa_ops, "_SM70_QSA_XQA_PAGE4_MIN_ROWS", 0)
+    monkeypatch.setattr(qsa_ops.envs, "VLLM_SM70_QSA_XQA_PAGE4_MIN_ROWS", "0")
     monkeypatch.setattr(qsa_ops, "_SM70_QSA_GROUPED_PAGE4", True)
     monkeypatch.setattr(qsa_ops, "_SM70_QSA_GROUPED_PAD_FIX", pad_fix)
     actual = qsa_sparse_paged_attention(

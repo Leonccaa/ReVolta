@@ -1,10 +1,13 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import dataclasses
+import functools
 from concurrent.futures import Future
-from unittest.mock import Mock
+from unittest.mock import MagicMock, Mock
 
+import msgspec
 import pytest
+import safetensors.torch
 import torch
 
 from vllm.config import (
@@ -16,8 +19,19 @@ from vllm.config import (
     SpeculativeConfig,
     VllmConfig,
 )
+from vllm.config.multimodal import MultiModalConfig
+from vllm.distributed.ec_transfer.ec_connector.cpu.common import ECCPUWorkerMetadata
+from vllm.distributed.ec_transfer.ec_connector.cpu.protocol import XferAck, XferStatus
+from vllm.distributed.ec_transfer.ec_connector.cpu.scheduler import ECCPUScheduler
+from vllm.distributed.ec_transfer.ec_connector.cpu.session import (
+    ConsumerSession,
+    ConsumerSessionResults,
+)
+from vllm.distributed.ec_transfer.ec_connector.utils import PlaceholderMetadataResolver
 from vllm.multimodal.inputs import (
+    MultiModalBatchedField,
     MultiModalFeatureSpec,
+    MultiModalFieldElem,
     MultiModalKwargsItem,
     PlaceholderRange,
 )
@@ -34,7 +48,13 @@ from vllm.v1.kv_cache_interface import (
     KVCacheConfig,
     KVCacheGroupSpec,
 )
-from vllm.v1.outputs import DraftTokenIds, KVConnectorOutput, ModelRunnerOutput
+from vllm.v1.outputs import (
+    DraftTokenIds,
+    ECConnectorOutput,
+    KVConnectorOutput,
+    ModelRunnerOutput,
+    make_empty_encoder_model_runner_output,
+)
 from vllm.v1.request import Request, RequestStatus
 from vllm.v1.structured_output import StructuredOutputGrammar, StructuredOutputManager
 
@@ -146,6 +166,186 @@ def test_schedule(enable_prefix_caching: bool, prompt_logprobs: int | None):
     assert len(scheduler.running) == len(requests)
     for i, request in enumerate(requests):
         assert scheduler.running[i] == request
+
+
+@pytest.mark.parametrize("running", [False, True])
+def test_ec_admission_defers_multimodal_request(running):
+    scheduler = create_scheduler(
+        max_num_batched_tokens=32,
+        max_model_len=128,
+        use_ec_connector=True,
+        ec_role="ec_consumer",
+    )
+    request = _make_encoder_instance_request(
+        scheduler, text_prefix=32 if running else 0, image_tokens=32, text_suffix=64
+    )
+    connector = scheduler.ec_connector
+    if running:
+        assert scheduler.schedule().num_scheduled_tokens[request.request_id] == 32
+    computed_tokens = request.num_computed_tokens
+    connector.ensure_cache_available = Mock(return_value=False)
+    output = scheduler.schedule()
+    assert request.request_id not in output.num_scheduled_tokens
+    assert request.num_computed_tokens == computed_tokens
+    _assert_right_encoder_cache_allocated(scheduler, expected_total_allocated=0)
+    connector.ensure_cache_available.assert_called_once_with(request, computed_tokens)
+    connector.ensure_cache_available.return_value = True
+    connector.has_cache_item = Mock(return_value=True)
+    output = scheduler.schedule()
+    assert request.request_id in output.num_scheduled_tokens
+    _assert_right_encoder_cache_allocated(scheduler, requests=[request])
+    assert not output.scheduled_encoder_inputs.get(request.request_id)
+
+
+@pytest.mark.parametrize("running", [False, True])
+def test_unavailable_encoder_input_fails_the_request_as_retryable(running):
+    scheduler = create_scheduler(
+        max_num_batched_tokens=32,
+        max_model_len=128,
+        use_ec_connector=True,
+        ec_role="ec_consumer",
+    )
+    request = _make_encoder_instance_request(
+        scheduler, text_prefix=32, image_tokens=32, text_suffix=32
+    )
+    connector = scheduler.ec_connector
+    if running:
+        first_output = scheduler.schedule()
+        assert first_output.num_scheduled_tokens == {request.request_id: 32}
+        scheduler.update_from_output(
+            first_output, make_empty_encoder_model_runner_output(first_output)
+        )
+
+    connector.ensure_cache_available = Mock(return_value=False)
+    connector.take_unavailable_requests = Mock(return_value={request.request_id})
+    scheduler_output = scheduler.schedule()
+    assert not scheduler_output.num_scheduled_tokens
+    outputs = scheduler.update_from_output(
+        scheduler_output, ModelRunnerOutput(req_ids=[], req_id_to_index={})
+    )
+
+    assert request.status == RequestStatus.FINISHED_ERROR
+    assert request.request_id not in scheduler.requests
+    assert not scheduler.running
+    assert not scheduler.waiting
+    assert not scheduler.skipped_waiting
+    (output,) = outputs[request.client_index].outputs
+    assert output.request_id == request.request_id
+    assert output.finish_reason == FinishReason.ERROR
+
+
+@pytest.mark.parametrize("has_pixels", [False, True])
+def test_ec_connector_cache_miss_fails_metadata_only_item(has_pixels):
+    """An item with only placeholder metadata cannot be encoded locally.
+
+    On an EC miss the request must finish with an error rather than hand the
+    vision encoder an item with no pixels. An item with pixels still encodes.
+    """
+    scheduler = create_scheduler(
+        max_num_batched_tokens=64,
+        max_model_len=128,
+        use_ec_connector=True,
+        ec_role="ec_consumer",
+    )
+    mm_config = MultiModalConfig()
+    mm_config.allow_missing_mm_embeddings = True
+    scheduler.vllm_config.model_config.multimodal_config = mm_config
+    request = _make_encoder_instance_request(
+        scheduler, text_prefix=8, image_tokens=16, text_suffix=4
+    )
+    data = {
+        "image_grid_thw": MultiModalFieldElem(
+            data=torch.tensor([1, 8, 8]), field=MultiModalBatchedField()
+        )
+    }
+    if has_pixels:
+        data["pixel_values"] = MultiModalFieldElem(
+            data=torch.ones(64, 4), field=MultiModalBatchedField()
+        )
+    request.mm_features[0].data = MultiModalKwargsItem(data)
+    resolver = PlaceholderMetadataResolver(scheduler.vllm_config.model_config)
+    resolver._cache["image"] = {"image_grid_thw"}
+    scheduler._ec_metadata_resolver = resolver
+    scheduler.ec_connector.has_cache_item = Mock(return_value=False)
+
+    output = scheduler.schedule()
+    if has_pixels:
+        assert output.scheduled_encoder_inputs[request.request_id] == [0]
+        return
+    assert request.request_id not in output.num_scheduled_tokens
+    assert not output.scheduled_encoder_inputs
+
+    outputs = scheduler.update_from_output(
+        output, make_empty_encoder_model_runner_output(output)
+    )
+    assert request.status == RequestStatus.FINISHED_ERROR
+    (error,) = outputs[request.client_index].outputs
+    assert error.request_id == request.request_id
+    assert error.finish_reason == FinishReason.ERROR
+    assert request.request_id not in scheduler.requests
+
+
+@pytest.mark.parametrize(
+    "cache", ["compatible", "mismatch", "missing_metadata", "missing"]
+)
+def test_example_connector_consumer_cache_admission(tmp_path, cache):
+    config = ECTransferConfig(
+        ec_connector="ECExampleConnector",
+        ec_role="ec_consumer",
+        ec_connector_extra_config={"shared_storage_path": str(tmp_path)},
+    )
+    scheduler = create_scheduler(
+        max_num_batched_tokens=128, max_model_len=128, use_ec_connector=config
+    )
+    connector = scheduler.ec_connector
+    connector._requires_remote = True
+    request = _make_encoder_instance_request(
+        scheduler, text_prefix=0, image_tokens=32, text_suffix=32
+    )
+    identifier = request.mm_features[0].identifier
+    filename = connector._generate_filename_debug(identifier)
+    if cache != "missing":
+        metadata = (
+            None
+            if cache == "missing_metadata"
+            else {
+                "compatibility_hash": connector._compat_hash
+                if cache == "compatible"
+                else "other"
+            }
+        )
+        safetensors.torch.save_file({"ec_cache": torch.ones(32, 8)}, filename, metadata)
+    output = scheduler.schedule()
+    if cache == "compatible":
+        assert request.request_id in output.num_scheduled_tokens
+        assert not output.scheduled_encoder_inputs.get(request.request_id)
+        return
+    assert request.request_id not in output.num_scheduled_tokens
+    results = scheduler.update_from_output(
+        output, ModelRunnerOutput(req_ids=[], req_id_to_index={})
+    )
+    assert request.status == RequestStatus.FINISHED_ERROR
+    assert results[request.client_index].outputs[0].finish_reason == FinishReason.ERROR
+    text_request = create_requests(num_requests=1, num_tokens=8)[0]
+    text_request.request_id = "next-text"
+    scheduler.add_request(text_request)
+    assert text_request.request_id in scheduler.schedule().num_scheduled_tokens
+
+
+def test_example_connector_local_encoder_on_missing_cache(tmp_path):
+    config = ECTransferConfig(
+        ec_connector="ECExampleConnector",
+        ec_role="ec_consumer",
+        ec_connector_extra_config={"shared_storage_path": str(tmp_path)},
+    )
+    scheduler = create_scheduler(
+        max_num_batched_tokens=128, max_model_len=128, use_ec_connector=config
+    )
+    request = _make_encoder_instance_request(
+        scheduler, text_prefix=0, image_tokens=32, text_suffix=32
+    )
+    output = scheduler.schedule()
+    assert output.scheduled_encoder_inputs[request.request_id] == [0]
 
 
 def test_schedule_multimodal_requests():
@@ -2710,8 +2910,7 @@ def test_grammar_compile_error_finishes_only_request(async_grammar: bool):
 
 
 def test_abort_request_when_structured_output_fsm_cannot_advance():
-    scheduler = object.__new__(Scheduler)
-    scheduler.mixed_prefill_budget = Mock()
+    scheduler = create_scheduler(skip_tokenizer_init=True)
     sampling_params = SamplingParams(ignore_eos=True, max_tokens=4)
     sampling_params.update_from_generation_config({}, EOS_TOKEN_ID)
 
@@ -2725,53 +2924,18 @@ def test_abort_request_when_structured_output_fsm_cannot_advance():
     request.structured_output_request = Mock()
     request.structured_output_request.grammar = Mock(spec=StructuredOutputGrammar)
     request.structured_output_request.grammar.accept_tokens.return_value = False
-    request.status = RequestStatus.RUNNING
-    request.num_computed_tokens = request.num_tokens
+    scheduler.add_request(request)
+    output = scheduler.schedule()
+    assert output.num_scheduled_tokens == {request.request_id: 2}
 
-    scheduler.perf_metrics = None
-    scheduler.connector = None
-    scheduler.log_stats = False
-    scheduler.structured_output_manager = Mock()
-    scheduler.structured_output_manager.should_advance.return_value = True
+    manager = scheduler.structured_output_manager
+    manager.should_advance = Mock(return_value=True)
     # The scheduler strips reasoning tokens before handing them to the grammar;
     # pass them through so this test still checks what reaches accept_tokens.
-    scheduler.structured_output_manager.trim_reasoning_for_advance.side_effect = (
-        lambda _request, token_ids: token_ids
+    manager.trim_reasoning_for_advance = Mock(
+        side_effect=lambda _request, token_ids: token_ids
     )
-    scheduler.requests = {request.request_id: request}
-    scheduler.running = [request]
-    scheduler.waiting = Mock()
-    scheduler.kv_cache_manager = Mock()
-    scheduler.kv_cache_manager.take_events.return_value = None
-    scheduler.kv_event_publisher = Mock()
-    scheduler.finished_req_ids = set()
-    scheduler.finished_req_ids_dict = None
-    scheduler.grammar_compile_error_reqs = set()
-    scheduler.vllm_config = Mock()
-    scheduler.vllm_config.model_config.enable_return_routed_experts = False
-    scheduler.enable_return_routed_experts = False
-    scheduler.recompute_kv_load_failures = False
-    scheduler.make_stats = Mock(return_value=None)
-    scheduler.max_model_len = 128
-
-    def free_request(req: Request, delay_free_blocks: bool = False):
-        scheduler.finished_req_ids.add(req.request_id)
-        scheduler.requests.pop(req.request_id, None)
-        return None
-
-    scheduler._free_request = Mock(side_effect=free_request)
-
-    output = SchedulerOutput(
-        scheduled_new_reqs=[],
-        scheduled_cached_reqs=CachedRequestData.make_empty(),
-        num_scheduled_tokens={request.request_id: 1},
-        total_num_scheduled_tokens=1,
-        scheduled_encoder_inputs={},
-        scheduled_spec_decode_tokens={},
-        num_common_prefix_blocks=[],
-        finished_req_ids=set(),
-        free_encoder_mm_hashes=[],
-    )
+    scheduler._free_request = Mock(wraps=scheduler._free_request)
 
     model_runner_output = ModelRunnerOutput(
         req_ids=[request.request_id],
@@ -4620,3 +4784,1576 @@ def test_drafts_unused_with_async_placeholders():
     (request,) = create_requests(num_requests=1, num_tokens=16, max_tokens=3)
     request.num_output_placeholders = 2
     assert not scheduler._drafts_unused(request, 17, 3)
+
+
+def _make_encoder_instance_request(
+    scheduler, text_prefix=8, image_tokens=16, text_suffix=4
+):
+    # The scheduler fixture has no processor. Supply an encoder budget for
+    # the real scheduler's admission and cache accounting.
+    capacity = scheduler.scheduler_config.max_num_batched_tokens
+    scheduler.encoder_cache_manager = EncoderCacheManager(cache_size=capacity)
+    scheduler.max_num_encoder_input_tokens = capacity
+
+    (request,) = create_requests(
+        num_requests=1,
+        num_tokens=text_prefix + image_tokens + text_suffix,
+        max_tokens=16,
+        mm_hashes_list=[["img-hash-0"]],
+        mm_positions=[[PlaceholderRange(offset=text_prefix, length=image_tokens)]],
+    )
+    scheduler.add_request(request)
+    return request
+
+
+def test_encoder_instance_starts_with_prefix_caching_enabled():
+    scheduler = create_scheduler(
+        enable_prefix_caching=True,
+        use_ec_connector=True,
+        ec_role="ec_producer",
+        num_blocks=1,
+    )
+
+    assert not scheduler.kv_cache_config.kv_cache_groups
+    assert not scheduler.kv_cache_manager.enable_caching
+
+
+@pytest.fixture
+def make_ec_cpu_scheduler(monkeypatch):
+    monkeypatch.setenv("VLLM_USE_V2_MODEL_RUNNER", "1")
+    schedulers = []
+
+    def setup_nixl(delegate, config):
+        # Keep the real CPU allocator and admission logic, without a transport.
+        delegate._peer_host, delegate._peer_port = "localhost", 5601
+        delegate._transport = Mock(poll=lambda: {}, poll_dead=lambda: [])
+
+    monkeypatch.setattr(ECCPUScheduler, "_setup_nixl", setup_nixl)
+
+    def make(ec_role, cpu_blocks, *, nixl=False, runner_slots=8, **kwargs):
+        config = ECTransferConfig(
+            ec_connector="ECCPUConnector",
+            ec_role=ec_role,
+            ec_connector_extra_config={
+                # One block per fp16 encoder row for the OPT fixture.
+                "ec_cpu_bytes": cpu_blocks * 768 * 2,
+                "ec_enable_nixl": nixl,
+            },
+        )
+        config.mm_encoder_output_widths = {"image": 768}
+        kwargs.setdefault("max_num_seqs", 1)
+        scheduler = create_scheduler(use_ec_connector=config, **kwargs)
+        schedulers.append(scheduler)
+        manager = scheduler.encoder_cache_manager
+        manager.cache_size = runner_slots
+        manager.reset()
+        scheduler.max_num_encoder_input_tokens = runner_slots
+        return scheduler, scheduler.ec_connector.connector_scheduler
+
+    yield make
+
+    for scheduler in schedulers:
+        scheduler.shutdown()
+
+
+@pytest.mark.parametrize("ec_role", ["ec_producer", "ec_both"])
+def test_ec_producer_republishes_runner_hit_after_cpu_eviction(
+    make_ec_cpu_scheduler, ec_role
+):
+    scheduler, delegate = make_ec_cpu_scheduler(ec_role, cpu_blocks=2, nixl=True)
+    original, replacement, repeat, hot_repeat = create_requests(
+        num_requests=4,
+        num_tokens=8,
+        mm_hashes_list=[["image"], ["replacement"], ["image"], ["image"]],
+        mm_positions=[[PlaceholderRange(offset=0, length=n)] for n in (1, 2, 1, 1)],
+    )
+
+    def finish(output):
+        worker_output = make_empty_encoder_model_runner_output(output)
+        if ec_role == "ec_both":
+            worker_output.sampled_token_ids = [[EOS_TOKEN_ID]]
+        worker_output.ec_connector_output = ECConnectorOutput(
+            ec_connector_worker_meta=ECCPUWorkerMetadata(
+                completed_saves=list(output.ec_connector_metadata.saves)
+            )
+        )
+        return scheduler.update_from_output(output, worker_output)[0].outputs[0]
+
+    for request in (original, replacement):
+        scheduler.add_request(request)
+        output = scheduler.schedule()
+        assert output.scheduled_encoder_inputs == {request.request_id: [0]}
+        assert finish(output).finish_reason == FinishReason.STOP
+
+    assert delegate._cache.get("image") is None
+    assert scheduler.encoder_cache_manager.get_cached_num_encoder_embeds(repeat, 0) == 1
+    scheduler.add_request(repeat)
+    output = scheduler.schedule()
+    assert output.num_scheduled_tokens == {repeat.request_id: repeat.num_prompt_tokens}
+    assert output.scheduled_encoder_inputs == {}
+    assert output.ec_connector_metadata.loads == {}
+    assert output.ec_connector_metadata.saves.keys() == {"image"}
+    entry = delegate._cache.get("image")
+    assert entry is not None and not entry.ready
+    result = finish(output)
+    assert result.finish_reason == FinishReason.STOP
+    assert result.ec_transfer_params["image"]["peer_host"] == "localhost"
+    assert entry.ready
+
+    scheduler.add_request(hot_repeat)
+    output = scheduler.schedule()
+    assert output.scheduled_encoder_inputs == {}
+    assert output.ec_connector_metadata.saves == {}
+    assert output.ec_connector_metadata.loads == {}
+
+
+@pytest.mark.parametrize("cpu_blocks", [1, 2])
+def test_ec_republish_preserves_selected_cpu_load(make_ec_cpu_scheduler, cpu_blocks):
+    scheduler, delegate = make_ec_cpu_scheduler("ec_both", cpu_blocks)
+    (request,) = create_requests(
+        num_requests=1,
+        num_tokens=8,
+        mm_hashes_list=[["cpu-only", "runner-only"]],
+        mm_positions=[[PlaceholderRange(offset=i, length=1) for i in range(2)]],
+    )
+    for hash_ in ("cpu-only", "evictable")[:cpu_blocks]:
+        assert delegate._cache.alloc(hash_, 1, (1, 768)) is not None
+        delegate._cache.mark_ready(hash_)
+    manager = scheduler.encoder_cache_manager
+    manager.allocate(request, 1)
+    manager.free(request)
+    scheduler.add_request(request)
+    output = scheduler.schedule()
+    assert output.num_scheduled_tokens == {request.request_id: 8}
+    assert output.scheduled_encoder_inputs == {}
+    assert output.ec_connector_metadata.loads.keys() == {"cpu-only"}
+    assert output.ec_connector_metadata.saves.keys() == (
+        {"runner-only"} if cpu_blocks == 2 else set()
+    )
+
+
+@pytest.mark.parametrize("running", [False, True])
+def test_ec_local_save_keeps_same_request_cpu_load(make_ec_cpu_scheduler, running):
+    # The runner reserves a slot for the CPU hit and expects its load. Saving
+    # the request's local encode must not evict the hit before it is pinned.
+    # The region holds both outputs, as the startup floor ensures.
+    scheduler, delegate = make_ec_cpu_scheduler(
+        "ec_both", 2, max_num_batched_tokens=4 if running else 8
+    )
+    (request,) = create_requests(
+        num_requests=1,
+        num_tokens=8,
+        mm_hashes_list=[["local", "cpu-hit"]],
+        mm_positions=[[PlaceholderRange(offset=4 + i, length=1) for i in range(2)]],
+    )
+    # The hit is the oldest CPU entry, so FIFO eviction would take it first.
+    for hash_ in ("cpu-hit", "newer"):
+        assert delegate._cache.alloc(hash_, 1, (1, 768)) is not None
+        delegate._cache.mark_ready(hash_)
+    scheduler.add_request(request)
+    if running:
+        first = scheduler.schedule()
+        assert first.num_scheduled_tokens == {request.request_id: 4}
+        assert first.scheduled_encoder_inputs == {}
+
+    output = scheduler.schedule()
+    assert output.num_scheduled_tokens == {request.request_id: 4 if running else 8}
+    assert output.scheduled_encoder_inputs == {request.request_id: [0]}
+    assert output.ec_connector_metadata.loads.keys() == {"cpu-hit"}
+    assert output.ec_connector_metadata.saves.keys() == {"local"}
+
+
+@pytest.mark.parametrize("masked_prefix", [False, True])
+def test_ec_republish_waits_for_chunk_with_embeddings(
+    make_ec_cpu_scheduler, masked_prefix
+):
+    scheduler, _ = make_ec_cpu_scheduler(
+        "ec_both", cpu_blocks=4, max_num_batched_tokens=4, max_model_len=64
+    )
+    position = (
+        PlaceholderRange(
+            offset=2, length=4, is_embed=torch.tensor([False, False, True, True])
+        )
+        if masked_prefix
+        else PlaceholderRange(offset=4, length=2)
+    )
+    (request,) = create_requests(
+        num_requests=1,
+        num_tokens=8,
+        mm_hashes_list=[["image"]],
+        mm_positions=[[position]],
+    )
+    manager = scheduler.encoder_cache_manager
+    manager.allocate(request, 0)
+    manager.free(request)
+    scheduler.add_request(request)
+
+    first = scheduler.schedule()
+    assert first.num_scheduled_tokens == {request.request_id: 4}
+    assert first.scheduled_encoder_inputs == {}
+    assert first.ec_connector_metadata.saves == {}
+
+    second = scheduler.schedule()
+    assert second.num_scheduled_tokens == {request.request_id: 4}
+    assert second.scheduled_encoder_inputs == {}
+    assert second.ec_connector_metadata.loads == {}
+    assert second.ec_connector_metadata.saves.keys() == {"image"}
+
+
+@pytest.mark.parametrize("running", [False, True])
+def test_ec_consumer_reuses_runner_hit_after_cpu_eviction(
+    make_ec_cpu_scheduler, monkeypatch, running
+):
+    scheduler, delegate = make_ec_cpu_scheduler(
+        "ec_consumer",
+        cpu_blocks=1,
+        nixl=True,
+        max_num_batched_tokens=4 if running else 8,
+    )
+    original, repeat = create_requests(
+        num_requests=2,
+        num_tokens=8,
+        mm_hashes_list=[["image"], ["image"]],
+        mm_positions=[[PlaceholderRange(offset=4, length=1)]] * 2,
+    )
+    cache = delegate._cache
+    assert cache.alloc("image", 1) is not None
+    cache.mark_ready("image")
+    scheduler.encoder_cache_manager.allocate(original, 0)
+    scheduler.encoder_cache_manager.free(original)
+    assert cache.alloc("replacement", 1) is not None
+    assert cache.get("image") is None
+
+    repeat.mm_features[0].data = None
+    repeat.ec_transfer_params = {
+        "image": {
+            "peer_host": "localhost",
+            "peer_port": 5601,
+            "size_bytes": 1536,
+            "shape": [1, 768],
+        }
+    }
+    start_read = Mock(return_value=True)
+    monkeypatch.setattr(delegate, "_start_xfer", start_read)
+    # Exercise admission both before reaching the media and in a running step.
+    scheduler.add_request(repeat)
+    if running:
+        first = scheduler.schedule()
+        assert first.num_scheduled_tokens == {repeat.request_id: 4}
+        assert not scheduler.encoder_cache_manager.cached["image"]
+        assert first.scheduled_encoder_inputs == {}
+
+    output = scheduler.schedule()
+    assert output.num_scheduled_tokens == {repeat.request_id: 4 if running else 8}
+    assert output.scheduled_encoder_inputs == {}
+    assert output.ec_connector_metadata.loads == {}
+    assert scheduler.encoder_cache_manager.cached["image"] == {repeat.request_id}
+    start_read.assert_not_called()
+
+
+@pytest.mark.parametrize("source", ["remote", "cpu", "local"])
+def test_ec_consumer_schedules_evicted_local_runner_hit(
+    make_ec_cpu_scheduler, monkeypatch, source
+):
+    scheduler, delegate = make_ec_cpu_scheduler(
+        "ec_both" if source == "local" else "ec_consumer",
+        cpu_blocks=2,
+        nixl=source != "local",
+        runner_slots=2,
+    )
+    (request,) = create_requests(
+        num_requests=1,
+        num_tokens=8,
+        mm_hashes_list=[["new", "image"]],
+        mm_positions=[[PlaceholderRange(offset=i, length=1) for i in (0, 1)]],
+    )
+    (other,) = create_requests(
+        num_requests=1,
+        mm_hashes_list=[["other"]],
+        mm_positions=[[PlaceholderRange(offset=0, length=1)]],
+        req_ids=["other"],
+    )
+    manager = scheduler.encoder_cache_manager
+    manager.allocate(request, 1)
+    manager.free(request)
+    manager.allocate(other, 0)
+    manager.free(other)
+    request.ec_transfer_params = {"new": {}}
+    if source != "local":
+        request.mm_features[1].data = None
+        request.ec_transfer_params["image"] = {
+            "peer_host": "localhost",
+            "peer_port": 5601,
+            "size_bytes": 1536,
+            "shape": [1, 768],
+        }
+        for hash_ in ("new", "image") if source == "cpu" else ("new",):
+            assert delegate._cache.alloc(hash_, 1, (1, 768)) is not None
+            delegate._cache.mark_ready(hash_)
+
+    def allocate_read(hash_, info, blocks, shape):
+        assert delegate._cache.alloc(hash_, blocks, shape) is not None
+        return True
+
+    start_read = Mock(side_effect=allocate_read)
+    monkeypatch.setattr(delegate, "_start_xfer", start_read)
+    scheduler.add_request(request)
+
+    first = scheduler.schedule()
+    assert first.free_encoder_mm_hashes == (
+        ["image"] if source == "remote" else ["other"]
+    )
+    assert first.num_scheduled_tokens == {
+        request.request_id: 1 if source == "remote" else 8
+    }
+    assert first.scheduled_encoder_inputs == (
+        {request.request_id: [0, 1]} if source == "local" else {}
+    )
+    expected_loads = {"remote": {"new"}, "cpu": {"new", "image"}, "local": set()}
+    assert first.ec_connector_metadata.loads.keys() == expected_loads[source]
+    start_read.assert_not_called()
+
+    if source == "remote":
+        worker_output = make_empty_encoder_model_runner_output(first)
+        worker_output.ec_connector_output = ECConnectorOutput(
+            ec_connector_worker_meta=ECCPUWorkerMetadata(
+                completed_loads=[first.ec_connector_metadata.loads["new"][0]]
+            )
+        )
+        scheduler.update_from_output(first, worker_output)
+        second = scheduler.schedule()
+        assert second.num_scheduled_tokens == {}
+        start_read.assert_called_once_with(
+            "image", request.ec_transfer_params["image"], 1, (1, 768)
+        )
+        results = ConsumerSessionResults(
+            completed={"image"},
+            tombstoned=set(),
+            quarantined=set(),
+            retryable=set(),
+            settled=[],
+        )
+        delegate._process_session_results(
+            ("localhost", 5601), Mock(take_results=lambda: results)
+        )
+        third = scheduler.schedule()
+        assert third.num_scheduled_tokens == {request.request_id: 7}
+        assert third.scheduled_encoder_inputs == {}
+        assert third.ec_connector_metadata.loads.keys() == {"image"}
+
+
+def test_prefill_schedules_placeholder_tokens_without_encoder_embeddings():
+    scheduler = create_scheduler(max_num_batched_tokens=48)
+    (request,) = create_requests(
+        num_requests=1,
+        num_tokens=128,
+        mm_positions=[
+            [
+                PlaceholderRange(
+                    offset=32,
+                    length=32,
+                    is_embed=torch.tensor([False] * 16 + [True] * 16),
+                ),
+            ]
+        ],
+    )
+    scheduler.add_request(request)
+    output = scheduler.schedule()
+    assert output.num_scheduled_tokens == {request.request_id: 48}
+    assert output.scheduled_encoder_inputs == {}
+
+
+def test_encoder_instance_defers_stop_until_prompt_is_consumed(monkeypatch):
+    """A queued step may still be encoding the image when an earlier step ends."""
+    scheduler = create_scheduler(
+        max_num_seqs=8,
+        max_num_batched_tokens=1024,
+        use_ec_connector=True,
+        ec_role="ec_producer",
+        async_scheduling=True,
+    )
+    request = _make_encoder_instance_request(scheduler)
+    req_id = request.request_id
+
+    # Encoder budget is exhausted for the first step.
+    with monkeypatch.context() as m:
+        m.setattr(scheduler.encoder_cache_manager, "can_allocate", lambda *_: False)
+        first = scheduler.schedule()
+    assert first.num_scheduled_tokens[req_id] == 8
+    assert not first.scheduled_encoder_inputs.get(req_id)
+
+    second = scheduler.schedule()
+    assert second.scheduled_encoder_inputs[req_id] == [0]
+    assert request.num_computed_tokens == request.num_prompt_tokens
+    assert request.num_output_placeholders == 0
+
+    scheduler.update_from_output(first, make_empty_encoder_model_runner_output(first))
+    assert not request.is_finished()
+    assert request.num_output_tokens == 0
+
+    scheduler.update_from_output(second, make_empty_encoder_model_runner_output(second))
+    assert request.status == RequestStatus.FINISHED_STOPPED
+    assert request.num_output_tokens == 0
+
+
+def test_encoder_instance_finishes_request_once_prompt_is_consumed():
+    """An unblocked encoder request finishes in one step with no sampled token."""
+    scheduler = create_scheduler(
+        max_num_seqs=8,
+        max_num_batched_tokens=1024,
+        use_ec_connector=True,
+        ec_role="ec_producer",
+    )
+    request = _make_encoder_instance_request(scheduler)
+    req_id = request.request_id
+
+    output = scheduler.schedule()
+    assert output.scheduled_encoder_inputs[req_id] == [0]
+    assert output.num_scheduled_tokens[req_id] == request.num_prompt_tokens
+
+    scheduler.update_from_output(output, make_empty_encoder_model_runner_output(output))
+    assert request.status == RequestStatus.FINISHED_STOPPED
+    assert request.num_output_tokens == 0
+
+
+@pytest.mark.parametrize("ec_role", ["ec_producer", "ec_consumer"])
+def test_encoder_input_skipped_when_connector_already_has_the_item(
+    ec_role, monkeypatch
+):
+    scheduler = create_scheduler(
+        max_num_seqs=8,
+        max_num_batched_tokens=1024,
+        use_ec_connector=True,
+        ec_role=ec_role,
+    )
+    request = _make_encoder_instance_request(scheduler)
+    monkeypatch.setattr(scheduler.ec_connector, "has_cache_item", lambda _: True)
+
+    output = scheduler.schedule()
+
+    assert output.num_scheduled_tokens[request.request_id] > 0
+    assert not output.scheduled_encoder_inputs.get(request.request_id)
+
+
+def test_encoder_only_prompt_longer_than_budget_is_chunked():
+    scheduler = create_scheduler(
+        max_num_batched_tokens=768,
+        max_model_len=2048,
+        use_ec_connector=True,
+        ec_role="ec_producer",
+    )
+    # EngineCore disables chunked prefill for models without KV cache.
+    scheduler.scheduler_config.enable_chunked_prefill = False
+    request = _make_encoder_instance_request(
+        scheduler, text_prefix=100, image_tokens=600, text_suffix=1200
+    )
+    req_id = request.request_id
+    for expected_tokens, expected_encoder_inputs in [
+        (768, [0]),
+        (768, []),
+        (364, []),
+    ]:
+        output = scheduler.schedule()
+        assert output.num_scheduled_tokens[req_id] == expected_tokens
+        assert (
+            output.scheduled_encoder_inputs.get(req_id, []) == expected_encoder_inputs
+        )
+        scheduler.update_from_output(
+            output, make_empty_encoder_model_runner_output(output)
+        )
+
+    assert request.status == RequestStatus.FINISHED_STOPPED
+
+
+def test_ec_idle_nixl_producer_exits_on_shutdown(make_ec_cpu_scheduler):
+    from vllm.v1.engine.core import EngineCoreProc, EngineShutdownState
+
+    scheduler, _ = make_ec_cpu_scheduler("ec_producer", cpu_blocks=2, nixl=True)
+    core = object.__new__(EngineCoreProc)
+    core.scheduler = scheduler
+    core.vllm_config = scheduler.vllm_config
+    core.shutdown_state = EngineShutdownState.RUNNING
+    core.engines_running = False
+    core.batch_queue = None
+
+    assert core.has_work()
+    core.request_shutdown()
+    assert not core._handle_shutdown()
+
+
+def _ec_media_request(request_id, *images, peer="encoder"):
+    (request,) = create_requests(
+        num_requests=1,
+        req_ids=[request_id],
+        num_tokens=8,
+        mm_hashes_list=[list(images)],
+        mm_positions=[
+            [PlaceholderRange(offset=i, length=1) for i in range(len(images))]
+        ],
+    )
+    request.ec_transfer_params = {
+        image: {
+            "peer_host": peer,
+            "peer_port": 1,
+            "size_bytes": 1536,
+            "shape": [1, 768],
+        }
+        for image in images
+    }
+    return request
+
+
+def _ec_test_sessions(delegate, *hosts):
+    data = Mock()
+    data.add_remote_peer.return_value = "producer"
+    data.check_xfer_state.return_value = "DONE"
+    data.xfer_in_flight.return_value = False
+    data.region_in_use.return_value = False
+    delegate._data = data
+    delegate._compat_hash = "compat"
+    delegate._ack_timeout_s = 30
+    delegate._requires_remote = True
+    delegate._transport.poll = Mock(return_value={})
+    for host in hosts:
+        addr = (host, 1)
+        delegate._sessions[addr] = ConsumerSession(
+            addr, MagicMock(), delegate._transport, data, "compat"
+        )
+
+
+def _ec_ack(delegate, host, image, status=XferStatus.OK):
+    addr = (host, 1)
+    transfer = delegate._sessions[addr]._xfers[image]
+    delegate._transport.poll.return_value = {
+        addr: [
+            msgspec.msgpack.encode(
+                XferAck(
+                    mm_hash=image,
+                    status=status,
+                    session_id=transfer.consumer_session_id,
+                    src_block_indices=[0],
+                    agent_metadata=b"agent",
+                    mem_descriptor=b"desc",
+                )
+            )
+        ]
+    }
+
+
+def _ec_update(scheduler, output):
+    return scheduler.update_from_output(
+        output, make_empty_encoder_model_runner_output(output)
+    )
+
+
+@pytest.mark.parametrize("nixl", [False, True], ids=["mmap", "nixl"])
+def test_ec_consumer_missing_embedding_fails_only_that_request(
+    make_ec_cpu_scheduler, monkeypatch, nixl
+):
+    # The scheduler fixture uses OPT. Model a consumer without a vision tower.
+    monkeypatch.setattr(
+        "vllm.distributed.ec_transfer.ec_connector.cpu.scheduler."
+        "consumer_cannot_encode_locally",
+        lambda config: True,
+    )
+    scheduler, _ = make_ec_cpu_scheduler(
+        "ec_consumer", 2, nixl=nixl, async_scheduling=True
+    )
+    image_request = _ec_media_request("missing", "image")
+    image_request.ec_transfer_params = None
+    (text_request,) = create_requests(1, num_tokens=4, max_tokens=1, req_ids=["text"])
+    scheduler.add_request(image_request)
+    scheduler.add_request(text_request)
+
+    output = scheduler.schedule()
+    assert output.num_scheduled_tokens == {"text": 4}
+    assert not output.scheduled_encoder_inputs
+    assert not output.ec_connector_metadata.loads
+
+    outputs = scheduler.update_from_output(
+        output,
+        ModelRunnerOutput(
+            req_ids=["text"], req_id_to_index={"text": 0}, sampled_token_ids=[[42]]
+        ),
+    )
+    by_request = {result.request_id: result for result in outputs[0].outputs}
+    assert by_request["missing"].finish_reason == FinishReason.ERROR
+    assert by_request["missing"].stop_reason == (
+        "Required multimodal encoder embeddings are unavailable."
+    )
+    assert by_request["text"].finish_reason == FinishReason.LENGTH
+    assert by_request["text"].new_token_ids == [42]
+    assert not scheduler.requests
+
+
+def test_ec_post_read_failure_finishes_only_that_request(make_ec_cpu_scheduler):
+    scheduler, delegate = make_ec_cpu_scheduler("ec_consumer", 2, nixl=True)
+    _ec_test_sessions(delegate, "encoder")
+    request = _ec_media_request("read", "image")
+    scheduler.add_request(request)
+    first = scheduler.schedule()
+    assert not first.num_scheduled_tokens
+    _ec_update(scheduler, first)
+
+    _ec_ack(delegate, "encoder", "image")
+    delegate._data.post_read.side_effect = RuntimeError("peer disconnected before POST")
+    output = scheduler.schedule()
+    assert not output.num_scheduled_tokens
+    assert (
+        _ec_update(scheduler, output)[0].outputs[0].finish_reason == FinishReason.ERROR
+    )
+    assert not delegate._cache.has_held_entries()
+    (text_request,) = create_requests(num_requests=1, num_tokens=4, req_ids=["text"])
+    scheduler.add_request(text_request)
+    assert scheduler.schedule().num_scheduled_tokens == {"text": 4}
+
+
+def test_ec_missing_address_after_runner_eviction_fails_request(make_ec_cpu_scheduler):
+    scheduler, delegate = make_ec_cpu_scheduler(
+        "ec_consumer", 2, nixl=True, runner_slots=2, async_scheduling=True
+    )
+    free_kv_blocks = scheduler.kv_cache_manager.block_pool.get_num_free_blocks()
+    delegate._requires_remote = True
+    request = _ec_media_request("read", "from-cpu", "runner-hit")
+    request.ec_transfer_params = None
+    filler = _ec_media_request("filler", "filler")
+    manager = scheduler.encoder_cache_manager
+    manager.allocate(request, 1)
+    manager.free(request)
+    manager.allocate(filler, 0)
+    manager.free(filler)
+    assert delegate._cache.alloc("from-cpu", 1, (1, 768)) is not None
+    delegate._cache.mark_ready("from-cpu")
+
+    scheduler.add_request(request)
+    first = scheduler.schedule()
+    assert not first.scheduled_encoder_inputs
+    assert first.ec_connector_metadata.loads.keys() == {"from-cpu"}
+    assert first.num_scheduled_tokens == {"read": 1}
+    # Async scheduling queues the next step before collecting the previous one.
+    second = scheduler.schedule()
+    assert not second.scheduled_encoder_inputs
+    assert not second.num_scheduled_tokens
+    results = [
+        result
+        for output in (first, second)
+        for engine_outputs in _ec_update(scheduler, output).values()
+        for result in engine_outputs.outputs
+    ]
+    assert [result.finish_reason for result in results] == [FinishReason.ERROR]
+    assert not scheduler.requests
+    assert scheduler.kv_cache_manager.block_pool.get_num_free_blocks() == (
+        free_kv_blocks
+    )
+    assert not any(manager.cached.values())
+
+
+def test_ec_late_nack_does_not_fail_another_peers_request(make_ec_cpu_scheduler):
+    scheduler, delegate = make_ec_cpu_scheduler("ec_consumer", 2, nixl=True)
+    _ec_test_sessions(delegate, "encoder-one", "encoder-two")
+    cancelled = _ec_media_request("cancelled", "image", peer="encoder-one")
+    healthy = _ec_media_request("healthy", "image", peer="encoder-two")
+    scheduler.add_request(cancelled)
+    _ec_update(scheduler, scheduler.schedule())
+    scheduler.finish_requests(cancelled.request_id, RequestStatus.FINISHED_ABORTED)
+
+    scheduler.add_request(healthy)
+    _ec_ack(delegate, "encoder-one", "image", XferStatus.NACK_MISSING)
+    second = scheduler.schedule()
+    assert not second.num_scheduled_tokens
+    assert all(not result.outputs for result in _ec_update(scheduler, second).values())
+    delegate._sessions[("encoder-two", 1)]._zmq.send.assert_called_once()
+
+    _ec_ack(delegate, "encoder-two", "image")
+    third = scheduler.schedule()
+    assert third.num_scheduled_tokens == {"healthy": healthy.num_prompt_tokens}
+    assert not third.scheduled_encoder_inputs
+    assert third.ec_connector_metadata.loads.keys() == {"image"}
+
+
+def test_ec_oversized_producer_item_fails_request(make_ec_cpu_scheduler):
+    # ec_both admits a request only once the region holds its outputs, and
+    # the startup floor sizes the region for one request
+    # (test_host_ec_region_holds_one_request).
+    scheduler, delegate = make_ec_cpu_scheduler("ec_producer", 1, nixl=True)
+    scheduler.vllm_config.ec_transfer_config.mm_encoder_output_widths["image"] = 1536
+    (request,) = create_requests(
+        num_requests=1,
+        num_tokens=8,
+        mm_hashes_list=[["large-image"]],
+        mm_positions=[[PlaceholderRange(offset=0, length=1)]],
+    )
+    scheduler.add_request(request)
+    output = scheduler.schedule()
+    assert not output.scheduled_encoder_inputs
+    (result,) = _ec_update(scheduler, output)[0].outputs
+    assert result.finish_reason == FinishReason.ERROR
+    # Only consumer-only instances report missing embeddings.
+    assert result.stop_reason is None
+    assert not delegate._cache.has_held_entries()
+
+
+def test_ec_consumer_cannot_admit_two_images_over_cpu_capacity(make_ec_cpu_scheduler):
+    # The region holds the request's three blocks, but one is being written.
+    scheduler, delegate = make_ec_cpu_scheduler(
+        "ec_consumer", 3, nixl=True, max_num_batched_tokens=1
+    )
+    _ec_test_sessions(delegate, "encoder")
+    assert delegate._cache.alloc("other", 1, (1, 768)) is not None
+    request = _ec_media_request("both", "image-a", "image-b")
+    request.ec_transfer_params["image-a"].update(size_bytes=3072, shape=[1, 1536])
+    scheduler.add_request(request)
+    send = delegate._sessions[("encoder", 1)]._zmq.send
+
+    # The request waits without starting a read or holding a block.
+    output = scheduler.schedule()
+    assert not output.num_scheduled_tokens
+    assert all(not result.outputs for result in _ec_update(scheduler, output).values())
+    send.assert_not_called()
+    assert delegate._cache.num_held_entries() == 1
+
+    # Once the other entry is ready to evict, both reads start.
+    delegate._cache.mark_ready("other")
+    output = scheduler.schedule()
+    assert all(not result.outputs for result in _ec_update(scheduler, output).values())
+    assert send.call_count == 2
+    assert delegate._cache.get("other") is None
+
+
+def _ec_image_request(request_id, image, rows, text_before=0, text_after=4):
+    (request,) = create_requests(
+        num_requests=1,
+        req_ids=[request_id],
+        num_tokens=text_before + rows + text_after,
+        mm_hashes_list=[[image]],
+        mm_positions=[[PlaceholderRange(offset=text_before, length=rows)]],
+    )
+    return request
+
+
+def _ec_fill_runner_cache(scheduler, rows):
+    """Hold ``rows`` slots of the main encoder cache, as a running request's
+    input would: a request's image that does not fit waits there, and the
+    request computes only its text before it."""
+    holder = _ec_image_request("holder", "holder", rows)
+    scheduler.encoder_cache_manager.allocate(holder, 0)
+    return holder
+
+
+@pytest.mark.parametrize("cpu_blocks, admitted", [(7, False), (4 + 16, True)])
+def test_ec_region_at_the_floor_admits_two_new_videos(
+    make_ec_cpu_scheduler, cpu_blocks, admitted
+):
+    # Image limit 1, video limit 2 and a 4-row encoder cache; the profile
+    # took 1 row per item, but a video that is not resized has 4. A floor
+    # from the profile, 4 + 1 + 2 x 1 = 7 blocks, leaves a request of two
+    # different videos waiting for ever once the hot item X, loaded and done
+    # with, stays pinned until the encoder cache evicts it. The startup
+    # check asks for the cache plus the context, 4 + 16.
+    scheduler, delegate = make_ec_cpu_scheduler(
+        "ec_both", cpu_blocks, runner_slots=4, max_model_len=16
+    )
+    assert delegate._cache.alloc("X", 4, (4, 768)) is not None
+    delegate._cache.mark_ready("X")
+    hot = _ec_image_request("hot", "X", 4)
+    scheduler.add_request(hot)
+    output = scheduler.schedule()
+    assert output.ec_connector_metadata.loads.keys() == {"X"}
+    runner_output = make_empty_encoder_model_runner_output(output)
+    runner_output.sampled_token_ids = [[EOS_TOKEN_ID]]
+    scheduler.update_from_output(output, runner_output)
+    assert not scheduler.requests and "X" in delegate._resident
+
+    (request,) = create_requests(
+        num_requests=1,
+        req_ids=["next"],
+        num_tokens=12,
+        mm_hashes_list=[["Y", "Z"]],
+        mm_positions=[[PlaceholderRange(offset=i, length=4) for i in (0, 4)]],
+    )
+    scheduler.add_request(request)
+    for _ in range(3):
+        output = scheduler.schedule()
+        if output.num_scheduled_tokens:
+            break
+        _ec_update(scheduler, output)
+    if admitted:
+        assert output.num_scheduled_tokens == {"next": 4}
+        assert output.scheduled_encoder_inputs == {"next": [0]}
+        assert output.ec_connector_metadata.saves.keys() == {"Y"}
+    else:
+        assert not output.num_scheduled_tokens
+
+
+def test_ec_host_hit_is_not_held_back_by_a_reservation(make_ec_cpu_scheduler):
+    # 20 blocks: 8 being written, and a ready 4-block entry B hits. A arrives
+    # first and needs 12; its image waits for the encoder cache, so A only
+    # computes its text and keeps its reservation. B needs no new blocks and
+    # loads its hit in the same step.
+    scheduler, delegate = make_ec_cpu_scheduler(
+        "ec_both", 20, runner_slots=16, max_num_seqs=2
+    )
+    assert delegate._cache.alloc("writing", 8, (8, 768)) is not None
+    assert delegate._cache.alloc("hit", 4, (4, 768)) is not None
+    delegate._cache.mark_ready("hit")
+    _ec_fill_runner_cache(scheduler, 12)
+    first = _ec_image_request("A", "image-a", 12, text_before=4)
+    hit = _ec_image_request("B", "hit", 4)
+    scheduler.add_request(first)
+    scheduler.add_request(hit)
+
+    output = scheduler.schedule()
+    assert output.num_scheduled_tokens == {"A": 4, "B": 8}
+    assert output.scheduled_encoder_inputs == {}
+    assert output.ec_connector_metadata.loads.keys() == {"hit"}
+
+
+def test_ec_preempted_request_keeps_its_place_for_host_blocks(
+    make_ec_cpu_scheduler,
+):
+    # 20 blocks, 8 of them being written. A arrives first and needs 12; its
+    # image waits for the encoder cache, so A computes only its text. B
+    # arrives later, needs 8, and waits beside the queue. A reset preempts A
+    # back to the waiting queue; the blocks it was admitted for go to A, not
+    # to B, which was skipped earlier.
+    scheduler, delegate = make_ec_cpu_scheduler(
+        "ec_both", 20, runner_slots=12, max_num_seqs=2
+    )
+    assert delegate._cache.alloc("writing", 8, (8, 768)) is not None
+    holder = _ec_fill_runner_cache(scheduler, 12)
+    first = _ec_image_request("A", "image-a", 12, text_before=4)
+    later = _ec_image_request("B", "image-b", 8)
+    first.arrival_time, later.arrival_time = 1.0, 2.0
+    scheduler.add_request(first)
+    scheduler.add_request(later)
+
+    output = scheduler.schedule()
+    assert output.num_scheduled_tokens == {"A": 4}
+    assert scheduler.skipped_waiting.peek_request() is later
+    _ec_update(scheduler, output)
+
+    assert scheduler.reset_prefix_cache(reset_running_requests=True)
+    assert scheduler.waiting.peek_request() is first
+    scheduler.encoder_cache_manager.free(holder)
+
+    output = scheduler.schedule()
+    assert output.num_scheduled_tokens == {"A": 20}
+    assert output.scheduled_encoder_inputs == {"A": [0]}
+    assert output.ec_connector_metadata.saves.keys() == {"image-a"}
+
+
+def test_ec_text_head_does_not_let_a_later_request_take_host_blocks(
+    make_ec_cpu_scheduler,
+):
+    # 36 blocks, 24 of them being written. Text T and image request A arrive
+    # first; A computes only its text before the image, and B, later, waits
+    # beside the queue. A reset puts T and A back in the waiting queue: T
+    # goes first, then A takes the 12 free blocks, not B.
+    scheduler, delegate = make_ec_cpu_scheduler(
+        "ec_both", 36, runner_slots=12, max_num_seqs=3
+    )
+    assert delegate._cache.alloc("writing", 24, (24, 768)) is not None
+    holder = _ec_fill_runner_cache(scheduler, 12)
+    (text,) = create_requests(num_requests=1, req_ids=["T"], num_tokens=8)
+    first = _ec_image_request("A", "image-a", 12, text_before=4)
+    later = _ec_image_request("B", "image-b", 8)
+    text.arrival_time, first.arrival_time, later.arrival_time = 1.0, 2.0, 3.0
+    for request in (text, first, later):
+        scheduler.add_request(request)
+
+    output = scheduler.schedule()
+    assert output.num_scheduled_tokens == {"T": 8, "A": 4}
+    assert scheduler.skipped_waiting.peek_request() is later
+    _ec_update(scheduler, output)
+
+    assert scheduler.reset_prefix_cache(reset_running_requests=True)
+    assert scheduler.waiting.peek_request() is text
+    scheduler.encoder_cache_manager.free(holder)
+
+    output = scheduler.schedule()
+    assert output.num_scheduled_tokens == {"T": 8, "A": 20}
+    assert output.ec_connector_metadata.saves.keys() == {"image-a"}
+
+
+def test_ec_text_head_lets_a_settled_lane_request_finish(make_ec_cpu_scheduler):
+    # 31 free KV blocks of 16 tokens. Text T arrives first and holds 11; R's
+    # 320-token prompt is prefilled by the lane into 20. T's decode needs a
+    # 12th block and is preempted. T heads the waiting queue by arrival and
+    # does not fit; R, settled with its blocks, finishes first, then T runs.
+    from vllm.config import PrefillLaneConfig
+    from vllm.v1.core.sched.lane import PrefillLaneScheduler
+    from vllm.v1.lane.jobs import LaneReport
+
+    scheduler, _ = make_ec_cpu_scheduler(
+        "ec_both",
+        1000,
+        max_num_seqs=2,
+        num_blocks=32,
+        max_model_len=400,
+        enable_prefix_caching=True,
+    )
+    config = PrefillLaneConfig(enabled=True, min_prompt_tokens=300, multimodal=True)
+    config.resolve({})
+    scheduler.vllm_config.prefill_lane_config = config
+    scheduler.lane = PrefillLaneScheduler(
+        scheduler.vllm_config,
+        mamba_align=False,
+        mamba_state_block_size=16,
+        use_eagle=False,
+    )
+    scheduler.lane.ec_connector = scheduler.ec_connector
+    scheduler.lane.encoder_cache_manager = scheduler.encoder_cache_manager
+    (text,) = create_requests(1, 175, req_ids=["T"], max_tokens=10)
+    (_, lane_request) = create_requests(
+        2,
+        320,
+        req_ids=["unused", "R"],
+        max_tokens=1,
+        mm_hashes_list=[["unused-image"], ["image"]],
+        mm_positions=[[PlaceholderRange(offset=100, length=4)]] * 2,
+    )
+    text.arrival_time, lane_request.arrival_time = 1.0, 2.0
+    scheduler.add_request(text)
+
+    scheduled = []
+    for step in range(5):
+        if step == 1:
+            scheduler.add_request(lane_request)
+        output = scheduler.schedule()
+        scheduled.append(dict(output.num_scheduled_tokens))
+        worker_output = make_empty_encoder_model_runner_output(output)
+        # A copy: an empty step returns the shared empty output.
+        worker_output = dataclasses.replace(
+            worker_output, sampled_token_ids=[[7] for _ in worker_output.req_ids]
+        )
+        if step == 1:
+            (job,) = output.lane_jobs
+        if step == 2:
+            assert scheduler.waiting.peek_request() is text
+            worker_output.lane_report = LaneReport(finished={job.job_id})
+            worker_output.ec_connector_output = ECConnectorOutput(
+                ec_connector_worker_meta=ECCPUWorkerMetadata(completed_saves=["image"])
+            )
+        scheduler.update_from_output(output, worker_output)
+
+    assert scheduled == [{"T": 175}, {"T": 1}, {}, {"R": 1}, {"T": 1}]
+
+
+def _ec_state_aligned_lane(make_ec_cpu_scheduler, ec_role, **kwargs):
+    # 31 free KV blocks of 16 tokens, a 32-token state boundary for the lane
+    # and --no-scheduler-reserve-full-isl.
+    from vllm.config import PrefillLaneConfig
+    from vllm.v1.core.sched.lane import PrefillLaneScheduler
+    from vllm.v1.lane import lane_encodes_for_main
+
+    scheduler, delegate = make_ec_cpu_scheduler(
+        ec_role,
+        408,
+        max_num_seqs=3,
+        num_blocks=32,
+        max_model_len=400,
+        enable_prefix_caching=True,
+        **kwargs,
+    )
+    config = PrefillLaneConfig(enabled=True, min_prompt_tokens=300, multimodal=True)
+    config.resolve({})
+    scheduler.vllm_config.prefill_lane_config = config
+    scheduler.lane = PrefillLaneScheduler(
+        scheduler.vllm_config,
+        mamba_align=True,
+        mamba_state_block_size=32,
+        use_eagle=False,
+    )
+    # As the scheduler wires its own lane.
+    scheduler.lane.ec_connector = scheduler.ec_connector
+    scheduler.lane.encodes_to_host = lane_encodes_for_main(scheduler.vllm_config)
+    scheduler.scheduler_reserve_full_isl = False
+    return scheduler, delegate
+
+
+def _ec_lane_step(scheduler, finished=(), saves=()):
+    from vllm.v1.lane.jobs import LaneReport
+
+    output = scheduler.schedule()
+    worker_output = make_empty_encoder_model_runner_output(output)
+    # A copy: an empty step returns the shared empty output.
+    worker_output = dataclasses.replace(
+        worker_output, sampled_token_ids=[[7] for _ in worker_output.req_ids]
+    )
+    if finished:
+        worker_output.lane_report = LaneReport(finished=set(finished))
+    if saves:
+        worker_output.ec_connector_output = ECConnectorOutput(
+            ec_connector_worker_meta=ECCPUWorkerMetadata(completed_saves=list(saves))
+        )
+    scheduler.update_from_output(output, worker_output)
+    return output
+
+
+def test_ec_encode_only_lane_request_is_not_a_kv_holder(make_ec_cpu_scheduler):
+    # T holds 11 blocks and is preempted. E (prompt logprobs) is only encoded
+    # by the lane and holds no KV; R is prefilled by the lane into 20 blocks.
+    # Only R counts as a holder: it finishes first, then T and E run.
+    scheduler, _ = _ec_state_aligned_lane(make_ec_cpu_scheduler, "ec_both")
+    scheduler.lane.multimodal_max_jobs = 2
+    (text,) = create_requests(1, 175, req_ids=["T"], max_tokens=10)
+    (_, lane_request) = create_requests(
+        2,
+        336,
+        req_ids=["unused", "R"],
+        max_tokens=1,
+        mm_hashes_list=[["unused-image"], ["image"]],
+        mm_positions=[[PlaceholderRange(offset=100, length=1)]] * 2,
+    )
+    encode = create_requests(
+        3,
+        176,
+        req_ids=["unused", "also-unused", "E"],
+        max_tokens=1,
+        prompt_logprobs=1,
+        mm_hashes_list=[["u"], ["v"], ["encode"]],
+        mm_positions=[[PlaceholderRange(offset=100, length=1)]] * 3,
+    )[2]
+    text.arrival_time, encode.arrival_time, lane_request.arrival_time = 1, 2, 3
+    scheduler.add_request(text)
+    assert _ec_lane_step(scheduler).num_scheduled_tokens == {"T": 175}
+    scheduler.add_request(encode)
+    scheduler.add_request(lane_request)
+    jobs = _ec_lane_step(scheduler).lane_jobs
+    assert [job.end for job in jobs] == [0, 320]
+    assert encode not in scheduler._inflight_prefills
+    _ec_lane_step(
+        scheduler, finished=[job.job_id for job in jobs], saves=["encode", "image"]
+    )
+    assert scheduler.lane.settled(encode) and scheduler.lane.settled(lane_request)
+    # Preempted T released its blocks; it holds none until it runs again.
+    assert text.status == RequestStatus.PREEMPTED
+    assert not scheduler.kv_cache_manager.holds_blocks("T")
+    assert not scheduler.kv_cache_manager.holds_blocks("E")
+    assert scheduler.kv_cache_manager.holds_blocks("R")
+    assert _ec_lane_step(scheduler).num_scheduled_tokens == {"R": 16}
+    assert _ec_lane_step(scheduler).num_scheduled_tokens == {"T": 17, "E": 176}
+
+
+def test_ec_requeued_lane_prefill_stays_a_kv_holder(make_ec_cpu_scheduler):
+    # Consumer R is prefilled by the lane to 320 of 336 tokens while T decodes.
+    # A's chunked prefill uses the step's prefill-pressure budget, so R goes
+    # back to WAITING with its 20 blocks. It runs before C, which arrived later.
+    scheduler, delegate = _ec_state_aligned_lane(
+        make_ec_cpu_scheduler,
+        "ec_consumer",
+        nixl=True,
+        prefill_pressure_token_budget=32,
+    )
+    assert delegate._cache.alloc("tail", 1, (1, 768)) is not None
+    delegate._cache.mark_ready("tail")
+
+    (text,) = create_requests(1, 30, req_ids=["T"], max_tokens=10)
+    prefill = create_requests(3, 96, req_ids=["u", "v", "A"], max_tokens=10)[2]
+    (_, lane_request) = create_requests(
+        2,
+        336,
+        req_ids=["unused", "R"],
+        max_tokens=1,
+        mm_hashes_list=[["unrelated"], ["tail"]],
+        mm_positions=[[PlaceholderRange(offset=330, length=1)]] * 2,
+    )
+    later = create_requests(4, 64, req_ids=["u", "v", "w", "C"], max_tokens=10)[3]
+    text.arrival_time, prefill.arrival_time = 1, 2
+    lane_request.arrival_time, later.arrival_time = 3, 4
+    scheduler.add_request(text)
+    assert _ec_lane_step(scheduler).num_scheduled_tokens == {"T": 30}
+    scheduler.add_request(prefill)
+    scheduler.add_request(lane_request)
+    output = _ec_lane_step(scheduler)
+    assert output.num_scheduled_tokens == {"T": 1, "A": 32}
+    (job,) = output.lane_jobs
+    assert job.end == 320
+    _ec_lane_step(scheduler, finished=[job.job_id])
+    scheduler.add_request(later)
+    assert _ec_lane_step(scheduler).num_scheduled_tokens == {"T": 1, "A": 32}
+    assert lane_request.status == RequestStatus.WAITING
+    assert lane_request.num_computed_tokens == 320
+    assert scheduler.kv_cache_manager.holds_blocks("R")
+    scheduled = _ec_lane_step(scheduler).num_scheduled_tokens
+    assert scheduled["R"] == 16 and "C" not in scheduled
+    assert "C" in _ec_lane_step(scheduler).num_scheduled_tokens
+
+
+def test_ec_resumed_streaming_session_is_a_kv_holder(make_ec_cpu_scheduler):
+    # 31 blocks. Text streaming session S holds 11 blocks between turns. T,
+    # which arrived before R, waits for a remote read while the lane prefills
+    # R into 20 blocks. Nothing is free once T's read lands: S resumes on its
+    # own blocks first, then R finishes and T runs.
+    from vllm.config import PrefillLaneConfig
+    from vllm.v1.core.sched.lane import PrefillLaneScheduler
+
+    scheduler, delegate = make_ec_cpu_scheduler(
+        "ec_consumer",
+        408,
+        nixl=True,
+        max_num_seqs=3,
+        num_blocks=32,
+        max_model_len=400,
+        enable_prefix_caching=True,
+    )
+    config = PrefillLaneConfig(enabled=True, min_prompt_tokens=300)
+    config.resolve({})
+    scheduler.vllm_config.prefill_lane_config = config
+    scheduler.lane = PrefillLaneScheduler(
+        scheduler.vllm_config,
+        mamba_align=False,
+        mamba_state_block_size=16,
+        use_eagle=False,
+    )
+    scheduler.lane.ec_connector = scheduler.ec_connector
+    assert scheduler.kv_cache_manager.admission_ledger is None
+    _ec_test_sessions(delegate, "encoder")
+    (session,) = create_requests(1, 159, req_ids=["S"], max_tokens=3)
+    session.resumable = True
+    (_, text) = create_requests(
+        2,
+        192,
+        req_ids=["unused", "T"],
+        max_tokens=1,
+        mm_hashes_list=[[], ["cold"]],
+        mm_positions=[[], [PlaceholderRange(offset=100, length=1)]],
+    )
+    text.ec_transfer_params = _ec_media_request("meta-t", "cold").ec_transfer_params
+    (_, _, lane_request) = create_requests(
+        3, 321, req_ids=["unused", "unused2", "R"], max_tokens=1
+    )
+    session.arrival_time, text.arrival_time, lane_request.arrival_time = 1, 2, 3
+
+    scheduler.add_request(session)
+    assert _ec_lane_step(scheduler).num_scheduled_tokens == {"S": 159}
+    scheduler.add_request(text)
+    scheduler.add_request(lane_request)
+    output = _ec_lane_step(scheduler)
+    assert output.num_scheduled_tokens == {"S": 1}
+    (job,) = output.lane_jobs
+    assert job.end == 320
+    output = _ec_lane_step(scheduler, finished=[job.job_id])
+    assert output.num_scheduled_tokens == {"S": 1}
+    assert session.status == RequestStatus.WAITING_FOR_STREAMING_REQ
+    assert session.num_computed_tokens == 161
+    assert session not in scheduler._inflight_prefills
+    assert scheduler.kv_cache_manager.holds_blocks("S")
+    assert scheduler.kv_cache_manager.block_pool.get_num_free_blocks() == 0
+    _ec_ack(delegate, "encoder", "cold")
+    (update,) = create_requests(1, 1, req_ids=["S"], max_tokens=3)
+    update.arrival_time = 4
+    update.resumable = True
+    scheduler.add_request(update)
+    (end,) = create_requests(1, 1, req_ids=["S"], max_tokens=1)
+    scheduler.add_request(end)
+    steps = [_ec_lane_step(scheduler).num_scheduled_tokens for _ in range(5)]
+    assert steps == [{"S": 1}] * 3 + [{"R": 1}, {"T": 192}]
+
+
+def _ec_lane_scheduler(make_ec_cpu_scheduler, ec_role, **lane):
+    from vllm.config import PrefillLaneConfig
+    from vllm.v1.core.sched.lane import PrefillLaneScheduler
+    from vllm.v1.lane import lane_encodes_for_main
+
+    scheduler, delegate = make_ec_cpu_scheduler(ec_role, cpu_blocks=8)
+    config = PrefillLaneConfig(
+        enabled=True, min_prompt_tokens=300, multimodal=True, **lane
+    )
+    config.resolve({})
+    scheduler.vllm_config.prefill_lane_config = config
+    # A lane job takes a request slot of its own.
+    scheduler.vllm_config.scheduler_config.max_num_seqs = 3
+    scheduler.max_num_running_reqs = 3
+    scheduler.lane = PrefillLaneScheduler(
+        scheduler.vllm_config,
+        mamba_align=False,
+        mamba_state_block_size=16,
+        use_eagle=False,
+    )
+    # As the scheduler wires its own lane.
+    scheduler.lane.ec_connector = scheduler.ec_connector
+    scheduler.lane.encodes_to_host = lane_encodes_for_main(scheduler.vllm_config)
+    return scheduler, delegate
+
+
+def _lane_step(scheduler):
+    output = scheduler.schedule()
+    scheduler.update_from_output(
+        output, ModelRunnerOutput(req_ids=[], req_id_to_index={})
+    )
+    return output
+
+
+def _lane_report_step(scheduler, job_id, completed_saves=(), completed_loads=()):
+    """A step whose worker output reports the lane job finished on every
+    rank and the CPU saves and loads that have landed."""
+    from vllm.v1.lane.jobs import LaneReport
+
+    output = scheduler.schedule()
+    scheduler.update_from_output(
+        output,
+        ModelRunnerOutput(
+            req_ids=[],
+            req_id_to_index={},
+            lane_report=LaneReport(finished={job_id}),
+            ec_connector_output=ECConnectorOutput(
+                ec_connector_worker_meta=ECCPUWorkerMetadata(
+                    completed_saves=list(completed_saves),
+                    completed_loads=list(completed_loads),
+                )
+            ),
+        ),
+    )
+    return output
+
+
+def _main_step(scheduler, request, loads=()):
+    """A main-path step for ``request``: it encodes and saves nothing, and
+    loads ``loads`` from the host region."""
+    output = scheduler.schedule()
+    assert request.request_id in output.num_scheduled_tokens
+    assert not output.scheduled_encoder_inputs
+    assert set(output.ec_connector_metadata.loads) == set(loads)
+    assert not output.ec_connector_metadata.saves
+    scheduler.update_from_output(
+        output,
+        ModelRunnerOutput(
+            req_ids=[request.request_id],
+            req_id_to_index={request.request_id: 0},
+            sampled_token_ids=[[7]],
+        ),
+    )
+    manager = scheduler.encoder_cache_manager
+    assert 0 <= manager.num_free_slots <= manager.cache_size
+
+
+def test_ec_both_lane_writes_what_it_encodes_to_the_host_region(
+    make_ec_cpu_scheduler,
+):
+    """On an ec_both instance the lane is the instance's encoder. A job gets
+    CPU blocks for the outputs it encodes, each once, and hands nothing over.
+    The request goes back to the main path only once the saves have landed
+    (every rank's job report covers only the lane's compute); the main path
+    then loads the output it still needs from the host region, encodes and
+    saves nothing, and the request lets go of its pin once it has computed
+    the output (the main path's load keeps its own)."""
+    scheduler, delegate = _ec_lane_scheduler(make_ec_cpu_scheduler, "ec_both")
+    assert scheduler.lane.encodes_to_host
+    (request,) = create_requests(
+        num_requests=1,
+        num_tokens=1000,
+        max_tokens=2,
+        mm_hashes_list=[["lane", "main"]],
+        mm_positions=[
+            [PlaceholderRange(offset=100, length=4), PlaceholderRange(996, 4)]
+        ],
+    )
+    scheduler.add_request(request)
+
+    output = _lane_step(scheduler)
+    (job,) = output.lane_jobs
+    assert job.handover == ()
+    assert set(job.ec_metadata.saves) == {"lane", "main"}
+    assert not job.ec_metadata.loads
+    assert not output.scheduled_encoder_inputs
+    assert not output.ec_connector_metadata.saves
+    # Saved once: another job for the same outputs saves (and loads) none.
+    assert delegate.build_lane_meta(request, 0, 999) is None
+
+    # Every rank reported the job; the D2H copies have not landed yet.
+    _lane_report_step(scheduler, job.job_id)
+    output = _lane_step(scheduler)
+    assert request.request_id not in output.num_scheduled_tokens
+    assert not output.lane_jobs
+
+    scheduler.update_from_output(
+        scheduler.schedule(),
+        ModelRunnerOutput(
+            req_ids=[],
+            req_id_to_index={},
+            ec_connector_output=ECConnectorOutput(
+                ec_connector_worker_meta=ECCPUWorkerMetadata(
+                    completed_saves=["lane", "main"]
+                )
+            ),
+        ),
+    )
+    _main_step(scheduler, request, loads={"main"})
+    assert delegate.has_cache_item("lane") and delegate.has_cache_item("main")
+    assert not delegate._request_pins[request.request_id]
+    assert not delegate._cache.get("main").evictable
+    scheduler.finish_requests(request.request_id, RequestStatus.FINISHED_ABORTED)
+    assert request.request_id not in delegate._request_pins
+
+
+def test_ec_lane_confirmed_prefix_unpins_what_the_request_no_longer_reads(
+    make_ec_cpu_scheduler,
+):
+    """With NIXL, a request whose outputs the host region already has pins
+    them at admission, before its lane job reads them. Back on the main path,
+    it lets go at once of those the job computed past: they no longer hold
+    room the region admits other requests with while the main path runs the
+    rest. It keeps the pin of the output it still reads."""
+    scheduler, delegate = _ec_lane_scheduler(
+        functools.partial(make_ec_cpu_scheduler, nixl=True), "ec_both"
+    )
+    for mm_hash in ("lane", "main"):
+        delegate._cache.alloc(mm_hash, 4, (4, 768))
+        delegate._cache.mark_ready(mm_hash)
+    (request,) = create_requests(
+        num_requests=1,
+        num_tokens=1000,
+        max_tokens=2,
+        mm_hashes_list=[["lane", "main"]],
+        mm_positions=[
+            [PlaceholderRange(offset=100, length=4), PlaceholderRange(996, 4)]
+        ],
+    )
+    request.ec_transfer_params = {"lane": {}, "main": {}}
+    scheduler.add_request(request)
+    (job,) = _lane_step(scheduler).lane_jobs
+    assert 104 <= job.end < 1000  # past "lane", short of the end of "main"
+    assert delegate._request_pins[request.request_id] == {"lane", "main"}
+    loads = job.ec_metadata.loads
+    assert set(loads) == {"lane", "main"}
+    _lane_report_step(
+        scheduler, job.job_id, completed_loads=[load[0] for load in loads.values()]
+    )
+
+    # The step that returns it to the main path, before it confirms a token.
+    output = scheduler.schedule()
+    assert request.request_id in output.num_scheduled_tokens
+    assert delegate._request_pins[request.request_id] == {"main"}
+    assert delegate._cache.get("lane").evictable
+    assert not delegate._cache.get("main").evictable
+    scheduler.finish_requests(request.request_id, RequestStatus.FINISHED_ABORTED)
+
+
+def test_ec_both_main_path_loads_what_the_host_region_has(make_ec_cpu_scheduler):
+    """A prompt the lane does not prefill (prompt logprobs) on an ec_both
+    instance whose host region has its output: no job, the main path loads
+    it and encodes nothing."""
+    scheduler, delegate = _ec_lane_scheduler(make_ec_cpu_scheduler, "ec_both")
+    delegate._cache.alloc("image", 4, (4, 768))
+    delegate._cache.mark_ready("image")
+    (request,) = create_requests(
+        num_requests=1,
+        num_tokens=200,
+        max_tokens=1,
+        prompt_logprobs=1,
+        mm_hashes_list=[["image"]],
+        mm_positions=[[PlaceholderRange(offset=100, length=4)]],
+    )
+    scheduler.add_request(request)
+
+    _main_step(scheduler, request, loads={"image"})
+    assert request.is_finished()
+    assert request.request_id not in delegate._request_pins
+
+
+def test_ec_both_main_path_waits_for_a_job_that_only_encodes(make_ec_cpu_scheduler):
+    """The same prompt with its output missing: a job that only encodes it
+    (a budget at a time on the lane) writes it to the host region; the main
+    path then loads it."""
+    scheduler, delegate = _ec_lane_scheduler(make_ec_cpu_scheduler, "ec_both")
+    (request,) = create_requests(
+        num_requests=1,
+        num_tokens=200,
+        max_tokens=1,
+        prompt_logprobs=1,
+        mm_hashes_list=[["image"]],
+        mm_positions=[[PlaceholderRange(offset=100, length=4)]],
+    )
+    scheduler.add_request(request)
+
+    output = _lane_step(scheduler)
+    (job,) = output.lane_jobs
+    assert job.end == 0 and job.handover == (0,)
+    assert set(job.ec_metadata.saves) == {"image"} and not job.ec_metadata.loads
+    assert not output.num_scheduled_tokens and not output.scheduled_encoder_inputs
+
+    _lane_report_step(scheduler, job.job_id, completed_saves=["image"])
+    _main_step(scheduler, request, loads={"image"})
+
+
+def test_ec_both_lane_writes_a_precomputed_embedding_of_an_unmeasured_modality(
+    make_ec_cpu_scheduler,
+):
+    """``--enable-mm-embeds`` with image=0: startup measures no image width,
+    so the width comes from the embedding the request carries. The job that
+    only encodes it saves it to the host region once, and the main path
+    loads it."""
+    scheduler, delegate = _ec_lane_scheduler(make_ec_cpu_scheduler, "ec_both")
+    scheduler.vllm_config.ec_transfer_config.mm_encoder_output_widths = {"video": 768}
+    (request,) = create_requests(
+        num_requests=1,
+        num_tokens=200,
+        max_tokens=1,
+        prompt_logprobs=1,
+        mm_hashes_list=[["image"]],
+        mm_positions=[[PlaceholderRange(offset=100, length=4)]],
+    )
+    request.mm_features[0].data = MultiModalKwargsItem(
+        {
+            "image_embeds": MultiModalFieldElem(
+                data=torch.zeros(4, 768), field=MultiModalBatchedField()
+            )
+        }
+    )
+    scheduler.add_request(request)
+
+    output = _lane_step(scheduler)
+    (job,) = output.lane_jobs
+    assert job.handover == (0,)
+    assert set(job.ec_metadata.saves) == {"image"}
+    assert delegate._cache.get("image").shape == (4, 768)
+
+    _lane_report_step(scheduler, job.job_id, completed_saves=["image"])
+    _main_step(scheduler, request, loads={"image"})
+    assert request.is_finished()
+
+
+@pytest.mark.parametrize(
+    "offset, prompt_logprobs, reads_end_input, lane_job, scheduled",
+    [
+        (100, None, True, False, False),  # the lane reads it
+        (100, 1, True, False, True),  # prompt logprobs: the main path
+        (999, None, True, False, False),  # at the lane's end, the drafter's
+        (999, None, False, True, True),  # at the end, no drafter lookahead
+    ],
+)
+def test_ec_fetch_spared_by_a_main_cache_hit_only_on_the_main_path(
+    tmp_path, monkeypatch, offset, prompt_logprobs, reads_end_input, lane_job, scheduled
+):
+    """A consumer that cannot encode, its image in the main encoder cache but
+    gone from the shared directory: an image a lane job reads (with an
+    encoder cache of its own; the one at its end only for a drafter that
+    reads images ahead) fails the request as any missing input; the main
+    path's (prompt logprobs keep the request there) the hit serves."""
+    config = ECTransferConfig(
+        ec_connector="ECExampleConnector",
+        ec_role="ec_consumer",
+        ec_connector_extra_config={"shared_storage_path": str(tmp_path)},
+    )
+
+    def make(ec_role, cpu_blocks):
+        scheduler = create_scheduler(use_ec_connector=config, max_num_seqs=1)
+        scheduler.ec_connector._requires_remote = True
+        return scheduler, scheduler.ec_connector
+
+    scheduler, _ = _ec_lane_scheduler(make, "ec_consumer")
+    assert scheduler.lane is not None
+    scheduler.lane.reads_end_input = reads_end_input
+    (request,) = create_requests(
+        num_requests=1,
+        num_tokens=1000,
+        prompt_logprobs=prompt_logprobs,
+        mm_hashes_list=[["image"]],
+        mm_positions=[[PlaceholderRange(offset=offset, length=1)]],
+    )
+    monkeypatch.setattr(
+        scheduler.encoder_cache_manager,
+        "get_cached_num_encoder_embeds",
+        lambda request, input_id: 1,
+    )
+    scheduler.add_request(request)
+
+    output = scheduler.schedule()
+
+    assert bool(output.lane_jobs) is lane_job
+    taken = lane_job or request.request_id in output.num_scheduled_tokens
+    assert taken is scheduled
+
+
+@pytest.mark.parametrize("ec_role", ["ec_consumer", "ec_both"])
+def test_ec_prompt_waiting_for_the_lane_fetches_nothing_yet(
+    make_ec_cpu_scheduler, ec_role, monkeypatch
+):
+    """A prompt with an image that waits for a lane slot does not ask the
+    connector for its outputs until it can take the slot."""
+    scheduler, delegate = _ec_lane_scheduler(make_ec_cpu_scheduler, ec_role, max_jobs=1)
+    first, image = create_requests(
+        num_requests=2,
+        num_tokens=1000,
+        mm_hashes_list=[["first"], ["image"]],
+        mm_positions=[[PlaceholderRange(offset=100, length=4)]] * 2,
+    )
+    asked = []
+    ensure = scheduler.ec_connector.ensure_cache_available
+
+    def ensure_cache_available(request, *args):
+        asked.append(request.request_id)
+        return ensure(request, *args)
+
+    monkeypatch.setattr(
+        scheduler.ec_connector, "ensure_cache_available", ensure_cache_available
+    )
+    scheduler.add_request(first)
+    (job,) = _lane_step(scheduler).lane_jobs
+    scheduler.add_request(image)
+    asked.clear()
+
+    assert not _lane_step(scheduler).lane_jobs
+    assert asked == []
+    # Once the lane can take it, the connector is asked for its outputs.
+    scheduler.lane.max_jobs = 2
+    scheduler.lane.jobs[job.job_id].encodes = False
+    _lane_step(scheduler)
+    assert image.request_id in asked
+
+
+@pytest.mark.parametrize("ec_role", ["ec_consumer", "ec_both"])
+def test_ec_lane_job_loads_its_own_pins_while_the_main_path_idles(
+    make_ec_cpu_scheduler, ec_role
+):
+    """A prompt with an image takes the prefill lane while nothing runs on
+    the main path. The lane job carries its own loads of what the CPU cache
+    holds, pinned apart from the main runner's; the engine keeps stepping for
+    the request in the lane, and the idle steps' worker reports release the
+    pins."""
+    scheduler, delegate = _ec_lane_scheduler(make_ec_cpu_scheduler, ec_role)
+    delegate._cache.alloc("image", 4, (4, 768))
+    delegate._cache.mark_ready("image")
+    (request,) = create_requests(
+        num_requests=1,
+        num_tokens=1000,
+        mm_hashes_list=[["image"]],
+        mm_positions=[[PlaceholderRange(offset=100, length=4)]],
+    )
+    scheduler.add_request(request)
+
+    output = scheduler.schedule()
+    assert not output.num_scheduled_tokens
+    (job,) = output.lane_jobs
+    ((transfer_id, block_ids, shape),) = job.ec_metadata.loads.values()
+    assert job.ec_metadata.loads.keys() == {"image"}
+    assert tuple(block_ids) == delegate._cache.get("image").block_ids
+    # Not the main runner's: its step loads nothing, and it holds nothing.
+    assert output.ec_connector_metadata.loads == {}
+    assert "image" not in delegate._resident
+    assert not delegate._cache.get("image").evictable
+
+    def idle_step(completed_loads):
+        output = scheduler.schedule()
+        assert not output.num_scheduled_tokens
+        worker_output = ModelRunnerOutput(
+            req_ids=[],
+            req_id_to_index={},
+            ec_connector_output=ECConnectorOutput(
+                ec_connector_worker_meta=ECCPUWorkerMetadata(
+                    completed_loads=completed_loads
+                )
+            ),
+        )
+        scheduler.update_from_output(output, worker_output)
+
+    # The request in the lane keeps the engine stepping.
+    assert scheduler.has_requests()
+    idle_step([])
+    assert not delegate._cache.get("image").evictable
+    # The lane runner's load (ec_both) or release (host resident) completes;
+    # the main runner's next worker metadata reports it.
+    idle_step([transfer_id])
+    assert delegate._cache.get("image").evictable
+    assert not delegate._load_acks

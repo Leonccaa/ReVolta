@@ -7,6 +7,7 @@ import pytest
 import torch
 from torch import nn
 
+from vllm.config.kernel import KernelConfig, Sm70HeadConfig
 from vllm.model_executor.layers import logits_processor as lp
 from vllm.model_executor.layers.vocab_parallel_embedding import (
     UnquantizedEmbeddingMethod,
@@ -32,11 +33,14 @@ def _head(rows=64, width=2560, start=64, padding=0):
     return head
 
 
-def _config(tp=4, method="mtp", draft="greedy", flag=True):
+def _config(tp=4, method="mtp", draft="greedy", flag=True, tuning=None):
+    kernel = KernelConfig(sm70_mtp_bounded_target_head=flag)
+    if tuning is not None:
+        kernel.sm70_head = tuning
     return SimpleNamespace(
         speculative_config=SimpleNamespace(method=method, draft_sample_method=draft),
         parallel_config=SimpleNamespace(tensor_parallel_size=tp),
-        kernel_config=SimpleNamespace(sm70_mtp_bounded_target_head=flag),
+        kernel_config=kernel,
         lora_config=None,
     )
 
@@ -113,21 +117,22 @@ def test_shared_int8_codes(sm70, monkeypatch):
     assert torch.equal(unshared.scales, draft.scales)
 
 
-def test_local_pair_routing(sm70, monkeypatch):
-    # Batches above the row limit keep the dense head.
+@pytest.mark.parametrize("limit", [None, 2])
+def test_local_pair_routing(sm70, monkeypatch, limit):
     processor = lp.LogitsProcessor(256)
-    head = bth.prepare_mtp_bounded_target_head(_head(), _config())
+    tuning = None if limit is None else Sm70HeadConfig(mtp_bounded_max_rows=limit)
+    original = _head()
+    original.cpu_linear = torch.nn.functional.linear
+    head = bth.prepare_mtp_bounded_target_head(original, _config(tuning=tuning))
     sentinel = torch.tensor([[1.0, 2.0]])
     monkeypatch.setattr(bth, "_bounded_pair", lambda *a: sentinel)
-    monkeypatch.setattr(
-        processor,
-        "get_local_top1",
-        lambda *a: (torch.tensor([3.0]), torch.tensor([4])),
-    )
-    limit = bth._MAX_BOUNDED_ROWS
-    x = torch.zeros(limit + 1, 2560)
+    monkeypatch.setattr(original, "maybe_get_sm70_lm_head_top1", lambda *a: None)
+    limit = 12 if limit is None else limit
+    x = torch.randn(limit + 1, 2560, dtype=torch.float16)
     assert processor._get_local_top1_pair(head, x[:limit], None) is sentinel
-    assert processor._get_local_top1_pair(head, x, None).tolist() == [[3.0, 4.0]]
+    values, indices = torch.nn.functional.linear(x, original.weight).max(dim=-1)
+    expected = torch.stack([values.float(), (indices + head.start).float()], dim=-1)
+    torch.testing.assert_close(processor._get_local_top1_pair(head, x, None), expected)
 
 
 def _emulate_native(monkeypatch, dense_calls):

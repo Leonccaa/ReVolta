@@ -18,6 +18,8 @@
 #include <torch/types.h>
 #include <pybind11/pybind11.h>
 
+#include "../../qsa_lexicographic_topk.cuh"
+
 namespace {
 
 constexpr int kTopK = 512;
@@ -85,7 +87,7 @@ __device__ __forceinline__ uint4 load_key8(const int8_t* row, int offset) {
   return out;
 }
 
-template <typename Position, typename Cache>
+template <typename Position, typename Cache, bool SkipFullSelection>
 __global__ void mqa_multiquery(
     const half* __restrict__ q, const Cache* __restrict__ cache,
     const int* __restrict__ table, const int* __restrict__ requests,
@@ -99,6 +101,9 @@ __global__ void mqa_multiquery(
   const int r = (lane & 3) + ((lane & 16) ? 4 : 0);
   const int req = blockIdx.y, nreq = gridDim.y;
   const long long length = lengths[req];
+  // With at most kTopK complete blocks, the selector needs visibility only.
+  const bool all_selected = SkipFullSelection && length / compress <= kTopK;
+  if (all_selected && blockIdx.x != 0) return;
 
   __shared__ int s_first[2], s_count[2], s_end[2];
   __shared__ int s_row_vis[64];
@@ -134,6 +139,7 @@ __global__ void mqa_multiquery(
       s_end[warp] = my_end;
     }
   }
+  if (all_selected) return;
   __syncthreads();
   const int first = min(s_first[0], s_first[1]);
   const int count = s_count[0] + s_count[1];
@@ -985,7 +991,7 @@ void validate_mqa_inputs(const torch::Tensor& scores,
   TORCH_CHECK(props->major == 7 && props->minor == 0, "SM70 required");
 }
 
-template <typename Position, typename Cache>
+template <typename Position, typename Cache, bool SkipFullSelection>
 void launch_multiquery_typed(dim3 grid, cudaStream_t stream,
                              torch::Tensor& scores, torch::Tensor& visible,
                              const torch::Tensor& q, const torch::Tensor& cache,
@@ -994,8 +1000,8 @@ void launch_multiquery_typed(dim3 grid, cudaStream_t stream,
                              const torch::Tensor& positions,
                              const torch::Tensor& lengths, double divisor,
                              int64_t compress, int page_shift, int page_mask) {
-  configure_max_smem_once(mqa_multiquery<Position, Cache>);
-  mqa_multiquery<Position, Cache><<<grid, 128, 0, stream>>>(
+  configure_max_smem_once(mqa_multiquery<Position, Cache, SkipFullSelection>);
+  mqa_multiquery<Position, Cache, SkipFullSelection><<<grid, 128, 0, stream>>>(
       reinterpret_cast<const half*>(q.data_ptr()),
       reinterpret_cast<const Cache*>(cache.data_ptr()), table.data_ptr<int>(),
       requests.data_ptr<int>(), positions.data_ptr<Position>(),
@@ -1006,6 +1012,7 @@ void launch_multiquery_typed(dim3 grid, cudaStream_t stream,
       cache.stride(3), table.stride(0), table.stride(1), divisor, compress);
 }
 
+template <bool SkipFullSelection = false>
 void launch_multiquery(dim3 grid, cudaStream_t stream, torch::Tensor& scores,
                        torch::Tensor& visible, const torch::Tensor& q,
                        const torch::Tensor& cache, const torch::Tensor& table,
@@ -1015,14 +1022,18 @@ void launch_multiquery(dim3 grid, cudaStream_t stream, torch::Tensor& scores,
                        int64_t compress, int page_shift, int page_mask) {
   const bool int8 = cache.scalar_type() == at::kChar;
   const bool wide = positions.scalar_type() == at::kLong;
-  auto* fn = int8 ? (wide ? &launch_multiquery_typed<int64_t, int8_t>
-                          : &launch_multiquery_typed<int32_t, int8_t>)
-                  : (wide ? &launch_multiquery_typed<int64_t, half>
-                          : &launch_multiquery_typed<int32_t, half>);
+  auto* fn =
+      int8
+          ? (wide
+                 ? &launch_multiquery_typed<int64_t, int8_t, SkipFullSelection>
+                 : &launch_multiquery_typed<int32_t, int8_t, SkipFullSelection>)
+          : (wide ? &launch_multiquery_typed<int64_t, half, SkipFullSelection>
+                  : &launch_multiquery_typed<int32_t, half, SkipFullSelection>);
   fn(grid, stream, scores, visible, q, cache, table, requests, positions,
      lengths, divisor, compress, page_shift, page_mask);
 }
 
+template <bool SkipFullSelection>
 void mqa_out(torch::Tensor scores, torch::Tensor visible, torch::Tensor q,
              torch::Tensor cache, torch::Tensor table, torch::Tensor requests,
              torch::Tensor positions, torch::Tensor lengths, double divisor,
@@ -1038,9 +1049,9 @@ void mqa_out(torch::Tensor scores, torch::Tensor visible, torch::Tensor q,
   const int total_col_tiles = (columns + 31) / 32;
   const int max_col_ctas = std::max(16, 400 / nreq);
   const dim3 grid(std::min(total_col_tiles, max_col_ctas), nreq);
-  launch_multiquery(grid, at::cuda::getCurrentCUDAStream(), scores, visible, q,
-                    cache, table, requests, positions, lengths, divisor,
-                    compress, page_shift, page_mask);
+  launch_multiquery<SkipFullSelection>(
+      grid, at::cuda::getCurrentCUDAStream(), scores, visible, q, cache, table,
+      requests, positions, lengths, divisor, compress, page_shift, page_mask);
   C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
@@ -1117,6 +1128,77 @@ void mqa_topk_out(torch::Tensor output, torch::Tensor scores,
   C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
+__global__
+__launch_bounds__(vllm::qsa::kLexicographicTopKThreads) void qsa_compact_topk_expand_kernel(
+    const float* scores, const int32_t* visible, int32_t* blocks,
+    const int64_t* positions, const int32_t* lengths, const int32_t* requests,
+    int32_t* output, uint32_t rows, uint32_t columns, uint32_t score_stride,
+    int32_t num_requests, int64_t out_stride, bool decode_batch) {
+  using namespace vllm::qsa;
+  constexpr int Capacity = 3584;
+  constexpr int MinLength = 2048;
+  constexpr int Ratio = 4;
+  constexpr int Width = kTopK * Ratio + Ratio - 1;
+  using Sort = cub::BlockRadixSort<uint32_t, kLexicographicTopKThreads, 1>;
+  __shared__ union {
+    CompactTopKShared<Capacity> compact;
+    LexicographicTopKShared<kTopK> exact;
+    LexicographicDecodeTopKShared<kTopK, Capacity> decode;
+    typename Sort::TempStorage sort;
+  } shared;
+  const uint32_t row = blockIdx.x;
+  const uint32_t visible_count =
+      visible[row] > 0 ? min(uint32_t(visible[row]), columns) : 0;
+  const bool all_selected = visible_count <= kTopK;
+  if (!all_selected) {
+    qsa_lexicographic_compact_topk_body<kTopK, Capacity, MinLength, true,
+                                        false>(scores, visible, blocks, rows,
+                                               columns, score_stride,
+                                               decode_batch, shared);
+    __syncthreads();
+  }
+
+  const int32_t request = requests[row];
+  const int32_t length =
+      request >= 0 && request < num_requests ? lengths[request] : 0;
+  const int64_t end = positions[row] + 1;
+  const int64_t full = end / Ratio;
+  const int64_t count =
+      min(min(full, int64_t(length / Ratio)), int64_t(kTopK)) * Ratio;
+  const int64_t tail_start = full * Ratio;
+  const int64_t tail_size = end - tail_start;
+  const int32_t* chosen = blocks + int64_t(row) * kTopK;
+  int32_t* dst = output + int64_t(row) * out_stride;
+  for (int col = threadIdx.x; col < Width; col += blockDim.x) {
+    int64_t token = -1;
+    if (col < count) {
+      const int rank = col / Ratio;
+      const int block =
+          all_selected ? (rank < visible_count ? rank : -1) : chosen[rank];
+      token = block * Ratio + col % Ratio;
+    } else if (col - count < tail_size) {
+      token = tail_start + col - count;
+    }
+    dst[col] = token >= 0 && token < length ? static_cast<int32_t>(token) : -1;
+  }
+}
+
+void compact_topk_expand(torch::Tensor scores, torch::Tensor visible,
+                         torch::Tensor blocks, torch::Tensor positions,
+                         torch::Tensor lengths, torch::Tensor requests,
+                         torch::Tensor output, bool decode_batch) {
+  const c10::cuda::CUDAGuard guard(scores.device());
+  qsa_compact_topk_expand_kernel<<<scores.size(0),
+                                   vllm::qsa::kLexicographicTopKThreads, 0,
+                                   at::cuda::getCurrentCUDAStream()>>>(
+      scores.data_ptr<float>(), visible.data_ptr<int32_t>(),
+      blocks.data_ptr<int32_t>(), positions.data_ptr<int64_t>(),
+      lengths.data_ptr<int32_t>(), requests.data_ptr<int32_t>(),
+      output.data_ptr<int32_t>(), scores.size(0), scores.size(1),
+      scores.stride(0), lengths.numel(), output.stride(0), decode_batch);
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
+
 }  // namespace
 
 TORCH_LIBRARY_FRAGMENT(vllm_sm70_qsa_indexer, m) {
@@ -1125,7 +1207,12 @@ TORCH_LIBRARY_FRAGMENT(vllm_sm70_qsa_indexer, m) {
       "cache, "
       "Tensor table, Tensor requests, Tensor positions, Tensor lengths, "
       "float divisor, int compress) -> ()");
-  m.impl("run_batch", torch::kCUDA, &mqa_out);
+  m.impl("run_batch", torch::kCUDA, &mqa_out<false>);
+  m.def(
+      "run_batch_for_topk(Tensor(a!) scores, Tensor(b!) visible, Tensor q, "
+      "Tensor cache, Tensor table, Tensor requests, Tensor positions, "
+      "Tensor lengths, float divisor, int compress) -> ()");
+  m.impl("run_batch_for_topk", torch::kCUDA, &mqa_out<true>);
   m.def(
       "run_topk(Tensor(a!) output, Tensor(b!) scores, Tensor(c!) visible, "
       "Tensor(d!) ws_hist, Tensor(e!) ws_greater, Tensor(f!) ws_tie_keys, "
@@ -1133,4 +1220,9 @@ TORCH_LIBRARY_FRAGMENT(vllm_sm70_qsa_indexer, m) {
       "Tensor table, Tensor requests, Tensor positions, Tensor lengths, "
       "float divisor, int compress) -> ()");
   m.impl("run_topk", torch::kCUDA, &mqa_topk_out);
+  m.def(
+      "run_compact_topk_expand(Tensor scores, Tensor visible, Tensor(a!) "
+      "blocks, Tensor positions, Tensor lengths, Tensor requests, "
+      "Tensor(b!) output, bool decode_batch) -> ()");
+  m.impl("run_compact_topk_expand", torch::kCUDA, &compact_topk_expand);
 }

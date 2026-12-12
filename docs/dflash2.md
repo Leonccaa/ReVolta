@@ -8,7 +8,7 @@ Prerequisites: a working [reference launch](getting-started.md) and its 512K tar
 
 ## Enable DFlash2
 
-**1. Make a draft view.** Startup refuses a drafter that does not declare how it reads the target's hyper-connection streams, so the view adds `"target_feature_reduction": "hc_mean"` to `config.json`. It also raises the drafter's position limit to 524,288 without RoPE scaling, as in the tested setup; the drafter's layers only see a 2,048-token window. The view links all other files to the downloaded checkpoint.
+**1. Make a draft view.** Startup refuses a drafter that does not declare how it reads the target's hyper-connection streams, so the view adds `"target_feature_reduction": "hc_mean"` to `config.json`. Two reductions are implemented: `hc_mean`, the mean of the streams of a completed layer, which this drafter was trained on, and `hc_block_input`, the gated stream mix that enters the next layer's attention block, which [`RadixArk/Qwen4-35B-A3B-Dflash2`](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2) needs (with `hc_mean` that drafter runs but accepts about a quarter fewer tokens per step). It also raises the drafter's position limit to 524,288 without RoPE scaling, as in the tested setup; the drafter's layers only see a 2,048-token window. The view links all other files to the downloaded checkpoint.
 
 ```bash
 python - <<'EOF'

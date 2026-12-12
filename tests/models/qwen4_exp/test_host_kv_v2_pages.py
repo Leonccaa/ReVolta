@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Real shared host rows, alias strides, indirection, null and logical seals."""
 
+import os
 from contextlib import nullcontext
 from pathlib import Path
 from types import SimpleNamespace
@@ -16,12 +17,26 @@ from vllm.models.qwen4_exp.nvidia.host_kv.history import (
     HostHistoryStore,
     HostKVResourceError,
 )
+from vllm.triton_utils import HAS_TRITON
+from vllm.utils import host_memory
 from vllm.v1.attention.kv_cache_view import pack_page_payload
 from vllm.v1.kv_offload.host.page_table import PageHandle, SealTicket
-from vllm.v1.kv_offload.host.region import HostRegionLayout
+from vllm.v1.kv_offload.host.region import HostRegionLayout, HostRegionOwner
+
+requires_cpu_history = pytest.mark.skipif(
+    os.environ.get("TRITON_INTERPRET") != "1",
+    reason="CPU HostHistoryStore requires TRITON_INTERPRET=1",
+)
 
 
-@pytest.mark.parametrize("failure", ["registration", "metadata", "registered_metadata"])
+@pytest.mark.parametrize(
+    "failure",
+    [
+        "registration",
+        pytest.param("metadata", marks=requires_cpu_history),
+        "registered_metadata",
+    ],
+)
 def test_constructor_failure_closes_local_mapping_but_owner_unlinks(
     monkeypatch, failure
 ):
@@ -42,7 +57,7 @@ def test_constructor_failure_closes_local_mapping_but_owner_unlinks(
         row_groups=2,
     )
     layout = HostRegionLayout(uuid4().hex, 4, 1, shape.page_bytes, (96,))
-    owner = layout.open(None)
+    owner = HostRegionOwner(layout)
     regions = []
     mappings = []
     unregisters = []
@@ -73,6 +88,10 @@ def test_constructor_failure_closes_local_mapping_but_owner_unlinks(
             cudaHostUnregister=unregister,
         ),
     )
+    cleared = []
+    monkeypatch.setattr(
+        host_memory, "clear_torch_cuda_last_error", lambda: cleared.append(True)
+    )
     monkeypatch.setattr(torch.accelerator, "device_index", lambda _: nullcontext())
     monkeypatch.setattr(history, "get_accelerator_view_from_cpu_tensor", lambda t: t)
     try:
@@ -87,6 +106,7 @@ def test_constructor_failure_closes_local_mapping_but_owner_unlinks(
         assert region.fd is None and region.mmap_obj is None
         assert mappings[0].closed
         assert len(unregisters) == int(failure == "registered_metadata")
+        assert len(cleared) == int(failure == "registration")
         assert Path(region.mmap_path).exists()  # Worker never owns unlink.
     finally:
         for region in regions:
@@ -95,6 +115,8 @@ def test_constructor_failure_closes_local_mapping_but_owner_unlinks(
     assert not Path(owner.mmap_path).exists()
 
 
+@requires_cpu_history
+@pytest.mark.skipif(not HAS_TRITON, reason="CPU history kernels require Triton")
 @pytest.mark.parametrize("ratio", [1, 2, 3])
 @pytest.mark.parametrize("dtype", [torch.uint8, torch.float16])
 def test_shared_alias_indirection_subpages_and_masked_writes(ratio, dtype):
@@ -113,6 +135,7 @@ def test_shared_alias_indirection_subpages_and_masked_writes(ratio, dtype):
         row_groups=2,
     )
     layout = HostRegionLayout(uuid4().hex, 7, 2, shape.page_bytes, (32,))
+    HostRegionOwner(layout)
     scheduler = layout.open(None)
     stores = [
         HostHistoryStore(
@@ -169,6 +192,7 @@ def test_shared_alias_indirection_subpages_and_masked_writes(ratio, dtype):
     assert not Path(scheduler.mmap_path).exists()
 
 
+@requires_cpu_history
 def test_seal_packs_subpage_padding_into_shared_logical_index_payload():
     shape = HostHistoryShape(
         num_blocks=4,
@@ -190,7 +214,7 @@ def test_seal_packs_subpage_padding_into_shared_logical_index_payload():
     logical = raw.as_strided((4, 2, 48), (128, 64, 1))
     logical[1].copy_(torch.arange(96, dtype=torch.uint8).reshape(2, 48))
     layout = HostRegionLayout(uuid4().hex, 4, 1, shape.page_bytes, (96,))
-    owner = layout.open(None)
+    owner = HostRegionOwner(layout)
     store = HostHistoryStore(shape, ["l"], device="cpu", region_layout=layout)
     try:
         store.bind_pages([(1, 3)])
@@ -209,6 +233,7 @@ def test_whole_region_registration_and_scheduler_only_unlink(monkeypatch):
     from vllm.v1.kv_offload.cpu.gpu_worker import pin_mmap_region
 
     layout = HostRegionLayout(uuid4().hex, 3, 2, 256, (96,))
+    HostRegionOwner(layout)
     region = layout.open(1)
     owner = layout.open(None)
     calls: list[tuple[int, ...]] = []

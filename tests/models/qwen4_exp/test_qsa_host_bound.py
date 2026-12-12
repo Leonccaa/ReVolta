@@ -94,7 +94,7 @@ def test_int8_cublas_tile_offsets_and_visibility(monkeypatch):
     table = torch.tensor([list(range(15, -1, -1)) + [-1]], dtype=torch.int32)
     q = torch.randn(2, 4, 128, dtype=torch.float16)
     visible = torch.tensor([268, 272], dtype=torch.int32)
-    monkeypatch.setattr(qsa, "_SM70_INDEXER_SCORE_TILE_BYTES", 1)
+    monkeypatch.setattr(qsa, "_qsa_indexer_score_tile_bytes", lambda: 1)
     mm = torch.mm
 
     def cpu_mm(a, b, *, out_dtype):

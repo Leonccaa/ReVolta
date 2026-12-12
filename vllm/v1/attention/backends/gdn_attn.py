@@ -84,9 +84,7 @@ _GDN_DDTREE_FAST_COMMON_BUFFERS: dict[
 
 
 def _dflash_ddtree_gdn_shared_common_enabled() -> bool:
-    return os.getenv(
-        "VLLM_DFLASH_DDTREE_GDN_SHARED_COMMON", "1"
-    ).strip().lower() not in ("0", "false", "no", "off", "")
+    return True
 
 
 def _get_ddtree_gdn_fast_common_buffers(
@@ -144,31 +142,23 @@ def _get_ddtree_gdn_fast_common_buffers(
 
 
 def _ddtree_trace_path() -> str | None:
-    return os.getenv("VLLM_DFLASH_DDTREE_TRACE_JSONL")
+    return None
 
 
 def _dflash_ddtree_metadata_profile_enabled() -> bool:
-    return os.getenv("VLLM_DFLASH_DDTREE_METADATA_PROFILE", "0") == "1"
+    return False
 
 
 def _dflash_ddtree_gdn_fast_build_enabled() -> bool:
-    return (
-        os.getenv("VLLM_DFLASH_DDTREE_ENABLE_GDN_FAST_BUILD", "0") == "1"
-        and os.getenv("VLLM_DFLASH_DDTREE_DISABLE_GDN_FAST_BUILD", "0") != "1"
-    )
+    return False
 
 
 def _dflash_ddtree_gdn_fast_build_cache_enabled() -> bool:
-    return (
-        os.getenv("VLLM_DFLASH_DDTREE_ENABLE_GDN_FAST_BUILD_CACHE", "0") == "1"
-        and os.getenv("VLLM_DFLASH_DDTREE_DISABLE_GDN_FAST_BUILD_CACHE", "0") != "1"
-    )
+    return False
 
 
 def _dflash_ddtree_gdn_fast_build_triton_enabled() -> bool:
-    return os.getenv(
-        "VLLM_DFLASH_DDTREE_GDN_FAST_BUILD_TRITON", "1"
-    ).strip().lower() not in ("0", "false", "no", "off", "")
+    return True
 
 
 @triton.jit
@@ -1021,30 +1011,6 @@ class GDNAttentionMetadataBuilder(AttentionMetadataBuilder[GDNAttentionMetadata]
         metadata_profile: bool,
         metadata_profile_t0: float,
     ) -> GDNAttentionMetadata | None:
-        def _miss(reason: str) -> GDNAttentionMetadata | None:
-            if os.getenv("VLLM_DFLASH_DDTREE_FAST_BUILD_DEBUG", "0") != "1":
-                return None
-            count = getattr(self, "_ddtree_fast_build_miss_count", 0)
-            if count >= 8:
-                return None
-            self._ddtree_fast_build_miss_count = count + 1
-            logger.info(
-                "DFLASH_DDTREE_METADATA_PROFILE gdn_build_fast_miss "
-                "reason=%s full_graph=%s spec=%s core_op=%s "
-                "has_parent=%s has_tree_tokens=%s has_accept=%s "
-                "has_draft=%s has_state_ids=%s",
-                reason,
-                self.use_full_cuda_graph,
-                self.use_spec_decode,
-                envs.VLLM_SM70_QWEN_GDN_SPEC_CORE_OP,
-                ddtree_parent_ids is not None,
-                ddtree_num_tree_tokens_cpu is not None,
-                num_accepted_tokens is not None,
-                num_decode_draft_tokens_cpu is not None,
-                current_state_block_ids is not None,
-            )
-            return None
-
         if (
             for_cudagraph_capture
             or not self.use_full_cuda_graph
@@ -1055,7 +1021,7 @@ class GDNAttentionMetadataBuilder(AttentionMetadataBuilder[GDNAttentionMetadata]
             or num_accepted_tokens is None
             or num_decode_draft_tokens_cpu is None
         ):
-            return _miss("missing_required")
+            return None
 
         m = common_attn_metadata
         query_start_loc = m.query_start_loc
@@ -1080,7 +1046,7 @@ class GDNAttentionMetadataBuilder(AttentionMetadataBuilder[GDNAttentionMetadata]
                 )
             )
         ):
-            return _miss("shape")
+            return None
 
         query_len = int((query_start_loc_cpu[1] - query_start_loc_cpu[0]).item())
         tree_tokens = int(ddtree_num_tree_tokens_cpu[0].item())
@@ -1090,7 +1056,7 @@ class GDNAttentionMetadataBuilder(AttentionMetadataBuilder[GDNAttentionMetadata]
             or tree_tokens + 1 != query_len
             or int(num_decode_draft_tokens_cpu[0].item()) <= 0
         ):
-            return _miss("not_pure_ddtree")
+            return None
 
         width = self.num_spec_state_tokens + 1
         block_table_tensor = mamba_get_block_table_tensor(
@@ -1109,7 +1075,7 @@ class GDNAttentionMetadataBuilder(AttentionMetadataBuilder[GDNAttentionMetadata]
                 start_idx = max((seq_len - 1) // self.kv_cache_spec.block_size, 0)
                 end_idx = start_idx + width
                 if end_idx > block_table_tensor.shape[1]:
-                    return _miss("state_block_table_capacity")
+                    return None
                 fast_path_state_block_ids = block_table_tensor[:1, start_idx:end_idx]
             else:
                 fast_path_state_block_ids = gather_gdn_state_block_ids(
@@ -1121,7 +1087,7 @@ class GDNAttentionMetadataBuilder(AttentionMetadataBuilder[GDNAttentionMetadata]
         elif width <= block_table_tensor.shape[1]:
             fast_path_state_block_ids = block_table_tensor[:1, :width]
         else:
-            return _miss("state_block_table_capacity")
+            return None
 
         batch_size = int(m.num_actual_tokens)
         if (
@@ -1130,11 +1096,11 @@ class GDNAttentionMetadataBuilder(AttentionMetadataBuilder[GDNAttentionMetadata]
             or query_len > self.decode_cudagraph_max_bs
             or self.spec_state_indices_tensor.shape[1] < width
         ):
-            return _miss("capacity")
+            return None
 
         spec_token_size = min(width, query_len)
         if spec_token_size > self.spec_token_indx.numel():
-            return _miss("token_index_capacity")
+            return None
         common_buffers = self._ddtree_fast_common_buffers
         if common_buffers is not None:
             spec_token_capacity = common_buffers.spec_token_indx.numel()
@@ -1143,7 +1109,7 @@ class GDNAttentionMetadataBuilder(AttentionMetadataBuilder[GDNAttentionMetadata]
             spec_token_capacity = self.spec_token_indx.numel()
             token_index_initialized_size = self._spec_token_indx_initialized_size
         if spec_token_size > spec_token_capacity:
-            return _miss("token_index_capacity")
+            return None
         if spec_token_size > token_index_initialized_size:
             start_idx = token_index_initialized_size
             token_index_buffer = (
@@ -1221,7 +1187,7 @@ class GDNAttentionMetadataBuilder(AttentionMetadataBuilder[GDNAttentionMetadata]
             else spec_state_slot_selectors
         )
         if selector_source.ndim != 1 or selector_source.numel() < 1:
-            return _miss("selector_shape")
+            return None
         spec_state_slot_selectors_padded = spec_state_slot_selectors_source[:batch_size]
         use_triton_update = (
             _dflash_ddtree_gdn_fast_build_triton_enabled()
@@ -1889,9 +1855,7 @@ class GDNAttentionMetadataBuilder(AttentionMetadataBuilder[GDNAttentionMetadata]
                 num_accepted_tokens = state_contract.num_accepted_tokens
                 spec_state_slot_selectors = state_contract.spec_state_slot_selectors
             assert spec_query_start_loc is not None
-            if common_gdn_metadata is None:
-                assert spec_query_start_loc[-1].item() == num_spec_decode_tokens
-            else:
+            if common_gdn_metadata is not None:
                 assert (
                     common_gdn_metadata.num_spec_decode_tokens == num_spec_decode_tokens
                 )
@@ -2033,9 +1997,10 @@ class GDNAttentionMetadataBuilder(AttentionMetadataBuilder[GDNAttentionMetadata]
             spec_query_start_loc_buffer[: num_spec_decodes + 1].copy_(
                 spec_query_start_loc, non_blocking=True
             )
-            spec_num_query_tokens = spec_query_start_loc[-1]  # type: ignore[index]
             spec_query_start_loc = spec_query_start_loc_buffer[: batch_size + 1]
-            spec_query_start_loc[num_spec_decodes + 1 :].fill_(spec_num_query_tokens)
+            spec_query_start_loc[num_spec_decodes + 1 :].fill_(
+                int(num_spec_decode_tokens)
+            )
 
             num_accepted_tokens_buffer[:num_spec_decodes].copy_(
                 num_accepted_tokens, non_blocking=True
@@ -2077,9 +2042,8 @@ class GDNAttentionMetadataBuilder(AttentionMetadataBuilder[GDNAttentionMetadata]
             self.non_spec_query_start_loc[: num_decodes + 1].copy_(
                 non_spec_query_start_loc, non_blocking=True
             )
-            non_spec_num_query_tokens = non_spec_query_start_loc[-1]  # type: ignore[index]
             non_spec_query_start_loc = self.non_spec_query_start_loc[: batch_size + 1]
-            non_spec_query_start_loc[num_decodes + 1 :].fill_(non_spec_num_query_tokens)
+            non_spec_query_start_loc[num_decodes + 1 :].fill_(int(num_decode_tokens))
 
         attn_metadata = GDNAttentionMetadata(
             num_prefills=num_prefills,

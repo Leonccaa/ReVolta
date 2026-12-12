@@ -20,8 +20,10 @@ class CascadeLayer(PleOffloadLayer):
     def __init__(self):
         super().__init__()
 
-    def forward_impl(self, hidden_states, input_ids):
-        remote = self.wait_offloaded_output(hidden_states, input_ids.numel())
+    def forward_impl(self, hidden_states, input_ids, ple_offload_io=None):
+        remote = self.wait_offloaded_output(
+            hidden_states, input_ids.numel(), ple_offload_io
+        )
         return torch.where(input_ids[:, None] < 5, input_ids[:, None], remote)
 
 
@@ -42,7 +44,7 @@ def test_cascade_merges_resident_rows_after_leaving_constructor_config(
     for stale in (0, 99):
         worker = torch.tensor([[i if i >= 5 else stale] for i in ids])
         monkeypatch.setattr(
-            layer, "wait_offloaded_output", lambda h, n, worker=worker: worker
+            layer, "wait_offloaded_output", lambda h, n, io, worker=worker: worker
         )
         assert torch.equal(
             layer(torch.zeros(len(ids)), torch.tensor(ids)), torch.tensor(ids)[:, None]

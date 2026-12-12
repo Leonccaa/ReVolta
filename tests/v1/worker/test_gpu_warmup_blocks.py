@@ -2,9 +2,11 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """MRV2 warmup must match the scheduler's KV block reservation."""
 
+import os
 from dataclasses import replace
 from types import SimpleNamespace
 from typing import Any
+from unittest.mock import Mock
 
 import numpy as np
 import pytest
@@ -15,8 +17,8 @@ from vllm.config.speculative import SpeculativeConfig
 from vllm.config.vllm import VllmConfig
 from vllm.models.qwen4_exp.nvidia.host_kv.history import HostHistoryShape
 from vllm.models.qwen4_exp.nvidia.host_kv.planning import history_groups
-from vllm.triton_utils import triton
-from vllm.utils.math_utils import cdiv
+from vllm.triton_utils import HAS_TRITON
+from vllm.utils.math_utils import cdiv, next_power_of_2
 from vllm.v1.kv_cache_interface import (
     CircularBufferSpec,
     FullAttentionSpec,
@@ -72,6 +74,7 @@ def test_kernel_prefill_warmup_runs_default_batch_and_extra_profile(
             max_num_seqs=4,
             max_num_batched_tokens=128,
         ),
+        profile_num_tokens=128,
         max_model_len=64,
         compilation_config=SimpleNamespace(
             static_forward_context={
@@ -84,6 +87,7 @@ def test_kernel_prefill_warmup_runs_default_batch_and_extra_profile(
         ),
         vllm_config=SimpleNamespace(num_lookahead_tokens=4),
         model_state=SimpleNamespace(max_encoder_len=0),
+        is_encoder_only=False,
         is_pooling_model=False,
         is_last_pp_rank=True,
         model_config=SimpleNamespace(get_vocab_size=lambda: 64),
@@ -104,10 +108,15 @@ def test_kernel_prefill_warmup_runs_default_batch_and_extra_profile(
         33,
         5,
         0,
+        # Mixed decode-prefill profile: 12 + 6 prefill (6 of 12 chunked),
+        # then 5 decode + 6 prefill.
+        18,
+        11,
+        0,
     ]
-    assert [o.num_spec_tokens_to_schedule for o in executions] == [4, 4, 0, 4, 4, 0]
+    assert [o.num_spec_tokens_to_schedule for o in executions] == [4, 4, 0] * 3
     assert connector_states == [True, False]
-    assert len(samples) == 4
+    assert len(samples) == 6
 
 
 def _speculative_config(method: str) -> SpeculativeConfig:
@@ -179,11 +188,13 @@ def test_long_warmup_reserves_global_dcp_blocks(
         num_speculative_steps=0,
         hc_sp_min_tokens=1,
         scheduler_config=SimpleNamespace(max_num_seqs=1, max_num_batched_tokens=8192),
+        profile_num_tokens=8192,
         max_model_len=16384,
         compilation_config=SimpleNamespace(static_forward_context={}),
         kv_cache_config=SimpleNamespace(kv_cache_groups=groups, num_blocks=32),
         vllm_config=SimpleNamespace(num_lookahead_tokens=0),
         model_state=SimpleNamespace(),
+        is_encoder_only=False,
         is_pooling_model=False,
         is_last_pp_rank=False,
         kv_connector=SimpleNamespace(set_disabled=lambda disabled: None),
@@ -317,6 +328,7 @@ def test_warmup_numbers_block_ids_per_block_space(
         dcp_size=1,
         num_speculative_steps=4,
         scheduler_config=SimpleNamespace(max_num_seqs=4, max_num_batched_tokens=128),
+        profile_num_tokens=128,
         max_model_len=64,
         compilation_config=SimpleNamespace(static_forward_context={}),
         kv_cache_config=SimpleNamespace(
@@ -329,6 +341,7 @@ def test_warmup_numbers_block_ids_per_block_space(
         ),
         vllm_config=SimpleNamespace(num_lookahead_tokens=4),
         model_state=SimpleNamespace(max_encoder_len=0),
+        is_encoder_only=False,
         is_pooling_model=False,
         is_last_pp_rank=True,
         model_config=SimpleNamespace(get_vocab_size=lambda: 64),
@@ -394,6 +407,7 @@ def _host_kv_runner(
         dcp_size=1,
         num_speculative_steps=4,
         scheduler_config=SimpleNamespace(max_num_seqs=4, max_num_batched_tokens=256),
+        profile_num_tokens=256,
         max_model_len=256,
         compilation_config=SimpleNamespace(
             static_forward_context={
@@ -411,6 +425,7 @@ def _host_kv_runner(
         ),
         vllm_config=SimpleNamespace(num_lookahead_tokens=0, speculative_config=None),
         model_state=SimpleNamespace(max_encoder_len=0),
+        is_encoder_only=False,
         is_pooling_model=False,
         is_last_pp_rank=True,
         model_config=SimpleNamespace(get_vocab_size=lambda: 64),
@@ -458,8 +473,11 @@ def test_host_kv_warmup_runs_host_steps(monkeypatch: pytest.MonkeyPatch) -> None
         130,
         10,
         0,
+        18,
+        11,
+        0,
     ]
-    assert [o.num_spec_tokens_to_schedule for o in executions] == [4, 4, 0] * 4
+    assert [o.num_spec_tokens_to_schedule for o in executions] == [4, 4, 0] * 5
 
     shape = runner.host_history.shape
     prefill = executions[6]  # eager single-request prefill
@@ -495,6 +513,31 @@ def test_host_kv_warmup_runs_host_steps(monkeypatch: pytest.MonkeyPatch) -> None
     assert runner._host_history_live is False
 
 
+def test_host_h4_warmup_covers_small_and_large_decode(monkeypatch) -> None:
+    runner, executions = _host_kv_runner(max_captured_tokens=256)
+    runner.scheduler_config.max_num_seqs = 17
+    runner.num_speculative_steps = 3
+    layer = runner.compilation_config.static_forward_context["qsa_0"]
+    layer.kernel_warmup_prefill_token_counts = ()
+    layer.sm70_qsa_host_history = True
+    layer.host_history = runner.host_history
+    monkeypatch.setattr(torch.accelerator, "synchronize", lambda: None)
+
+    warmup_kernels(runner, executions.append, lambda _: None)
+
+    assert [o.total_num_scheduled_tokens for o in executions] == [
+        85,
+        68,
+        0,
+        5,
+        4,
+        0,
+        15,
+        9,
+        0,
+    ]
+
+
 def test_mtp_int8_host_kv_warmup_adds_divisible_prefill(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -504,6 +547,20 @@ def test_mtp_int8_host_kv_warmup_adds_divisible_prefill(
     from vllm.models.qwen4_exp.nvidia.host_kv.staged_write import prefill_slots
     from vllm.v1.worker.gpu.model_runner import GPUModelRunner
 
+    # The store runs real Triton kernels: on CPU only under the interpreter,
+    # otherwise on an SM70 device, which has the native INT8 encode kernel.
+    # vLLM turns Triton off on a host without a GPU driver unless
+    # CUDA_VISIBLE_DEVICES is set (even to empty).
+    if not HAS_TRITON:
+        pytest.skip("Host KV history kernels need Triton, which vLLM disabled here")
+    if os.environ.get("TRITON_INTERPRET") == "1":
+        device = torch.device("cpu")
+        # Interpreted kernels finish before they return; nothing to wait for.
+        monkeypatch.setattr(torch.accelerator, "synchronize", lambda: None)
+    elif torch.cuda.is_available() and torch.cuda.get_device_capability() == (7, 0):
+        device = torch.device("cuda")
+    else:
+        pytest.skip("Host KV history kernels need SM70 or TRITON_INTERPRET=1")
     runner, executions = _host_kv_runner(slots_per_block=0)
     runner.num_speculative_steps = 5
     runner.vllm_config.speculative_config = SimpleNamespace(method="mtp")
@@ -514,7 +571,7 @@ def test_mtp_int8_host_kv_warmup_adds_divisible_prefill(
         hot_slots=1024,
         layout_cache_dtype="int8",
     )
-    store = HostHistoryStore(shape, ["qsa.0"], device="cpu")
+    store = HostHistoryStore(shape, ["qsa.0"], device=device)
     runner.host_history = store
     runner._host_write_group = 0
     tables = {0: list(range(1, 17))}
@@ -534,7 +591,6 @@ def test_mtp_int8_host_kv_warmup_adds_divisible_prefill(
             return launch
 
     monkeypatch.setattr(history_kernels, "write_slots_vector", VectorKernel())
-    monkeypatch.setattr(torch.accelerator, "synchronize", lambda: None)
 
     def execute(output: Any) -> None:
         executions.append(output)
@@ -550,9 +606,11 @@ def test_mtp_int8_host_kv_warmup_adds_divisible_prefill(
             slots = torch.tensor(
                 prefill_slots(tables, [0], [80], [0], [True], 80, 8, 2, 0, 1),
                 dtype=torch.int64,
+                device=device,
             )
-            key = torch.ones((80, 1, 256), dtype=torch.float16)
-            store.layers[0].write(key, key, slots, "int8", torch.ones(1), torch.ones(1))
+            key = torch.ones((80, 1, 256), dtype=torch.float16, device=device)
+            scale = torch.ones(1, device=device)
+            store.layers[0].write(key, key, slots, "int8", scale, scale)
 
     try:
         warmup_kernels(runner, execute, lambda _: None)
@@ -640,6 +698,7 @@ def test_warmup_without_host_kv_attaches_no_steps(
         dcp_size=1,
         num_speculative_steps=4,
         scheduler_config=SimpleNamespace(max_num_seqs=4, max_num_batched_tokens=128),
+        profile_num_tokens=128,
         max_model_len=64,
         compilation_config=SimpleNamespace(static_forward_context={}),
         kv_cache_config=SimpleNamespace(
@@ -652,6 +711,7 @@ def test_warmup_without_host_kv_attaches_no_steps(
         ),
         vllm_config=SimpleNamespace(num_lookahead_tokens=4),
         model_state=SimpleNamespace(max_encoder_len=0),
+        is_encoder_only=False,
         is_pooling_model=False,
         is_last_pp_rank=True,
         model_config=SimpleNamespace(get_vocab_size=lambda: 64),
@@ -686,6 +746,7 @@ def _dflash_runner(
             max_num_seqs=4,
             max_num_batched_tokens=max_num_batched_tokens,
         ),
+        profile_num_tokens=max_num_batched_tokens,
         max_model_len=256,
         compilation_config=SimpleNamespace(static_forward_context={}),
         kv_cache_config=SimpleNamespace(
@@ -697,6 +758,7 @@ def _dflash_runner(
             kernel_config=SimpleNamespace(sm70_greedy_verify=sm70_greedy_verify),
         ),
         model_state=SimpleNamespace(max_encoder_len=0),
+        is_encoder_only=False,
         is_pooling_model=False,
         is_last_pp_rank=True,
         model_config=SimpleNamespace(get_vocab_size=lambda: 64),
@@ -718,7 +780,7 @@ def test_dflash_warmup_profiles_reach_largest_tile_buckets() -> None:
         (_DFLASH_CAPPED_TILE_PROMPT, 1),
     ]
     spans = [prompt + runner.speculator.num_query_per_req for prompt, _ in profiles]
-    assert [triton.next_power_of_2(span) for span in spans] == [
+    assert [next_power_of_2(span) for span in spans] == [
         PREPARE_DFLASH_INPUTS_TILE_CAP // 2,
         PREPARE_DFLASH_INPUTS_TILE_CAP,
     ]
@@ -761,6 +823,7 @@ def test_warmup_dflash_profiles_compile_largest_tiles_before_serving(
         9 * 4,
         _DFLASH_HALF_CAP_TILE_PROMPT,
         _DFLASH_CAPPED_TILE_PROMPT,
+        18 + 9,  # Mixed decode-prefill profile.
     ]
 
 
@@ -819,6 +882,7 @@ def test_warmup_skips_greedy_profile_without_switch(
         9 * 4,
         _DFLASH_HALF_CAP_TILE_PROMPT,
         _DFLASH_CAPPED_TILE_PROMPT,
+        18 + 9,  # Mixed decode-prefill profile.
     ]
     for output in executions:
         for req in output.scheduled_new_reqs:
@@ -834,6 +898,7 @@ def _mtp_runner(sm70_sparse_target_sampling: bool | str, method: str = "mtp") ->
             max_num_seqs=4,
             max_num_batched_tokens=128,
         ),
+        profile_num_tokens=128,
         max_model_len=128,
         compilation_config=SimpleNamespace(static_forward_context={}),
         kv_cache_config=SimpleNamespace(
@@ -846,9 +911,11 @@ def _mtp_runner(sm70_sparse_target_sampling: bool | str, method: str = "mtp") ->
             kernel_config=SimpleNamespace(
                 sm70_greedy_verify=False,
                 sm70_sparse_target_sampling=sm70_sparse_target_sampling,
+                compact_window=64,
             ),
         ),
         model_state=SimpleNamespace(max_encoder_len=0),
+        is_encoder_only=False,
         is_pooling_model=False,
         is_last_pp_rank=True,
         model_config=SimpleNamespace(get_vocab_size=lambda: 64),
@@ -856,14 +923,16 @@ def _mtp_runner(sm70_sparse_target_sampling: bool | str, method: str = "mtp") ->
     )
 
 
+@pytest.mark.parametrize(("sampling", "window"), [("device_top64", 64), (True, 16)])
 def test_warmup_compact_profile_passes_the_device_top64_gate(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, sampling: bool | str, window: int
 ) -> None:
-    """With device_top64 on, warmup runs one extra single-request prefill plus
-    draft-carrying decode with the parameters the compact target route gates on,
-    so its Top64 sort and greedy-draft rejection kernels compile at startup
-    instead of on the first qualifying request."""
-    runner = _mtp_runner("device_top64")
+    """With compact sampling on (both values select it), warmup runs one extra
+    single-request prefill plus draft-carrying decode with the parameters the
+    compact target route gates on, so its Top64 sort and greedy-draft rejection
+    kernels compile at startup instead of on the first qualifying request."""
+    runner = _mtp_runner(sampling)
+    runner.vllm_config.kernel_config.compact_window = window
     executions: list[Any] = []
     monkeypatch.setattr(torch.accelerator, "synchronize", lambda: None)
 
@@ -877,11 +946,12 @@ def test_warmup_compact_profile_passes_the_device_top64_gate(
 
     params = prefill.scheduled_new_reqs[0].sampling_params
     assert params is not None
-    # try_mtp_compact_target_rejection compares these two for equality.
-    assert params.temperature == 1.0
+    # A temperature other than 1 compiles the window temperature kernel.
+    assert params.temperature == 0.9
     assert params.top_p == 0.95
-    # _supports_sparse_sampling_contract requires the verifier target top-k.
-    assert params.top_k == _TARGET_TOP_K
+    # The route takes a top-k within the window; a narrow window still
+    # compiles its kernels at startup.
+    assert params.top_k == min(_TARGET_TOP_K, window)
     assert params.min_p == 0.0
     assert params.logprobs is None
     assert params.prompt_logprobs is None
@@ -905,13 +975,30 @@ def test_warmup_compact_profile_passes_the_device_top64_gate(
     assert executions[0].scheduled_new_reqs[0].sampling_params.logprobs == 5
 
 
+def test_warmup_compiles_the_reasoning_masks(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Warmup requests do not reason, so the dense reasoning EOS mask and the
+    compact route's window mask are compiled directly, with the vocabulary
+    and the configured window."""
+    runner = _mtp_runner("device_top64")
+    runner.vocab_size = 64
+    reasoning_eos = SimpleNamespace(warmup=Mock(), warmup_window=Mock())
+    runner.sampler = SimpleNamespace(reasoning_eos=reasoning_eos)
+    runner.rejection_sampler = SimpleNamespace(compact_window=48)
+    monkeypatch.setattr(torch.accelerator, "synchronize", lambda: None)
+
+    warmup_kernels(runner, lambda _: None, lambda _: None)
+
+    reasoning_eos.warmup.assert_called_once_with(64)
+    reasoning_eos.warmup_window.assert_called_once_with(48)
+
+
 @pytest.mark.parametrize(
     ("sampling", "method"),
     [
-        # Switch off, and the guarded PCIe value that truncates the shortlist
-        # to the target top-k, i.e. a different kernel width.
+        # Switch off.
         (False, "mtp"),
-        (True, "mtp"),
         # No compact route without MTP.
         ("device_top64", "dflash"),
     ],
@@ -927,9 +1014,63 @@ def test_warmup_skips_compact_profile_when_the_route_is_inactive(
 
     warmup_kernels(runner, executions.append, lambda _: None)
 
-    # Only the ordinary profile: prefill, draft decode, cleanup.
-    assert len(executions) == 3
+    # The ordinary and the mixed decode-prefill profiles: prefill, draft
+    # decode, cleanup each.
+    assert len(executions) == 6
     assert executions[0].total_num_scheduled_tokens == 24
     for output in executions:
         for req in output.scheduled_new_reqs:
             assert req.sampling_params.temperature == 0.9
+
+
+def test_warmup_runs_a_decode_next_to_a_prefill_chunk(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Serving batches a new request's prefill with speculative decodes; the
+    mixed profile builds that step from a request prefilled in two chunks."""
+    runner = _mtp_runner(False)
+    executions: list[Any] = []
+    monkeypatch.setattr(torch.accelerator, "synchronize", lambda: None)
+
+    warmup_kernels(runner, executions.append, lambda _: None)
+
+    steps = runner.num_speculative_steps
+    prompt = 2 * (2 + steps)
+    prefill, mixed, cleanup = executions[-3:]
+    first, second = (req.req_id for req in prefill.scheduled_new_reqs)
+    assert prefill.num_scheduled_tokens == {first: prompt, second: prompt // 2}
+    cached = mixed.scheduled_cached_reqs
+    assert cached.req_ids == [first, second]
+    assert cached.num_computed_tokens == [prompt, prompt // 2]
+    assert cached.num_output_tokens == [1, 0]
+    assert mixed.num_scheduled_tokens == {first: 1 + steps, second: prompt // 2}
+    assert mixed.scheduled_spec_decode_tokens == {first: [0] * steps}
+    assert cleanup.finished_req_ids == {first, second}
+
+
+@pytest.mark.parametrize(
+    ("max_model_len", "budget", "mixed"),
+    [
+        # Prompt 12, then 1 + 4 verifier inputs and one output: 18 tokens.
+        (18, 24, True),
+        (17, 24, False),
+        # The largest step is the first prompt and half of the second: 18.
+        (64, 18, True),
+        (64, 17, False),
+    ],
+)
+def test_mixed_warmup_fits_the_model_length_and_the_profiled_step(
+    monkeypatch: pytest.MonkeyPatch, max_model_len: int, budget: int, mixed: bool
+) -> None:
+    runner = _mtp_runner(False)
+    runner.max_model_len = max_model_len
+    # The main path's profiled step bounds the warm-ups; the batch budget stays
+    # at the fixture's 128, so a check against it would admit every case.
+    runner.profile_num_tokens = budget
+    executions: list[Any] = []
+    monkeypatch.setattr(torch.accelerator, "synchronize", lambda: None)
+
+    warmup_kernels(runner, executions.append, lambda _: None)
+
+    chunked = [o for o in executions if 0 in o.scheduled_cached_reqs.num_output_tokens]
+    assert bool(chunked) is mixed

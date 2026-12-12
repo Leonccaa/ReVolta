@@ -36,7 +36,6 @@ if TYPE_CHECKING:
 logger = init_logger(__name__)
 
 _TARGET_TOP_K = 20
-_TARGET_PROBE_K = 64
 _SELECTOR_ALIGNMENT_DUMP_COUNT = 0
 _SELECTOR_ALIGNMENT_STEP = 0
 
@@ -51,145 +50,66 @@ class DFlash2LogitsFallback:
 @triton.jit
 def _compact_target_reference_rows_kernel(
     probe,
-    top_ps,
-    row_to_request,
     reference_rows,
     row_stride: tl.constexpr,
     width: tl.constexpr,
     top_k: tl.constexpr,
     block: tl.constexpr,
+    check_cutoff: tl.constexpr,
 ):
     row = tl.program_id(0)
     col = tl.arange(0, block)
-    request = tl.load(row_to_request + row)
-    top_p = tl.load(top_ps + request)
-    values = tl.load(probe + row * row_stride + col, col < width, -float("inf"))
-    first = tl.load(probe + row * row_stride)
-    cutoff = tl.load(probe + row * row_stride + top_k - 1)
-    last = tl.load(probe + row * row_stride + width - 1)
-    logits = values
-    keep = (col < width) & (col < top_k)
-    logits = tl.where(keep, logits, -float("inf"))
-    probabilities = tl.exp(logits - tl.max(logits, 0))
-    probabilities /= tl.sum(probabilities, 0)
-    before = tl.cumsum(probabilities, 0) - probabilities
-    # Double the CPU reference guard's margin: different FP32 reductions
-    # can add a conservative fallback near the guard, never justify relaxing it.
-    margin: tl.constexpr = 16 * width * 1.1920928955078125e-7
-    near_cutoff = (
-        tl.sum(((tl.abs(before - top_p) <= margin) & (col < width)).to(tl.int32), 0) > 0
-    )
-    underflow = tl.sum(((probabilities == 0) & keep).to(tl.int32), 0) > 0
-    has_nan = tl.sum(((values != values) & (col < width)).to(tl.int32), 0) > 0
+    row_probe = probe + row * row_stride
+    values = tl.load(row_probe + col, col < width, -float("inf"))
+    first = tl.load(row_probe)
+    has_nan = tl.sum((values != values).to(tl.int32), 0) > 0
     bad_first = (first != first) | (tl.abs(first) == float("inf"))
-    reference = (
-        (last >= cutoff)
-        | bad_first
-        | has_nan
-        | underflow
-        | (near_cutoff & (top_p < 1.0))
-    )
-    tl.store(reference_rows + row, reference)
+    flags = (bad_first | has_nan).to(tl.uint8)
+    if check_cutoff:
+        cutoff = tl.load(row_probe + top_k - 1)
+        last = tl.load(row_probe + width - 1)
+        flags |= ((last > -float("inf")) & (last == cutoff)).to(tl.uint8) << 1
+    tl.store(reference_rows + row, flags)
 
 
 def _launch_compact_target_reference_rows(
-    probe: torch.Tensor,
-    top_ps: torch.Tensor,
-    row_to_request: torch.Tensor,
+    probe: torch.Tensor, check_cutoff: bool = False
 ) -> torch.Tensor:
     rows, width = probe.shape
-    result = torch.empty(rows, device=probe.device, dtype=torch.bool)
+    result = torch.empty(rows, device=probe.device, dtype=torch.uint8)
     _compact_target_reference_rows_kernel[(rows,)](
         probe,
-        top_ps,
-        row_to_request,
         result,
         probe.stride(0),
         width,
         _TARGET_TOP_K,
         triton.next_power_of_2(width),
+        check_cutoff,
         num_warps=1,
     )
     return result
 
 
 def _compact_target_reference_rows_gpu(
-    probe: torch.Tensor,
-    top_ps: torch.Tensor,
-    row_to_request: torch.Tensor,
-    *,
-    strict_top_k: bool = False,
+    probe: torch.Tensor, check_cutoff: bool | np.ndarray = False
 ) -> np.ndarray:
-    """Check FP32 temperature-scaled probes using the request-slot mapping."""
-    result = _launch_compact_target_reference_rows(probe, top_ps, row_to_request)
-    if strict_top_k:
-        # The dense combined filter can let a tie spanning the k cutoff back
-        # in during its final top-p mask, even if all ties fit in the probe.
-        result |= probe[:, _TARGET_TOP_K] == probe[:, _TARGET_TOP_K - 1]
-    return result.cpu().numpy()
+    """Read one flag byte per row from the already temperature-scaled probe."""
+    check = bool(np.any(check_cutoff))
+    flags = _launch_compact_target_reference_rows(probe, check).cpu().numpy()
+    if not check:
+        return flags.view(np.bool_)
+    return ((flags & 1) != 0) | (((flags & 2) != 0) & check_cutoff)
 
 
 def _compact_target_reference_rows(
-    probe_logits: torch.Tensor,
-    temperature: float | np.ndarray,
-    top_p: float | np.ndarray,
-    *,
-    vocab_ordered: bool = False,
+    probe_logits: torch.Tensor, check_cutoff: bool | np.ndarray = False
 ) -> np.ndarray:
-    """Keep ambiguous cutoffs on the full-vocabulary sampling contract.
-
-    The 21st candidate detects a tie crossing top-20. Ties wholly inside the
-    retained nucleus are harmless; ties split by top-p need the reference's
-    vocabulary tie order. The small CDF guard also covers FP32 scan rounding.
-    Sampling parameters are scalar or per-logit-row arrays. This is called
-    outside the model CUDA graphs, once per verification batch.
-    """
-    # The branch needs one host decision anyway. Copy the compact probe once
-    # instead of launching a chain of GPU reductions followed by the same fence.
     probe = probe_logits.detach().cpu().float().numpy()
-    temperature = np.asarray(temperature, dtype=np.float32).reshape(-1, 1)
-    top_p = np.asarray(top_p, dtype=np.float32).reshape(-1, 1)
-    if vocab_ordered:
-        # If a tie reaches the end of the probe, unseen candidates may have
-        # smaller vocabulary IDs. Otherwise keep the index-ordered prefix.
-        logits = probe / temperature
-        truncated = probe[:, -1] >= probe[:, _TARGET_TOP_K - 1]
-        keep_k = np.arange(probe.shape[1])[None, :] < _TARGET_TOP_K
-        logits = np.where(keep_k, logits, -np.inf)
-        with np.errstate(invalid="ignore", over="ignore", divide="ignore"):
-            probs = np.exp(logits - logits.max(axis=-1, keepdims=True))
-            probs /= probs.sum(axis=-1, keepdims=True)
-        before = probs.cumsum(axis=-1) - probs
-        margin = 8 * probe.shape[1] * np.finfo(np.float32).eps
-        near_cutoff = (np.abs(before - top_p) <= margin).any(axis=-1)
-        underflow = ((probs == 0) & keep_k).any(axis=-1)
-        return (
-            truncated
-            | ~np.isfinite(logits[:, 0])
-            | np.isnan(probe).any(axis=-1)
-            | underflow
-            | (near_cutoff & (top_p[:, 0] < 1.0))
-        )
-    logits = probe[:, :_TARGET_TOP_K] / temperature
-    exp_logits = np.exp(logits - logits.max(axis=-1, keepdims=True))
-    probs = exp_logits / exp_logits.sum(axis=-1, keepdims=True)
-    before = probs.cumsum(axis=-1) - probs
-    keep = before < top_p
-    cutoff_tie = probe[:, -2] == probe[:, -1]
-    nucleus_tie = (
-        (logits[:, :-1] == logits[:, 1:]) & (keep[:, :-1] != keep[:, 1:])
-    ).any(axis=-1)
-    near_cutoff = np.abs(before - top_p).min(axis=-1) <= (16 * np.finfo(np.float32).eps)
-    ambiguous = cutoff_tie | ((nucleus_tie | near_cutoff) & (top_p[:, 0] < 1.0))
-    return ambiguous
-
-
-def _compact_target_requires_reference(
-    probe_logits: torch.Tensor,
-    temperature: float | np.ndarray,
-    top_p: float | np.ndarray,
-) -> bool:
-    return bool(_compact_target_reference_rows(probe_logits, temperature, top_p).any())
+    bad = ~np.isfinite(probe[:, 0]) | np.isnan(probe).any(axis=-1)
+    if np.any(check_cutoff):
+        last = probe[:, -1]
+        bad |= check_cutoff & np.isfinite(last) & (last == probe[:, _TARGET_TOP_K - 1])
+    return bad
 
 
 def _pack_reference_requests(
@@ -389,14 +309,17 @@ def _maybe_dump_selector_alignment(
 def _supports_sparse_sampling_contract(
     rejection_sampler: RejectionSampler,
     input_batch: InputBatch,
+    max_top_k: int | None = None,
 ) -> bool:
-    """Whether compact logits preserve every requested sampling transform."""
+    """Whether compact logits preserve every requested sampling transform.
+
+    Without max_top_k every request must use the verifier's target top-k;
+    with it, any top-k up to max_top_k qualifies.
+    """
     if rejection_sampler.rejection_sample_method != "standard":
         return False
-    # Every request must be in the uniform decode verifier phase. The compact
-    # kernel is request-indexed and preserves each request's sampling state.
-    if input_batch.num_reqs < 1 or np.any(input_batch.is_prefilling_np):
-        return False
+    # Requests in prefill qualify: each has one logits row and samples only its
+    # bonus token.
 
     sampler = rejection_sampler.sampler
     idx = input_batch.idx_mapping_np
@@ -406,7 +329,10 @@ def _supports_sparse_sampling_contract(
     top_p = states.top_p.np[idx]
     if np.any(temperatures <= 0.0):
         return False
-    if np.any(top_k != _TARGET_TOP_K):
+    if max_top_k is None:
+        if np.any(top_k != _TARGET_TOP_K):
+            return False
+    elif np.any(top_k > max_top_k):
         return False
     if np.any((top_p <= 0.0) | (top_p > 1.0)):
         return False
@@ -434,15 +360,19 @@ def warmup_dflash2_sparse_target_rejection(
     if candidates is None or rejection_sampler.rejection_sample_method != "standard":
         return False
 
-    # Compile the two fixed probe widths without a model forward or a
-    # dependency on whether the warmup logits hit the dense fallback.
+    window = rejection_sampler.compact_window
+    if window < _TARGET_TOP_K:
+        return False
+
+    # Compile the narrow and configured wide probes without a model forward.
     steps = rejection_sampler.num_speculative_steps
     rows = steps + 1
     device = speculator.device
     vocab_size = rejection_sampler.sampler.sampling_states.vocab_size
-    widths = [_TARGET_TOP_K + 1]
-    if speculator.max_num_reqs > 1 and vocab_size >= 32768:
-        widths.append(_TARGET_PROBE_K)
+    shapes = [(_TARGET_TOP_K + 1, _TARGET_TOP_K)]
+    wide_probe = speculator.max_num_reqs > 1 and vocab_size >= 32768
+    if wide_probe:
+        shapes.append((window, window))
     draft_width = candidates[0].shape[-1]
     draft_ids = torch.arange(draft_width, device=device).repeat(1, steps, 1)
     draft_logits = torch.zeros(draft_ids.shape, device=device, dtype=torch.float32)
@@ -452,7 +382,7 @@ def warmup_dflash2_sparse_target_rejection(
     temperature = torch.full((1,), 0.9, device=device, dtype=torch.float32)
     top_p = torch.ones_like(temperature)
     seeds = torch.zeros(1, device=device, dtype=torch.int64)
-    for width in widths:
+    for width, keep in shapes:
         target_ids = torch.arange(width, device=device).repeat(rows, 1)
         target_logits = torch.zeros(
             target_ids.shape, device=device, dtype=torch.float32
@@ -461,9 +391,9 @@ def warmup_dflash2_sparse_target_rejection(
         target_logits, target_ids = sort_topk_with_vocab_ties(
             target_logits, target_ids, vocab_size=vocab_size, descending=True
         )
-        if width == _TARGET_PROBE_K:
-            _launch_compact_target_reference_rows(target_logits, top_p, request_ids)
-        keep = _TARGET_TOP_K if width == _TARGET_TOP_K + 1 else width
+        if keep == width:
+            _launch_compact_target_reference_rows(target_logits)
+            _launch_compact_target_reference_rows(target_logits, check_cutoff=True)
         dflash2_sparse_topk_rejection_sample(
             target_ids[:, :keep],
             target_logits[:, :keep],
@@ -519,16 +449,28 @@ def try_dflash2_sparse_target_rejection(
         return None
     if not isinstance(speculator, DFlash2Speculator):
         return None
+
+    def dense(reason: str, result: Any = None) -> Any:
+        logger.debug(
+            "SM70 DFlash2 sparse target route=dense reason=%s requests=%d",
+            reason,
+            input_batch.num_reqs,
+        )
+        return result
+
     if grammar_output is not None or input_batch.has_structured_output_reqs:
-        return None
+        return dense("grammar")
     if sample_hidden_states.device.type != "cuda":
-        return None
+        return dense("not_cuda")
     if torch.cuda.get_device_capability(sample_hidden_states.device) != (7, 0):
-        return None
+        return dense("not_sm70")
     if not hasattr(model, "get_topk_tokens_and_logits"):
-        return None
+        return dense("unsupported_target")
+    # The DFlash2 draft logits cover decoding requests only.
+    if np.any(input_batch.is_prefilling_np):
+        return dense("prefill")
     if not _supports_sparse_sampling_contract(rejection_sampler, input_batch):
-        return None
+        return dense("sampling_transform_or_nonstandard_rejection")
 
     reasoning_eos = rejection_sampler.sampler.reasoning_eos
     guarded = (
@@ -539,21 +481,22 @@ def try_dflash2_sparse_target_rejection(
     # A selector that has already truncated the vocabulary cannot replace
     # masked EOS candidates reliably. Use the existing dense reference route.
     if len(guarded) == input_batch.num_reqs:
-        return None
+        return dense("reasoning_eos_all")
 
     sparse_draft_logits = speculator.get_sparse_draft_logits()
     if sparse_draft_logits is None:
-        return None
+        return dense("no_sparse_draft")
     draft_topk_ids, draft_topk_logits = sparse_draft_logits
     idx = input_batch.idx_mapping_np
     states = rejection_sampler.sampler.sampling_states
-    # The large-vocabulary reference
-    # uses ascending vocabulary IDs at ties; keep the existing fallback for
-    # probes that do not establish the global candidate order.
-    retain_ties = idx.size > 1 and getattr(states, "vocab_size", 0) >= 32768
-    probe_k = _TARGET_PROBE_K if retain_ties else _TARGET_TOP_K + 1
+    window = rejection_sampler.compact_window
+    if window < _TARGET_TOP_K:
+        return dense("compact_window_too_small")
+    wide_probe = idx.size > 1 and getattr(states, "vocab_size", 0) >= 32768
+    probe_k = window if wide_probe else _TARGET_TOP_K + 1
     fallback = None
-    if hasattr(model, "get_topk_tokens_and_logits_with_fallback"):
+    exact_window = hasattr(model, "get_topk_tokens_and_logits_with_fallback")
+    if exact_window:
         target_topk_ids, target_topk_logits, fallback = (
             model.get_topk_tokens_and_logits_with_fallback(
                 sample_hidden_states, probe_k
@@ -563,34 +506,33 @@ def try_dflash2_sparse_target_rejection(
         target_topk_ids, target_topk_logits = model.get_topk_tokens_and_logits(
             sample_hidden_states, probe_k
         )
-    # Use the same FP32 copy and temperature kernel as the dense sampler.
-    # Scaling may merge adjacent scores, so resolve ties only afterwards.
-    target_topk_logits = torch.empty_like(
-        target_topk_logits, dtype=torch.float32
-    ).copy_(target_topk_logits)
-    states.apply_temperature(target_topk_logits, input_batch.expanded_idx_mapping, idx)
-    target_topk_logits, target_topk_ids = sort_topk_with_vocab_ties(
-        target_topk_logits,
-        target_topk_ids,
-        vocab_size=states.vocab_size,
-        descending=True,
+    scaled = states.temperature.np[idx] != np.float32(1.0)
+    apply_scaling = np.any(scaled)
+    if apply_scaling:
+        # Use the dense FP32 temperature operation. It may merge adjacent
+        # scores, so a boundary tie at non-unit temperature still needs a
+        # full-vocabulary reference when it reaches the end of the probe.
+        target_topk_logits = torch.empty_like(
+            target_topk_logits, dtype=torch.float32
+        ).copy_(target_topk_logits)
+        states.apply_temperature(
+            target_topk_logits, input_batch.expanded_idx_mapping, idx
+        )
+    if apply_scaling or not exact_window:
+        target_topk_logits, target_topk_ids = sort_topk_with_vocab_ties(
+            target_topk_logits.float(),
+            target_topk_ids,
+            vocab_size=states.vocab_size,
+            descending=True,
+        )
+    check_cutoff: bool | np.ndarray = not exact_window
+    if exact_window and apply_scaling:
+        check_cutoff = np.repeat(scaled, np.diff(input_batch.cu_num_logits_np))
+    reference_rows = (
+        _compact_target_reference_rows_gpu(target_topk_logits, check_cutoff)
+        if wide_probe
+        else _compact_target_reference_rows(target_topk_logits, check_cutoff)
     )
-    # Packed verifier rows need their own request's sampling parameters.
-    # Reusing the first request misses ambiguous nuclei in heterogeneous batches.
-    if retain_ties:
-        reference_rows = _compact_target_reference_rows_gpu(
-            target_topk_logits,
-            states.top_p.gpu,
-            input_batch.expanded_idx_mapping,
-            strict_top_k=True,
-        )
-    else:
-        num_logits = np.diff(input_batch.cu_num_logits_np)
-        reference_rows = _compact_target_reference_rows(
-            target_topk_logits,
-            1.0,
-            np.repeat(states.top_p.np[idx], num_logits),
-        )
     reference_reqs = np.flatnonzero(
         np.logical_or.reduceat(reference_rows, input_batch.cu_num_logits_np[:-1])
     )
@@ -603,13 +545,9 @@ def try_dflash2_sparse_target_rejection(
             "DFlash2 target cutoff requires full-vocabulary reference sampling."
         )
         if fallback is None:
-            return None
-        # A one-row slice would switch from Triton to the PyTorch filter.
-        if (
-            reference_reqs.size == idx.size
-            or np.diff(input_batch.cu_num_logits_np)[reference_reqs].sum() == 1
-        ):
-            return DFlash2LogitsFallback(fallback())
+            return dense("reference_unavailable")
+        if reference_reqs.size == idx.size:
+            return dense("reference_all", DFlash2LogitsFallback(fallback()))
         # On SM70 the shared target probe selects the same requests on all
         # ranks. Guarded rows come from rank-local state, so only they force
         # a whole-batch gather; with none, keep the packed row gather.
@@ -619,8 +557,8 @@ def try_dflash2_sparse_target_rejection(
         else:
             reference_logits = fallback()
         if reference_logits is None:
-            return DFlash2LogitsFallback(reference_logits)
-    if not retain_ties:
+            return dense("reference_logits_unavailable", DFlash2LogitsFallback(None))
+    if not wide_probe:
         target_topk_ids = target_topk_ids[:, :_TARGET_TOP_K]
         target_topk_logits = target_topk_logits[:, :_TARGET_TOP_K]
     num_rows = target_topk_ids.shape[0]
@@ -674,6 +612,13 @@ def try_dflash2_sparse_target_rejection(
             num_sampled=num_sampled,
         )
     logger.info_once("Using SM70 DFlash2 compact target top-k rejection sampling.")
+    logger.debug(
+        "SM70 DFlash2 sparse target route=compact requests=%d "
+        "reference_requests=%d guarded=%d",
+        input_batch.num_reqs,
+        reference_reqs.size,
+        len(guarded),
+    )
     return SamplerOutput(
         sampled_token_ids=sampled,
         logprobs_tensors=None,

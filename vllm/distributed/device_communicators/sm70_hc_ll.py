@@ -10,6 +10,7 @@ import torch.distributed as dist
 from torch.distributed import ProcessGroup
 
 from vllm import _custom_ops as ops
+from vllm import envs
 from vllm.config import get_current_vllm_config
 from vllm.distributed.communication_op import tensor_model_parallel_all_gather
 from vllm.distributed.parallel_state import (
@@ -62,8 +63,12 @@ class Sm70HcLLCommunicator:
             current_platform.get_device_uuid(i): i
             for i in range(torch.accelerator.device_count())
         }
-        # All six pairs must be direct NVLink with native peer atomics.
-        admitted = _full_nvlink_mesh(uuids) and all(
+        # All six pairs must be direct NVLink with native peer atomics. The
+        # links come from NVML, or from an explicit VLLM_SM70_INTERCONNECT=nvlink
+        # on a host whose NVML cannot report them: that group already passed
+        # the P2P admission, and the atomics are measured here either way.
+        declared = envs.VLLM_SM70_INTERCONNECT == "nvlink"
+        admitted = (declared or _full_nvlink_mesh(uuids)) and all(
             ops.sm70_ring_native_peer_atomics(device.index, visible[uuid])
             for index, uuid in enumerate(uuids)
             if index != rank
@@ -74,8 +79,9 @@ class Sm70HcLLCommunicator:
             logger.info("SM70 HC LL disabled: requires direct NVLink and peer atomics.")
             return None
         logger.info(
-            "SM70 HC LL enabled: six direct NVLink pairs and peer atomics; "
-            "peer waits tolerate cold-start rank skew (~650 s)."
+            "SM70 HC LL enabled: %s and peer atomics; "
+            "peer waits tolerate cold-start rank skew (~650 s).",
+            "declared NVLink" if declared else "six direct NVLink pairs",
         )
         return cls(group, device, rank)
 
@@ -119,8 +125,9 @@ class Sm70HcLLCommunicator:
     def project(
         self, x: torch.Tensor, down: torch.Tensor, up: torch.Tensor
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        rows = x.shape[0]
-        out = x.new_empty((rows, 2560))
+        rows, width = x.shape
+        # Flash-Next H2560 or Qwen4-35B-A3B H2048 (1Cat #1701).
+        out = x.new_empty((rows, width // 4))
         injection = x.new_empty((rows, 4))
         # 1Cat v1.5.4 (1fa9c438bc) uses the fused down+up kernel by default.
         ops.sm70_hc_ll_fused_down_up_out(
@@ -184,16 +191,21 @@ class Sm70HcLLCommunicator:
         )
         return out, norm
 
-    def close(self) -> None:
-        from .custom_all_reduce import CustomAllreduce
-
+    def unmap_peers(self) -> None:
         if self.hcx is not None:
-            self.hcx.close()
-            self.hcx = None
+            self.hcx.unmap_peers()
         with torch.accelerator.device_index(self.device.index):
             for rank, pointer in enumerate(self.pointers):
                 if rank != self.rank:
                     ops.sm70_ring_close_mem_handle(pointer)
+
+    def free_own(self) -> None:
+        from .custom_all_reduce import CustomAllreduce
+
+        if self.hcx is not None:
+            self.hcx.free_own()
+            self.hcx = None
+        with torch.accelerator.device_index(self.device.index):
             CustomAllreduce.free_shared_buffer(self.pointers, rank=self.rank)
 
 

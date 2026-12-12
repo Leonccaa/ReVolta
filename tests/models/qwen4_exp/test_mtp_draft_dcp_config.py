@@ -40,9 +40,12 @@ def _config(*, method="mtp", m5=True, long_context=True, dcp=2, block_size=1664)
         kernel_config=SimpleNamespace(
             qsa_dcp_index_shard=m5,
             long_context_kv=SimpleNamespace(enabled=long_context),
+            sm70_nvlink_mtp_fc_peer=False,
         ),
         speculative_config=SimpleNamespace(method=method) if method else None,
         scheduler_config=SimpleNamespace(max_num_batched_tokens=16),
+        main_step_buffer_rows=lambda: 16,
+        main_step_max_tokens=lambda: 16,
         num_speculative_tokens=3,
     )
 
@@ -161,6 +164,7 @@ def test_predictor_allocates_independent_dcp_buffers(sharded, monkeypatch):
         def __init__(self, cfg, layer_type, prefix, **buffers):
             super().__init__()
             built.append(buffers)
+            self.mlp = nn.Identity()
             # Exercise the production top-k allocation separately from DCP.
             self.self_attn = object.__new__(Qwen4ExpQSAAttention)
             nn.Module.__init__(self.self_attn)

@@ -28,15 +28,18 @@ from vllm.transformers_utils.runai_utils import is_runai_obj_uri
 from vllm.triton_utils import HAS_TRITON
 from vllm.utils import random_uuid
 from vllm.utils.hashing import safe_hash
+from vllm.utils.math_utils import cdiv
+from vllm.utils.mem_constants import GiB_bytes
 
 from .attention import AttentionConfig
 from .cache import CacheConfig
 from .compilation import CompilationConfig, CompilationMode, CUDAGraphMode
 from .device import DeviceConfig
 from .ec_transfer import ECTransferConfig
-from .kernel import KernelConfig
+from .kernel import KernelConfig, Sm70GraphSizesConfig
 from .kv_events import KVEventsConfig
 from .kv_transfer import KVTransferConfig
+from .lane import PrefillLaneConfig
 from .load import LoadConfig
 from .lora import LoRAConfig
 from .mamba import MambaConfig
@@ -85,16 +88,17 @@ DEFAULT_V2_MODEL_RUNNER_ARCHITECTURES = frozenset(
         "Qwen3ForCausalLM",
         "Qwen4ExpForCausalLM",
         "Qwen4ExpForConditionalGeneration",
+        "Qwen4MoeForConditionalGeneration",
     }
 )
-_SM70_NOMTP_CUDAGRAPH_CAPTURE_SIZES = (1, 2, 4, 8, 16, 32)
 _SM70_DFLASH2_VERIFIER_DEFAULTS = SM70_DFLASH2_VERIFIER_DEFAULTS
-_SM70_MTP_CUDAGRAPH_REQUEST_SIZES = (1, 2, 3, 4, 6, 8, 12, 16)
+# Request cap of the split MTP graphs when kernel_config
+# sm70_mtp_graph_max_requests is unset: the default of upstream 1Cat #256.
+# 1Cat later chose 8 or 16 by GPU memory, and 32 for the speculative path
+# that does not split the drafter graphs.
+_SM70_MTP_CUDAGRAPH_MAX_REQUESTS = 16
 # VLLM_SM70_QWEN38_WIDE_M_CAPTURE: 5 and 7 requests no longer pad to 6 and 8.
 _SM70_MTP_CUDAGRAPH_WIDE_REQUEST_SIZES = (5, 7)
-_SM70_SPECULATIVE_AUX_CUDAGRAPH_CAPTURE_SIZES = (1, 2, 4, 8, 9, 18)
-# Piecewise graphs for short prompts joining resident speculative verifiers.
-_SPECULATIVE_MIXED_CUDAGRAPH_CAPTURE_SIZES = (64, 96, 128, 160, 192, 256)
 
 _SM70_BATCH_GEMM_DEFAULTS = {
     # Common dense-operator policy, independent of model name, checkpoint
@@ -185,8 +189,12 @@ def _is_sm70_qwen38_decode_compile_contract(
         return False
     architectures = set(getattr(model_config, "architectures", ()) or ())
     multimodal_config = getattr(model_config, "multimodal_config", None)
+    is_multimodal_class = bool(
+        architectures
+        & {"Qwen4ExpForConditionalGeneration", "Qwen4MoeForConditionalGeneration"}
+    )
     supported_architecture = "Qwen4ExpForCausalLM" in architectures or (
-        "Qwen4ExpForConditionalGeneration" in architectures
+        is_multimodal_class
         and multimodal_config is not None
         and getattr(multimodal_config, "language_model_only", False)
     )
@@ -195,12 +203,31 @@ def _is_sm70_qwen38_decode_compile_contract(
     if (
         not supported_architecture
         and envs.VLLM_SM70_QWEN38_CONTRACT_MULTIMODAL
-        and "Qwen4ExpForConditionalGeneration" in architectures
+        and is_multimodal_class
     ):
         supported_architecture = True
     return bool(
         supported_architecture and getattr(model_config, "dtype", None) == torch.float16
     )
+
+
+# Device memory budget (total memory times gpu_memory_utilization) at or below
+# which combo-kernel benchmarking is off by default: 16 GB V100s. It is computed
+# over the participating cards the front end sees (_participating_cuda_device_ids);
+# with data-parallel replicas on cards of different sizes a replica can start
+# with another replica's default. Set
+# inductor_compile_config.benchmark_combo_kernel to override it either way.
+SM70_TIGHT_VRAM_BUDGET_BYTES = 18 << 30
+
+
+def _sm70_tight_vram(cfg: "VllmConfig", platform: Any) -> bool:
+    """Whether the smallest card the front end sees taking part has a 16 GB-class
+    budget."""
+    device_bytes = min(
+        platform.get_device_total_memory(d) for d in _participating_cuda_device_ids(cfg)
+    )
+    budget = device_bytes * cfg.cache_config.gpu_memory_utilization
+    return budget <= SM70_TIGHT_VRAM_BUDGET_BYTES
 
 
 def _participating_cuda_device_ids(cfg: "VllmConfig") -> tuple[int, ...]:
@@ -457,23 +484,35 @@ def _gdn_spec_state_replay_reasons(
                 "Qwen3_5MoeForConditionalGeneration",
                 "Qwen4ExpForCausalLM",
                 "Qwen4ExpForConditionalGeneration",
+                "Qwen4MoeForConditionalGeneration",
             )
             or getattr(text_config, "linear_key_head_dim", None) != 128
             or getattr(text_config, "linear_value_head_dim", None) != 128
         ):
             reasons.append("linear DFlash requires Qwen GDN with 128 by 128 state")
-    if deferred and (
-        not valid_deferred_spec
-        or not 0 < spec.num_speculative_state_tokens() < 8
-        or model is None
-        or model.dtype != torch.float16
-        or vllm_config.cache_config.mamba_ssm_cache_dtype not in ("auto", "float32")
-        or vllm_config.parallel_config.tensor_parallel_size != 4
-    ):
-        reasons.append(
-            "native deferred replay requires FP16 TP4 Qwen4Exp MTP or linear "
-            "DFlash with <=7 speculative state tokens and FP32 SSM"
+    if deferred:
+        tp_size = vllm_config.parallel_config.tensor_parallel_size
+        text_config = getattr(model, "hf_text_config", None)
+        tp2_gdn = (
+            tp_size == 2
+            and getattr(text_config, "linear_num_key_heads", 0) == 16
+            and getattr(text_config, "linear_num_value_heads", 0) == 32
+            and getattr(text_config, "linear_key_head_dim", 0) == 128
+            and getattr(text_config, "linear_value_head_dim", 0) == 128
         )
+        if (
+            not valid_deferred_spec
+            or not 0 < spec.num_speculative_state_tokens() < 8
+            or model is None
+            or model.dtype != torch.float16
+            or vllm_config.cache_config.mamba_ssm_cache_dtype not in ("auto", "float32")
+            or (tp_size != 4 and not tp2_gdn)
+        ):
+            reasons.append(
+                "native deferred replay requires FP16 Qwen4Exp MTP or linear "
+                "DFlash with <=7 speculative state tokens and FP32 SSM, and "
+                "either TP4 or TP2 with local GDN heads (8, 16, 128)"
+            )
     return reasons
 
 
@@ -485,6 +524,123 @@ def _any_participating_device_is_capability(
     return any(
         current_platform.is_device_capability(capability, device_id=device_id)
         for device_id in _participating_cuda_device_ids(cfg)
+    )
+
+
+def _apply_default_mm_limits(
+    model_config: ModelConfig | None, cpu_encoder_only: bool = False
+) -> None:
+    """Fill the model profile's per-prompt image and video counts.
+
+    Flash-Next and Qwen4-35B-A3B allow 128 images and Hy4-flash 16, each with
+    1 video; their images default to 1 MP each (see their ProcessingInfo).
+    Flash-Next and Qwen4-35B-A3B also sample 8 video frames unless
+    ``--media-io-kwargs`` sets ``num_frames``. Only the modalities
+    ``--limit-mm-per-prompt`` leaves unset are filled. A CPU encoder-only
+    instance takes the same defaults as the CUDA inference server it encodes
+    for, so it accepts the same requests.
+    """
+    from vllm.platforms import current_platform
+    from vllm.revolta_profiles import get_revolta_model_profile
+
+    if not (
+        (current_platform.is_cuda() or cpu_encoder_only)
+        and model_config is not None
+        and model_config.multimodal_config is not None
+    ):
+        return
+    model_profile = get_revolta_model_profile(model_config)
+    if model_profile is None or (counts := model_profile.mm_limits_default()) is None:
+        return
+    from .multimodal import ImageDummyOptions, VideoDummyOptions
+
+    limit_per_prompt = model_config.multimodal_config.limit_per_prompt
+    for modality, options in (
+        ("image", ImageDummyOptions(count=counts["image"], width=None, height=None)),
+        (
+            "video",
+            VideoDummyOptions(
+                count=counts["video"], num_frames=None, width=None, height=None
+            ),
+        ),
+    ):
+        source = "operator"
+        if modality not in limit_per_prompt:
+            limit_per_prompt[modality] = options
+            source = "default"
+        logger.info_once(
+            "Multimodal limit %s=%d source=%s",
+            modality,
+            limit_per_prompt[modality].count,
+            source,
+        )
+    num_frames = model_profile.MM_VIDEO_NUM_FRAMES
+    if num_frames is not None:
+        video_io = model_config.multimodal_config.media_io_kwargs.setdefault(
+            "video", {}
+        )
+        source = "operator"
+        if "num_frames" not in video_io:
+            video_io["num_frames"] = num_frames
+            source = "default"
+        logger.info_once(
+            "Multimodal video num_frames=%d source=%s", video_io["num_frames"], source
+        )
+
+
+def _apply_default_ec_cache(cfg: "VllmConfig") -> None:
+    """Cache multimodal encoder outputs in an ECCPUConnector host region.
+
+    For a model profile that asks for it (EC_CPU_CACHE_DEFAULT) and allows
+    images or video, unless ``--ec-transfer-config`` is given: one instance
+    is an ``ec_both`` instance without a remote peer (no NIXL). With image
+    and video limits of 0 there is nothing to encode, so nothing is added.
+    The region defaults to the encoder outputs of one prompt of
+    ``max_model_len`` tokens, rounded up to whole GiB, plus 1 GiB: the floor
+    the server checks at startup is that prompt plus the encoder cache tokens
+    kept pinned, and the rest keeps outputs for the next turns. The default
+    stays above that floor only while an output row is ``hidden_size`` wide
+    (no DeepStack) and the pinned encoder cache takes less than 1 GiB. A
+    larger ``ec_cpu_bytes`` encodes less again and takes more host memory.
+
+    The default only caches this instance's own outputs: unlike an explicit
+    EC consumer, it does not accept embedding inputs on its own
+    (``_resolve_mm_embedding_inputs``).
+    """
+    from vllm.platforms import current_platform
+    from vllm.revolta_profiles import get_revolta_model_profile
+
+    model_config = cfg.model_config
+    if (
+        cfg.ec_transfer_config is not None
+        or not current_platform.is_cuda()
+        or model_config is None
+        or model_config.multimodal_config is None
+        or not any(
+            model_config.multimodal_config.get_limit_per_prompt(modality)
+            for modality in ("image", "video")
+        )
+    ):
+        return
+    model_profile = get_revolta_model_profile(model_config)
+    if model_profile is None or not model_profile.EC_CPU_CACHE_DEFAULT:
+        return
+    row_bytes = (
+        model_config.get_inputs_embeds_size()
+        * torch.empty(0, dtype=model_config.dtype).element_size()
+    )
+    prompt_bytes = model_config.max_model_len * row_bytes
+    cpu_bytes = (cdiv(prompt_bytes, GiB_bytes) + 1) * GiB_bytes
+    cfg.ec_transfer_config = ECTransferConfig(
+        ec_connector="ECCPUConnector",
+        ec_role="ec_both",
+        ec_connector_extra_config={"ec_cpu_bytes": cpu_bytes},
+    )
+    cfg.ec_transfer_config.local_cache_default = True
+    logger.info_once(
+        "Caching encoder outputs in an ECCPUConnector host region of %d GiB "
+        "(ec_both, source=default). Override with --ec-transfer-config.",
+        cpu_bytes // GiB_bytes,
     )
 
 
@@ -644,13 +800,15 @@ def _apply_qwen4exp_ple_cascade_defaults(parallel_config: ParallelConfig) -> Non
     parallel_config.ensure_ple_offload_ipc_path()
 
 
-def _sm70_nomtp_cudagraph_capture_sizes(max_num_seqs: int) -> list[int]:
+def _sm70_nomtp_cudagraph_capture_sizes(
+    max_num_seqs: int, graph_sizes: Sm70GraphSizesConfig
+) -> list[int]:
     # B32 is the largest concurrency with end-to-end SM70 graph validation.
     # Keep larger scheduler capacities usable through the regular piecewise
     # path without forcing an unvalidated, memory-heavy full-graph capture.
     max_graph_reqs = min(max(int(max_num_seqs), 1), 32)
     capture_sizes = {
-        size for size in _SM70_NOMTP_CUDAGRAPH_CAPTURE_SIZES if size <= max_graph_reqs
+        size for size in graph_sizes.decode_request_sizes if size <= max_graph_reqs
     }
     capture_sizes.update((1, 2, max_graph_reqs))
     return sorted(capture_sizes)
@@ -665,27 +823,28 @@ def _sm70_max_cudagraph_capture_size(
     return max(size for size in capture_sizes if size <= max_num_batched_tokens)
 
 
-def _sm70_mtp_cudagraph_request_sizes() -> tuple[int, ...]:
+def _sm70_mtp_cudagraph_request_sizes(
+    graph_sizes: Sm70GraphSizesConfig, max_requests: int
+) -> set[int]:
+    sizes = set(graph_sizes.speculative_request_sizes)
     if envs.VLLM_SM70_QWEN38_WIDE_M_CAPTURE:
-        return tuple(
-            sorted(
-                set(_SM70_MTP_CUDAGRAPH_REQUEST_SIZES)
-                | set(_SM70_MTP_CUDAGRAPH_WIDE_REQUEST_SIZES)
-            )
-        )
-    return _SM70_MTP_CUDAGRAPH_REQUEST_SIZES
+        sizes.update(_SM70_MTP_CUDAGRAPH_WIDE_REQUEST_SIZES)
+    # Always keep a single verifier request even with a small token budget.
+    return {1, max_requests} | {size for size in sizes if size <= max_requests}
 
 
 def _sm70_mtp_cudagraph_capture_sizes(
     max_num_seqs: int,
     decode_query_len: int,
+    max_requests: int | None = None,
+    *,
+    graph_sizes: Sm70GraphSizesConfig,
 ) -> list[int]:
     """Return exact SM70 MTP verifier token shapes for production requests."""
-    max_graph_reqs = min(max(int(max_num_seqs), 1), 16)
-    request_sizes = {
-        size for size in _sm70_mtp_cudagraph_request_sizes() if size <= max_graph_reqs
-    }
-    request_sizes.add(max_graph_reqs)
+    if max_requests is None:
+        max_requests = _SM70_MTP_CUDAGRAPH_MAX_REQUESTS
+    max_graph_reqs = min(max(int(max_num_seqs), 1), max_requests)
+    request_sizes = _sm70_mtp_cudagraph_request_sizes(graph_sizes, max_graph_reqs)
     return [decode_query_len * size for size in sorted(request_sizes)]
 
 
@@ -865,19 +1024,17 @@ def _sm70_speculative_cudagraph_capture_sizes(
     decode_query_len: int,
     *,
     include_mixed_prefill: bool = False,
+    graph_sizes: Sm70GraphSizesConfig,
 ) -> list[int]:
     """Return bounded auxiliary and verifier shapes without a TP contract."""
     # DFlash verification has the same B32 attention/layout coverage as
     # ordinary decode. A 16-request cap leaves C32 outside CUDA Graph replay.
     max_graph_reqs = min(max(int(max_num_seqs), 1), 32)
-    request_sizes = {
-        size for size in _sm70_mtp_cudagraph_request_sizes() if size <= max_graph_reqs
-    }
-    request_sizes.add(max_graph_reqs)
-    capture_sizes = set(_SM70_SPECULATIVE_AUX_CUDAGRAPH_CAPTURE_SIZES)
+    request_sizes = _sm70_mtp_cudagraph_request_sizes(graph_sizes, max_graph_reqs)
+    capture_sizes = set(graph_sizes.speculative_aux_token_sizes)
     capture_sizes.update(decode_query_len * size for size in request_sizes)
     if include_mixed_prefill:
-        capture_sizes.update(_SPECULATIVE_MIXED_CUDAGRAPH_CAPTURE_SIZES)
+        capture_sizes.update(graph_sizes.mixed_prefill_token_sizes)
     return sorted(capture_sizes)
 
 
@@ -1221,6 +1378,8 @@ class VllmConfig:
     """Mamba configuration."""
     kernel_config: KernelConfig = Field(default_factory=KernelConfig)
     """Kernel configuration."""
+    prefill_lane_config: PrefillLaneConfig = Field(default_factory=PrefillLaneConfig)
+    """Same-GPU prefill lane configuration."""
     lora_config: LoRAConfig | None = None
     """LoRA configuration."""
     speculative_config: SpeculativeConfig | None = None
@@ -1298,6 +1457,11 @@ class VllmConfig:
     the host KV SSD final flush is skipped.
     """
 
+    shutdown_engine_grace: float = Field(default=5.0, ge=0, allow_inf_nan=False)
+    """Extra time in seconds for the local EngineCore to clean up and report
+    retirement after the request-drain budget during normal shutdown.
+    """
+
     shutdown_reap_timeout: float | None = Field(default=None, ge=0)
     """Extra process-exit wait after a terminal retirement receipt. None uses
     shutdown_timeout; explicit values are capped by shutdown_timeout. This
@@ -1313,6 +1477,10 @@ class VllmConfig:
 
     revolta_hybrid_serving: InitVar[bool] = False
     """Resolve serving-only ReVolta defaults for this EngineArgs invocation."""
+
+    revolta_profile_serving: InitVar[bool] = False
+    """API serving of a model with a vllm.revolta_profiles class, under the
+    ReVolta profile; selects the allocator default."""
 
     def compute_hash(self) -> str:
         """
@@ -1396,6 +1564,13 @@ class VllmConfig:
             vllm_factors.append(self.kernel_config.compute_hash())
         else:
             vllm_factors.append(None)
+        from vllm.v1.lane import prefill_lane_chunk_tokens
+
+        if prefill_lane_chunk_tokens(self) > 0:
+            # The prefill lane changes compiled graphs (MTP hidden-state op,
+            # PLE offload io inputs). Added only when on, so the key with the
+            # lane off stays what it was.
+            vllm_factors.append("prefill_lane")
         if self.kv_transfer_config:
             vllm_factors.append(self.kv_transfer_config.compute_hash())
         else:
@@ -1421,6 +1596,37 @@ class VllmConfig:
             :10
         ]
         return hash_str
+
+    @property
+    def is_ec_producer_only(self) -> bool:
+        ec_config = self.ec_transfer_config
+        return (
+            ec_config is not None
+            and ec_config.is_ec_producer
+            and not ec_config.is_ec_consumer
+        )
+
+    @property
+    def is_ec_consumer_only(self) -> bool:
+        ec_config = self.ec_transfer_config
+        return (
+            ec_config is not None
+            and ec_config.is_ec_consumer
+            and not ec_config.is_ec_producer
+        )
+
+    @property
+    def is_encoder_only(self) -> bool:
+        mm_config = (
+            self.model_config.multimodal_config
+            if self.model_config is not None
+            else None
+        )
+        return self.is_ec_producer_only or bool(mm_config and mm_config.mm_encoder_only)
+
+    @property
+    def is_cpu_encoder_only(self) -> bool:
+        return self.device_config.device_type == "cpu" and self.is_encoder_only
 
     @property
     def max_concurrent_batches(self) -> int:
@@ -1494,6 +1700,10 @@ class VllmConfig:
 
     @property
     def use_v2_model_runner(self) -> bool:
+        if self.is_cpu_encoder_only:
+            # The CPU encoder worker uses the MRV2 scheduler contract.
+            return True
+
         use_v2_model_runner = envs.VLLM_USE_V2_MODEL_RUNNER
         architectures = (
             getattr(self.model_config, "architectures", [])
@@ -1501,7 +1711,8 @@ class VllmConfig:
             else []
         )
         is_qwen4_exp = any(
-            architecture.startswith("Qwen4ExpFor") for architecture in architectures
+            architecture.startswith(("Qwen4ExpFor", "Qwen4MoeFor"))
+            for architecture in architectures
         )
         is_mrv2_dflash = (
             self.speculative_config is not None and self.speculative_config.use_dflash()
@@ -1523,8 +1734,7 @@ class VllmConfig:
                 )
             if is_mrv2_dflash and not use_v2_model_runner:
                 raise ValueError(
-                    "method='dflash' is implemented only by Model Runner V2. "
-                    "Use method='dflash_ddtree' for the retained V1 DDTree route."
+                    "method='dflash' is implemented only by Model Runner V2."
                 )
             return use_v2_model_runner
 
@@ -1604,7 +1814,9 @@ class VllmConfig:
         # Qwen4Exp is a hybrid MoE model whose QSA ring cache and PLE raw-token
         # inputs are implemented by Model Runner V2. Its quantized checkpoint
         # is therefore an explicit V2 route rather than a generic fallback.
-        if any(arch.startswith("Qwen4ExpFor") for arch in architectures):
+        if any(
+            arch.startswith(("Qwen4ExpFor", "Qwen4MoeFor")) for arch in architectures
+        ):
             return True
 
         # Hy4 Flash passes Engram lookback tokens through its V2 model state
@@ -1952,8 +2164,18 @@ class VllmConfig:
         except (ValueError, AttributeError, ImportError, TypeError):
             return False
 
-    def __post_init__(self, revolta_hybrid_serving: bool = False):
+    def __post_init__(
+        self,
+        revolta_hybrid_serving: bool = False,
+        revolta_profile_serving: bool = False,
+    ):
         """Verify configs are valid & consistent with each other."""
+
+        mm_config = self.model_config and self.model_config.multimodal_config
+        if mm_config and mm_config.mm_encoder_backend == "mtmd":
+            from vllm.v1.worker.cpu.mtmd.encoder import validate_mtmd_config
+
+            validate_mtmd_config(self)
 
         if self.speculative_config is not None:
             self.speculative_config.require_lookup_runtime()
@@ -1961,56 +2183,84 @@ class VllmConfig:
         from vllm.revolta_profile import (
             InterconnectMode,
             all_visible_devices_sm70,
-            apply_awq_mtp_wide_verify_defaults,
+            apply_kernel_defaults,
             apply_revolta_allocator_default,
             apply_revolta_int8_qsa_profile,
             apply_revolta_kernel_profile,
+            apply_revolta_mtp_kernel_profile,
             apply_revolta_nvlink_kernel_profile,
-            apply_revolta_profile,
-            frontend_interconnect_mode,
+            apply_revolta_skinny_moe_profile,
             has_nvfp4_weights,
-            is_hy4_flash,
-            is_nvlink_auto_profile,
-            local_tp4_device_ids,
+            resolve_unset_kernel_fields,
+        )
+        from vllm.revolta_profiles import (
+            RevoltaModelProfile,
+            get_revolta_model_profile,
+            revolta_profile_context,
         )
 
         # Apply engine defaults before overlap, hybrid-PLE and compilation.
         # Derived draft configs inherit the target's process-wide defaults.
-        allow_shared_expert_overlap = not (
-            self.parallel_config.enable_expert_parallel
-            or self.parallel_config.enable_dbo
-        )
         revolta_profile_enabled = False
         qwen_qsa_profile = False
         interconnect_mode: InterconnectMode = "pex_p2p"
+        # The frontend sees the placement of local single-replica TP4 only;
+        # elsewhere its PCIe modes are fallbacks, also on NVLink.
+        topology_mode: InterconnectMode | None = None
+        # Unregistered models are never admitted and take the no-op hooks.
+        model_profile = (
+            get_revolta_model_profile(self.model_config) or RevoltaModelProfile
+        )
         if not self.is_speculative_draft:
-            device_ids = local_tp4_device_ids(self.parallel_config)
-            interconnect_mode = frontend_interconnect_mode(
-                disable_custom_all_reduce=self.parallel_config.disable_custom_all_reduce,
-                device_ids=device_ids,
-            )
-            revolta_profile_enabled = apply_revolta_profile(
+            topology_mode = self.parallel_config.sm70_tp4_topology
+            ctx = revolta_profile_context(
                 self.model_config,
                 self.parallel_config.tensor_parallel_size,
-                is_sm70=all_visible_devices_sm70(),
-                interconnect_mode=interconnect_mode,
-                speculative_method=getattr(self.speculative_config, "method", None),
-                allow_shared_expert_overlap=allow_shared_expert_overlap,
-                hybrid_serving=revolta_hybrid_serving,
+                disable_custom_all_reduce=self.parallel_config.disable_custom_all_reduce,
+                serving=revolta_hybrid_serving or revolta_profile_serving,
+                topology_mode=topology_mode,
+                decode_context_parallel_size=(
+                    self.parallel_config.decode_context_parallel_size
+                ),
             )
-            qwen_qsa_profile = revolta_profile_enabled and not is_hy4_flash(
-                self.model_config
+            interconnect_mode = ctx.interconnect_mode
+            if ctx.admitted:
+                revolta_profile_enabled = True
+                model_profile.refine_config(self, ctx)
+                qwen_qsa_profile = model_profile.QWEN_QSA_POLICY
+            lane = self.prefill_lane_config
+            given = lane.given_limits()
+            threshold_given = lane.min_prompt_tokens is not None
+            lane.resolve(
+                model_profile.prefill_lane_defaults(ctx) if ctx.admitted else {}
             )
+            if lane.enabled:
+                lane.check_given_limits(
+                    given, self.scheduler_config.max_num_batched_tokens
+                )
+                if "main_step_tokens" in given and not threshold_given:
+                    # The threshold follows a given main step: prompts the
+                    # main path reads in two steps stay on it.
+                    spec = self.speculative_config
+                    lane.min_prompt_tokens = lane.threshold_for_main_step(
+                        self.scheduler_config.max_num_seqs,
+                        spec.num_speculative_tokens if spec is not None else 0,
+                    )
             apply_revolta_kernel_profile(self.kernel_config, enabled=qwen_qsa_profile)
-        nvlink_profile = (
+        speculative_profile = (
             qwen_qsa_profile
             and self.speculative_config is not None
             and self.speculative_config.method in ("mtp", "dflash")
-            and is_nvlink_auto_profile(self.model_config, interconnect_mode)
+        )
+        nvlink_profile = speculative_profile and model_profile.nvlink_auto_profile(
+            self.model_config, interconnect_mode
+        )
+        hc_sp_profile = speculative_profile and model_profile.hc_sp_default(
+            self.model_config, topology_mode
         )
         hc_sp_explicit = self.parallel_config.enable_hc_sp is not None
         if not hc_sp_explicit:
-            self.parallel_config.enable_hc_sp = nvlink_profile
+            self.parallel_config.enable_hc_sp = hc_sp_profile
         if self.kernel_config.qsa_dcp_index_shard is None:
             self.kernel_config.qsa_dcp_index_shard = False
             spec = self.speculative_config
@@ -2055,6 +2305,11 @@ class VllmConfig:
             self.cache_config.cache_dtype = "auto"
             self.cache_config.cache_dtype_from_checkpoint = False
 
+        if revolta_profile_enabled:
+            kv_cache_dtype = model_profile.kv_cache_dtype_default(self)
+            if kv_cache_dtype is not None:
+                self.cache_config.cache_dtype = kv_cache_dtype
+
         from vllm.models.qwen4_exp.common.kv_policy import (
             resolve_qsa_auto_cache_dtype,
             resolve_qsa_int8_aliases,
@@ -2067,28 +2322,18 @@ class VllmConfig:
                 "activations and recurrent states retain their precision.",
                 self.cache_config.cache_dtype,
             )
-        if qwen_qsa_profile:
+        if revolta_profile_enabled:
             # The graph reserve depends on the resolved KV dtype and draft schedule.
-            apply_revolta_profile(
-                self.model_config,
-                self.parallel_config.tensor_parallel_size,
-                is_sm70=True,
-                interconnect_mode=interconnect_mode,
-                speculative_method=getattr(self.speculative_config, "method", None),
-                allow_shared_expert_overlap=allow_shared_expert_overlap,
-                kv_cache_dtype=self.cache_config.cache_dtype,
-                num_speculative_tokens_per_batch_size=getattr(
-                    self.speculative_config,
-                    "num_speculative_tokens_per_batch_size",
-                    None,
-                ),
-                num_speculative_tokens=getattr(
-                    self.speculative_config, "num_speculative_tokens", None
-                ),
-                mixed_prefill_step_latency_ms=(
-                    self.scheduler_config.mixed_prefill_step_latency_ms
-                ),
+            model_profile.refine_resolved_config(self, ctx)
+
+        # Encoder-only instances have no KV groups. Disable prefix caching
+        # before model hooks derive the Mamba cache configuration from it.
+        if self.is_encoder_only and self.cache_config.enable_prefix_caching:
+            logger.info(
+                "Disabling prefix caching: this instance runs the "
+                "multi-modal encoder only."
             )
+            self.cache_config.enable_prefix_caching = False
 
         self.try_verify_and_update_config()
         # Models may have supplied their own DCP defaults above; anything still
@@ -2161,7 +2406,20 @@ class VllmConfig:
                 "`--enable-mamba-cache-stochastic-rounding`."
             )
 
-        if self.quant_config is None and self.model_config is not None:
+        if (
+            self.quant_config is None
+            and self.model_config is not None
+            # These CPU encoder-only instances load the unquantized tower.
+            # The decoder's quantization metadata still describes the checkpoint.
+            and not (
+                self.is_cpu_encoder_only
+                and {
+                    "Qwen4ExpForConditionalGeneration",
+                    "Qwen4MoeForConditionalGeneration",
+                    "HYV4FlashVLForConditionalGeneration",
+                }.intersection(self.model_config.architectures)
+            )
+        ):
             self.quant_config = VllmConfig._get_quantization_config(
                 self.model_config, self.load_config
             )
@@ -2336,8 +2594,28 @@ class VllmConfig:
             config_values["sm70_qsa_paged_int8_h12"] = apply_revolta_int8_qsa_profile(
                 self, enabled=qwen_qsa_profile
             )
+            config_values["sm70_skinny_moe"] = apply_revolta_skinny_moe_profile(
+                self,
+                enabled=qwen_qsa_profile,
+                skinny_moe=qwen_qsa_profile and model_profile.skinny_moe_default(self),
+            )
+            if qwen_qsa_profile and (
+                kernel_defaults := model_profile.kernel_config_defaults(self)
+            ):
+                config_values.update(
+                    apply_kernel_defaults(self.kernel_config, kernel_defaults)
+                )
         if nvlink_profile:
             config_values.update(apply_revolta_nvlink_kernel_profile(self))
+        spec_config = self.speculative_config
+        if (
+            speculative_profile
+            and spec_config is not None
+            and spec_config.method == "mtp"
+        ):
+            config_values.update(apply_revolta_mtp_kernel_profile(self))
+        resolve_unset_kernel_fields(self.kernel_config)
+        if hc_sp_profile:
             config_values["enable_hc_sp"] = {
                 "value": self.parallel_config.enable_hc_sp,
                 "source": "explicit" if hc_sp_explicit else "profile",
@@ -2536,6 +2814,10 @@ class VllmConfig:
             )
             self.compilation_config.mode = CompilationMode.NONE
 
+        _apply_default_mm_limits(
+            self.model_config, cpu_encoder_only=self.is_cpu_encoder_only
+        )
+        _apply_default_ec_cache(self)
         sm70_compile_disabled_by_user = (
             (self.model_config is not None and self.model_config.enforce_eager)
             or os.environ.get("TORCH_COMPILE_DISABLE") == "1"
@@ -2863,7 +3145,8 @@ class VllmConfig:
                         if decode_query_len == 1:
                             cudagraph_capture_sizes = (
                                 _sm70_nomtp_cudagraph_capture_sizes(
-                                    self.scheduler_config.max_num_seqs
+                                    self.scheduler_config.max_num_seqs,
+                                    self.kernel_config.sm70_graph_sizes,
                                 )
                             )
                             if cudagraph_capture_sizes != [1, 2]:
@@ -2880,6 +3163,8 @@ class VllmConfig:
                             cudagraph_capture_sizes = _sm70_mtp_cudagraph_capture_sizes(
                                 self.scheduler_config.max_num_seqs,
                                 decode_query_len,
+                                self.kernel_config.sm70_mtp_graph_max_requests,
+                                graph_sizes=self.kernel_config.sm70_graph_sizes,
                             )
                             logger.info_once(
                                 "Using split SM70 MTP verifier cudagraph token "
@@ -2891,10 +3176,12 @@ class VllmConfig:
                             target_ms = (
                                 self.scheduler_config.mixed_prefill_step_latency_ms
                             )
+                            graph_sizes = self.kernel_config.sm70_graph_sizes
                             cudagraph_capture_sizes = (
                                 _sm70_speculative_cudagraph_capture_sizes(
                                     self.scheduler_config.max_num_seqs,
                                     decode_query_len,
+                                    graph_sizes=graph_sizes,
                                     include_mixed_prefill=(
                                         target_ms > 0
                                         and graph_mode.has_piecewise_cudagraphs()
@@ -2989,13 +3276,36 @@ class VllmConfig:
                         "DFlash2 release contract. Remove this override to reuse "
                         "compiled graph caches without AOT FX-graph reload."
                     )
-                self.compilation_config.inductor_compile_config["combo_kernels"] = True
-                self.compilation_config.inductor_compile_config[
-                    "benchmark_combo_kernel"
-                ] = True
+                inductor = self.compilation_config.inductor_compile_config
+                defaulted = self.compilation_config.inductor_compile_config_defaults
+                inductor["combo_kernels"] = True
+                # Combo-kernel benchmarking and compile-time Triton autotuning
+                # (which standalone_compile turns on) run kernels on random
+                # copies of the graph inputs (about 0.5 GiB seen for the MTP
+                # drafter) during the compile that the CUDA graph capture after
+                # the KV cache triggers; on 16 GB cards that can exceed the
+                # memory left. Without compile-time autotuning, kernels tune on
+                # their first run. Explicit values are kept.
+                tight_vram = _sm70_tight_vram(self, current_platform)
+                for key, value in (
+                    ("benchmark_combo_kernel", not tight_vram),
+                    ("triton.autotune_at_compile_time", False if tight_vram else None),
+                ):
+                    if key in inductor and key not in defaulted:
+                        continue
+                    if value is None:
+                        inductor.pop(key, None)
+                        defaulted.discard(key)
+                    else:
+                        inductor[key] = value
+                        defaulted.add(key)
                 logger.info_once(
-                    "Using combo_kernels=True and benchmark_combo_kernel=True "
-                    "for SM70 Flash-V100 0.0.3 compile graph quality parity."
+                    "Using combo_kernels=True and benchmark_combo_kernel=%s "
+                    "for SM70 Flash-V100 0.0.3 compile graph quality parity%s.",
+                    inductor["benchmark_combo_kernel"],
+                    "; compile-time Triton autotuning off on this device budget"
+                    if inductor.get("triton.autotune_at_compile_time") is False
+                    else "",
                 )
                 capture_sizes = self.compilation_config.cudagraph_capture_sizes
                 logger.info_once(
@@ -3288,6 +3598,11 @@ class VllmConfig:
         else:
             self.compilation_config.cudagraph_mode = CUDAGraphMode.NONE
 
+        if revolta_profile_enabled:
+            # The graph reserve tier follows the largest capture size, which
+            # is only now final when it was not configured.
+            model_profile.refine_resolved_config(self, ctx)
+
         if self.cache_config.kv_sharing_fast_prefill:
             if (
                 self.speculative_config is not None
@@ -3339,6 +3654,10 @@ class VllmConfig:
             )
         current_platform.check_and_update_config(self)
 
+        self._resolve_mm_embedding_inputs()
+        self._resolve_mm_processor_device()
+        self._validate_mm_processor_device()
+
         spec_config = self.speculative_config
         # A drafter's derived config does not schedule; the target's config
         # validates and owns the schedule.
@@ -3384,7 +3703,7 @@ class VllmConfig:
                     "Dynamic MTP on hybrid models requires mamba_cache_mode='align'."
                 )
 
-        if self.use_v2_model_runner:
+        if self.use_v2_model_runner and not self.is_cpu_encoder_only:
             self._validate_v2_model_runner()
 
         # Re-compute compile ranges after platform-specific config updates
@@ -3491,12 +3810,12 @@ class VllmConfig:
         # Resolve kv_offloading-derived connector name into kv_transfer_config
         # before the HMA check below, which inspects the connector class.
         self._post_init_kv_transfer_config()
-        wide_verify = qwen_qsa_profile and apply_awq_mtp_wide_verify_defaults(
-            self, _participating_cuda_device_ids(self)
+        wide_verify = qwen_qsa_profile and model_profile.apply_late_defaults(
+            self, topology_mode
         )
         if self.kernel_config.sm70_gdn_input_v154 is None:
             self.kernel_config.sm70_gdn_input_v154 = wide_verify
-        if revolta_hybrid_serving and (
+        if (revolta_hybrid_serving or revolta_profile_serving) and (
             self.kv_transfer_config is None
             or self.kv_transfer_config.kv_connector is None
             or self._connector_supports_vmm_safe_transfers()
@@ -3618,11 +3937,21 @@ class VllmConfig:
                 profile_audit(
                     enabled=revolta_profile_enabled,
                     interconnect_mode=interconnect_mode,
+                    disable_custom_all_reduce=(
+                        self.parallel_config.disable_custom_all_reduce
+                    ),
                     quantization=getattr(self.model_config, "quantization", None),
                     kernel_config=self.kernel_config,
                     config_values=config_values,
+                    model_config=self.model_config,
                 ),
             )
+
+        # What the main path's buffers are sized by from now on, and what the
+        # compile-cache key hashes (SchedulerConfig.main_step_buffer_tokens).
+        # A speculative draft's config shares the target's scheduler config.
+        if not self.is_speculative_draft:
+            self.scheduler_config.main_step_buffer_tokens = self.main_step_max_tokens()
 
     def update_sizes_for_sequence_parallelism(self, possible_sizes: list) -> list:
         # remove the sizes that not multiple of tp_size when
@@ -3647,6 +3976,44 @@ class VllmConfig:
             if size % self.parallel_config.tensor_parallel_size == 0
         ]
 
+    def main_step_buffer_rows(self) -> int:
+        """Rows of the main path's per-token buffers: main_step_max_tokens()
+        as it was when this config was built (SchedulerConfig.
+        main_step_buffer_tokens), which start-up does not change when it later
+        lowers the CUDA graph capture sizes or drops the prefill lane."""
+        rows = getattr(self.scheduler_config, "main_step_buffer_tokens", None)
+        return self.main_step_max_tokens() if rows is None else rows
+
+    def main_step_max_tokens(self) -> int:
+        """The largest forward of a main-path step. With the prefill lane on,
+        the scheduler's step (PrefillLaneConfig.main_step_tokens, or a given
+        max_num_scheduled_tokens) plus the draft slots a speculative method
+        may add, or the largest CUDA graph size if that is larger (a step may
+        run padded to it); else max_num_batched_tokens. It reads
+        ``prefill_lane_config.enabled``: read it before the lane may turn
+        itself off at start-up (drop_prefill_lane), as profiling does. A
+        caller reading it after that (the KV planner sizing the host KV write
+        staging) gets max_num_batched_tokens, while the runner keeps the value
+        it read when profiling."""
+        num_tokens = self.scheduler_config.max_num_batched_tokens
+        scheduled = self.scheduler_config.max_num_scheduled_tokens
+        if self.prefill_lane_config.enabled and scheduled is not None:
+            spec = self.speculative_config
+            slots = 0
+            if spec is not None:
+                slots = (
+                    spec.max_num_new_target_slots_for_drafting
+                    * self.scheduler_config.max_num_seqs
+                )
+            step = min(num_tokens, scheduled + slots)
+            # A step may run padded to a captured CUDA graph size (no larger
+            # graph is captured).
+            if self.compilation_config.cudagraph_mode != CUDAGraphMode.NONE:
+                largest = self.compilation_config.max_cudagraph_capture_size or 0
+                step = min(num_tokens, max(step, largest))
+            num_tokens = step
+        return num_tokens
+
     def _set_max_num_scheduled_tokens(self):
         """
         In most cases, the scheduler may schedule a batch with as many tokens as the
@@ -3655,6 +4022,21 @@ class VllmConfig:
         To account for this, we need to decrease the max_num_scheduled_tokens by an
         upper bound on the number of slots that can be added.
         """
+        lane = self.prefill_lane_config
+        step = lane.main_step_tokens if lane.enabled else None
+        if (
+            step is not None
+            and self.scheduler_config.max_num_scheduled_tokens is None
+            and step < self.scheduler_config.max_num_batched_tokens
+        ):
+            # The main path's step with the lane on (see PrefillLaneConfig).
+            delta = 0
+            if self.speculative_config is not None:
+                delta = (
+                    self.speculative_config.max_num_new_target_slots_for_drafting
+                    * self.scheduler_config.max_num_seqs
+                )
+            self.scheduler_config.max_num_scheduled_tokens = step - delta
         if self.speculative_config is not None:
             scheduled_token_delta = (
                 self.speculative_config.max_num_new_target_slots_for_drafting
@@ -4172,11 +4554,130 @@ class VllmConfig:
             # Will be added by https://github.com/vllm-project/vllm/pull/35045
             unsupported.append("KV sharing fast prefill")
 
-        if self.ec_transfer_config is not None:
-            # Will be added by https://github.com/vllm-project/vllm/pull/38390
-            unsupported.append("EC transfer")
-
         return unsupported
+
+    def _resolve_mm_embedding_inputs(self) -> None:
+        """Accept embedding inputs, tensor optional, on disaggregated consumers.
+
+        An EC consumer loads embeddings from its connector. A KV consumer
+        receives the prompt KV produced from those embeddings, so it does not
+        need the tensors either. On every other deployment a missing tensor is
+        a client error and must keep failing fast in the frontend.
+        """
+        model_config = self.model_config
+        if model_config is None:
+            return
+        mm_config = model_config.multimodal_config
+        if mm_config is None:
+            return
+
+        ec_config = self.ec_transfer_config
+        kv_config = self.kv_transfer_config
+        # The profile's default ECCPU cache has no remote producer to send
+        # embeddings: it is not a disaggregated consumer.
+        is_ec_consumer = (
+            ec_config is not None
+            and ec_config.is_ec_consumer
+            and not ec_config.local_cache_default
+        )
+        # Local offloading reloads this instance's own KV: it is not a
+        # disaggregated consumer, and must not turn embedding inputs on.
+        is_kv_consumer = (
+            kv_config is not None
+            and kv_config.is_kv_consumer
+            and kv_config.kv_connector
+            not in ("OffloadingConnector", "SimpleCPUOffloadConnector")
+        )
+        # Derived, so overwrite unconditionally rather than honouring a value
+        # that was set by hand.
+        # A language-model-only KV consumer (text-only P/D) stays text-only
+        # unless the user opts in with --enable-mm-embeds.
+        mm_config.allow_missing_mm_embeddings = is_ec_consumer or (
+            is_kv_consumer
+            and (not mm_config.language_model_only or mm_config.enable_mm_embeds)
+        )
+        if not mm_config.allow_missing_mm_embeddings:
+            return
+
+        if not mm_config.enable_mm_embeds:
+            # Allowing missing tensors still requires enabling embedding inputs
+            # for the frontend to accept metadata-only requests.
+            mm_config.enable_mm_embeds = True
+            logger.info_once(
+                "EC/KV consumer: accepting pre-computed-embedding inputs, "
+                "which this role is sent by definition."
+            )
+        logger.info_once(
+            "EC/KV consumer: pre-computed-embedding inputs may "
+            "omit the embedding tensor."
+        )
+
+    def _resolve_mm_processor_device(self) -> None:
+        """Settle `--mm-processor-device=auto` now that the EC role is known.
+
+        "auto" means "the accelerator, but only where the processor has it to
+        itself and its output can be handed over without a copy back to host":
+        an encode-only instance whose tensor transport carries device tensors.
+        Every other deployment keeps the processor on CPU.
+
+        An explicit device -- from `--mm-processor-device` or straight from
+        `mm_processor_kwargs` -- is already folded in by `MultiModalConfig`, so
+        it is left alone here and validated by `_validate_mm_processor_device`.
+        """
+        model_config = self.model_config
+        if model_config is None:
+            return
+        mm_config = model_config.multimodal_config
+        if mm_config is None:
+            return
+        if mm_config.get_mm_processor_device_type() is not None:
+            return
+
+        from vllm.platforms import current_platform
+
+        device_type = current_platform.device_type
+        if device_type in ("", "cpu"):
+            return
+
+        ec_config = self.ec_transfer_config
+        # An EC producer that is not also a consumer runs no forward pass and
+        # allocates no KV cache, so frontend accelerator work has the device to
+        # itself.
+        if ec_config is None or not ec_config.is_encode_only:
+            return
+
+        if mm_config.mm_tensor_ipc != "torch_shm":
+            # Any other transport serializes host bytes, so the output would be
+            # copied back, and that copy costs more than running the transform
+            # on device saves.
+            logger.info_once(
+                "EPD encoder instance: keeping the multi-modal processor on CPU "
+                "because mm_tensor_ipc=%s cannot carry device tensors. Add "
+                "--mm-tensor-ipc=torch_shm to run it on the accelerator.",
+                mm_config.mm_tensor_ipc,
+            )
+            return
+
+        mm_config.mm_processor_kwargs = {
+            **(mm_config.mm_processor_kwargs or {}),
+            "device": device_type,
+        }
+        logger.info_once(
+            "EPD encoder instance: running the multi-modal processor on %s. "
+            "Override with --mm-processor-device=cpu.",
+            device_type,
+        )
+
+    def _validate_mm_processor_device(self) -> None:
+        """Hand the EC config to `MultiModalConfig`, which owns the rule."""
+        model_config = self.model_config
+        if model_config is None:
+            return
+        mm_config = model_config.multimodal_config
+        if mm_config is None:
+            return
+
+        mm_config.validate_mm_processor_device(self.ec_transfer_config)
 
     def _validate_v2_model_runner(self) -> None:
         """Check for features not yet supported by the V2 model runner."""

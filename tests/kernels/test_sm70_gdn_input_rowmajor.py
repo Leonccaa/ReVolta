@@ -206,6 +206,32 @@ def test_graph_replay_of_route(weights, monkeypatch, m):
         assert _equal(captured, _native(new_x, wq, wb, rowmajor.PLAN)), seed
 
 
+@pytest.mark.parametrize("m,tp", [(m, 4) for m in (4, 8, 16, 32, 64)] + [(5, 2)])
+def test_qwen4_graph_replay_against_linear(m, tp):
+    rowmajor, _ = _modules()
+    rng = torch.Generator(device="cuda").manual_seed(m)
+    wq, wb = (
+        (torch.randn(n, 2048, device="cuda", generator=rng) * 0.02).half()
+        for n in (12288 // tp, 64 // tp)
+    )
+    x = torch.randn(m, 2048, device="cuda", dtype=torch.float16, generator=rng)
+    eager = torch.ops.vllm.qwen38_sm70_fp16_gdn_input(x, wq, wb)
+    assert _equal(eager, rowmajor.gdn_input_rowmajor(x, wq, wb))
+    assert [o.shape for o in eager] == [(m, n // tp) for n in (8192, 4096, 32, 32)]
+    torch.cuda.synchronize()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        captured = torch.ops.vllm.qwen38_sm70_fp16_gdn_input(x, wq, wb)
+    for _ in range(3):
+        x.normal_(generator=rng)
+        graph.replay()
+        assert _equal(captured, rowmajor.gdn_input_rowmajor(x, wq, wb))
+        qkvz, ba = F.linear(x, wq), F.linear(x, wb)
+        for got, ref in zip(_cat(captured), (qkvz, ba), strict=True):
+            diff = (got.float() - ref.float()).abs().max().item()
+            assert diff <= REL_TOL * ref.abs().max().item() + 2**-24
+
+
 @pytest.mark.parametrize("m", (2, 9, 16, 33, 48, 64))
 def test_route_when_set_and_unset(weights, monkeypatch, m):
     rowmajor, gemv = _modules()
@@ -237,12 +263,13 @@ def test_rejected_rows_and_policies_fall_back(weights, monkeypatch):
     monkeypatch.setenv("VLLM_BATCH_INVARIANT", "1")
     assert rowmajor.gdn_input_rowmajor(x20, wq, wb) is None
     monkeypatch.delenv("VLLM_BATCH_INVARIANT")
-    if hasattr(torch.backends.cuda.matmul, "allow_fp16_accumulation"):
-        monkeypatch.setattr(torch.backends.cuda.matmul, "allow_fp16_accumulation", True)
+    matmul = torch.backends.cuda.matmul
+    if hasattr(matmul, "allow_fp16_accumulation"):
+        # Assigned directly: the property lives outside the instance __dict__,
+        # which monkeypatch cannot undo. _fp32_policy restores it.
+        matmul.allow_fp16_accumulation = True
         assert rowmajor.gdn_input_rowmajor(x20, wq, wb) is None
-        monkeypatch.setattr(
-            torch.backends.cuda.matmul, "allow_fp16_accumulation", False
-        )
+        matmul.allow_fp16_accumulation = False
     # A strided, misaligned input is copied into an aligned buffer first.
     g = torch.Generator(device="cuda").manual_seed(21)
     big = torch.randn(20, 2560 + 24, device="cuda", generator=g).half()

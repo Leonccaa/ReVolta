@@ -1,14 +1,238 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+from copy import deepcopy
+from types import SimpleNamespace
+
 import pytest
 from packaging.version import Version
 from transformers import __version__ as TRANSFORMERS_VERSION
 
+from vllm.config.multimodal import MultiModalConfig
+from vllm.model_executor.models.qwen2_vl import Qwen2VLProcessingInfo
 from vllm.multimodal import MULTIMODAL_REGISTRY
+from vllm.multimodal.processing.context import InputProcessingContext
 
 from ....conftest import ImageTestAssets
 from ...utils import build_model_context
+
+
+@pytest.mark.parametrize(
+    ("mm_kwargs", "expected"),
+    [
+        (
+            {"size": {"shortest_edge": 64, "longest_edge": 1024}},
+            {
+                "size": {"shortest_edge": 64, "longest_edge": 1024},
+                "min_pixels": 64,
+                "max_pixels": 1024,
+            },
+        ),
+        (
+            {"min_pixels": 64, "max_pixels": 1024},
+            {
+                "min_pixels": 64,
+                "max_pixels": 1024,
+                "size": {"shortest_edge": 64, "longest_edge": 1024},
+            },
+        ),
+        (
+            {
+                "size": {"shortest_edge": 64, "longest_edge": 1024},
+                "min_pixels": 128,
+                "max_pixels": 2048,
+            },
+            {
+                "size": {"shortest_edge": 64, "longest_edge": 1024},
+                "min_pixels": 128,
+                "max_pixels": 2048,
+            },
+        ),
+        (
+            {
+                "min_pixels": None,
+                "size": {"shortest_edge": 0},
+                "images_kwargs": {"max_pixels": 4096},
+                "videos_kwargs": {"size": {"longest_edge": 8192}},
+            },
+            {
+                "min_pixels": None,
+                "size": {"shortest_edge": 0},
+                "images_kwargs": {
+                    "max_pixels": 4096,
+                    "size": {"longest_edge": 4096},
+                },
+                "videos_kwargs": {
+                    "size": {"longest_edge": 8192},
+                    "max_pixels": 8192,
+                },
+            },
+        ),
+        (
+            {"min_pixels": 0},
+            {"min_pixels": 0, "size": {"shortest_edge": 0}},
+        ),
+        (
+            {"size": None, "min_pixels": 64},
+            {"size": {"shortest_edge": 64}, "min_pixels": 64},
+        ),
+    ],
+)
+def test_complete_mm_processor_size_aliases(
+    mm_kwargs: dict[str, object],
+    expected: dict[str, object],
+) -> None:
+    original = deepcopy(mm_kwargs)
+
+    actual = Qwen2VLProcessingInfo._complete_mm_processor_size_aliases(mm_kwargs)
+
+    assert actual == expected
+    assert mm_kwargs == original
+
+
+def test_merge_and_resolve_mm_processor_kwargs_preserves_request_alias_precedence(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    mm_config = MultiModalConfig(
+        mm_processor_kwargs={
+            "images_kwargs": {"min_pixels": 64},
+        },
+    )
+    model_config = SimpleNamespace(get_multimodal_config=lambda: mm_config)
+    ctx = InputProcessingContext(model_config, tokenizer=None)  # type: ignore[arg-type]
+    info = Qwen2VLProcessingInfo(ctx)
+    monkeypatch.setattr(
+        info,
+        "get_supported_mm_processor_kwargs",
+        lambda: {"images_kwargs": {"size", "min_pixels"}},
+    )
+
+    assert info._merge_and_resolve_mm_processor_kwargs(
+        {"size": {"shortest_edge": 128}}
+    ) == {
+        "images_kwargs": {
+            "size": {"shortest_edge": 128},
+            "min_pixels": 128,
+        },
+    }
+
+
+@pytest.mark.parametrize(
+    ("mm_kwargs", "default_size", "expected"),
+    [
+        (
+            {},
+            {"shortest_edge": 32, "longest_edge": 1024},
+            {"shortest_edge": 32, "longest_edge": 1024},
+        ),
+        (
+            {"size": {"shortest_edge": 64}},
+            {"shortest_edge": 32, "longest_edge": 1024},
+            {"shortest_edge": 64, "longest_edge": 1024},
+        ),
+        (
+            {
+                "size": {"shortest_edge": 64, "longest_edge": 2048},
+                "min_pixels": 128,
+                "max_pixels": 4096,
+            },
+            {"shortest_edge": 32, "longest_edge": 1024},
+            {"shortest_edge": 128, "longest_edge": 4096},
+        ),
+        (
+            {
+                "size": {"shortest_edge": 64},
+                "max_pixels": 4096,
+            },
+            None,
+            {"shortest_edge": 64, "longest_edge": 4096},
+        ),
+        (
+            {
+                "size": {"shortest_edge": 64, "longest_edge": 2048},
+                "min_pixels": None,
+                "max_pixels": 0,
+            },
+            {"shortest_edge": 32, "longest_edge": 1024},
+            {"shortest_edge": 64, "longest_edge": 0},
+        ),
+    ],
+)
+def test_get_vision_size(
+    mm_kwargs: dict[str, object],
+    default_size: dict[str, object] | None,
+    expected: dict[str, object],
+) -> None:
+    original_mm_kwargs = {
+        key: dict(value) if isinstance(value, dict) else value
+        for key, value in mm_kwargs.items()
+    }
+    original_default_size = dict(default_size) if default_size is not None else None
+
+    actual = Qwen2VLProcessingInfo._get_vision_size(
+        mm_kwargs,
+        default_size=default_size,
+    )
+
+    assert actual == expected
+    assert mm_kwargs == original_mm_kwargs
+    assert default_size == original_default_size
+
+
+@pytest.mark.parametrize(
+    ("modality", "scope"),
+    [
+        ("image", "images_kwargs"),
+        ("video", "videos_kwargs"),
+    ],
+)
+def test_get_vision_info_reads_merged_modality_scope(
+    monkeypatch: pytest.MonkeyPatch,
+    modality: str,
+    scope: str,
+) -> None:
+    vision_config = SimpleNamespace(
+        patch_size=14,
+        spatial_merge_size=2,
+        temporal_patch_size=2,
+    )
+    ctx = SimpleNamespace(
+        get_hf_config=lambda *_: SimpleNamespace(vision_config=vision_config)
+    )
+    info = Qwen2VLProcessingInfo(ctx)
+    merged = {
+        "images_kwargs": {"size": {"shortest_edge": 111}},
+        "videos_kwargs": {"size": {"shortest_edge": 222}},
+    }
+    monkeypatch.setattr(
+        info,
+        "_merge_and_resolve_mm_processor_kwargs",
+        lambda _: merged,
+    )
+
+    seen: list[dict[str, object]] = []
+
+    def get_size(
+        mm_kwargs: dict[str, object],
+        default_size: dict[str, object] | None = None,
+    ) -> dict[str, object]:
+        seen.append(mm_kwargs)
+        return dict(default_size or {})
+
+    monkeypatch.setattr(info, "_get_vision_size", get_size)
+    image_processor = SimpleNamespace(size={"shortest_edge": 32, "longest_edge": 1024})
+
+    info._get_vision_info(
+        image_width=28,
+        image_height=28,
+        num_frames=2,
+        do_resize=False,
+        image_processor=image_processor,
+        mm_kwargs={},
+        modality=modality,  # type: ignore[arg-type]
+    )
+
+    assert seen == [merged[scope]]
 
 
 @pytest.mark.parametrize("model_id", ["Qwen/Qwen2-VL-2B-Instruct"])
@@ -128,3 +352,74 @@ def test_get_image_size_with_most_features(
         t, h, w = grid_thw[0]
         tokens = (t * h * w) // (merge_size**2)
         assert tokens < max_tokens
+
+
+@pytest.mark.parametrize("model_id", ["Qwen/Qwen2-VL-2B-Instruct"])
+@pytest.mark.parametrize(
+    "request_kwargs",
+    [
+        {"images_kwargs": {"size": {"shortest_edge": 3136, "longest_edge": 512**2}}},
+        {"images_kwargs": {"max_pixels": 512**2}},
+    ],
+)
+def test_request_size_alias_reaches_processor(
+    image_assets: ImageTestAssets,
+    model_id: str,
+    request_kwargs: dict[str, object],
+):
+    """A request `size` overrides a configured `max_pixels` in real processing,
+    as the equivalent `max_pixels` does, and matches the estimate."""
+    ctx = build_model_context(
+        model_id,
+        mm_processor_kwargs={"max_pixels": 1024**2},
+        limit_mm_per_prompt={"image": 1},
+    )
+    processor = MULTIMODAL_REGISTRY.create_processor(ctx.model_config)
+    info = processor.info
+    image = image_assets[0].pil_image
+
+    # The HF call made for items missing from the processing cache.
+    processed = processor._apply_hf_processor_mm_only(
+        mm_items=info.parse_mm_data({"image": [image]}),
+        hf_processor_mm_kwargs=request_kwargs,
+        tokenization_kwargs={},
+    )
+    hf_processor = info.get_hf_processor()
+    tokens = int(processed["image_grid_thw"].prod()) // 4
+
+    assert tokens == 330
+    assert tokens == info.get_num_image_tokens(
+        image_width=image.width,
+        image_height=image.height,
+        image_processor=hf_processor.image_processor,
+        mm_kwargs=request_kwargs,
+    )
+
+
+@pytest.mark.parametrize("model_id", ["Qwen/Qwen2.5-VL-3B-Instruct"])
+def test_configured_text_kwargs_with_tokenizer_kwargs(
+    image_assets: ImageTestAssets,
+    model_id: str,
+):
+    """A configured `text_kwargs.truncation` and the flat `truncation` of the
+    dummy inputs reach the HF processor once."""
+    ctx = build_model_context(
+        model_id,
+        mm_processor_kwargs={"text_kwargs": {"truncation": False}},
+        limit_mm_per_prompt={"image": 1},
+    )
+    processor = MULTIMODAL_REGISTRY.create_processor(ctx.model_config)
+    info = processor.info
+
+    dummy = MULTIMODAL_REGISTRY.get_dummy_mm_inputs(
+        ctx.model_config, {"image": 1}, processor=processor
+    )
+    assert dummy["mm_kwargs"].get_data()["image_grid_thw"].shape == (1, 3)
+
+    # A normal request, through the HF call made on a processing cache miss.
+    processed = processor._apply_hf_processor_mm_only(
+        mm_items=info.parse_mm_data({"image": [image_assets[0].pil_image]}),
+        hf_processor_mm_kwargs={"images_kwargs": {"max_pixels": 512**2}},
+        tokenization_kwargs={"truncation": False},
+    )
+    assert int(processed["image_grid_thw"].prod()) // 4 == 330

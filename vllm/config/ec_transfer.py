@@ -57,6 +57,16 @@ class ECTransferConfig:
     """The Python module path to dynamically load the EC connector from.
     Only supported in V1."""
 
+    mm_encoder_output_widths: dict[str, int] = field(default_factory=dict, init=False)
+    """Per-token width of the encoder output for each modality, measured by EC
+    producers at startup. It can exceed the LM embedding width (e.g. DeepStack).
+    """
+
+    local_cache_default: bool = field(default=False, init=False)
+    """Set on the ec_both ECCPUConnector a model profile adds by default: a
+    cache of this instance's own encoder outputs, with no remote peer. It does
+    not make the instance accept embedding inputs a remote producer sends."""
+
     def compute_hash(self) -> str:
         """
         WARNING: Whenever a new field is added to this config,
@@ -102,6 +112,15 @@ class ECTransferConfig:
     @property
     def is_ec_consumer(self) -> bool:
         return self.ec_connector is not None and self.ec_role in get_args(ECConsumer)
+
+    @property
+    def is_encode_only(self) -> bool:
+        """Whether this instance encodes but does not run the language model.
+
+        It allocates no KV cache either, so it is the one role that can spend
+        accelerator time and memory on frontend work.
+        """
+        return self.is_ec_producer and not self.is_ec_consumer
 
     def get_from_extra_config(self, key, default) -> Any:
         return self.ec_connector_extra_config.get(key, default)

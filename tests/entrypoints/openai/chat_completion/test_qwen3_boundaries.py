@@ -536,6 +536,108 @@ def test_repeated_start_token_same_split(tok, burst):
     assert (reasoning, content) == expected
 
 
+@pytest.mark.parametrize("mode", ["native", "compat", "qfn"])
+def test_batch_chat_detokenizes_reasoning_boundary(mode, monkeypatch):
+    from pathlib import Path
+    from types import SimpleNamespace
+
+    from tests.entrypoints.openai.chat_completion.test_serving_chat import (
+        MockModelConfig,
+    )
+    from vllm.entrypoints.openai.chat_completion.batch_serving import (
+        OpenAIServingChatBatch,
+    )
+    from vllm.entrypoints.openai.chat_completion.protocol import (
+        BatchChatCompletionRequest,
+    )
+    from vllm.entrypoints.serve.render.serving import OpenAIServingRender
+    from vllm.inputs import tokens_input
+    from vllm.tokenizers import get_tokenizer
+
+    if mode == "qfn":
+        tokenizer = _byte_tokenizer()
+    elif path := os.environ.get("QWEN4_CHECKPOINT_DIR"):
+        if mode == "native":
+            tokenizer = get_tokenizer(
+                path, tokenizer_mode="qwen4", trust_remote_code=True
+            )
+        else:
+            tokenizer = get_tokenizer(
+                Path(path) / "tokenizer-compat", tokenizer_mode="hf"
+            )
+    else:
+        pytest.skip("Set QWEN4_CHECKPOINT_DIR to a local Qwen4 checkpoint")
+
+    prompt_ids = encode(tokenizer, "q<think>\n")
+    ids = encode(tokenizer, "Plan</think>Yes.")
+
+    async def render_chat(messages, *args, **kwargs):
+        return messages, [tokens_input(prompt_ids)]
+
+    def generate(prompt, params, request_id, **kwargs):
+        decoder = detok(
+            tokenizer,
+            skip_special_tokens=params.skip_special_tokens,
+            spaces_between_special_tokens=params.spaces_between_special_tokens,
+        )
+        decoder.update(ids, stop_terminated=False)
+        output = _output(
+            decoder.get_next_output_text(finished=True, delta=False), ids, "stop"
+        )
+        output.prompt_token_ids = prompt["prompt_token_ids"]
+        return _generate([output])
+
+    renderer = SimpleNamespace(
+        tokenizer=tokenizer,
+        get_tokenizer=lambda: tokenizer,
+        render_chat_async=render_chat,
+    )
+    model_config = MockModelConfig()
+    render = OpenAIServingRender(
+        model_config=model_config,
+        renderer=renderer,
+        model_registry=None,
+        request_logger=None,
+        chat_template=None,
+        chat_template_content_format="auto",
+        reasoning_parser="qwen4" if mode == "native" else "qwen3",
+        tool_parser="qwen4" if mode == "native" else "qwen3_coder",
+        enable_auto_tools=True,
+    )
+    serving = OpenAIServingChatBatch.__new__(OpenAIServingChatBatch)
+    serving.__dict__.update(_serving().__dict__)
+    serving.renderer = renderer
+    serving.openai_serving_render = render
+    serving.reasoning_parser_cls = render.reasoning_parser
+    serving.chat_template = None
+    serving.chat_template_content_format = "auto"
+    serving.default_chat_template_kwargs = {}
+    serving.models = SimpleNamespace(model_name=lambda lora_request=None: "test")
+    serving.model_config = model_config
+    serving.default_sampling_params = {}
+    serving.override_max_tokens = None
+    serving.request_logger = None
+    serving.engine_client = SimpleNamespace(
+        generate=generate,
+        errored=False,
+        vllm_config=SimpleNamespace(use_v2_model_runner=True),
+    )
+
+    async def check_model(request):
+        return None
+
+    monkeypatch.setattr(serving, "_check_model", check_model)
+    monkeypatch.setattr(serving, "_maybe_get_adapters", lambda *a, **k: None)
+    request = BatchChatCompletionRequest(
+        model="test",
+        messages=[[{"role": "user", "content": "q"}]],
+        chat_template_kwargs={"enable_thinking": True},
+    )
+    response = asyncio.run(serving.create_batch_chat_completion(request))
+    message = response.choices[0].message
+    assert (message.reasoning, message.content) == ("Plan", "Yes.")
+
+
 def test_batch_chat_guards_stop_like_chat(tok, monkeypatch):
     from types import SimpleNamespace
 
@@ -553,7 +655,7 @@ def test_batch_chat_guards_stop_like_chat(tok, monkeypatch):
     serving.chat_template_content_format = "auto"
     serving.default_chat_template_kwargs = {}
     serving.models = SimpleNamespace(model_name=lambda lora_request=None: "test")
-    serving.model_config = SimpleNamespace(max_model_len=128)
+    serving.model_config = SimpleNamespace(max_model_len=128, is_encoder_decoder=False)
     serving.default_sampling_params = {}
     serving.override_max_tokens = None
     serving.request_logger = None
@@ -565,12 +667,18 @@ def test_batch_chat_guards_stop_like_chat(tok, monkeypatch):
 
     async def render(request):
         prompt = {"prompt_token_ids": encode(tok, "q<think>\n")}
-        return [[], []], [prompt, prompt]
+        singles = [
+            request.to_chat_completion_request(messages)
+            for messages in request.messages
+        ]
+        return singles, [[], []], [prompt, prompt]
 
     async def full(*args, **kwargs):
         return "done"
 
-    serving.engine_client = SimpleNamespace(generate=generate)
+    serving.engine_client = SimpleNamespace(
+        generate=generate, vllm_config=SimpleNamespace(use_v2_model_runner=True)
+    )
     monkeypatch.setattr(serving, "_maybe_get_adapters", lambda *a, **k: None)
     monkeypatch.setattr(serving, "_extract_prompt_len", lambda prompt: 3)
     monkeypatch.setattr(serving, "render_batch_chat_request", render)
@@ -720,3 +828,32 @@ def test_thinking_enabled_split_unchanged(tok, marker):
     parser = Qwen3ReasoningParser(tok)
     expected = ("想一想", "答案") if marker == "token" else (text, None)
     assert split(parser, text, ids) == expected
+
+
+@pytest.mark.parametrize("closed", [True, False])
+def test_non_streaming_follows_reasoning_closed_in_prompt(tok, closed):
+    # A template can close reasoning in the prompt on a switch the parser does
+    # not read (Qwen4: reasoning_effort="off"). Streaming sends such output to
+    # content, and so must the full response.
+    from vllm.entrypoints.openai.engine.protocol import RequestResponseMetadata
+
+    output = _output("Yes.", encode(tok, "Yes."), "stop")
+    output.prompt_token_ids = encode(tok, "q<think></think>" if closed else "q<think>")
+    response = asyncio.run(
+        _serving().chat_completion_full_generator(
+            _request(stream=False, tool_choice="none"),
+            _generate([output]),
+            "test",
+            "test",
+            [],
+            tok,
+            RequestResponseMetadata(request_id="test"),
+            reasoning_parser=Qwen3ReasoningParser(
+                tok, chat_template_kwargs={"reasoning_effort": "off"}
+            ),
+        )
+    )
+    message = response.choices[0].message
+    assert (message.reasoning, message.content) == (
+        (None, "Yes.") if closed else ("Yes.", None)
+    )

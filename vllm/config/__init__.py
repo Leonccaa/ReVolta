@@ -14,6 +14,7 @@ from vllm.config.ec_transfer import ECTransferConfig
 from vllm.config.kernel import KernelConfig
 from vllm.config.kv_events import KVEventsConfig
 from vllm.config.kv_transfer import KVTransferConfig
+from vllm.config.lane import PrefillLaneConfig
 from vllm.config.load import LoadConfig
 from vllm.config.lora import LoRAConfig
 from vllm.config.mamba import MambaConfig
@@ -81,6 +82,8 @@ __all__ = [
     "KVEventsConfig",
     # From vllm.config.kv_transfer
     "KVTransferConfig",
+    # From vllm.config.lane
+    "PrefillLaneConfig",
     # From vllm.config.load
     "LoadConfig",
     # From vllm.config.lora

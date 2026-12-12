@@ -3,6 +3,7 @@
 from abc import ABC, abstractmethod
 from collections import defaultdict
 from collections.abc import Callable, Generator, ItemsView, Iterable, Mapping, Sequence
+from concurrent.futures import Future, wait
 from dataclasses import dataclass, field, replace
 from enum import Enum
 from functools import lru_cache, partial
@@ -39,9 +40,13 @@ from ..inputs import (
     MultiModalKwargsOptionalItems,
     PlaceholderRange,
 )
+from ..media.base import LazyMediaWithBytes
+from ..media.connector import global_thread_pool
 from ..parse import (
     DictEmbeddingItems,
     EmbeddingItems,
+    ImageProcessorItems,
+    ModalityDataItems,
     MultiModalDataItems,
     MultiModalUUIDItems,
 )
@@ -52,7 +57,7 @@ from .inputs import ProcessorInputs
 if TYPE_CHECKING:
     from transformers.feature_extraction_utils import BatchFeature
 
-    from ..cache import BaseMultiModalProcessorCache
+    from ..cache import BaseMultiModalProcessorCache, MultiModalProcessorCacheInItem
 else:
     BatchFeature = object
 
@@ -994,6 +999,21 @@ def find_mm_placeholders(
     return dict(full_groupby_modality(it))
 
 
+def _get_items(items: ModalityDataItems, idxs: Iterable[int]) -> list[object]:
+    """Get the items in parallel, since media items decode on first access.
+
+    An object that appears more than once is decoded once. On an error, wait
+    for the decodes already started before raising it.
+    """
+    raw = [(idx, items.get_item_for_hash(idx)) for idx in idxs]
+    futures = dict[int, Future]()
+    for idx, item in raw:
+        if id(item) not in futures:
+            futures[id(item)] = global_thread_pool.submit(items.get, idx)
+    wait(futures.values())
+    return [futures[id(item)].result() for _, item in raw]
+
+
 MultiModalIsCached = dict[str, list[bool]]
 """
 A collection of the `is_cached` flag for each item, with a similar structure as
@@ -1029,6 +1049,8 @@ class BaseMultiModalProcessor(ABC, Generic[_I]):
 
     Not to be confused with `transformers.ProcessorMixin`.
     """
+
+    supports_image_batch_splitting = False
 
     def __init__(
         self,
@@ -1161,11 +1183,18 @@ class BaseMultiModalProcessor(ABC, Generic[_I]):
         Call the HF processor on the prompt text and
         associated multi-modal data.
         """
-        return self.info.ctx.call_hf_processor(
+        return self.info.ctx.call_hf_processor_merged(
             self.info.get_hf_processor(**mm_kwargs),
             dict(text=prompt, **mm_data),
-            dict(**mm_kwargs, **tok_kwargs),
+            self._merge_hf_processor_kwargs({**mm_kwargs, **tok_kwargs}),
         )
+
+    def _merge_hf_processor_kwargs(
+        self,
+        mm_kwargs: Mapping[str, object],
+    ) -> dict[str, object]:
+        """Merge the configured and request kwargs passed to the HF processor."""
+        return self.info.ctx.get_merged_mm_kwargs(mm_kwargs)
 
     def _hf_processor_applies_updates(
         self,
@@ -1203,6 +1232,35 @@ class BaseMultiModalProcessor(ABC, Generic[_I]):
             {k for k, c in mm_items.get_all_counts().items() if c > 0}
         )
         processor_data, passthrough_data = self._get_hf_mm_data(valid_mm_items)
+
+        if passthrough_data:
+            # Pre-computed embedding inputs, such as the metadata-only items an
+            # EPD decoder receives, give the HF processor nothing to process,
+            # and it rejects a prompt whose placeholders have no media. Only
+            # the media items go through it; vLLM applies every prompt update.
+            from transformers.feature_extraction_utils import BatchFeature
+
+            prompt_ids = self._apply_hf_processor_text_only(
+                prompt_text, tokenization_kwargs
+            )
+            media_items = valid_mm_items.select(
+                {
+                    modality
+                    for modality, items in valid_mm_items.items()
+                    if not isinstance(items, (EmbeddingItems, DictEmbeddingItems))
+                }
+            )
+            processed_data = (
+                self._apply_hf_processor_mm_only(
+                    mm_items=media_items,
+                    hf_processor_mm_kwargs=hf_processor_mm_kwargs,
+                    tokenization_kwargs=tokenization_kwargs,
+                )
+                if media_items
+                else BatchFeature()
+            )
+            processed_data.update(passthrough_data)
+            return prompt_ids, processed_data, False
 
         processed_data = self._call_hf_processor(
             prompt=prompt_text,
@@ -1312,13 +1370,15 @@ class BaseMultiModalProcessor(ABC, Generic[_I]):
         )
         processor_data, passthrough_data = self._get_hf_mm_data(valid_mm_items)
 
-        processed_data = self.info.ctx.call_hf_processor(
+        processed_data = self.info.ctx.call_hf_processor_merged(
             partial(
                 call_hf_processor_mm_only,
                 self.info.get_hf_processor(**hf_processor_mm_kwargs),
             ),
             processor_data,
-            dict(**hf_processor_mm_kwargs, **tokenization_kwargs),
+            self._merge_hf_processor_kwargs(
+                {**hf_processor_mm_kwargs, **tokenization_kwargs}
+            ),
         )
         processed_data.update(passthrough_data)
 
@@ -1386,9 +1446,16 @@ class BaseMultiModalProcessor(ABC, Generic[_I]):
 
         mm_missing_data = {}
         for modality, idxs in mm_missing_idxs.items():
+            items = mm_data_items[modality]
+            if self.supports_image_batch_splitting and isinstance(
+                items, ImageProcessorItems
+            ):
+                missing_data = [items.get_item_for_hash(idx) for idx in idxs]
+            else:
+                missing_data = _get_items(items, idxs)
+
             missing_modality_data = []
-            for idx in idxs:
-                data = mm_data_items[modality][idx]
+            for idx, data in zip(idxs, missing_data):
                 if data is None:
                     raise ValueError(
                         f"Cache miss for {modality} at index {idx} "
@@ -1401,6 +1468,41 @@ class BaseMultiModalProcessor(ABC, Generic[_I]):
         mm_missing_items = self.info.parse_mm_data(mm_missing_data, validate=False)
 
         return mm_is_cached, mm_missing_items
+
+    def _get_mm_kwargs(
+        self, processed_data: BatchFeature, hf_processor_mm_kwargs: Mapping[str, object]
+    ) -> MultiModalKwargsItems:
+        return MultiModalKwargsItems.from_hf_inputs(
+            processed_data,
+            self._get_mm_fields_config(processed_data, hf_processor_mm_kwargs),
+        )
+
+    def _process_images_one_at_a_time(
+        self, images: ImageProcessorItems, inputs: ProcessorInputs
+    ) -> list[MultiModalKwargsItem]:
+        kwargs = []
+        processed_lazy_images = dict[int, MultiModalKwargsItem]()
+        for image in images.data:
+            lazy_image = image if isinstance(image, LazyMediaWithBytes) else None
+            if lazy_image is not None and id(lazy_image) in processed_lazy_images:
+                kwargs.append(processed_lazy_images[id(lazy_image)])
+                continue
+
+            if lazy_image is not None:
+                image = lazy_image.load_for_processing()
+            image_items = MultiModalDataItems({"image": ImageProcessorItems([image])})
+            processed = self._apply_hf_processor_mm_only(
+                image_items, inputs.hf_processor_mm_kwargs, inputs.tokenization_kwargs
+            )
+            (item_kwargs,) = self._get_mm_kwargs(
+                processed, inputs.hf_processor_mm_kwargs
+            )["image"]
+            del image, image_items, processed
+            if lazy_image is not None:
+                processed_lazy_images[id(lazy_image)] = item_kwargs
+            kwargs.append(item_kwargs)
+
+        return kwargs
 
     def _recompute_cached_prompt_update(
         self,
@@ -1421,48 +1523,43 @@ class BaseMultiModalProcessor(ABC, Generic[_I]):
         mm_missing_kwargs: MultiModalKwargsItems,
         mm_missing_prompt_updates: MultiModalPromptUpdates,
     ) -> tuple[MultiModalKwargsOptionalItems, MultiModalPromptUpdates]:
+        mm_items: list[tuple[bool, str, str, int, MultiModalProcessorCacheInItem]] = []
+        for modality, hashes in mm_hashes.items():
+            missing_items = zip(
+                mm_missing_kwargs.get(modality, []),
+                mm_missing_prompt_updates.get(modality, []),
+            )
+            for item_idx, item_hash in enumerate(hashes):
+                if is_cached := mm_is_cached[modality][item_idx]:
+                    item = None
+                else:
+                    item = next(missing_items)
+                mm_items.append((not is_cached, item_hash, modality, item_idx, item))
+
+        # Hits go first so that no insert evicts an unread hit. Both sides then
+        # order by key (see `BaseMultiModalReceiverCache.get_and_update_features`).
+        mm_items.sort(key=lambda mm_item: mm_item[:2])
+
         # Need to touch all mm hashes before update to avoid hash in updated
         # list evict during update
-        for hashes in mm_hashes.values():
-            for item_hash in hashes:
-                cache.touch_sender_cache_item(item_hash)
+        for _, item_hash, *_ in mm_items:
+            cache.touch_sender_cache_item(item_hash)
 
-        mm_missing_next_idx = defaultdict[str, int](lambda: 0)
+        merged_kwargs: dict[str, list[MultiModalKwargsItem | None]] = {
+            m: [None] * len(h) for m, h in mm_hashes.items() if h
+        }
+        merged_prompt_updates: dict[str, list[Sequence[ResolvedPromptUpdate]]] = {
+            m: [()] * len(h) for m, h in mm_hashes.items() if h
+        }
+        for _, item_hash, modality, item_idx, item in mm_items:
+            kwargs, updates = cache.get_and_update_item(item, item_hash)
+            merged_kwargs[modality][item_idx] = kwargs
+            merged_prompt_updates[modality][item_idx] = [
+                self._recompute_cached_prompt_update(update, item_idx)
+                for update in updates
+            ]
 
-        merged_kwargs = defaultdict[str, list[MultiModalKwargsItem | None]](list)
-        merged_prompt_updates = defaultdict[str, list[Sequence[ResolvedPromptUpdate]]](
-            list
-        )
-        for modality, hashes in mm_hashes.items():
-            missing_kwargs = mm_missing_kwargs.get(modality, [])
-            missing_prompt_updates = mm_missing_prompt_updates.get(modality, [])
-
-            for item_idx, item_hash in enumerate(hashes):
-                if not mm_is_cached[modality][item_idx]:
-                    missing_next_idx = mm_missing_next_idx[modality]
-                    missing_kwargs_item = missing_kwargs[missing_next_idx]
-                    missing_updates_item = missing_prompt_updates[missing_next_idx]
-
-                    mm_missing_next_idx[modality] += 1
-
-                    item = missing_kwargs_item, missing_updates_item
-                else:
-                    item = None
-
-                kwargs, updates = cache.get_and_update_item(item, item_hash)
-
-                merged_kwargs[modality].append(kwargs)
-                merged_prompt_updates[modality].append(
-                    [
-                        self._recompute_cached_prompt_update(update, item_idx)
-                        for update in updates
-                    ]
-                )
-
-        mm_kwargs = MultiModalKwargsItems(merged_kwargs)
-        mm_prompt_updates = dict(merged_prompt_updates)
-
-        return mm_kwargs, mm_prompt_updates
+        return MultiModalKwargsItems(merged_kwargs), merged_prompt_updates
 
     def _apply_hf_processor(
         self,
@@ -1482,16 +1579,15 @@ class BaseMultiModalProcessor(ABC, Generic[_I]):
                 enable_hf_prompt_update=True,
             )
 
-        mm_kwargs = MultiModalKwargsItems.from_hf_inputs(
-            mm_processed_data,
-            self._get_mm_fields_config(
-                mm_processed_data, inputs.hf_processor_mm_kwargs
-            ),
+        mm_kwargs = self._get_mm_kwargs(
+            mm_processed_data, inputs.hf_processor_mm_kwargs
         )
 
         # Use overrides if provided; fallback to data-dependent hashing.
         with timing_ctx.record("get_mm_hashes"):
-            mm_hashes = inputs.get_mm_hashes(self.info.model_id)
+            mm_hashes = inputs.get_mm_hashes(
+                self.info.model_id, self.info.allow_missing_mm_embeddings
+            )
 
         mm_prompt_updates = self._get_mm_prompt_updates(
             inputs.mm_data_items,
@@ -1518,12 +1614,18 @@ class BaseMultiModalProcessor(ABC, Generic[_I]):
         """
         cache = self.cache
 
-        _, passthrough_data = self._get_hf_mm_data(inputs.mm_data_items)
-        if cache is None or passthrough_data:
+        # Do not unwrap the media here: cached items are never decoded.
+        if cache is None or any(
+            items.get_passthrough_data() for items in inputs.mm_data_items.values()
+        ):
+            for items in inputs.mm_data_items.values():
+                _get_items(items, range(len(items)))
             return self._apply_hf_processor(inputs, timing_ctx)
 
         with timing_ctx.record("get_mm_hashes"):
-            mm_hashes = inputs.get_mm_hashes(self.info.model_id)
+            mm_hashes = inputs.get_mm_hashes(
+                self.info.model_id, self.info.allow_missing_mm_embeddings
+            )
 
         with timing_ctx.record("get_cache_missing_items"):
             mm_is_cached, mm_missing_data_items = self._get_cache_missing_items(
@@ -1536,24 +1638,37 @@ class BaseMultiModalProcessor(ABC, Generic[_I]):
         # so we can't apply prompt updates until the new multimodal
         # items are combined with the cached multimodal items
         with timing_ctx.record("apply_hf_processor"):
+            images = mm_missing_data_items.get("image")
+            split_images = (
+                self.supports_image_batch_splitting
+                and isinstance(images, ImageProcessorItems)
+                and len(images) > 0
+            )
+            processor_items = (
+                mm_missing_data_items.select(set(mm_missing_data_items) - {"image"})
+                if split_images
+                else mm_missing_data_items
+            )
             (
                 prompt_ids,
                 mm_missing_processed_data,
                 is_update_applied,
             ) = self._apply_hf_processor_main(
                 prompt=inputs.prompt,
-                mm_items=mm_missing_data_items,
+                mm_items=processor_items,
                 hf_processor_mm_kwargs=inputs.hf_processor_mm_kwargs,
                 tokenization_kwargs=inputs.tokenization_kwargs,
                 enable_hf_prompt_update=False,
             )
 
-        mm_missing_kwargs = MultiModalKwargsItems.from_hf_inputs(
-            mm_missing_processed_data,
-            self._get_mm_fields_config(
+            mm_missing_kwargs = self._get_mm_kwargs(
                 mm_missing_processed_data, inputs.hf_processor_mm_kwargs
-            ),
-        )
+            )
+            if split_images:
+                assert isinstance(images, ImageProcessorItems)
+                mm_missing_kwargs["image"] = self._process_images_one_at_a_time(
+                    images, inputs
+                )
 
         mm_missing_prompt_updates = self._get_mm_prompt_updates(
             mm_missing_data_items,

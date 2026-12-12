@@ -19,12 +19,19 @@ from vllm import envs
 from vllm.config import VllmConfig
 from vllm.distributed.parallel_state import get_dp_group, get_tp_group
 from vllm.logger import init_logger
-from vllm.model_executor.kernels.ple.host_result import HostResultRegion
+from vllm.model_executor.kernels.ple.host_result import (
+    HostResultRegion,
+    wait_host_results,
+)
 from vllm.model_executor.layers.ple_offload_layer import (
     CpuGpuSemaphore,
     PleOffloadLayer,
 )
+from vllm.v1.lane import prefill_lane_chunk_tokens
 from vllm.v1.ple_offload.protocol import (
+    LANE_CHANNEL,
+    MAIN_CHANNEL,
+    PleOffloadChannelBuffers,
     PleOffloadRegistration,
     PleOffloadRequest,
 )
@@ -70,186 +77,181 @@ def _dump_registration(registration: PleOffloadRegistration) -> bytes:
         torch_mp.set_sharing_strategy(original_strategy)
 
 
-class PleOffloadConnector:
-    """Connect a GPU runner to the shared PLE CPU worker.
+class _Channel:
+    """PLE traffic of one execution lane: inputs, results and requests.
 
-    MRV1 and MRV2 share the same CPU-input and CUDA-output IPC protocol.
+    Each channel owns its shared CPU inputs, one result buffer and ready flag
+    per PLE layer (in layer order, see ``PleOffloadLayer._offload_slot``), and
+    the thread that publishes its requests. The main channel's results are the
+    tensors held by the layers themselves; a lane channel has its own.
     """
+
+    # The runner's address-stable inputs, set by bind().
+    _input_ids_source: torch.Tensor
+    _query_start_loc_source: torch.Tensor
+    _ngram_context_source: torch.Tensor | None
 
     def __init__(
         self,
-        vllm_config: VllmConfig,
-        model: nn.Module,
+        index: int,
         device: torch.device,
-        ipc_addr: str,
+        dp_rank: int,
+        tp_rank: int,
         *,
-        input_ids_source: torch.Tensor,
-        query_start_loc_source: torch.Tensor,
-        ngram_context_source: torch.Tensor | None,
+        max_num_tokens: int,
+        max_num_reqs: int,
+        ngram_context_len: int,
     ) -> None:
+        self.index = index
         self.device = device
-        self.dp_rank = get_dp_group().rank_in_group
-        self.tp_rank = get_tp_group().rank_in_group
-        self._layers = self._setup_layers(vllm_config, model)
-
-        # Both runner paths stage into the same shared buffers. TP0 registers
-        # them with CUDA so MRV2 can use asynchronous D2H copies.
-        scheduler_config = vllm_config.scheduler_config
+        self.dp_rank = dp_rank
+        self.tp_rank = tp_rank
+        self.max_num_tokens = max_num_tokens
+        # TP0 registers these buffers with CUDA so MRV2 can use asynchronous
+        # D2H copies.
         self._input_ids_buf = torch.empty(
-            scheduler_config.max_num_batched_tokens,
+            max_num_tokens,
             dtype=torch.int32,
             device="cpu",
         ).share_memory_()
         self._query_start_loc_buf = torch.empty(
-            scheduler_config.max_num_seqs + 1,
+            max_num_reqs + 1,
             dtype=torch.int32,
             device="cpu",
         ).share_memory_()
         self._ngram_context_buf = None
-        config = vllm_config.model_config.hf_text_config
-        ngram_context_len = int(config.ngram_size) - 1
         if ngram_context_len > 0:
             self._ngram_context_buf = torch.empty(
-                scheduler_config.max_num_seqs,
+                max_num_reqs,
                 ngram_context_len,
                 dtype=torch.int32,
                 device="cpu",
             ).share_memory_()
 
+        # One entry per PLE layer, in layer order.
+        self.layer_names: list[str] = []
+        self.semaphores: list[CpuGpuSemaphore] = []
+        self.gpu_outputs: list[torch.Tensor] = []
+        self.cpu_outputs: list[torch.Tensor | None] = []
+        self.host_result_regions: dict[str, HostResultRegion] = {}
+        # (flags, GPU outputs, CPU outputs) for the model's ple_offload_io input.
+        self.io: tuple[tuple, tuple, tuple] = ((), (), ())
+
+        self._uses_cuda_inputs = False
+        self._pinned_input_buffers: list[torch.Tensor] = []
+        self._request_queue: queue.Queue[_PendingPleOffloadRequest | None] = (
+            queue.Queue(maxsize=1)
+        )
+        self._request_thread: threading.Thread | None = None
+        self._request_thread_ready = threading.Event()
+        self._zmq_ctx: zmq.Context | None = None
+        self._d2h_event_pool: queue.Queue[torch.cuda.Event] | None = None
+
+    def add_layer(
+        self,
+        name: str,
+        output_buffer: torch.Tensor,
+        sem: CpuGpuSemaphore,
+        region: HostResultRegion | None,
+    ) -> None:
+        self.layer_names.append(name)
+        self.semaphores.append(sem)
+        self.gpu_outputs.append(output_buffer)
+        self.cpu_outputs.append(region.result if region is not None else None)
+        if region is not None:
+            self.host_result_regions[name] = region
+        self.io = (
+            tuple(s.flag_tensor for s in self.semaphores),
+            tuple(self.gpu_outputs),
+            tuple(self.cpu_outputs),
+        )
+
+    def buffers(self) -> PleOffloadChannelBuffers:
+        """Describe this channel for the offload worker's registration."""
+        regions = self.host_result_regions
+        return PleOffloadChannelBuffers(
+            gpu_output_buffers={
+                name: output
+                for name, output in zip(self.layer_names, self.gpu_outputs)
+                if name not in regions
+            },
+            sem_flag_tensors={
+                name: sem.shared_flag_tensor
+                for name, sem in zip(self.layer_names, self.semaphores)
+            },
+            cpu_output_buffers={name: r.result for name, r in regions.items()},
+            input_ids_buf=self._input_ids_buf,
+            query_start_loc_buf=self._query_start_loc_buf,
+            ngram_context_buf=self._ngram_context_buf,
+        )
+
+    def bind(
+        self,
+        input_ids_source: torch.Tensor,
+        query_start_loc_source: torch.Tensor,
+        ngram_context_source: torch.Tensor | None,
+        max_concurrent_batches: int,
+    ) -> None:
+        """Bind the runner's address-stable inputs to this channel."""
         # Runner input allocations are address-stable, so bind them once and
         # pass only batch sizes through the per-forward request queue.
         self._input_ids_source = input_ids_source
         self._query_start_loc_source = query_start_loc_source
         self._ngram_context_source = ngram_context_source
-        self._uses_cuda_inputs = self._input_ids_source.is_cuda
+        self._uses_cuda_inputs = input_ids_source.is_cuda
         self._validate_input_sources()
-
-        self._pinned_input_buffers: list[torch.Tensor] = []
         # MRV2 may queue more than one batch under asynchronous scheduling.
         # MRV1 remains strictly serialized and retains its existing depth-one
         # CPU staging contract.
-        request_queue_size = (
-            vllm_config.max_concurrent_batches if self._uses_cuda_inputs else 1
-        )
-        self._request_queue: queue.Queue[_PendingPleOffloadRequest | None] = (
-            queue.Queue(maxsize=request_queue_size)
-        )
-        self._request_thread: threading.Thread | None = None
-        self._request_thread_ready = threading.Event()
-        self._zmq_ctx: zmq.Context | None = None
-        self._registration_socket: zmq.Socket | None = None
-        self._d2h_event_pool: queue.Queue[torch.cuda.Event] | None = None
+        request_queue_size = max_concurrent_batches if self._uses_cuda_inputs else 1
+        self._request_queue = queue.Queue(maxsize=request_queue_size)
 
-        try:
-            self._zmq_ctx = zmq.Context()
-            self._registration_socket = self._zmq_ctx.socket(zmq.PUSH)
-            self._registration_socket.connect(ipc_addr)
-            self._register_with_offload_worker(vllm_config, ipc_addr)
-
-            if self.tp_rank == 0:
-                # ForkingPickler may replace CPU storage while converting its
-                # sharing strategy, so register only the final addresses.
-                with torch.accelerator.device_index(self.device.index):
-                    self._pin_input_buffers()
-                    if self._uses_cuda_inputs:
-                        self._d2h_event_pool = queue.Queue(
-                            maxsize=vllm_config.max_concurrent_batches
-                        )
-                        for _ in range(vllm_config.max_concurrent_batches):
-                            self._d2h_event_pool.put_nowait(torch.cuda.Event())
-                self._start_request_thread(ipc_addr)
-        except Exception:
-            self.close()
-            raise
-
-    def _setup_layers(
+    def start(
         self,
-        vllm_config: VllmConfig,
-        model: nn.Module,
-    ) -> dict[str, PleOffloadLayer]:
-        """Attach output buffers and semaphores to GPU PLE placeholders."""
-        layers = {
-            name: module
-            for name, module in model.named_modules()
-            if isinstance(module, PleOffloadLayer)
-        }
-        if not layers:
-            raise RuntimeError(
-                "VLLM_PLE_CPU_OFFLOAD is enabled, but the model has no PleOffloadLayer"
-            )
+        zmq_ctx: zmq.Context,
+        ipc_addr: str,
+        max_concurrent_batches: int,
+    ) -> None:
+        """Create the D2H events and start the request thread (TP0 only)."""
+        self._zmq_ctx = zmq_ctx
+        if self._uses_cuda_inputs:
+            with torch.accelerator.device_index(self.device.index):
+                self._d2h_event_pool = queue.Queue(maxsize=max_concurrent_batches)
+                for _ in range(max_concurrent_batches):
+                    self._d2h_event_pool.put_nowait(torch.cuda.Event())
+        suffix = "" if self.index == MAIN_CHANNEL else f"-ch{self.index}"
+        self._request_thread = threading.Thread(
+            target=self._request_loop,
+            args=(ipc_addr,),
+            name=f"ple-offload-dp{self.dp_rank}{suffix}",
+            daemon=True,
+        )
+        self._request_thread.start()
+        if not self._request_thread_ready.wait(timeout=10):
+            raise RuntimeError("Timed out starting the PLE request thread")
 
-        config = vllm_config.model_config.hf_text_config
-        max_num_tokens = vllm_config.scheduler_config.max_num_batched_tokens
-        self._host_result_regions: dict[str, HostResultRegion] = {}
-        mode = vllm_config.kernel_config.ple_result_transport
-        try:
-            for name, layer in layers.items():
-                # The CPU worker writes results here through CUDA IPC. The GPU
-                # placeholder waits on the paired cross-process semaphore.
-                output_buffer = torch.empty(
-                    max_num_tokens,
-                    int(config.ple_embed_dim),
-                    dtype=layer.get_offload_output_dtype(
-                        vllm_config.model_config.dtype
-                    ),
-                    device=self.device,
-                )
-                region = None
-                reason = None
-                if mode != "cuda":
-                    if vllm_config.speculative_config is not None:
-                        reason = "speculative_transport_not_qualified"
-                    elif envs.VLLM_SM70_QWEN38_HYBRID_PLE:
-                        reason = "hybrid_local_decode"
-                    else:
-                        try:
-                            region = HostResultRegion.create(output_buffer)
-                        except (RuntimeError, ValueError) as error:
-                            reason = str(error)
-                    if region is None and mode == "mapped":
-                        raise RuntimeError(
-                            f"Mapped PLE result transport rejected: {reason}"
-                        )
-                if region is not None:
-                    self._host_result_regions[name] = region
-                    layer._cpu_output_buffer = region.result
-                layer.setup_cross_process_offload(
-                    output_buffer, CpuGpuSemaphore(self.device, host_region=region)
-                )
-                vllm_config.kernel_config.ple_result_transports[name] = {
-                    "mode": "mapped" if region is not None else "cuda",
-                    "reason": reason,
-                    "pinned_result_bytes": region.pinned_bytes if region else 0,
-                    "scope": "prepared_layer_transport",
-                }
-        except Exception:
-            for region in self._host_result_regions.values():
-                region.close()
-            self._host_result_regions.clear()
-            raise
-        return layers
-
-    def _pin_input_buffers(self) -> None:
+    def pin_input_buffers(self) -> None:
         """Page-lock shared input allocations without replacing their storage."""
         buffers = [self._input_ids_buf, self._query_start_loc_buf]
         if self._ngram_context_buf is not None:
             buffers.append(self._ngram_context_buf)
-        for buffer in buffers:
-            if buffer.device.type != "cpu" or not buffer.is_shared():
-                raise RuntimeError("PLE input buffers must be shared CPU tensors")
-            if not buffer.is_contiguous():
-                raise RuntimeError("PLE input buffers must be contiguous")
-            _cuda_check(
-                cuda_driver.cuMemHostRegister(
-                    buffer.data_ptr(),
-                    buffer.numel() * buffer.element_size(),
-                    cuda_driver.CU_MEMHOSTREGISTER_PORTABLE,
-                ),
-                "cuMemHostRegister(PLE input buffer)",
-            )
-            self._pinned_input_buffers.append(buffer)
-            if not buffer.is_pinned():
-                raise RuntimeError("CUDA did not page-lock a PLE input buffer")
+        with torch.accelerator.device_index(self.device.index):
+            for buffer in buffers:
+                if buffer.device.type != "cpu" or not buffer.is_shared():
+                    raise RuntimeError("PLE input buffers must be shared CPU tensors")
+                if not buffer.is_contiguous():
+                    raise RuntimeError("PLE input buffers must be contiguous")
+                _cuda_check(
+                    cuda_driver.cuMemHostRegister(
+                        buffer.data_ptr(),
+                        buffer.numel() * buffer.element_size(),
+                        cuda_driver.CU_MEMHOSTREGISTER_PORTABLE,
+                    ),
+                    "cuMemHostRegister(PLE input buffer)",
+                )
+                self._pinned_input_buffers.append(buffer)
+                if not buffer.is_pinned():
+                    raise RuntimeError("CUDA did not page-lock a PLE input buffer")
 
     def _unpin_input_buffers(self) -> None:
         """Release CUDA registrations after the request thread has stopped."""
@@ -262,69 +264,6 @@ class PleOffloadConnector:
             except RuntimeError:
                 logger.exception("Failed to unregister a PLE input buffer")
         self._pinned_input_buffers.clear()
-
-    def _register_with_offload_worker(
-        self, vllm_config: VllmConfig, ipc_addr: str
-    ) -> None:
-        """Register CUDA IPC outputs and shared CPU inputs with the worker."""
-        # Each GPU worker owns distinct output buffers, while TP0's shared
-        # inputs become the request source for its DP rank.
-        registration = PleOffloadRegistration(
-            worker_id=(
-                self.dp_rank * vllm_config.parallel_config.world_size
-                + vllm_config.parallel_config.rank
-            ),
-            tp_rank=self.tp_rank,
-            dp_rank=self.dp_rank,
-            gpu_output_buffers={
-                name: layer._gpu_output_buffer
-                for name, layer in self._layers.items()
-                if name not in self._host_result_regions
-            },
-            sem_flag_tensors={
-                name: layer._sem.shared_flag_tensor
-                for name, layer in self._layers.items()
-            },
-            cpu_output_buffers={
-                name: r.result for name, r in self._host_result_regions.items()
-            },
-            input_ids_buf=self._input_ids_buf,
-            query_start_loc_buf=self._query_start_loc_buf,
-            ngram_context_buf=self._ngram_context_buf,
-            remote_placements={
-                name: placement
-                for name, layer in self._layers.items()
-                if (placement := layer.remote_placement()) is not None
-            },
-        )
-
-        payload = _dump_registration(registration)
-        for region in self._host_result_regions.values():
-            region.validate_registration()
-        assert self._registration_socket is not None
-        self._registration_socket.send(payload)
-
-        logger.info(
-            "PleOffload: registered %d PleOffloadLayer(s) "
-            "(dp_rank=%d, tp_rank=%d, ipc_addr=%s): %s",
-            len(self._layers),
-            self.dp_rank,
-            self.tp_rank,
-            ipc_addr,
-            sorted(self._layers),
-        )
-
-    def _start_request_thread(self, ipc_addr: str) -> None:
-        """Start the thread that publishes batches after inputs are ready."""
-        self._request_thread = threading.Thread(
-            target=self._request_loop,
-            args=(ipc_addr,),
-            name=f"ple-offload-dp{self.dp_rank}",
-            daemon=True,
-        )
-        self._request_thread.start()
-        if not self._request_thread_ready.wait(timeout=10):
-            raise RuntimeError("Timed out starting the PLE request thread")
 
     def _request_loop(self, ipc_addr: str) -> None:
         """Wait for staged inputs, then notify the CPU worker."""
@@ -474,17 +413,23 @@ class PleOffloadConnector:
             dp_rank=self.dp_rank,
             num_tokens=num_tokens,
             num_reqs=num_reqs,
+            channel=self.index,
         )
         d2h_done_event = None
         if self._uses_cuda_inputs:
             if self._d2h_event_pool is None:
                 raise RuntimeError("PLE D2H event pool is not initialized")
-            try:
-                d2h_done_event = self._d2h_event_pool.get_nowait()
-            except queue.Empty as exc:
-                raise RuntimeError(
-                    "PLE has more MRV2 requests than configured concurrent batches"
-                ) from exc
+            if self.index != MAIN_CHANNEL:
+                # The lane queues its chunks back to back: wait until the
+                # request thread has sent an earlier chunk's request.
+                d2h_done_event = self._d2h_event_pool.get()
+            else:
+                try:
+                    d2h_done_event = self._d2h_event_pool.get_nowait()
+                except queue.Empty as exc:
+                    raise RuntimeError(
+                        "PLE has more MRV2 requests than configured concurrent batches"
+                    ) from exc
             self._enqueue_cuda_inputs(request, d2h_done_event)
         self._request_queue.put_nowait(
             _PendingPleOffloadRequest(request, d2h_done_event)
@@ -503,29 +448,46 @@ class PleOffloadConnector:
             return
         if envs.VLLM_SM70_QWEN38_HYBRID_PLE and use_local_model:
             return
+        if self.index == MAIN_CHANNEL:
+            self._launch(num_reqs, num_tokens)
+            return
+        flags = [region.flag for region in self.host_result_regions.values()]
+        # No CPU reset of the flags here: TP rank 0 sends the request, and the
+        # worker may publish this rank's results before this rank gets here.
+        # The stream already set them to 0 when it released the previous chunk.
         self._launch(num_reqs, num_tokens)
+        # A lane waits for the worker here, on the CPU: a wait on its stream
+        # could hold back the main path where the two share a hardware queue.
+        # The forward's stream waits then pass at once.
+        wait_host_results(flags)
 
     def signal_dummy_outputs(self, num_tokens: int) -> None:
         """Locally satisfy PLE waits for dummy and capture forwards."""
         # Dummy and capture forwards do not send CPU requests, but every PLE
         # placeholder still waits for a completed output semaphore.
         stream = torch.cuda.current_stream(self.device)
-        for layer in self._layers.values():
-            if (cpu_output := getattr(layer, "_cpu_output_buffer", None)) is not None:
+        for sem, gpu_output, cpu_output in zip(
+            self.semaphores, self.gpu_outputs, self.cpu_outputs
+        ):
+            if cpu_output is not None:
                 cpu_output[:num_tokens].zero_()
-            layer._gpu_output_buffer[:num_tokens].zero_()
-            layer._sem.signal(stream)
+            gpu_output[:num_tokens].zero_()
+            sem.signal(stream)
 
     def release_outputs(self) -> None:
         """Mark GPU output buffers reusable after the model consumes them."""
         # Reset only after the consumer forward so the CPU worker cannot
         # overwrite an output that a GPU PLE placeholder may still read.
         stream = torch.cuda.current_stream(self.device)
-        for layer in self._layers.values():
-            layer.release_offloaded_output(stream)
+        for sem in self.semaphores:
+            sem.reset(stream)
 
-    def close(self) -> None:
-        """Stop request transport and release host registrations."""
+    def close(self) -> bool:
+        """Stop the request thread and release host registrations.
+
+        Returns False when the thread did not stop; it may still use the
+        registered buffers and the ZMQ context, so they must stay alive.
+        """
         request_thread = self._request_thread
         if request_thread is not None and request_thread.is_alive():
             try:
@@ -534,18 +496,283 @@ class PleOffloadConnector:
                 logger.error("Timed out stopping the PLE request thread")
             request_thread.join(timeout=5)
         if request_thread is not None and request_thread.is_alive():
-            # The thread may still access the registered buffers or ZMQ context.
             logger.error("PLE request thread did not stop; deferring resource cleanup")
-            return
+            return False
         self._request_thread = None
 
         if self._pinned_input_buffers:
             with torch.accelerator.device_index(self.device.index):
                 self._unpin_input_buffers()
-        for region in getattr(self, "_host_result_regions", {}).values():
+        for region in self.host_result_regions.values():
             region.close()
-        self._host_result_regions = {}
+        self.host_result_regions = {}
         self._d2h_event_pool = None
+        return True
+
+
+class PleOffloadConnector:
+    """Connect a GPU runner to the shared PLE CPU worker.
+
+    MRV1 and MRV2 share the same CPU-input and CUDA-output IPC protocol. The
+    connector itself serves the main runner; with a prefill lane configured it
+    also reserves the lane's channel at load time (see :meth:`lane_channel`).
+    """
+
+    def __init__(
+        self,
+        vllm_config: VllmConfig,
+        model: nn.Module,
+        device: torch.device,
+        ipc_addr: str,
+        *,
+        input_ids_source: torch.Tensor,
+        query_start_loc_source: torch.Tensor,
+        ngram_context_source: torch.Tensor | None,
+    ) -> None:
+        self.device = device
+        self.dp_rank = get_dp_group().rank_in_group
+        self.tp_rank = get_tp_group().rank_in_group
+        self._ipc_addr = ipc_addr
+        self._max_concurrent_batches = vllm_config.max_concurrent_batches
+
+        scheduler_config = vllm_config.scheduler_config
+        config = vllm_config.model_config.hf_text_config
+        ngram_context_len = int(config.ngram_size) - 1
+        self._main = _Channel(
+            MAIN_CHANNEL,
+            device,
+            self.dp_rank,
+            self.tp_rank,
+            max_num_tokens=scheduler_config.max_num_batched_tokens,
+            max_num_reqs=scheduler_config.max_num_seqs,
+            ngram_context_len=ngram_context_len,
+        )
+        # The lane's buffers exist from load time on, so memory profiling
+        # sees them; a lane chunk is one request.
+        self._lane: _Channel | None = None
+        lane_tokens = prefill_lane_chunk_tokens(vllm_config)
+        if lane_tokens > 0:
+            self._lane = _Channel(
+                LANE_CHANNEL,
+                device,
+                self.dp_rank,
+                self.tp_rank,
+                max_num_tokens=lane_tokens,
+                max_num_reqs=1,
+                ngram_context_len=ngram_context_len,
+            )
+        self._layers = self._setup_layers(vllm_config, model)
+        self._main.bind(
+            input_ids_source,
+            query_start_loc_source,
+            ngram_context_source,
+            self._max_concurrent_batches,
+        )
+
+        self._zmq_ctx: zmq.Context | None = None
+        self._registration_socket: zmq.Socket | None = None
+        try:
+            self._zmq_ctx = zmq.Context()
+            self._registration_socket = self._zmq_ctx.socket(zmq.PUSH)
+            self._registration_socket.connect(ipc_addr)
+            self._register_with_offload_worker(vllm_config, ipc_addr)
+
+            if self.tp_rank == 0:
+                # ForkingPickler may replace CPU storage while converting its
+                # sharing strategy, so register only the final addresses.
+                for channel in self._channels():
+                    channel.pin_input_buffers()
+                self._main.start(self._zmq_ctx, ipc_addr, self._max_concurrent_batches)
+        except Exception:
+            self.close()
+            raise
+
+    def _channels(self) -> list[_Channel]:
+        return [self._main] if self._lane is None else [self._main, self._lane]
+
+    @property
+    def io(self) -> tuple[tuple, tuple, tuple]:
+        """The main channel's (flags, GPU outputs, CPU outputs) per PLE layer."""
+        return self._main.io
+
+    def lane_channel(
+        self,
+        input_ids_source: torch.Tensor,
+        query_start_loc_source: torch.Tensor,
+        ngram_context_source: torch.Tensor | None,
+    ) -> _Channel:
+        """Bind the lane runner's inputs to the lane channel and return it.
+
+        The channel offers the same prepare_forward / release_outputs /
+        signal_dummy_outputs calls as this connector, plus its ``io``. Its
+        prepare_forward returns once the worker's results are there.
+        """
+        lane = self._lane
+        assert lane is not None, "the PLE lane channel is reserved at load time"
+        lane.bind(
+            input_ids_source,
+            query_start_loc_source,
+            ngram_context_source,
+            self._max_concurrent_batches,
+        )
+        if self.tp_rank == 0:
+            assert self._zmq_ctx is not None
+            lane.start(self._zmq_ctx, self._ipc_addr, self._max_concurrent_batches)
+        return lane
+
+    def _setup_layers(
+        self,
+        vllm_config: VllmConfig,
+        model: nn.Module,
+    ) -> dict[str, PleOffloadLayer]:
+        """Attach output buffers and semaphores to GPU PLE placeholders."""
+        layers = {
+            name: module
+            for name, module in model.named_modules()
+            if isinstance(module, PleOffloadLayer)
+        }
+        if not layers:
+            raise RuntimeError(
+                "VLLM_PLE_CPU_OFFLOAD is enabled, but the model has no PleOffloadLayer"
+            )
+
+        config = vllm_config.model_config.hf_text_config
+        mode = vllm_config.kernel_config.ple_result_transport
+        try:
+            for slot, (name, layer) in enumerate(layers.items()):
+                layer._offload_slot = slot
+                for channel in self._channels():
+                    # The CPU worker writes results here through CUDA IPC. The
+                    # GPU placeholder waits on the paired semaphore.
+                    output_buffer = torch.empty(
+                        channel.max_num_tokens,
+                        int(config.ple_embed_dim),
+                        dtype=layer.get_offload_output_dtype(
+                            vllm_config.model_config.dtype
+                        ),
+                        device=self.device,
+                    )
+                    region = None
+                    reason = None
+                    if channel is not self._main:
+                        # The lane reads its ready flags on the CPU (see
+                        # _Channel.prepare_forward), so they are in host
+                        # memory whatever the main channel uses.
+                        region = HostResultRegion.create(output_buffer)
+                    elif mode != "cuda":
+                        if vllm_config.speculative_config is not None:
+                            reason = "speculative_transport_not_qualified"
+                        elif envs.VLLM_SM70_QWEN38_HYBRID_PLE:
+                            reason = "hybrid_local_decode"
+                        else:
+                            try:
+                                region = HostResultRegion.create(output_buffer)
+                            except (RuntimeError, ValueError) as error:
+                                reason = str(error)
+                        if region is None and mode == "mapped":
+                            raise RuntimeError(
+                                f"Mapped PLE result transport rejected: {reason}"
+                            )
+                    sem = CpuGpuSemaphore(self.device, host_region=region)
+                    channel.add_layer(name, output_buffer, sem, region)
+                    if channel is not self._main:
+                        continue
+                    # The layers hold the main channel's results, so the main
+                    # path reads exactly what it read before lanes existed.
+                    if region is not None:
+                        layer._cpu_output_buffer = region.result
+                    layer.setup_cross_process_offload(output_buffer, sem)
+                    vllm_config.kernel_config.ple_result_transports[name] = {
+                        "mode": "mapped" if region is not None else "cuda",
+                        "reason": reason,
+                        "pinned_result_bytes": region.pinned_bytes if region else 0,
+                        "scope": "prepared_layer_transport",
+                    }
+        except Exception:
+            for channel in self._channels():
+                for region in channel.host_result_regions.values():
+                    region.close()
+                channel.host_result_regions.clear()
+            raise
+        return layers
+
+    def _register_with_offload_worker(
+        self, vllm_config: VllmConfig, ipc_addr: str
+    ) -> None:
+        """Register CUDA IPC outputs and shared CPU inputs with the worker."""
+        # Each GPU worker owns distinct output buffers, while TP0's shared
+        # inputs become the request source for its DP rank.
+        main = self._main.buffers()
+        registration = PleOffloadRegistration(
+            worker_id=(
+                self.dp_rank * vllm_config.parallel_config.world_size
+                + vllm_config.parallel_config.rank
+            ),
+            tp_rank=self.tp_rank,
+            dp_rank=self.dp_rank,
+            gpu_output_buffers=main.gpu_output_buffers,
+            sem_flag_tensors=main.sem_flag_tensors,
+            cpu_output_buffers=main.cpu_output_buffers,
+            input_ids_buf=main.input_ids_buf,
+            query_start_loc_buf=main.query_start_loc_buf,
+            ngram_context_buf=main.ngram_context_buf,
+            remote_placements={
+                name: placement
+                for name, layer in self._layers.items()
+                if (placement := layer.remote_placement()) is not None
+            },
+            lane=self._lane.buffers() if self._lane is not None else None,
+        )
+
+        payload = _dump_registration(registration)
+        for channel in self._channels():
+            for region in channel.host_result_regions.values():
+                region.validate_registration()
+        assert self._registration_socket is not None
+        self._registration_socket.send(payload)
+
+        logger.info(
+            "PleOffload: registered %d PleOffloadLayer(s) "
+            "(dp_rank=%d, tp_rank=%d, ipc_addr=%s): %s",
+            len(self._layers),
+            self.dp_rank,
+            self.tp_rank,
+            ipc_addr,
+            sorted(self._layers),
+        )
+        if self._lane is not None:
+            logger.info(
+                "PleOffload: lane channel reserved for %d tokens, %d GPU bytes",
+                self._lane.max_num_tokens,
+                sum(t.numel() * t.element_size() for t in self._lane.gpu_outputs),
+            )
+
+    def prepare_forward(
+        self,
+        num_reqs: int,
+        num_tokens: int,
+        dummy_run: bool,
+        use_local_model: bool = False,
+    ) -> None:
+        """Submit the main runner's inputs or satisfy a dummy forward's wait."""
+        self._main.prepare_forward(num_reqs, num_tokens, dummy_run, use_local_model)
+
+    def signal_dummy_outputs(self, num_tokens: int) -> None:
+        """Locally satisfy the main channel's PLE waits."""
+        self._main.signal_dummy_outputs(num_tokens)
+
+    def release_outputs(self) -> None:
+        """Mark the main channel's output buffers reusable."""
+        self._main.release_outputs()
+
+    def close(self) -> None:
+        """Stop request transport and release host registrations."""
+        stopped = True
+        for channel in reversed(self._channels()):
+            stopped = channel.close() and stopped
+        if not stopped:
+            # A request thread may still access the ZMQ context.
+            return
         if self._registration_socket is not None:
             self._registration_socket.close(linger=0)
             self._registration_socket = None

@@ -28,9 +28,10 @@ def load_qsa_paged_fp16_h6() -> None:
     _ = torch.ops.vllm_sm70_qsa_device.run
 
 
-def load_qsa_paged_int8_h6() -> None:
+def load_qsa_paged_h6(kv_cache_dtype: str) -> None:
     importlib.import_module("vllm._sm70_qsa_indexer_C")
-    _ = torch.ops.vllm_sm70_qsa_indexer.paged_int8_h6
+    ops = torch.ops.vllm_sm70_qsa_indexer
+    _ = ops.paged_int8_h6 if kv_cache_dtype == "int8" else ops.paged_fp16_h6
 
 
 def qsa_device_history_workspace(rows: int, width: int) -> list[torch.Tensor]:
@@ -83,7 +84,7 @@ def try_qsa_paged_fp16_h6(
     return True
 
 
-def try_qsa_paged_int8_h6(
+def try_qsa_paged_h6(
     q: torch.Tensor,
     k: torch.Tensor,
     v: torch.Tensor,
@@ -95,31 +96,56 @@ def try_qsa_paged_int8_h6(
     out: torch.Tensor,
     gate: torch.Tensor | None,
     *,
-    k_scale_cache: torch.Tensor,
-    v_scale_cache: torch.Tensor,
+    k_scale_cache: torch.Tensor | None = None,
+    v_scale_cache: torch.Tensor | None = None,
 ) -> bool:
     rows, width = indices.shape
-    if not (0 < rows <= H6_MAX_ROWS and 0 < width <= MAX_SELECTION_WIDTH):
+    if not (rows > 0 and 0 < width <= MAX_SELECTION_WIDTH):
         return False
-    partial, state = qsa_device_history_workspace(rows, width)
-    torch.ops.vllm_sm70_qsa_indexer.paged_int8_h6(
-        q,
-        k,
-        v,
-        k_scale_cache,
-        v_scale_cache,
-        indices,
-        table,
-        requests,
-        positions,
-        lengths,
-        out,
-        gate.view_as(q) if gate is not None else None,
-        partial,
-        state,
-    )
+    partial, state = qsa_device_history_workspace(min(rows, H6_MAX_ROWS), width)
+    ops = torch.ops.vllm_sm70_qsa_indexer
+    kv: tuple[torch.Tensor | None, ...]
+    if k.dtype == torch.int8:
+        op = ops.paged_int8_h6
+        kv = (k, v, k_scale_cache, v_scale_cache)
+    else:
+        op = ops.paged_fp16_h6
+        kv = (k, v)
+    gate = gate.view_as(q) if gate is not None else None
+    if rows <= H6_MAX_ROWS:
+        op(
+            q,
+            *kv,
+            indices,
+            table,
+            requests,
+            positions,
+            lengths,
+            out,
+            gate,
+            partial,
+            state,
+        )
+    else:
+        for start in range(0, rows, H6_MAX_ROWS):
+            batch = slice(start, start + H6_MAX_ROWS)
+            # Lengths and the block table are request-indexed, shared by all cuts.
+            op(
+                q[batch],
+                *kv,
+                indices[batch],
+                table,
+                requests[batch],
+                positions[batch] if positions is not None else None,
+                lengths,
+                out[batch],
+                gate[batch] if gate is not None else None,
+                partial,
+                state,
+            )
     logger.info_once(
-        "Using SM70 native INT8 H6 MTP QSA reader (rows=%d, page=%d, width=%d).",
+        "Using SM70 native paged H6 QSA reader (%s, rows=%d, page=%d, width=%d).",
+        k.dtype,
         rows,
         k.size(1),
         width,

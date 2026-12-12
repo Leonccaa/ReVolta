@@ -19,6 +19,7 @@ from typing import Any
 import torch
 import torch.fx as fx
 from torch._dynamo.utils import dynamo_timed
+from torch._inductor.codecache import write_atomic
 from torch._logging._internal import trace_structured
 from torch.fx._lazy_graph_module import _use_lazy_graph_module
 
@@ -235,8 +236,9 @@ class CompilerManager:
             return
         printer = pprint.PrettyPrinter(indent=4)
         data = printer.pformat(self.cache)
-        with open(self.cache_file_path, "w") as f:
-            f.write(data)
+        # Write to a temporary file and rename it into place, so a process
+        # killed mid-write never leaves a truncated index behind.
+        write_atomic(self.cache_file_path, data)
 
     def load(
         self,

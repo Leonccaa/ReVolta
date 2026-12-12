@@ -33,6 +33,9 @@ from .inputs import (
 
 if TYPE_CHECKING:
     from vllm.config import ModelConfig, VllmConfig
+    from vllm.distributed.ec_transfer.ec_connector.utils import (
+        PlaceholderMetadataResolver,
+    )
 
     from .processing.processor import ResolvedPromptUpdate
 
@@ -115,6 +118,16 @@ MultiModalCacheValue: TypeAlias = (
 )
 
 _V = TypeVar("_V", bound=MultiModalCacheValue)
+
+
+def _cache_if_fits(cache: LRUCache[str, _V], mm_hash: str, item: _V) -> None:
+    # Use the same byte budget for the sender's metadata and receiver's data.
+    # Only remeasure on rejection, not on every successful insert.
+    try:
+        cache[mm_hash] = item
+    except ValueError:
+        if cache.getsizeof(item) <= cache.maxsize:
+            raise
 
 
 class MultiModalCache:
@@ -211,8 +224,9 @@ class BaseMultiModalCache(ABC, Generic[_I, _O]):
     ```
 
     `is_cached()` can be called any number of times in P0. However,
-    `get_and_update()` must be called in P0 and P1 one after another
-    so that their cache eviction order remains the same.
+    `get_and_update()` must be called in P0 and P1 one after another,
+    over a request's hits and then its misses, each sorted by key, so that
+    their cache eviction order remains the same.
 
     This ensures that the keys in P0 and P1 caches are mirrored,
     allowing us to determine whether a key is cached in P1 by looking
@@ -390,7 +404,7 @@ class MultiModalProcessorOnlyCache(BaseMultiModalProcessorCache):
 
         assert mm_item is not None, f"Expected a cached item for {mm_hash=}"
 
-        self._cache[mm_hash] = MultiModalProcessorCacheItem(*mm_item)
+        _cache_if_fits(self._cache, mm_hash, MultiModalProcessorCacheItem(*mm_item))
 
         return mm_item
 
@@ -448,7 +462,9 @@ class MultiModalProcessorSenderCache(BaseMultiModalProcessorCache):
 
         assert mm_item is not None, f"Expected a cached item for {mm_hash=}"
 
-        self._cache[mm_hash] = MultiModalProcessorCacheItemMetadata(*mm_item)
+        _cache_if_fits(
+            self._cache, mm_hash, MultiModalProcessorCacheItemMetadata(*mm_item)
+        )
 
         return mm_item
 
@@ -635,13 +651,20 @@ class BaseMultiModalReceiverCache(
         Uses mm_hash for cache key to share across LoRAs (falls back to
         identifier for backward compatibility).
         """
-        for feature in mm_features:
-            cache_key = feature.mm_hash or feature.identifier
+        cached_features = [
+            (feature.mm_hash or feature.identifier, feature) for feature in mm_features
+        ]
+        # P0 sent data for its misses, with the first copy of a duplicate.
+        sent = {key for key, feature in cached_features if feature.data is not None}
+        # Same order as the sender (see `BaseMultiModalProcessor._merge_mm_kwargs`).
+        cached_features.sort(
+            key=lambda item: (item[0] in sent, item[0], item[1].data is None)
+        )
+        for cache_key, feature in cached_features:
             self.touch_receiver_cache_item(cache_key, feature.data)
 
         missing_mm_hashes: list[str] = []
-        for feature in mm_features:
-            cache_key = feature.mm_hash or feature.identifier
+        for cache_key, feature in cached_features:
             try:
                 feature.data = self.get_and_update_item(feature.data, cache_key)
             except MultiModalCacheMissError as e:
@@ -681,6 +704,10 @@ class MultiModalReceiverCache(BaseMultiModalReceiverCache):
     - If the item is in the cache, replace the input with the cached item.
     - If the item is not in the cache, store that item (which includes tensor
       data) into the cache, and return the input.
+    - A request with a payload of only placeholder metadata (an EC consumer's
+      metadata-only item) bypasses the cache as a whole, as the sender cache
+      does for any request with embedding inputs: inserting its raw items here
+      alone would evict entries the sender still counts on.
     """
 
     def __init__(self, model_config: "ModelConfig") -> None:
@@ -692,6 +719,30 @@ class MultiModalReceiverCache(BaseMultiModalReceiverCache):
             mm_config.mm_processor_cache_gb,
             MultiModalKwargsItem,
         )
+        self._model_config = model_config
+        self._accepts_metadata_only = mm_config.allow_missing_mm_embeddings
+        self._metadata_resolver: PlaceholderMetadataResolver | None = None
+
+    @override
+    def get_and_update_features(
+        self,
+        mm_features: list["MultiModalFeatureSpec"],
+    ) -> list["MultiModalFeatureSpec"]:
+        if self._accepts_metadata_only and any(
+            feature.data is not None and not self._has_encoder_input(feature)
+            for feature in mm_features
+        ):
+            return mm_features
+        return super().get_and_update_features(mm_features)
+
+    def _has_encoder_input(self, feature: "MultiModalFeatureSpec") -> bool:
+        if self._metadata_resolver is None:
+            from vllm.distributed.ec_transfer.ec_connector.utils import (
+                PlaceholderMetadataResolver,
+            )
+
+            self._metadata_resolver = PlaceholderMetadataResolver(self._model_config)
+        return self._metadata_resolver.has_encoder_input(feature)
 
     @override
     def get_and_update_item(
@@ -707,7 +758,7 @@ class MultiModalReceiverCache(BaseMultiModalReceiverCache):
             # item: the caches drifted. Fail this request recoverably.
             raise MultiModalCacheMissError([mm_hash])
 
-        self._cache[mm_hash] = mm_item
+        _cache_if_fits(self._cache, mm_hash, mm_item)
         return mm_item
 
     @override

@@ -126,6 +126,7 @@ async def build_async_engine_client_from_engine_args(
     from vllm.v1.engine.async_llm import AsyncLLM
 
     async_llm: AsyncLLM | None = None
+    use_engine_grace = False
 
     # Don't mutate the input client_config
     client_config = dict(client_config) if client_config else {}
@@ -149,9 +150,13 @@ async def build_async_engine_client_from_engine_args(
         await async_llm.reset_mm_cache()
 
         yield async_llm
+        use_engine_grace = not async_llm.errored
     finally:
         if async_llm:
-            async_llm.shutdown(timeout=vllm_config.shutdown_timeout)
+            timeout = float(vllm_config.shutdown_timeout)
+            if use_engine_grace:
+                timeout += vllm_config.shutdown_engine_grace
+            async_llm.shutdown(timeout=timeout)
 
 
 def build_app(

@@ -219,6 +219,7 @@ def _plan(k=K, floor=0):
         capacity=lambda d: 100,
         hot_floor_groups=lambda r: max(floor, r),
         hot_pool_groups=0,
+        hot_pool_unused=False,
     )
 
 
@@ -373,7 +374,7 @@ def test_scheduler_short_request_burst_uses_idle_gpu_for_hot_region():
         if all(r.is_finished() for r in requests):
             break
     assert all(r.is_finished() for r in requests)
-    outputs.append(s.schedule())  # the next step head donates the freed IDs
+    outputs.append(s.schedule())  # publish the roles after the burst
     # All 48 short requests run together: neither the GPU history pool nor
     # the floor of their tiny working sets limits concurrency.
     assert peak_running == 48
@@ -383,12 +384,19 @@ def test_scheduler_short_request_burst_uses_idle_gpu_for_hot_region():
     assert max(h.floor_slots for h in steps) <= 48 * 32
     claimed = {hid for h in steps for hid in h.claim}
     donated = {hid for h in steps for hid in h.donate}
-    assert claimed and claimed <= donated  # every claimed ID came back
-    # After the burst every idle ID is hot again; none is stuck as index.
+    cached = {
+        b.block_id
+        for b in pool.free_block_queue.get_all_free_blocks()
+        if b.block_hash is not None
+    }
+    assert cached  # The burst populated the prefix cache before reset.
+    assert claimed and claimed <= donated | cached
     assert pool.floor_slots == 0 and not pool.held
-    assert pool.hot_slots() == usable * pool.slots_per_block - (
-        pool.num_cached_free() * pool.slots_per_block
-    )
+    assert pool.hot_slots() == (usable - len(cached)) * pool.slots_per_block
+    assert s.reset_prefix_cache()
+    reset_donated = set(s.schedule().host_kv.donate)
+    assert cached <= reset_donated
+    assert pool.hot_slots() == usable * pool.slots_per_block
 
 
 def test_scheduler_new_zero_list_never_names_a_donated_page():
@@ -451,7 +459,7 @@ def test_static_auto_workers_share_pass_plan(monkeypatch):
     workers = get_kv_cache_configs(
         config,
         [production_specs(speculative_blocks=0)] * 2,
-        [int(3.6 * (1 << 30)), int(3.7 * (1 << 30))],
+        [int(3.8 * (1 << 30)), int(3.9 * (1 << 30))],
     )
     plans = []
     for worker in workers:
@@ -558,3 +566,47 @@ def test_host_placement_rejects_dp_dummy_at_startup(monkeypatch, static):
         get_kv_cache_configs(
             config, [production_specs(speculative_blocks=0)], [int(3.6 * (1 << 30))]
         )
+
+
+@pytest.mark.parametrize("mode", ["lend", "shared"])
+def test_lane_roles_follow_the_hot_mode(mode):
+    """``lend``: lent IDs are claims and returns donations (today's roles).
+    ``shared``: they only move the lane partition (lend/unlend); an ID
+    returned and reallocated in one step is unlent, then claimed."""
+    p = HistoryBlockPool(9, True, 16, False)
+    p.configure_host(9, 1, 0)
+    p.admission_observer = SimpleNamespace(
+        _scope=(HOST,), on_allocated=lambda _: None, on_released=lambda _: None
+    )
+    p.configure_elastic(K, hot_mode=mode)
+    p.start_step(1)
+    lent = sorted(p.lend_lane(7, 2))
+    assert p.shared_hot == (mode == "shared") and p.num_lane_lent() == 2
+    roles = p.finish_roles()
+    if mode == "lend":
+        assert (roles.claim, roles.donate, roles.lend) == (lent, [], [])
+    else:
+        assert (roles.lend, roles.claim, roles.donate) == (lent, [], [])
+    assert roles.hot_slots == 6 * K
+    p.start_step(2)
+    p.return_lane(7)
+    assert p.num_lane_lent() == 0
+    roles = p.finish_roles()
+    if mode == "lend":
+        assert (roles.donate, roles.unlend) == (lent, [])
+    else:
+        assert (roles.unlend, roles.donate, roles.claim) == (lent, [], [])
+    assert roles.hot_slots == 8 * K
+    # Lent again, then returned and every ID allocated within one step.
+    p.start_step(3)
+    lent = sorted(p.lend_lane(8, 2))
+    p.finish_roles()
+    p.start_step(4)
+    p.return_lane(8)
+    taken = sorted(b.block_id for b in p.get_new_blocks(8))
+    roles = p.finish_roles()
+    if mode == "lend":
+        assert roles.claim == sorted(set(taken) - set(lent))
+        assert roles.unlend == []
+    else:
+        assert roles.unlend == lent and roles.claim == taken

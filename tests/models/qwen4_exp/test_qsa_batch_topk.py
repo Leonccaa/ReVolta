@@ -75,6 +75,97 @@ def test_empty_batch_topk():
     torch.ops._C.qsa_lexicographic_topk(logits, lengths, output, 512, True)
 
 
+@pytest.mark.parametrize("rows", (4, 16))
+def test_qwen4_compact_topk_with_expansion_is_exact(rows):
+    from vllm.models.qwen4_exp.nvidia.ops.qsa import expand_qsa_block_indices_cuda
+    from vllm.models.qwen4_exp.nvidia.ops.qsa_shared_key import load_operator
+
+    assert load_operator()
+    device = "cuda"
+    columns = 4096
+    scores = (torch.arange(columns + 3, device=device) % 17).float()
+    logits = scores.repeat(rows, 1)[:, :columns]
+    # Exercise a short unranked prefix, decode-ranked prefix, and a long
+    # compact prefix. Include equal cutoff scores and all open-block widths.
+    requests = torch.arange(rows, device=device, dtype=torch.int32) % 3
+    lengths = torch.tensor([448, 8216, 15832], device=device, dtype=torch.int32)
+    positions = lengths[requests].long() - 8 + (torch.arange(rows, device=device) % 4)
+    visible = (
+        torch.minimum(positions + 1, lengths[requests])
+        .div(4, rounding_mode="floor")
+        .int()
+    )
+    blocks = torch.empty(rows, 512, device=device, dtype=torch.int32)
+    actual = torch.empty(rows, 2051, device=device, dtype=torch.int32)
+    torch.ops._C.qsa_lexicographic_topk_v154(logits, visible, blocks, 512, True)
+    expected = expand_qsa_block_indices_cuda(
+        blocks, positions, lengths, requests, 4, 2048
+    )
+    torch.ops.vllm_sm70_qsa_indexer.run_compact_topk_expand(
+        logits,
+        visible,
+        blocks,
+        positions,
+        lengths,
+        requests,
+        actual,
+        True,
+    )
+    assert torch.equal(actual, expected)
+
+
+def test_qwen4_short_history_selection_matches_full_scoring_in_graph():
+    from vllm.models.qwen4_exp.nvidia.ops.qsa import (
+        expand_qsa_block_indices_cuda,
+        qsa_store_cache_rows,
+    )
+    from vllm.models.qwen4_exp.nvidia.ops.qsa_shared_key import load_operator
+
+    assert load_operator()
+    torch.manual_seed(348)
+    device, rows, columns = "cuda", 4, 2048
+    q = torch.randn(rows, 4, 128, device=device, dtype=torch.float16)
+    keys = torch.randn(columns, 128, device=device, dtype=torch.float16)
+    cache = torch.empty(64, 32, 1, 132, device=device, dtype=torch.int8)
+    qsa_store_cache_rows(cache, torch.arange(columns, device=device), keys)
+    table = torch.arange(64, device=device, dtype=torch.int32)[None]
+    requests = torch.zeros(rows, device=device, dtype=torch.int32)
+    positions = torch.arange(rows, device=device)
+    lengths = torch.tensor([rows], device=device, dtype=torch.int32)
+    scores = torch.empty(rows, columns, device=device)
+    visible = torch.empty_like(requests)
+    blocks = torch.empty(rows, 512, device=device, dtype=torch.int32)
+    old_scores = torch.empty_like(scores)
+    old_visible = torch.empty_like(visible)
+    old_blocks = torch.empty_like(blocks)
+    out = torch.empty(rows, 2051, device=device, dtype=torch.int32)
+    indexer = torch.ops.vllm_sm70_qsa_indexer
+    metadata = (q, cache, table, requests, positions, lengths, 128**0.5, 4)
+
+    def run():
+        indexer.run_batch_for_topk(scores, visible, *metadata)
+        indexer.run_compact_topk_expand(
+            scores, visible, blocks, positions, lengths, requests, out, True
+        )
+
+    run()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        run()
+    for length in (63, 2048, 2051, 2052, 4096, 63):
+        lengths.fill_(length)
+        positions.copy_(torch.arange(length - rows, length, device=device))
+        indexer.run_batch(old_scores, old_visible, *metadata)
+        torch.ops._C.qsa_lexicographic_topk_v154(
+            old_scores, old_visible, old_blocks, 512, True
+        )
+        expected = expand_qsa_block_indices_cuda(
+            old_blocks, positions, lengths, requests, 4, 2048
+        )
+        graph.replay()
+        assert torch.equal(out, expected)
+
+
 @pytest.mark.parametrize(
     "rows,columns",
     [(1, 32767), (4, 32768), (5, 8364), (20, 32844), (32, 65600), (33, 32844)],

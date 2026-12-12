@@ -166,6 +166,7 @@ def run_consumer(width, sparse, mutation=None, *, normal_entry=False):
                 sampler,
                 NS(num_speculative_tokens=7, rejection_sample_method="probabilistic"),
                 DEVICE,
+                compact_window=64,
             )
             rejection._get_logprobs_tensors = Mock(return_value=None)
             runner = object.__new__(GPUModelRunner)

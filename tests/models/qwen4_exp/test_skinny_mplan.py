@@ -43,8 +43,9 @@ def test_skinny_k4_plan(monkeypatch, mplan):
 )
 def test_outputs_bitwise_equal_to_plan(monkeypatch):
     g = torch.Generator(device="cuda").manual_seed(5)
-    qkvz = (torch.randn(*rm.QKVZ_SHAPE, generator=g, device="cuda") * 0.02).half()
-    ba = (torch.randn(*rm.BA_SHAPE, generator=g, device="cuda") * 0.02).half()
+    qkvz_shape, ba_shape = rm.QFN_GDN_INPUT_SHAPES
+    qkvz = (torch.randn(*qkvz_shape, generator=g, device="cuda") * 0.02).half()
+    ba = (torch.randn(*ba_shape, generator=g, device="cuda") * 0.02).half()
     for m in range(2, 65):
         x = torch.randn(m, 2560, generator=g, device="cuda").half()
         monkeypatch.setattr(rm, "_SKINNY_MPLAN", False)

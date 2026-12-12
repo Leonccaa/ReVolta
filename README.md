@@ -2,7 +2,7 @@
 
 **Stable, fast inference on multi-GPU NVIDIA V100 servers.**
 
-ReVolta turns a server with four or more V100 32 GB GPUs and plenty of system memory into a dependable daily AI service for Qwen3.8 Flash-Next (text, images and video): an OpenAI-compatible API with the usual `vllm` command, a 512K-token context and eight concurrent requests. Pull the Docker image and launch; the profile recognizes NVLink or a PCIe switch with P2P, the two interconnects we test, and applies tuned settings by itself. Every release passes the same fixed gate on our own server, which runs ReVolta every day.
+ReVolta runs large language models on servers with four or more V100 32 GB GPUs and plenty of system memory. It is built on vLLM, so you start it with the usual `vllm` command and talk to it through the OpenAI-compatible API. The main model is Qwen3.8 Flash-Next (text, images and video) with a 512K-token context and eight concurrent requests. It works with NVLink, or with PCIe when all GPUs sit under one switch with P2P enabled; the profile detects which one you have and applies tuned settings by itself. Every release passes the same fixed tests on our own server, which runs ReVolta every day.
 
 **You need:**
 
@@ -10,9 +10,20 @@ ReVolta turns a server with four or more V100 32 GB GPUs and plenty of system me
 - 128 GiB of system memory recommended; 80 GiB is the smallest tested limit (0.1.0, KV offload off). For less, see the [experimental PLE disk option](https://github.com/Leonccaa/ReVolta/blob/main/docs/known-limits.md#whole-ple-table-on-disk-experimental).
 - Linux x86-64 and an NVIDIA driver for CUDA 12.8.
 - Docker with GPU support, or Python 3.12 with glibc 2.34 or newer.
-- About 142 GB of disk for the default checkpoint. Tested hardware and limits: [Support and known limits](https://github.com/Leonccaa/ReVolta/blob/main/docs/known-limits.md).
+- About 142 GB of disk for the default checkpoint.
 
-**Current release: [0.2.1](https://github.com/Leonccaa/ReVolta/releases/tag/v0.2.1)**: sixteen requests at once, INT8 QSA index keys by default, and Hy4-flash support (AWQ and NVFP4, with image and video input). Upgrading from 0.2.0: read the [release notes](https://github.com/Leonccaa/ReVolta/releases/tag/v0.2.1).
+## What is new in 0.3.0
+
+**Current release: [0.3.0](https://github.com/Leonccaa/ReVolta/releases/tag/v0.3.0).** It is the first stable release after 0.2.1, and it includes everything from the 0.2.2 and 0.3.0 pre-releases.
+
+- **Long prompts no longer stall other requests.** The prefill lane is on by default for Qwen3.8 Flash-Next and Qwen4-35B-A3B. On four PCIe V100s with Qwen4-35B-A3B FP8, while two 48K to 64K-token prompts prefilled, four decoding requests went from about 135 ms to 7 to 9 ms per output token. [Prefill lane](https://github.com/Leonccaa/ReVolta/blob/main/docs/prefill-lane.md)
+- **Qwen4-35B-A3B, experimental.** A smaller model on the same architecture as Flash-Next, with its own V100 kernels: about 920 tokens per second for 8 requests on four PCIe V100s (FP8). It also runs on two GPUs, on one 32 GB GPU and with Host KV, and, as a smoke test, at the memory budget of two 16 GB cards. [Qwen4-35B-A3B](https://github.com/Leonccaa/ReVolta/blob/main/docs/qwen4-35b-a3b.md)
+- **Separate vision encoder.** The vision encoder of Flash-Next and Hy4-flash can run on another GPU, on the CPU or on another machine. The `revolta-encoder` and `revolta-mtmd-libs` packages are on PyPI from this release. [Separate vision encoder](https://github.com/Leonccaa/ReVolta/blob/main/docs/encoder-disaggregation.md)
+- **More images per request, less memory per image.** Up to 128 images and one video per request by default on Flash-Next and Qwen4-35B-A3B, and host memory no longer grows over a long image conversation. [Images and video](https://github.com/Leonccaa/ReVolta/blob/main/docs/multimodal.md)
+- **Hy4-flash works without exports.** Tuned settings and the INT8 KV cache are the defaults. [Hy4-flash](https://github.com/Leonccaa/ReVolta/blob/main/docs/hy4-flash.md)
+- **Clean shutdown and failed starts.** Processes exit by themselves and leave nothing in `/dev/shm`.
+
+**Upgrading from 0.2.1:** five old `REVOLTA_*` environment variable names are removed and are now ignored without a message. If you used one to turn a feature off, set its new name instead, or the feature is back on. 41 older `VLLM_DFLASH_*` variables, mostly DDTree and debugging switches, are removed too and have no replacement. The list is in [Configuration](https://github.com/Leonccaa/ReVolta/blob/main/docs/configuration.md#removed-in-030) and the [release notes](https://github.com/Leonccaa/ReVolta/releases/tag/v0.3.0).
 
 ## At a glance
 
@@ -26,43 +37,41 @@ ReVolta turns a server with four or more V100 32 GB GPUs and plenty of system me
 | 512K sessions running at once | 2–3 with GPU KV, **8** with Host KV | 2–3 with GPU KV, **8** with Host KV |
 | GSM8K / MMLU | 90.0% / 87.7% | 90.5% / 88.0% |
 
-Single request: median decode speed over the 97 sampled prompts of RevBench-Accept v1, with the coding prompts in brackets; the better of the tested MTP and DFlash2 setups (PCIe: AWQ + DFlash2; NVLink: NVFP4 + MTP5, coding AWQ + DFlash2). 4 / 8 requests on PCIe: the same prompts in groups, total output, AWQ + DFlash2. ¹ NVLink with 8 requests: TokenSpeed with 16K documents and thinking off, on a 0.2.0 development build with manual NVLink settings, NVFP4 + MTP (AWQ + DFlash2: 631 tok/s). Quality: AWQ + DFlash2 on PCIe, NVFP4 + MTP5 on NVLink. Conditions and every configuration: [Performance](https://github.com/Leonccaa/ReVolta/blob/main/docs/performance.md#real-prompt-speed).
+These are the 0.2.0 measurements; the 0.3.0 release did not repeat this table. Single request: median decode speed over 97 sampled prompts, with the coding prompts in brackets. ¹ Measured with a different tool, on a 0.2.0 development build. Conditions and every configuration: [Performance](https://github.com/Leonccaa/ReVolta/blob/main/docs/performance.md#real-prompt-speed).
 
-### Host KV: many long sessions at once
+**Host KV** keeps every session's full K/V history in system memory; the GPU keeps the model, the attention index and the pages it reads right now. Flash-Next's sparse attention reads only a few past tokens each step, so this costs just 2–4 ms per decode step, and eight 512K sessions run at once instead of two or three. An optional SSD keeps the history across restarts. [Host KV](https://github.com/Leonccaa/ReVolta/blob/main/docs/host-kv.md)
 
 ![Host KV: the GPU keeps the model, the attention index and hot pages; RAM keeps the full K/V history of every session; an optional SSD keeps pages across restarts](https://raw.githubusercontent.com/Leonccaa/ReVolta/main/docs/images/host-kv.svg)
 
-Host KV keeps every session's K/V history in RAM; the GPU keeps the model, the attention index and the pages it reads right now. Flash-Next's sparse attention reads only a selection of past tokens each step, so this costs just **2–4 ms per decode round**.
-
-| Sessions running at once, each at full length | 256K | 512K | 1M |
-| --- | ---: | ---: | ---: |
-| GPU KV | at most 4–7 | 2–3 | 1 |
-| Host KV, 98 GiB of RAM | **8** | **8** | 6–7 |
-| Host KV, 192 GiB of RAM | **8** | **8** | **8** |
-
-With GPU KV every decoding request needs all of its K/V on the GPU, so the rest wait in the queue, and a few full-length sessions push the cache of the others out. How it works, sizing and when to use it: [Host KV](https://github.com/Leonccaa/ReVolta/blob/main/docs/host-kv.md).
-
 ## Models
 
-**Any Qwen3.8 Flash-Next checkpoint in a supported weight format can be served: AWQ, ModelOpt NVFP4 and NVIDIA's NVFP4 / MXFP8 mixes.** The default INT8 KV cache computes a scale for every token and KV head at runtime, so no checkpoint-specific KV calibration pack is needed; it is also closer to FP16 than calibrated E4M3 (KL 0.024 vs. 0.061) and faster ([why](https://github.com/Leonccaa/ReVolta/blob/main/docs/checkpoints.md#weight-and-kv-formats)). Tested checkpoints:
+| Model | Status | Weights | Speculative decoding | GPUs |
+| --- | --- | --- | --- | --- |
+| Qwen3.8 Flash-Next (text, image, video) | Supported; the release tests run on it | AWQ g32, NVFP4 (standard, NVIDIA FP4-Local) | MTP or DFlash2, with dynamic draft length | 4 × V100 32 GB, TP4 |
+| Hy4-flash (text, image, video) | Supported since 0.2.1 | AWQ, NVFP4 | DFly2 | 4 × V100 32 GB, TP4 |
+| Qwen4-35B-A3B (text, image) | Experimental | FP8, NVFP4 | MTP or DFlash2 | TP4; also TP2, and NVFP4 on one 32 GB card |
 
-| Model | Weights (bits per weight: routed experts / whole model) | Download | PLE table in host memory | GPU KV pool (0.2.0) | Quality vs its BF16 parent: KL ↓ / top-1 ↑ | Notes |
-| --- | --- | ---: | ---: | ---: | ---: | --- |
-| [Uncensored AWQ g32](https://huggingface.co/leoncca/Qwen3.8-Flash-Next-Uncensored-AWQ-g32) **(recommended)** | 4-bit AWQ g32 experts, FP8 PLE, BF16 rest (**4.63 / 5.95**) | 142 GB, MTP draft included | 48 GiB | 1,194,816 tokens (MTP4) | 0.0214 / 97.1% | Uncensored fine-tune; the reference setup |
-| [Base AWQ g32](https://huggingface.co/leoncca/Qwen3.8-Flash-Next-AWQ-g32) | 4-bit AWQ g32 experts, FP8 PLE, BF16 rest (**4.63 / 5.95**) | 142 GB, MTP draft included | 48 GiB | Same layout as Uncensored | 0.0207 / 97.1% | The original model |
-| [Standard NVFP4](https://huggingface.co/RadixArk/Qwen3.8-Flash-Next-NVFP4) | NVFP4 experts, FP8 PLE, BF16 rest (**4.50 / 5.86**) | 135 GB + 5 GB draft pack | 48 GiB | 1,488,853 tokens (MTP5) | 0.0303 / 96.4% | Widely used community format |
-| [NVIDIA FP4-Local](https://huggingface.co/nvidia/Qwen3.8-Flash-Next-FP4-Local) | NVFP4 experts and PLE, MXFP8 attention and shared experts (**4.26 / 4.53**) | 102 GB, MTP layer built in | **27 GiB** | 1,518,412 tokens (MTP5 smoke test) | 0.0380 / 95.9% | NVIDIA's official checkpoint; least host memory |
+KV cache: GPU KV in INT8 by default, optionally with CPU memory and an SSD for evicted prefixes, or Host KV. The exact tested combinations, and what is not tested, are in [Support and known limits](https://github.com/Leonccaa/ReVolta/blob/main/docs/known-limits.md).
 
-The PLE tables (51 of the 177 billion stored parameters) stay in host memory by default. V100 has no BF16 units, so BF16 weights run in FP16. GPU KV pools are from the 0.2.0 PCIe startup logs (INT8, 512K, 8 sequences); quality is against each checkpoint's own BF16 parent ([method](https://github.com/Leonccaa/ReVolta/blob/main/docs/performance.md#quality-measurements)). Preparation and test status: [Checkpoints](https://github.com/Leonccaa/ReVolta/blob/main/docs/checkpoints.md). DFlash2 needs the separate [incoai DFlash2 drafter](https://huggingface.co/incoai/Qwen3.8-Flash-Next-DFlash2). Also supported: [NVIDIA NVFP4-QAD](https://huggingface.co/nvidia/Qwen3.8-Flash-Next-NVFP4-QAD) (serving checks passed) and [Hy4-flash](https://github.com/Leonccaa/ReVolta/blob/main/docs/hy4-flash.md) (AWQ and NVFP4, text, image and video input, from 0.2.1).
+Tested Qwen3.8 Flash-Next checkpoints:
+
+| Checkpoint | Download | PLE table in host memory | Quality vs its BF16 parent: KL ↓ / top-1 ↑ |
+| --- | ---: | ---: | ---: |
+| [Uncensored AWQ g32](https://huggingface.co/leoncca/Qwen3.8-Flash-Next-Uncensored-AWQ-g32) **(recommended; the reference setup)** | 142 GB, MTP draft included | 48 GiB | 0.0214 / 97.1% |
+| [Base AWQ g32](https://huggingface.co/leoncca/Qwen3.8-Flash-Next-AWQ-g32) | 142 GB, MTP draft included | 48 GiB | 0.0207 / 97.1% |
+| [Standard NVFP4](https://huggingface.co/RadixArk/Qwen3.8-Flash-Next-NVFP4) | 135 GB + 5 GB draft pack | 48 GiB | 0.0303 / 96.4% |
+| [NVIDIA FP4-Local](https://huggingface.co/nvidia/Qwen3.8-Flash-Next-FP4-Local) | 102 GB, MTP layer built in | **27 GiB** | 0.0380 / 95.9% |
+
+The PLE tables stay in host memory by default. Quality is measured against each checkpoint's own BF16 parent ([method](https://github.com/Leonccaa/ReVolta/blob/main/docs/performance.md#quality-measurements)); preparation and test status are in [Checkpoints](https://github.com/Leonccaa/ReVolta/blob/main/docs/checkpoints.md).
 
 ## Quick start
 
 1. Pull the image, or install the package (the Python import and the CLI stay `vllm`):
 
    ```bash
-   docker pull ghcr.io/leonccaa/revolta:0.2.1
+   docker pull ghcr.io/leonccaa/revolta:0.3.0
    # or, in a Python 3.12 virtual environment:
-   pip install revolta==0.2.1   # the first start also needs the CUDA 12.8 Toolkit (nvcc)
+   pip install revolta==0.3.0   # the first start also needs the CUDA 12.8 Toolkit (nvcc)
    ```
 
 2. Download the checkpoint and make its 512K views with [step 2 of Getting started](https://github.com/Leonccaa/ReVolta/blob/main/docs/getting-started.md#2-download-the-checkpoint-and-make-512k-views).
@@ -78,26 +87,24 @@ For another checkpoint, follow its [preparation guide](https://github.com/Leoncc
 | I want to… | Read |
 | --- | --- |
 | Install and launch the reference configuration | [Getting started](https://github.com/Leonccaa/ReVolta/blob/main/docs/getting-started.md) |
-| Choose and prepare a checkpoint and its MTP draft, and choose the KV format | [Checkpoints and KV formats](https://github.com/Leonccaa/ReVolta/blob/main/docs/checkpoints.md) |
-| Choose between MTP and DFlash2 | [Speculative decoding](https://github.com/Leonccaa/ReVolta/blob/main/docs/speculative-decoding.md) |
-| Enable DFlash2 and choose its settings | [DFlash2](https://github.com/Leonccaa/ReVolta/blob/main/docs/dflash2.md) |
-| Change the number of draft tokens with the batch size | [Dynamic speculative decoding](https://github.com/Leonccaa/ReVolta/blob/main/docs/dynamic-speculative-decoding.md) |
-| Understand Host KV and decide whether it fits your team and server | [Host KV](https://github.com/Leonccaa/ReVolta/blob/main/docs/host-kv.md) |
-| Keep evicted prefixes in CPU memory or on disk, or the KV cache in host memory | [KV offload](https://github.com/Leonccaa/ReVolta/blob/main/docs/kv-offload.md); every key and metric: [KV offload reference](https://github.com/Leonccaa/ReVolta/blob/main/docs/kv-offload-reference.md) |
-| Look up launch options, environment variables, sampling defaults and memory budgets | [Configuration](https://github.com/Leonccaa/ReVolta/blob/main/docs/configuration.md) |
+| Choose and prepare a checkpoint, and choose the KV format | [Checkpoints and KV formats](https://github.com/Leonccaa/ReVolta/blob/main/docs/checkpoints.md) |
+| Choose between MTP and DFlash2, or set the number of draft tokens | [Speculative decoding](https://github.com/Leonccaa/ReVolta/blob/main/docs/speculative-decoding.md), [DFlash2](https://github.com/Leonccaa/ReVolta/blob/main/docs/dflash2.md), [Dynamic speculative decoding](https://github.com/Leonccaa/ReVolta/blob/main/docs/dynamic-speculative-decoding.md) |
+| Understand Host KV, or keep prefixes in CPU memory or on disk | [Host KV](https://github.com/Leonccaa/ReVolta/blob/main/docs/host-kv.md), [KV offload](https://github.com/Leonccaa/ReVolta/blob/main/docs/kv-offload.md) |
+| Look up launch options, environment variables and memory budgets | [Configuration](https://github.com/Leonccaa/ReVolta/blob/main/docs/configuration.md) |
 | Compare measured speed, KV capacity and quantization quality | [Performance](https://github.com/Leonccaa/ReVolta/blob/main/docs/performance.md) |
 | Check the support scope and known limitations | [Known limits](https://github.com/Leonccaa/ReVolta/blob/main/docs/known-limits.md) |
-| Set image and video input limits | [Multimodal input limits](https://github.com/Leonccaa/ReVolta/blob/main/docs/multimodal.md) |
-| Watch one running service in a browser | [Dashboard](https://github.com/Leonccaa/ReVolta/blob/main/docs/dashboard.md) |
-| See what the anonymous usage report contains, or turn it off | [Usage statistics](https://github.com/Leonccaa/ReVolta/blob/main/docs/usage-stats.md) |
-| Run Hy4-flash | [Hy4-flash](https://github.com/Leonccaa/ReVolta/blob/main/docs/hy4-flash.md) |
+| Set image and video limits, or run the vision encoder separately | [Images and video](https://github.com/Leonccaa/ReVolta/blob/main/docs/multimodal.md), [Separate vision encoder](https://github.com/Leonccaa/ReVolta/blob/main/docs/encoder-disaggregation.md) |
+| Understand the prefill lane | [Prefill lane](https://github.com/Leonccaa/ReVolta/blob/main/docs/prefill-lane.md) |
+| Run Hy4-flash or Qwen4-35B-A3B | [Hy4-flash](https://github.com/Leonccaa/ReVolta/blob/main/docs/hy4-flash.md), [Qwen4-35B-A3B](https://github.com/Leonccaa/ReVolta/blob/main/docs/qwen4-35b-a3b.md) |
+| Watch a running service, or see what the anonymous usage report contains | [Dashboard](https://github.com/Leonccaa/ReVolta/blob/main/docs/dashboard.md), [Usage statistics](https://github.com/Leonccaa/ReVolta/blob/main/docs/usage-stats.md) |
 
 ## Known limits
 
-- **Scope.** V100 16 GB, GPU counts other than four, TP2/TP8 and other models have not been tested. Only SM70 is built: other GPU architectures, ROCm, CPU, XPU, TPU and GGUF are outside the build.
+- **Scope.** Only four-GPU setups are tested, apart from Qwen4-35B-A3B (experimental), which also runs on one 32 GB card and, in a smoke test, on two cards limited to a 16 GB budget. Qwen3.8 Flash-Next on 16 GB cards, TP8 and other GPU counts are untested. Only SM70 is built (not other GPUs, ROCm, CPU, XPU, TPU or GGUF), except for the [separate vision encoder](https://github.com/Leonccaa/ReVolta/blob/main/docs/encoder-disaggregation.md), which can run on a CPU or a Mac.
 - **Reproducibility.** A single greedy request is reproducible bit for bit with a fixed configuration; with 2–8 concurrent requests, greedy outputs can change between runs.
 - **Host memory.** The whole PLE table is pinned in host memory by default (about 48 GiB for AWQ and standard NVFP4, 27 GiB for FP4-Local); if it does not fit, startup stops and reports the required and available memory.
 - **DFlash2 depends on the workload.** English and code gain the most, Chinese is often faster with MTP4; see [Choosing a method](https://github.com/Leonccaa/ReVolta/blob/main/docs/speculative-decoding.md#choosing-a-method).
+- **Prefill lane.** On an idle server one long prompt is not faster with the lane. If the start-up log says `Prefill lane disabled`, start with `--prefill-lane-config '{"enabled": false}'`, or long prompts prefill more slowly ([#670](https://github.com/Leonccaa/ReVolta/issues/670)). See [Prefill lane](https://github.com/Leonccaa/ReVolta/blob/main/docs/prefill-lane.md).
 
 The complete list and the test boundaries are in [Support and known limits](https://github.com/Leonccaa/ReVolta/blob/main/docs/known-limits.md). There is no GPU CI; releases are checked on the reference machine.
 
@@ -105,7 +112,7 @@ The complete list and the test boundaries are in [Support and known limits](http
 
 ReVolta focuses on dependable daily service on V100. Releases check output correctness, long-context retrieval, concurrent use, cache recovery and speed on the reference machine.
 
-After 0.2.1, work continues on faster decoding with several concurrent requests, smoother service when long prompts arrive during decoding, and further tuning for NVLink systems. Longer-term work includes lower host-memory use and fewer runtime dependencies. There are no release dates.
+After 0.3.0, work continues on faster decoding with several concurrent requests, wider testing of the prefill lane and further tuning for NVLink systems. Longer-term work includes lower host-memory use and fewer runtime dependencies. There are no release dates.
 
 ## Getting help
 

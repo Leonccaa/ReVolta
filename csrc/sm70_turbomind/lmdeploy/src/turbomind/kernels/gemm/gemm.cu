@@ -173,9 +173,12 @@ std::optional<Sm70AwqTp2FastTarget> GetSm70DflashContextFcFastTarget(
   return std::nullopt;
 }
 
-std::optional<Sm70AwqTp2FastTarget> GetSm70AwqTp2EnvFastTarget(
-    const GemmDesc& desc, const std::string_view desc_str) {
-  const char* raw = std::getenv("VLLM_SM70_AWQ_TP2_FAST_TARGETS");
+// Reads `desc|cta_m x cta_n x cta_k:splits:swizzle:mgroup[@name]` entries,
+// separated by ';', from env_name and returns the entry for desc_str.
+std::optional<Sm70AwqTp2FastTarget> GetEnvLaunchTarget(
+    const char* env_name, const GemmDesc& desc,
+    const std::string_view desc_str) {
+  const char* raw = std::getenv(env_name);
   if (!raw || !*raw) {
     return std::nullopt;
   }
@@ -220,7 +223,8 @@ std::optional<Sm70AwqTp2FastTarget> GetSm70AwqTp2EnvFastTarget(
       }
       if (GemmTraceEnabled() && GemmTraceFilterAllows(std::string(desc_str))) {
         std::cerr << "[TM_GEMM_FAST_SELECTOR] desc=" << desc_str
-                  << " stage=invalid_env_target entry=" << entry << std::endl;
+                  << " stage=invalid_env_target env=" << env_name
+                  << " entry=" << entry << std::endl;
       }
       return std::nullopt;
     }
@@ -278,7 +282,8 @@ std::optional<Sm70AwqTp2FastTarget> GetSm70AwqTp2FastTarget(
   }
   const bool awq_fast_selector_enabled = Sm70AwqTp2FastSelectorEnabled();
   if (awq_fast_selector_enabled) {
-    if (auto target = GetSm70AwqTp2EnvFastTarget(desc, desc_str)) {
+    if (auto target = GetEnvLaunchTarget("VLLM_SM70_AWQ_TP2_FAST_TARGETS",
+                                         desc, desc_str)) {
       return target;
     }
   }
@@ -396,6 +401,25 @@ std::optional<Sm70AwqTp2FastTarget> GetSm70Fp8BlockPrefillPrescaledTarget(
         desc.n, desc.k, 8, 128, 64, 2, 1, true, "sm70_fp8_pscale_m1"};
   }
   return std::nullopt;
+}
+
+// VLLM_SM70_MOE_GEMM_LAUNCHES fixes the launch of listed grouped (MoE) GEMM
+// descriptors: tuned per-hardware values from the ReVolta profile, or the
+// user's own. The startup measurement times each candidate once on a cold L2
+// and can rank them differently from the steady state in a CUDA graph. Dense
+// GEMMs keep their own fast selectors and default-split policies, and built-in
+// launches (and the AWQ TP2 table) keep paired reduction orders, so neither
+// uses this table.
+std::optional<Sm70AwqTp2FastTarget> GetSm70ConfiguredLaunch(
+    const GemmDesc& desc) {
+  const char* raw = std::getenv("VLLM_SM70_MOE_GEMM_LAUNCHES");
+  if (!raw || !*raw || desc.num <= 1 || GetSm70DflashContextFcFastTarget(desc) ||
+      GetSm70AwqTp2FastTarget(desc) ||
+      GetSm70Mxfp4MoeGroupedM8FastTarget(desc) ||
+      GetSm70Fp8BlockPrefillPrescaledTarget(desc)) {
+    return std::nullopt;
+  }
+  return GetEnvLaunchTarget("VLLM_SM70_MOE_GEMM_LAUNCHES", desc, to_string(desc));
 }
 
 bool MatchesSm70AwqTp2FastKernel(const Kernel& kernel,
@@ -537,7 +561,8 @@ void MaybeTraceGemmDispatch(const GemmDesc& desc, DispatchPolicy policy,
               << mma.z << " stages=" << spec.kernel->stages()
               << " smem=" << spec.kernel->smem_size()
               << " regs=" << spec.kernel->info().attr.numRegs
-              << " max_ctas=" << spec.kernel->info().max_active_ctas;
+              << " max_ctas=" << spec.kernel->info().max_active_ctas
+              << " timed=" << (spec.measured > 0 ? 1 : 0);
   } else {
     std::cerr << " kernel=<none>";
   }
@@ -729,6 +754,12 @@ struct Gemm::Impl {
         return {};
       }
     }
+    if (!cache_.Find(desc)) {
+      if (auto spec = SelectConfiguredLaunch(ctx, barriers_size, partials_size)) {
+        cache_.Insert(desc, *spec);
+        return *spec;
+      }
+    }
     const bool batch_tail =
         arch_ == 700 && desc.num == 1 && desc.m > 32 && desc.m <= 64;
     if ((policy & DispatchPolicy::kReuse) || batch_tail) {
@@ -778,6 +809,46 @@ struct Gemm::Impl {
       return selected;
     }
     return {};
+  }
+
+  // The listed launch for ctx's descriptor, if it is a candidate whose splits
+  // fit the workspace at the listed swizzle for the groups that Run()
+  // launches (launch_context_, else ctx), as the kernel computes it
+  // (kernel_impl.h); candidates are enumerated at swizzle 0. Traced as
+  // selected or no_match with TM_GEMM_TRACE=1.
+  std::optional<LaunchSpec> SelectConfiguredLaunch(Context& ctx,
+                                                   size_t barriers_size,
+                                                   size_t partials_size) {
+    const auto target = GetSm70ConfiguredLaunch(ctx.desc());
+    if (!target) {
+      return std::nullopt;
+    }
+    const Context& launch = launch_context_ ? *launch_context_ : ctx;
+    for (const auto& candidate :
+         Find(ctx, barriers_size, partials_size, 0, false)) {
+      if (!candidate.kernel ||
+          !MatchesSm70AwqTp2FastKernel(*candidate.kernel, *target) ||
+          candidate.splits != target->splits) {
+        continue;
+      }
+      const auto& d = ctx.get_desc(*candidate.kernel);
+      const auto& l = launch.get_desc(*candidate.kernel);
+      if (target->swizzle >
+              candidate.kernel->GetMaxSwizzle({d.m, d.n, d.k, d.num}) ||
+          candidate.kernel->GetMaxSplits(
+              {l.m, l.n, l.k, std::max(1, l.num)},
+              std::min(target->swizzle,
+                       candidate.kernel->GetMaxSwizzle({l.m, l.n, l.k, l.num})),
+              barriers_size, partials_size) < target->splits) {
+        continue;
+      }
+      auto spec = candidate;
+      spec.swizzle = target->swizzle;
+      MaybeTraceSm70AwqTp2FastSelector(ctx.desc(), "selected", &spec);
+      return spec;
+    }
+    MaybeTraceSm70AwqTp2FastSelector(ctx.desc(), "no_match");
+    return std::nullopt;
   }
 
   std::vector<LaunchSpec> Find(Context& ctx, size_t barrier_size,
@@ -898,6 +969,11 @@ struct Gemm::Impl {
     if (cache_.Find(ctx.desc())) {
       return 0;
     }
+    // A listed launch that is not usable here was traced as no_match: measure.
+    if (auto spec = SelectConfiguredLaunch(ctx, barriers_size, partials_size)) {
+      cache_.Insert(ctx.desc(), *spec);
+      return 0;
+    }
     // std::cerr << "GEMM: " << desc.m << "x" << desc.n << "x" << desc.k <<
     // "\n";
 
@@ -1010,6 +1086,8 @@ struct Gemm::Impl {
       sm70_dflash_context_specs_{};
 
   std::mutex dispatch_mutex_;
+  // The context Run() launches with, while it holds dispatch_mutex_.
+  Context* launch_context_{};
 };
 
 // implementation of GEMM interfaces
@@ -1092,6 +1170,11 @@ int Gemm::Run(const Operation& operation, float alpha, const void* A,
   const bool measured = operation.dispatch & DispatchPolicy::kMeasure;
   {
     std::lock_guard<std::mutex> lock(impl_->dispatch_mutex_);
+    impl_->launch_context_ = &context;
+    struct ResetLaunchContext {
+      Impl* impl;
+      ~ResetLaunchContext() { impl->launch_context_ = nullptr; }
+    } reset_launch_context{impl_.get()};
     if (measured) {
       impl_->Measure(*dispatch_context, workspace.barriers_size,
                      workspace.partials_size, 1, launch, stream,
@@ -1132,6 +1215,14 @@ int Gemm::Run(const Operation& operation, float alpha, const void* A,
         std::min(spec.swizzle,
                  spec.kernel->GetMaxSwizzle({actual_desc.m, actual_desc.n,
                                              actual_desc.k, actual_desc.num}));
+    // The kernel limits the splits to the workspace of the actual groups
+    // (kernel_impl.h); report the launch that runs.
+    spec.splits = std::min(
+        spec.splits,
+        spec.kernel->GetMaxSplits({actual_desc.m, actual_desc.n, actual_desc.k,
+                                   std::max(1, actual_desc.num)},
+                                  spec.swizzle, workspace.barriers_size,
+                                  workspace.partials_size));
   }
   MaybeTraceGemmDispatch(dispatch_context->desc(), operation.dispatch, spec,
                          measured);

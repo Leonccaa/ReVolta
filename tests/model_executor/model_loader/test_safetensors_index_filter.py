@@ -236,3 +236,39 @@ def test_prepare_weights_lists_each_subfolder_shard_once(tmp_path) -> None:
     assert sorted(os.path.relpath(f, tmp_path) for f in files) == sorted(
         weight_map.values()
     )
+
+
+def test_ec_producer_skips_language_only_shards(tmp_path, monkeypatch) -> None:
+    # An encoder cache producer is encoder-only without --mm-encoder-only.
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    from vllm.config import ECTransferConfig, VllmConfig, set_current_vllm_config
+    from vllm.model_executor.model_loader import default_loader
+
+    save_file({"lm.weight": torch.tensor([1.0])}, tmp_path / "model-1.safetensors")
+    save_file({"vit.weight": torch.tensor([2.0])}, tmp_path / "model-2.safetensors")
+    _write_index(
+        tmp_path,
+        {"lm.weight": "model-1.safetensors", "vit.weight": "model-2.safetensors"},
+    )
+    iterator = Mock(wraps=default_loader.safetensors_weights_iterator)
+    monkeypatch.setattr(default_loader, "safetensors_weights_iterator", iterator)
+    loader = DefaultModelLoader(
+        LoadConfig(load_format="safetensors", use_tqdm_on_load=False)
+    )
+    model = torch.nn.Module()
+    model.skip_checkpoint_weight = lambda name: not name.startswith("vit.")
+    model_config = SimpleNamespace(
+        model=str(tmp_path), revision=None, multimodal_config=None
+    )
+    config = VllmConfig(
+        ec_transfer_config=ECTransferConfig(
+            ec_connector="ECExampleConnector", ec_role="ec_producer"
+        )
+    )
+    with set_current_vllm_config(config):
+        weights = dict(loader.get_all_weights(model_config, model))
+
+    assert list(weights) == ["vit.weight"]
+    assert iterator.call_args.args[0] == [str(tmp_path / "model-2.safetensors")]

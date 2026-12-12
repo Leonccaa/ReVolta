@@ -33,27 +33,23 @@ logger = init_logger(__name__)
 
 
 def _ddtree_debug_enabled() -> bool:
-    return os.getenv("VLLM_DFLASH_DDTREE_DEBUG", "0") == "1"
+    return False
 
 
 def _ddtree_worker_profile_enabled() -> bool:
-    return os.getenv("VLLM_DFLASH_DDTREE_WORKER_PROFILE", "0") == "1"
+    return False
 
 
 def _ddtree_trace_path() -> str | None:
-    return os.getenv("VLLM_DFLASH_DDTREE_TRACE_JSONL")
+    return None
 
 
 def _ddtree_verify_row_trace_enabled() -> bool:
-    return os.getenv("VLLM_DFLASH_DDTREE_VERIFY_ROW_TRACE", "0") == "1"
+    return False
 
 
 def _ddtree_verify_row_trace_topk() -> int:
-    raw = os.getenv("VLLM_DFLASH_DDTREE_VERIFY_ROW_TRACE_TOPK", "8")
-    try:
-        return max(0, int(raw))
-    except ValueError:
-        return 8
+    return 8
 
 
 def _write_ddtree_trace_event(
@@ -411,8 +407,6 @@ def warmup_ddtree_single_top_token_sampler(
     """JIT-compile the single-request DDTree top-token sampler."""
 
     if device.type != "cuda":
-        return False
-    if os.getenv("VLLM_DFLASH_DDTREE_TRITON_SAMPLER", "1") == "0":
         return False
     max_rows = int(max_rows)
     if max_rows <= 0:
@@ -1203,97 +1197,30 @@ def greedy_sample_ddtree_payloads_from_top_tokens_gpu(
     device = compact_top_tokens.device
 
     if num_reqs == 1:
-        if os.getenv("VLLM_DFLASH_DDTREE_TRITON_SAMPLER", "1") != "0":
-            sampled_token_ids = torch.empty(
-                (1, max_rows),
-                dtype=torch.int32,
-                device=device,
-            )
-            accepted_node_indices = torch.empty(
-                (1, max_rows),
-                dtype=torch.int32,
-                device=device,
-            )
-            _ddtree_single_top_token_sampler_kernel[(1,)](
-                compact_top_tokens,
-                compact_input_ids,
-                parent_ids,
-                sampled_token_ids,
-                accepted_node_indices,
-                MAX_ROWS=max_rows,
-                BLOCK_SIZE=_next_power_of_2(max_rows),
-            )
-            if profile_enabled:
-                logger.info(
-                    "DFLASH_DDTREE_WORKER_PROFILE gpu_top_token_sampler "
-                    "enqueue_wall_ms=%.3f rows=%d reqs=%d max_rows=%d "
-                    "device=%s mode=single_triton",
-                    (time.perf_counter() - profile_t0) * 1000.0,
-                    int(compact_top_tokens.shape[0]),
-                    num_reqs,
-                    max_rows,
-                    device,
-                )
-            return SamplerOutput(
-                sampled_token_ids=sampled_token_ids,
-                logprobs_tensors=None,
-                ddtree_accepted_node_indices=accepted_node_indices,
-            )
-
-        parents = parent_ids[0, :max_rows]
-        if parents.dtype != torch.int32:
-            parents = parents.to(torch.int32)
-        parents = torch.where(parents < 0, torch.zeros_like(parents), parents)
-        top_tokens = compact_top_tokens[:max_rows].to(torch.int64)
-        tree_tokens = compact_input_ids[:max_rows].to(torch.int64)
-        rows_i32 = torch.arange(max_rows, dtype=torch.int32, device=device)
-        child_candidate = rows_i32 > 0
         sampled_token_ids = torch.empty(
             (1, max_rows),
             dtype=torch.int32,
             device=device,
         )
-        sampled_token_ids.fill_(PLACEHOLDER_TOKEN_ID)
         accepted_node_indices = torch.empty(
             (1, max_rows),
             dtype=torch.int32,
             device=device,
         )
-        accepted_node_indices.fill_(PLACEHOLDER_TOKEN_ID)
-        accepted_node_indices[:, 0] = 0
-
-        cursor = torch.zeros((), dtype=torch.int32, device=device)
-        active = torch.ones((), dtype=torch.bool, device=device)
-        for output_pos in range(max_rows):
-            next_token = top_tokens.gather(0, cursor.to(torch.int64).view(1))[0]
-            sampled_token_ids[:, output_pos] = torch.where(
-                active,
-                next_token.to(torch.int32),
-                sampled_token_ids[:, output_pos],
-            )
-            if output_pos + 1 >= max_rows:
-                break
-            matches = (
-                active
-                & child_candidate
-                & (parents == cursor)
-                & (tree_tokens == next_token)
-            )
-            child = torch.where(matches, rows_i32, torch.zeros_like(rows_i32)).max()
-            matched = active & (child > 0)
-            accepted_node_indices[:, output_pos + 1] = torch.where(
-                matched,
-                child,
-                accepted_node_indices[:, output_pos + 1],
-            )
-            cursor = torch.where(matched, child, cursor)
-            active = matched
-
+        _ddtree_single_top_token_sampler_kernel[(1,)](
+            compact_top_tokens,
+            compact_input_ids,
+            parent_ids,
+            sampled_token_ids,
+            accepted_node_indices,
+            MAX_ROWS=max_rows,
+            BLOCK_SIZE=_next_power_of_2(max_rows),
+        )
         if profile_enabled:
             logger.info(
                 "DFLASH_DDTREE_WORKER_PROFILE gpu_top_token_sampler "
                 "enqueue_wall_ms=%.3f rows=%d reqs=%d max_rows=%d "
-                "device=%s mode=single",
+                "device=%s mode=single_triton",
                 (time.perf_counter() - profile_t0) * 1000.0,
                 int(compact_top_tokens.shape[0]),
                 num_reqs,

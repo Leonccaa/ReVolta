@@ -133,7 +133,7 @@ def _responses(tok, text, tools, mode):
         tool_choice="auto",
     )
     items = serving._make_response_output_items(
-        ResponsesRequest(**options), _output(text, ids, "stop").outputs[0], tok
+        ResponsesRequest(**options), _output(text, ids, "stop").outputs[0], tok, None
     )
     final = [
         (i.name, json.loads(i.arguments)) for i in items if i.type == "function_call"

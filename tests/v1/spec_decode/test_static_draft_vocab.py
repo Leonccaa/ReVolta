@@ -169,6 +169,12 @@ def test_explicit_static_draft_vocab_overrides_dynamic_default(monkeypatch) -> N
     assert config.dynamic_tail_size == 0
 
 
+def test_empty_static_draft_vocab_ranking_turns_it_off(monkeypatch) -> None:
+    monkeypatch.setenv("VLLM_SM70_MTP_STATIC_DRAFT_VOCAB_RANKING", "")
+
+    assert resolve_mtp_draft_vocab_config("mtp").ranking_path is None
+
+
 def test_build_static_draft_vocab_tp_plan_balances_global_selection() -> None:
     plan = build_static_draft_vocab_tp_plan(
         global_ranking=[0, 4, 1, 5, 2, 3, 6, 7],

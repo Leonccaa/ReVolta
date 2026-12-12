@@ -22,7 +22,7 @@ from vllm.models.qwen4_exp.nvidia.host_kv.staged_write import (
     plan_write,
     prefill_slots,
 )
-from vllm.v1.kv_offload.host.region import HostRegionLayout
+from vllm.v1.kv_offload.host.region import HostRegionLayout, HostRegionOwner
 
 
 @pytest.mark.parametrize(
@@ -181,7 +181,7 @@ def test_runtime_fastplan_bytes_and_fallback(rank, mixed, dtype, shared):
             layout = None
             if shared:
                 layout = HostRegionLayout(uuid4().hex, 8, 2, shape.page_bytes, (96,))
-                owners.append(layout.open(None))
+                owners.append(HostRegionOwner(layout))
             stores.append(
                 HostHistoryStore(
                     replace(shape, staged_writethrough=flag),

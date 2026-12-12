@@ -20,6 +20,8 @@ from tests.v1.kv_offload.test_host_page_ssd import (
 )
 from tests.v1.kv_offload.test_unified_units import assert_conserved, manager, publish
 from vllm.utils.hashing import sha256
+from vllm.v1.core.history_block_pool import HistoryBlockPool
+from vllm.v1.core.long_context_kv import HOST
 from vllm.v1.kv_offload.base import ReqContext
 from vllm.v1.kv_offload.host.page_table import HostPageTable, PageKind
 from vllm.v1.kv_offload.host.persist import HostPageSsd
@@ -37,16 +39,21 @@ class UnitEnv(Env):
         latest_only=False,
         keep_ssd=False,
         evidence=False,
+        half_rows=False,
+        history_pool=None,
         **overrides,
     ):
-        self.table = HostPageTable(pages, num_workers=1)
+        if history_pool is None:
+            table = HostPageTable(pages, num_workers=1, half_rows=half_rows)
+            history_pool = SimpleNamespace(host_pages=table, elastic=False)
+        self.table = history_pool.host_pages
         self.backing = bytearray(pages * ROW)
         self.manager = manager(pages=pages, workers=1)
         self.manager.attached = False
         self.manager.latest_only = latest_only
         self.manager.enable_junction_evidence = latest_only and evidence
         self.manager.superseded_keep_ssd = keep_ssd
-        self.manager.attach(SimpleNamespace(host_pages=self.table, elastic=False))
+        self.manager.attach(history_pool)
         self.manager.kind_by_group = {g: PageKind.STATE for g in range(1, 8)} | {
             8: PageKind.DRAFT
         }
@@ -67,8 +74,13 @@ class UnitEnv(Env):
         keys = states + drafts + main
         for n, k in enumerate(keys):
             if self.table.lookup(k) is None:
-                h = publish(self.table, k, self.table.kind_for_key(k))
-                self.backing[h.page_id * ROW : (h.page_id + 1) * ROW] = payload(n)
+                kind = self.table.kind_for_key(k)
+                h = publish(self.table, k, kind)
+                start = h.page_id * ROW
+                data = payload(n)
+                if self.table.half_rows and kind != PageKind.MAIN:
+                    data += payload(n + 37)
+                self.backing[start : start + len(data)] = data
         b = self.manager.units.begin(sha256(boundary), states + drafts)
         assert self.manager.units.finish(b.uid, b.gen)
         unit = self.manager.units.register(
@@ -160,6 +172,104 @@ def test_whole_inventory_protected_and_batched_write_and_prefetch(tmp_path):
         assert not env.store.prefetches and not env.store.cache._pins
         assert env.manager.units.cold_recoverable(unit.uid)
         assert_conserved(env.manager)
+    finally:
+        env.ssd.close(io_grace_s=5)
+
+
+def test_unit_prefetch_reclaims_retired_history_bindings(tmp_path):
+    pages = 28
+    pool = HistoryBlockPool(8, True, 16, False)
+    pool.configure_host(pages, 1, 0, half_rows=True)
+    pool.configure_elastic(4)
+    pool.admission_observer = SimpleNamespace(
+        _scope=(HOST,), on_allocated=lambda _: None, on_released=lambda _: None
+    )
+    env = UnitEnv(tmp_path, pages=pages, history_pool=pool)
+    try:
+        unit = env.variant(ahead=6)
+        assert env.store.start_write(unit)
+        assert env.settle(lambda: env.store.manifest_ok(unit))
+        # Keep one source page resident: a failed reservation must drop its pin.
+        kept = env.table.lookup(unit.keys[0])
+        for k in unit.keys[1:]:
+            env.table._recycle(env.table.get(env.table.lookup(k)))
+
+        pool.start_step(1)
+        blocks = pool.get_new_blocks(3)
+        req = SimpleNamespace(
+            request_id="filler", block_hashes=[sha256(i) for i in range(100, 103)]
+        )
+        pool.cache_full_blocks(req, blocks, 0, 3, 16, 0)
+        for ticket in pool.finish_schedule([req.request_id]):
+            env.table.seal_result(ticket, 1, 0)
+        pool.release_request(req.request_id, blocks)
+        pool.free_blocks(blocks)
+        assert env.ssd.prefetch("before-retirement", [key(6)]) == []
+        assert env.store.events["prefetch_no_headroom"] == 1
+        assert not env.table.get(kept).leases and not env.store.cache._pins
+
+        env.table.complete_step(1, env.table.all_ranks)
+        assert pool.host_reclaimable_after() > env.table.net_headroom()
+
+        assert env.ssd.prefetch("return", [key(6)])
+        assert env.settle(lambda: not env.ssd.waiting("return"))
+        assert env.ssd.stats_counter["verified_load_pages"] == len(unit.keys) - 1
+        assert all(env.manager.is_ready_resident(k) for k in unit.keys)
+        assert pool.stats["cached_evicted_for_host"] > 0
+        env.ssd.cancel("return")
+    finally:
+        env.ssd.close(io_grace_s=5)
+
+
+def test_half_row_unit_ssd_round_trip(tmp_path):
+    legacy = Env(tmp_path)
+    legacy_page = legacy.publish(1)
+    assert legacy.settle(
+        lambda: legacy.table.is_persisted(legacy.table.get(legacy_page))
+    )
+    legacy_identity = legacy.ssd._tier._identity_digest
+    legacy.ssd.close(io_grace_s=5)
+    limits = dict(
+        max_pending_blocks=2, prefetch_max_per_request=1, prefetch_max_inflight=2
+    )
+    env = UnitEnv(tmp_path, half_rows=True, **limits)
+    try:
+        assert env.ssd.prefetch("legacy", [key(1)]) == []
+        unit = env.variant(ahead=6)
+        assert env.ssd._tier._identity_digest != legacy_identity
+        expected = {}
+        for k in unit.keys:
+            h = env.table.lookup(k)
+            start = h.page_id * ROW
+            is_main = env.table.kind_for_key(k) == PageKind.MAIN
+            assert is_main or h.page_id % 2 == 0
+            width = ROW if is_main else 2 * ROW
+            expected[k] = bytes(env.backing[start : start + width])
+            assert env.store.obligations(unit)["component", k] == width
+        assert env.store.start_write(unit)
+        assert env.settle(lambda: env.store.manifest_ok(unit))
+        record = env.store.manifests[unit.uid]
+        for desc in record["components"]:
+            k = next(k for k in unit.keys if k.hex() == desc["key"])
+            assert desc["length"] == len(expected[k])
+            assert Path(env.store.path(k)).read_bytes() == expected[k]
+        env.ssd.close(io_grace_s=5)
+        env = UnitEnv(tmp_path, half_rows=True, **limits)
+        assert env.store.manifests[unit.uid] == record
+        env.backing[:] = b"\xff" * len(env.backing)
+        assert env.ssd.prefetch("half-row", unit.keys)
+        assert env.settle(lambda: not env.ssd.waiting("half-row"))
+        restored = bytearray(b"\xff" * len(env.backing))
+        for k, data in expected.items():
+            h = env.table.lookup(k)
+            assert env.table.is_ready(h)
+            start = h.page_id * ROW
+            restored[start : start + len(data)] = data
+        assert env.backing == restored
+        assert env.ssd.stats_counter["verified_load_bytes"] == sum(
+            map(len, expected.values())
+        )
+        env.ssd.cancel("half-row")
     finally:
         env.ssd.close(io_grace_s=5)
 

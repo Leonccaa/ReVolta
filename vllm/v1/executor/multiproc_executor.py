@@ -16,6 +16,7 @@ from contextlib import suppress
 from dataclasses import dataclass
 from enum import Enum, auto
 from functools import cached_property, partial
+from multiprocessing import util as mp_util
 from multiprocessing.connection import Connection
 from multiprocessing.process import BaseProcess
 from multiprocessing.synchronize import Lock as LockType
@@ -29,6 +30,7 @@ import vllm.envs as envs
 from vllm.config import VllmConfig
 from vllm.distributed import destroy_distributed_environment, destroy_model_parallel
 from vllm.distributed.device_communicators.shm_broadcast import Handle, MessageQueue
+from vllm.distributed.ec_transfer.ec_connector.utils import ECOutputAggregator
 from vllm.distributed.kv_transfer.kv_connector.utils import KVOutputAggregator
 from vllm.distributed.parallel_state import (
     get_dcp_group,
@@ -64,9 +66,11 @@ from vllm.utils.system_utils import (
     _maybe_force_spawn,
     decorate_logs,
     get_mp_context,
+    set_malloc_mmap_threshold,
     set_process_title,
 )
 from vllm.utils.watch_dog import get_watch_dog, start_watch_dog
+from vllm.v1.core.sched.lane import LaneReportAggregator
 from vllm.v1.core.sched.output import GrammarOutput, SchedulerOutput
 from vllm.v1.executor.abstract import Executor, FailureCallback
 from vllm.v1.executor.vllm_net_devices import set_worker_net_device
@@ -112,6 +116,7 @@ class FutureWrapper(Future):
 class MultiprocExecutor(Executor):
     supports_pp: bool = True
     _defer_worker_reap: bool = False
+    _finalizer: Callable[[], object]
 
     def __init__(self, vllm_config: VllmConfig, monitor_workers: bool = True):
         self._shutdown_lock = threading.Lock()
@@ -119,9 +124,11 @@ class MultiprocExecutor(Executor):
         super().__init__(vllm_config)
 
     def _init_executor(self) -> None:
-        # Call self.shutdown at exit to clean up
-        # and ensure workers will be terminated.
-        self._finalizer = weakref.finalize(self, self.shutdown)
+        # Shut the workers down when this process exits. In a multiprocessing
+        # child such as the engine core, atexit does not run, and the exit
+        # joins the workers, which ignore SIGTERM once ready and leave only on
+        # the death pipe: a Finalize with an exit priority runs before that join.
+        self._finalizer = mp_util.Finalize(self, self.shutdown, exitpriority=0)
         self.is_failed = False
         self.failure_callback: FailureCallback | None = None
 
@@ -215,9 +222,21 @@ class MultiprocExecutor(Executor):
             # Wait for all local workers to be ready.
             self.workers = WorkerProc.wait_for_ready(unready_workers)
 
-            # Start background thread to monitor worker health if not in headless mode.
-            if self.monitor_workers:
-                self.start_worker_monitor()
+            workers_by_sentinel = {
+                worker.proc.sentinel: worker.proc for worker in self.workers
+            }
+
+            def abort_if_worker_exited() -> bool:
+                exited = multiprocessing.connection.wait(workers_by_sentinel, timeout=0)
+                if exited:
+                    proc = workers_by_sentinel[exited[0]]
+                    # The sentinel is ready. Join to collect the exit code.
+                    proc.join()
+                    raise RuntimeError(
+                        f"Worker {proc.name} exited during MQ readiness handshake "
+                        f"with exit code {proc.exitcode}"
+                    )
+                return False
 
             self.response_mqs = []
             # Only leader node have remote response mqs
@@ -239,10 +258,17 @@ class MultiprocExecutor(Executor):
 
             # Wait for all input mqs to be ready.
             if self.rpc_broadcast_mq is not None:
-                self.rpc_broadcast_mq.wait_until_ready()
+                self.rpc_broadcast_mq.wait_until_ready(
+                    should_abort=abort_if_worker_exited
+                )
             # Wait for all remote response mqs to be ready.
             for response_mq in self.response_mqs:
-                response_mq.wait_until_ready()
+                response_mq.wait_until_ready(should_abort=abort_if_worker_exited)
+
+            # Leave startup failure cleanup to this thread until the handshake ends.
+            abort_if_worker_exited()
+            if self.monitor_workers:
+                self.start_worker_monitor()
 
             self.futures_queue = deque[FutureWrapper]()
 
@@ -303,6 +329,13 @@ class MultiprocExecutor(Executor):
                 return
             _self.is_failed = True
             proc_name = next(h.proc.name for h in workers if h.proc.sentinel == died[0])
+            # Wake an RPC waiting on the workers' responses before reaping:
+            # a peer stuck in a collective may need a kill, and if the reap
+            # fails the queues are never shut down, so the wait would run to
+            # the RPC timeout.
+            for h in workers:
+                if h.worker_response_mq is not None:
+                    h.worker_response_mq.shutdown()
             try:
                 _self.shutdown()
             finally:
@@ -337,6 +370,8 @@ class MultiprocExecutor(Executor):
             non_block=non_block,
             timeout=envs.VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS,
             kv_output_aggregator=self.kv_output_aggregator,
+            ec_output_aggregator=self.ec_output_aggregator,
+            lane_output_aggregator=self.lane_output_aggregator,
         )
 
     def sample_tokens(  # type: ignore[override]
@@ -349,6 +384,8 @@ class MultiprocExecutor(Executor):
             non_block=non_block,
             timeout=envs.VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS,
             kv_output_aggregator=self.kv_output_aggregator,
+            ec_output_aggregator=self.ec_output_aggregator,
+            lane_output_aggregator=self.lane_output_aggregator,
         )
 
     def execute_dummy_batch(self) -> None:
@@ -369,9 +406,11 @@ class MultiprocExecutor(Executor):
         non_block: bool = False,
         unique_reply_rank: int | None = None,
         kv_output_aggregator: KVOutputAggregator | None = None,
+        ec_output_aggregator: ECOutputAggregator | None = None,
+        lane_output_aggregator: LaneReportAggregator | None = None,
     ) -> Any:
-        """Returns single result if unique_reply_rank and/or kv_output_aggregator
-        is provided, otherwise list."""
+        """Returns single result if unique_reply_rank and/or an output
+        aggregator is provided, otherwise list."""
         assert self.rpc_broadcast_mq is not None, (
             "collective_rpc should not be called on follower node"
         )
@@ -381,11 +420,29 @@ class MultiprocExecutor(Executor):
         deadline = None if timeout is None else time.monotonic() + timeout
         kwargs = kwargs or {}
 
-        if kv_output_aggregator is not None:
-            output_rank = None
-            aggregate: Callable[[Any], Any] = partial(
-                kv_output_aggregator.aggregate, output_rank=unique_reply_rank or 0
+        aggregators = [
+            a
+            for a in (
+                kv_output_aggregator,
+                ec_output_aggregator,
+                lane_output_aggregator,
             )
+            if a
+        ]
+        aggregate: Callable[[Any], Any]
+        if aggregators:
+            output_rank = None
+
+            def _aggregate(outputs: Any) -> Any:
+                # Each aggregator merges its own connector's output onto
+                # outputs[output_rank] in place and returns it, so chaining is safe.
+                rank = unique_reply_rank or 0
+                result = outputs[rank]
+                for a in aggregators:
+                    result = a.aggregate(outputs, output_rank=rank)
+                return result
+
+            aggregate = _aggregate
         else:
             output_rank = unique_reply_rank
             aggregate = lambda x: x
@@ -927,7 +984,9 @@ class WorkerProc:
 
         def signal_handler(signum, frame):
             nonlocal shutdown_signal
-            if not shutdown_requested.is_set():
+            # Pipe EOF cannot wake a remote reader. TERM must still interrupt
+            # its receive, even if the pipe monitor has requested shutdown.
+            if shutdown_signal is None:
                 shutdown_signal = signum
                 shutdown_requested.set()
                 raise SystemExit()
@@ -935,6 +994,8 @@ class WorkerProc:
         # Either SIGTERM or SIGINT will terminate the worker
         signal.signal(signal.SIGTERM, signal_handler)
         signal.signal(signal.SIGINT, signal_handler)
+        # Before the worker allocates.
+        set_malloc_mmap_threshold(envs.VLLM_WORKER_MALLOC_MMAP_THRESHOLD)
 
         worker = None
         worker_failed = False
@@ -977,6 +1038,12 @@ class WorkerProc:
                 numa_utils.log_current_affinity_state(f"Worker_{worker.rank}")
 
             worker.monitor_death_pipe(death_pipe, shutdown_requested)
+            # Only local readers can wake an idle receive on death-pipe EOF.
+            # Keep the startup and remote follower TERM fallback. Local
+            # workers stay available when the Core gets a process-group signal.
+            if death_pipe is not None and kwargs.get("input_shm_handle") is not None:
+                signal.signal(signal.SIGTERM, signal.SIG_IGN)
+                signal.signal(signal.SIGINT, signal.SIG_IGN)
 
             # Send READY once we know everything is loaded
             ready_writer.send(
@@ -990,8 +1057,12 @@ class WorkerProc:
             # Ensure message queues are ready. Will deadlock if re-ordered.
             # Must be kept consistent with the Executor
             if worker.rpc_broadcast_mq is not None:
-                worker.rpc_broadcast_mq.wait_until_ready()
-            worker.worker_response_mq.wait_until_ready()
+                worker.rpc_broadcast_mq.wait_until_ready(
+                    should_abort=shutdown_requested.is_set
+                )
+            worker.worker_response_mq.wait_until_ready(
+                should_abort=shutdown_requested.is_set
+            )
             ready_writer.close()
             ready_writer = None
 
@@ -1007,15 +1078,10 @@ class WorkerProc:
             # which triggers system shutdown.
             # TODO(rob): handle case where the MQ itself breaks.
 
-            # Death-pipe shutdown wakes a local MQ reader with this specific
-            # cancellation. Other startup/peer/runtime errors remain failures
-            # even when the subsequent resource cleanup completes normally.
+            # Death-pipe shutdown cancels MQ waits with a specific error.
+            # Other startup/peer/runtime errors remain failures even when
+            # the subsequent resource cleanup completes normally.
             exit_was_requested = shutdown_requested.is_set()
-
-            # The parent sends a SIGTERM to all worker processes if
-            # any worker dies. Set this value so we don't re-throw
-            # SystemExit() to avoid zmq exceptions in __del__.
-            shutdown_requested.set()
 
         except SystemExit as e:
             retained_errors.append(e)
@@ -1023,6 +1089,8 @@ class WorkerProc:
             raise e
 
         finally:
+            signal.signal(signal.SIGTERM, signal.SIG_IGN)
+            signal.signal(signal.SIGINT, signal.SIG_IGN)
             try:
                 if worker is not None and getattr(
                     worker, "_death_pipe_shutdown_started", False
@@ -1041,19 +1109,19 @@ class WorkerProc:
                     if isinstance(terminal_error, SystemExit):
                         logger.warning("WorkerProc was terminated")
                     else:
-                        worker_failed = ready_writer is not None or not (
+                        worker_failed = not (
                             exit_was_requested
                             and isinstance(terminal_error, RuntimeError)
                             and str(terminal_error) == "cancelled"
                         )
-                        if ready_writer is not None:
+                        if ready_writer is not None and worker_failed:
                             logger.error(
                                 "WorkerProc failed to start.", exc_info=terminal_error
                             )
-                        elif exit_was_requested:
-                            logger.info("WorkerProc shutting down.")
-                        else:
+                        elif worker_failed:
                             logger.error("WorkerProc failed.", exc_info=terminal_error)
+                        else:
+                            logger.info("WorkerProc shutting down.")
                 if shutdown_signal == signal.SIGTERM:
                     get_watch_dog().handle_failure("SIGTERM")
                 if worker is not None:

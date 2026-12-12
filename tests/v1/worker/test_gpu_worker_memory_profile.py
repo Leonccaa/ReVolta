@@ -30,6 +30,8 @@ class _FakeRunner:
         self._device = device
         self.calls = 0
         self.graph_calls = 0
+        self.encoder_profile_peak = 0
+        self.decoder_activation_peak = 256 * MiB
         self._kept: list[torch.Tensor] = []
 
     def profile_run(self) -> None:

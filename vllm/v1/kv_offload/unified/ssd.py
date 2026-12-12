@@ -141,9 +141,12 @@ class UnitSsdStore:
         self.uncommitted_bytes: dict[str, int] = {}
         self._over_budget_since: float | None = None
         self._over_budget_s = 0.0
-        self.read_budget_bytes = ssd.page_bytes * ssd.options["prefetch_max_inflight"]
+        # Express the read quotas in full rows, charging half rows by actual size.
+        self.read_budget_bytes = (
+            ssd.component_page_bytes * ssd.options["prefetch_max_inflight"]
+        )
         self.request_read_bytes = (
-            ssd.page_bytes * ssd.options["prefetch_max_per_request"]
+            ssd.component_page_bytes * ssd.options["prefetch_max_per_request"]
         )
         self._owner = -(10**12)
         self._advancing = False
@@ -170,7 +173,7 @@ class UnitSsdStore:
             self.units,
             self.obligations,
             window_s=max(0, window - opts["shutdown_io_grace_s"]),
-            io_bytes=ssd.page_bytes * opts["max_pending_blocks"],
+            io_bytes=ssd.component_page_bytes * opts["max_pending_blocks"],
             initial_rate=opts["write_bytes_per_second"],
             floor_rate=min(16 << 20, opts["write_bytes_per_second"]),
             clock=ssd.clock,
@@ -178,7 +181,8 @@ class UnitSsdStore:
             and self.cache.max_size_bytes >= ssd.page_bytes,
             capacity_bytes=self.cache.max_size_bytes,
             eligible=lambda unit: len(unit.keys) + 1 <= self.cache.max_files
-            and len(unit.keys) * ssd.page_bytes + self.manifest_bytes(unit)
+            and sum(ssd.bytes_for_key(key) for key in unit.keys)
+            + self.manifest_bytes(unit)
             <= self.cache.max_size_bytes,
         )
         self.rebuild()
@@ -247,7 +251,7 @@ class UnitSsdStore:
             "kind": self.table.kind_for_key(key).value,
             "group": get_offload_group_idx(key),
             "format": "revolta-fs-page-v1",
-            "length": self.ssd.page_bytes,
+            "length": self.ssd.bytes_for_key(key),
             "crc32c": f"{identity[0]:08x}",
             "namespace": identity[1].hex(),
             "tier_key": identity[2].hex(),
@@ -335,7 +339,7 @@ class UnitSsdStore:
             else self.units.persistence_obligations(unit.uid)[0]
         )
         result: dict[Obligation, int] = {
-            ("component", k): self.ssd.page_bytes for k in missing
+            ("component", k): self.ssd.bytes_for_key(k) for k in missing
         }
         if not self.manifest_ok(unit):
             result["manifest", (unit.uid, unit.gen)] = self.manifest_bytes(unit)
@@ -474,7 +478,7 @@ class UnitSsdStore:
             if (
                 desc["kind"] != self.table.kind_for_key(key).value
                 or desc["group"] != get_offload_group_idx(key)
-                or desc["length"] != self.ssd.page_bytes
+                or desc["length"] != self.ssd.bytes_for_key(key)
                 or desc["format"] != "revolta-fs-page-v1"
             ):
                 raise ValueError("Manifest component format mismatch")
@@ -694,7 +698,7 @@ class UnitSsdStore:
             for k in inventory
             if (c := self.units.components.get(k)) is not None and c.cpu is not None
         }
-        cost = sum(self.table.reclaimable(self.table.get(h)) for h in handles)
+        cost = sum(self.table.reclaimable_slots(self.table.get(h)) for h in handles)
         if cost > self.table.net_headroom():
             return
         owner, pins = self.owner(), ExitStack()
@@ -722,6 +726,8 @@ class UnitSsdStore:
         job_id = self.ssd._next_job
         self.manifest_jobs[job_id] = txn
         self.ssd._inflight_stores += 1
+        self.ssd._inflight_write_bytes += self.ssd.page_bytes
+        self.ssd._pending_write_bytes += self.ssd.page_bytes
         task = functools.partial(self._delete_manifests, txn)
         self.ssd._tier._pool.enqueue_store(job_id, 1, [task], n_blocks=1)
 
@@ -840,9 +846,11 @@ class UnitSsdStore:
             handles[key] = handle
             missing.add(key)
         cost = sum(
-            self.table.reclaimable(self.table.get(h)) for h in set(handles.values())
+            self.table.reclaimable_slots(self.table.get(h))
+            for h in set(handles.values())
         )
-        if missing and self.credit.q_eff < self.ssd.page_bytes:
+        reservation = {paths[k]: self.ssd.bytes_for_key(k) for k in missing}
+        if any(size > self.credit.q_eff for size in reservation.values()):
             self.events["write_no_io_budget"] += 1
             return False
         if cost > (self.table.net_headroom() if headroom is None else headroom):
@@ -854,7 +862,6 @@ class UnitSsdStore:
         for path in paths.values():
             pins.enter_context(self.cache.read(path))
         manifest_path = self.manifest_path(unit)
-        reservation = {paths[k]: self.ssd.page_bytes for k in missing}
         reservation[manifest_path] = self.manifest_bytes(unit)
         if not self.reserve(reservation, set(paths.values())):
             pins.close()
@@ -893,7 +900,7 @@ class UnitSsdStore:
             # The transaction keeps this reservation and source pin until
             # every page receipt and its manifest have retired.
             return True
-        if not self.reserve({path: self.ssd.page_bytes}, {path}):
+        if not self.reserve({path: job.page_bytes}, {path}):
             return False
         self.single_claims[job.job_id] = path
         return True
@@ -911,14 +918,14 @@ class UnitSsdStore:
             except ValueError:
                 success = False
         if success and key is not None and not job.loading:
-            self.uncommitted_bytes[self.path(key)] = self.ssd.page_bytes
+            self.uncommitted_bytes[self.path(key)] = job.page_bytes
             if self.flushing:
                 guaranteed = any(
                     txn.uid in self._flush_guaranteed and key in txn.missing
                     for txn in self.writes.values()
                 )
                 if not guaranteed:
-                    self._flush_best_effort_bytes += self.ssd.page_bytes
+                    self._flush_best_effort_bytes += job.page_bytes
         for txn in tuple(self.writes.values()):
             matches = [k for k, j in txn.active.items() if j == job.job_id]
             for k in matches:
@@ -932,7 +939,7 @@ class UnitSsdStore:
                 del prefetch.active[k]
                 prefetch.failed |= not success
                 if success:
-                    self.events["prefetch_verified_bytes"] += self.ssd.page_bytes
+                    self.events["prefetch_verified_bytes"] += job.page_bytes
         if not job.loading and key is not None:
             component = self.units.components.get(key)
             # An active unit write keeps its complete obligation until commit.
@@ -980,10 +987,11 @@ class UnitSsdStore:
                 ):
                     continue
                 if not txn.failed:
-                    limit = min(
-                        self.ssd._max_pending, self.credit.q_eff // self.ssd.page_bytes
-                    )
-                    if txn.remaining and self.ssd._store_jobs() >= limit:
+                    if txn.remaining and (
+                        self.ssd._store_jobs() >= self.ssd._max_pending
+                        or self.ssd._pending_write_bytes + self.ssd.page_bytes
+                        > self.credit.q_eff
+                    ):
                         continue
                     for key in tuple(txn.remaining):
                         if key in txn.active:
@@ -996,11 +1004,12 @@ class UnitSsdStore:
                         if existing is not None:
                             txn.active[key] = existing
                             continue
-                        limit = min(
-                            self.ssd._max_pending,
-                            self.credit.q_eff // self.ssd.page_bytes,
-                        )
-                        if self.ssd._store_jobs() >= limit:
+                        if (
+                            self.ssd._store_jobs() >= self.ssd._max_pending
+                            or self.ssd._pending_write_bytes
+                            + txn.reservation[txn.paths[key]]
+                            > self.credit.q_eff
+                        ):
                             break
                         job = self.ssd._new_job(self.table.get(handle), False)
                         txn.active[key] = job.job_id
@@ -1019,10 +1028,10 @@ class UnitSsdStore:
             self._advancing = False
 
     def _submit_manifest(self, txn: WriteTxn, unit: Unit) -> None:
-        limit = min(self.ssd._window, self.credit.q_eff // self.ssd.page_bytes)
         if (
-            self.ssd._inflight_stores >= limit
+            self.ssd._inflight_stores >= self.ssd._window
             or self.ssd._store_jobs() >= self.ssd._max_pending
+            or self.ssd._inflight_write_bytes + self.ssd.page_bytes > self.credit.q_eff
         ):
             return
         txn.manifest = self.document(unit)
@@ -1036,6 +1045,8 @@ class UnitSsdStore:
         txn.manifest_job = job_id
         self.manifest_jobs[job_id] = txn
         self.ssd._inflight_stores += 1
+        self.ssd._inflight_write_bytes += self.ssd.page_bytes
+        self.ssd._pending_write_bytes += self.ssd.page_bytes
         task = functools.partial(
             self._write_manifest,
             txn.manifest_path,
@@ -1054,6 +1065,8 @@ class UnitSsdStore:
         if txn is None:
             return
         self.ssd._inflight_stores -= 1
+        self.ssd._inflight_write_bytes -= self.ssd.page_bytes
+        self.ssd._pending_write_bytes -= self.ssd.page_bytes
         if isinstance(txn, DeleteTxn):
             self._supersede_done(txn, success)
             return
@@ -1087,7 +1100,8 @@ class UnitSsdStore:
             if self.flushing:
                 if txn.uid in self._flush_guaranteed:
                     objects = {
-                        b"k" + bytes(k): self.ssd.page_bytes for k in txn.missing
+                        b"k" + bytes(k): txn.reservation[txn.paths[k]]
+                        for k in txn.missing
                     }
                     objects[b"m" + txn.manifest_path.encode()] = txn.reservation[
                         txn.manifest_path
@@ -1222,22 +1236,25 @@ class UnitSsdStore:
                 borrowed.add(key)
             else:
                 handles[key] = handle
-        cost = len(missing) + sum(
-            self.table.reclaimable(self.table.get(h)) for h in handles.values()
-        )
-        if self.table.net_headroom() < cost:
-            pins.close()
-            self.events["prefetch_no_headroom"] += 1
-            return False
+        kinds = tuple(self.table.kind_for_key(key) for key in missing)
+        # Pin resident sources before the ledger measures headroom and reclaims
+        # retired history bindings for the missing pages.
         for handle in handles.values():
             self.table.pin(handle, owner)
         ledger = self.table.reservation_ledger
-        fresh = ledger.reserve_frames(len(missing), "unit_prefetch", writeback=False)
+        fresh = ledger.reserve_frames(
+            len(missing), "unit_prefetch", writeback=False, kinds=kinds
+        )
         if fresh is None:
+            no_headroom = self.table.net_headroom() < sum(
+                self.table.page_slots(kind) for kind in kinds
+            )
             for handle in handles.values():
                 self.table.release(handle, owner)
             pins.close()
-            self.events["prefetch_reservation_failed"] += 1
+            self.events[
+                "prefetch_no_headroom" if no_headroom else "prefetch_reservation_failed"
+            ] += 1
             return False
         for key, handle in zip(missing, fresh):
             self.table.install_loading(handle, key)
@@ -1271,10 +1288,11 @@ class UnitSsdStore:
     def advance_prefetches(self) -> None:
         inflight_by_request: Counter[str] = Counter()
         for current in self.prefetches.values():
+            active_bytes = sum(self.ssd.bytes_for_key(key) for key in current.active)
             for req_id in current.waiters:
-                inflight_by_request[req_id] += len(current.active) * self.ssd.page_bytes
+                inflight_by_request[req_id] += active_bytes
         share = max(
-            self.ssd.page_bytes,
+            self.ssd.component_page_bytes,
             min(
                 self.request_read_bytes,
                 self.read_budget_bytes
@@ -1311,22 +1329,25 @@ class UnitSsdStore:
             if not txn.waiters:
                 txn.failed = True
             if not txn.failed:
-                while (
-                    txn.pending
-                    and (len(txn.active) + 1) * self.ssd.page_bytes <= share
-                    and (self.ssd._inflight_loads + 1) * self.ssd.page_bytes
-                    <= self.read_budget_bytes
-                    and all(
-                        inflight_by_request[req_id] + self.ssd.page_bytes
-                        <= self.request_read_bytes
-                        for req_id in txn.waiters
-                    )
-                ):
-                    key = txn.pending.pop(0)
+                active_bytes = sum(self.ssd.bytes_for_key(key) for key in txn.active)
+                while txn.pending:
+                    key = txn.pending[0]
+                    size = self.ssd.bytes_for_key(key)
+                    if (
+                        active_bytes + size > share
+                        or self.ssd._inflight_read_bytes + size > self.read_budget_bytes
+                        or any(
+                            inflight_by_request[req_id] + size > self.request_read_bytes
+                            for req_id in txn.waiters
+                        )
+                    ):
+                        break
+                    txn.pending.pop(0)
                     job = self.ssd._new_job(self.table.get(txn.handles[key]), True)
                     txn.active[key] = job.job_id
+                    active_bytes += size
                     for req_id in txn.waiters:
-                        inflight_by_request[req_id] += self.ssd.page_bytes
+                        inflight_by_request[req_id] += size
                     # The next admission starts with another pending unit.
                     self.prefetches.pop(txn.uid)
                     self.prefetches[txn.uid] = txn
@@ -1398,9 +1419,7 @@ class UnitSsdStore:
                 self.credit.rate,
             )
         now = self.ssd.clock()
-        over_budget = (
-            self.ssd._inflight_stores * self.ssd.page_bytes > self.credit.q_eff
-        )
+        over_budget = self.ssd._inflight_write_bytes > self.credit.q_eff
         if over_budget and self._over_budget_since is None:
             self._over_budget_since = now
             self.events["over_budget_events"] += 1
@@ -1521,7 +1540,8 @@ class UnitSsdStore:
         writable_oldest = 0.0
         writable_bytes = 0
         for page in dirty_pages:
-            dirty_by_kind[f"dirty_{page.kind.value}_bytes"] += self.ssd.page_bytes
+            page_bytes = self.ssd.bytes_for_kind(page.kind)
+            dirty_by_kind[f"dirty_{page.kind.value}_bytes"] += page_bytes
             age = max(0.0, now - self.dirty_since[page.handle])
             component = self.units.components.get(page.key)
             variants = (
@@ -1568,25 +1588,25 @@ class UnitSsdStore:
                 )
             else:
                 category = "ready_unqueued"
-            classified[f"dirty_{category}_bytes"] += self.ssd.page_bytes
+            classified[f"dirty_{category}_bytes"] += page_bytes
             oldest_key = f"dirty_{category}_oldest_age_s"
             classified[oldest_key] = max(classified[oldest_key], age)
             if eligible and writable:
-                writable_bytes += self.ssd.page_bytes
+                writable_bytes += page_bytes
                 writable_oldest = max(writable_oldest, age)
         referenced = {self.path(k) for k in recoverable} | set(
             self.manifest_paths.values()
         )
         pages = tuple(self.cache._pages.items())
-        current_roots = tuple(
-            path + os.sep
-            for path in (
-                f"{self.ssd._tier.file_mapper.base_path}_r"
-                f"{self.ssd._tier.file_mapper.rank}",
-                f"{self.ssd._component_tier.file_mapper.base_path}_r"
-                f"{self.ssd._component_tier.file_mapper.rank}",
-                self.directory,
-            )
+
+        def tier_root(tier) -> str:
+            mapper = tier.file_mapper
+            return f"{mapper.base_path}_r{mapper.rank}{os.sep}"
+
+        main_root = tier_root(self.ssd._tier)
+        component_roots = (
+            tier_root(self.ssd._component_tier),
+            self.directory + os.sep,
         )
         orphans: Counter[str] = Counter()
         for path, size in pages:
@@ -1594,21 +1614,27 @@ class UnitSsdStore:
                 orphans["ssd_temporary_bytes"] += size
             elif path not in referenced:
                 orphans["ssd_orphan_bytes"] += size
-                category = (
-                    "current_namespace_no_manifest"
-                    if path.startswith(current_roots)
-                    else "old_namespace_referenced"
-                    if self.cache._pins.get(path) or path in self.cache._writing
-                    else "old_namespace_zero_ref"
-                )
-                orphans[f"ssd_orphan_{category}_bytes"] += size
+                # Single MAIN pages stay readable and are evicted first;
+                # unreferenced component files are unreadable after restart.
+                if path.startswith(main_root):
+                    orphans["ssd_unmanifested_main_bytes"] += size
+                elif path.startswith(component_roots):
+                    orphans["ssd_unreferenced_component_bytes"] += size
+                elif self.cache._pins.get(path) or path in self.cache._writing:
+                    orphans["ssd_orphan_old_namespace_referenced_bytes"] += size
+                else:
+                    orphans["ssd_orphan_old_namespace_zero_ref_bytes"] += size
+        orphans["ssd_orphan_current_namespace_no_manifest_bytes"] = (
+            orphans["ssd_unmanifested_main_bytes"]
+            + orphans["ssd_unreferenced_component_bytes"]
+        )
         return {
             **self.credit.snapshot(),
             **self.events,
             "manifests": len(self.manifests),
-            "recoverable_bytes": len(recoverable) * self.ssd.page_bytes,
-            "total_dirty_bytes": len(dirty_pages) * self.ssd.page_bytes,
-            "total_unpersisted_physical_bytes": len(dirty_pages) * self.ssd.page_bytes,
+            "recoverable_bytes": sum(self.ssd.bytes_for_key(k) for k in recoverable),
+            "total_dirty_bytes": sum(dirty_by_kind.values()),
+            "total_unpersisted_physical_bytes": sum(dirty_by_kind.values()),
             "oldest_unpersisted_physical_age_s": now
             - min(self.dirty_since.values(), default=now),
             "oldest_dirty_age_s": now - min(self.dirty_since.values(), default=now),
@@ -1627,10 +1653,12 @@ class UnitSsdStore:
                     "ssd_orphan_old_namespace_zero_ref_bytes",
                     "ssd_orphan_old_namespace_referenced_bytes",
                     "ssd_orphan_current_namespace_no_manifest_bytes",
+                    "ssd_unmanifested_main_bytes",
+                    "ssd_unreferenced_component_bytes",
                 )
             },
-            "ssd_inflight_write_bytes": self.ssd._inflight_stores * self.ssd.page_bytes,
-            "ssd_inflight_read_bytes": self.ssd._inflight_loads * self.ssd.page_bytes,
+            "ssd_inflight_write_bytes": self.ssd._inflight_write_bytes,
+            "ssd_inflight_read_bytes": self.ssd._inflight_read_bytes,
             "prefetch_budget_bytes": self.read_budget_bytes,
             "write_transactions": len(self.writes),
             "max_write_transactions": self.max_write_transactions,
@@ -1645,7 +1673,7 @@ class UnitSsdStore:
             ),
             "file_io_refs": len(self.ssd._jobs) + len(self.manifest_jobs),
             "over_budget_inflight_bytes": max(
-                0, self.ssd._inflight_stores * self.ssd.page_bytes - self.credit.q_eff
+                0, self.ssd._inflight_write_bytes - self.credit.q_eff
             ),
             "over_budget_duration_s": self._over_budget_s
             + (
@@ -1811,7 +1839,7 @@ class UnitSsdStore:
                     if page.key is not None
                     else ("unpublished", page.handle)
                 )
-                outstanding[identity] = self.ssd.page_bytes
+                outstanding[identity] = self.ssd.bytes_for_kind(page.kind)
         report.unfinished_bytes = sum(outstanding.values())
         report.flush_elapsed_s = self.ssd.clock() - started
         self.ssd._report, self.ssd._phase = None, "done"

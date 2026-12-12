@@ -92,6 +92,43 @@ def inject_qwen_xml_response_format_hint(messages: list[Any], hint: str) -> list
     return [{"role": "system", "content": hint}, *messages]
 
 
+def has_qwen_xml_tool_json_union(
+    request: ChatCompletionRequest | ResponsesRequest,
+) -> bool:
+    if (
+        not isinstance(request, ChatCompletionRequest)
+        or request.tool_choice != "auto"
+        or request.use_beam_search
+    ):
+        return False
+    params = request.structured_outputs
+    if params is None or params.structural_tag is None:
+        return False
+
+    # The response format was cleared when the union was installed. Read the
+    # grammar's outer sequence, skipping its reasoning prefix if present.
+    tag_format = json.loads(params.structural_tag).get("format")
+    match tag_format:
+        case {"type": "sequence", "elements": [{"type": "sequence"}, body]}:
+            tag_format = body
+    match tag_format:
+        case {
+            "type": "sequence",
+            "elements": [
+                {"type": "optional"},
+                {
+                    "type": "or",
+                    "elements": [
+                        {"type": "tags_with_separator"},
+                        {"type": "json_schema"},
+                    ],
+                },
+            ],
+        }:
+            return True
+    return False
+
+
 def adjust_qwen_xml_tool_request(
     request: ChatCompletionRequest | ResponsesRequest,
     logger: Logger,

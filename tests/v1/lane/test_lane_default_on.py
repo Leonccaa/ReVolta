@@ -133,6 +133,85 @@ def test_kv_cache_configs_drop_the_lane_when_short(
 
 
 @pytest.mark.parametrize(
+    "from_lane, restart",
+    [
+        # The main step came from the lane: restart the workers without it.
+        (True, True),
+        # A given max_num_scheduled_tokens: the step stays, no restart.
+        (False, False),
+    ],
+)
+def test_default_lane_short_restarts_multiproc_workers(monkeypatch, from_lane, restart):
+    from vllm.v1.engine import core
+    from vllm.v1.executor.multiproc_executor import MultiprocExecutor
+
+    tries: list[list[int]] = []
+
+    def get_kv_cache_configs(vllm_config, specs, available):
+        tries.append(list(available))
+        if min(available) < 400:
+            raise ValueError("not enough KV cache memory")
+        return ["kv"] * len(available)
+
+    class Workers(_Executor, MultiprocExecutor):
+        def __init__(self, without_lane):
+            _Executor.__init__(self, without_lane)
+
+        def shutdown(self):
+            self.calls.append("shutdown")
+
+        def get_kv_cache_specs(self):
+            return ["spec", "spec"]
+
+        def determine_available_memory(self):
+            self.calls.append("determine_available_memory")
+            return [600, 600]
+
+    monkeypatch.setattr(core, "get_kv_cache_configs", get_kv_cache_configs)
+    engine = object.__new__(core.EngineCore)
+    engine.model_executor = old = Workers([500, 500])
+    lane = SimpleNamespace(
+        enabled=True, enabled_by_default=True, _scheduled_tokens_from_lane=from_lane
+    )
+    config = SimpleNamespace(
+        prefill_lane_config=lane,
+        cache_config=SimpleNamespace(kv_cache_memory_bytes=None),
+        model_config=SimpleNamespace(max_model_len=1000),
+        scheduler_config=SimpleNamespace(max_num_scheduled_tokens=1760),
+    )
+
+    def drop_prefill_lane_step():
+        lane.enabled = False
+        config.scheduler_config.max_num_scheduled_tokens = 8192
+
+    config.drop_prefill_lane_step = drop_prefill_lane_step
+    made = []
+
+    def make_executor(cls):
+        made.append(cls)
+        return Workers([0, 0])
+
+    engine._make_executor = make_executor
+
+    assert engine._kv_cache_configs_without_lane_if_needed(
+        config, [None, None], [200, 200]
+    ) == ["kv", "kv"]
+    assert lane.enabled is False
+    if restart:
+        assert old.calls == ["prefill_lane_running", "shutdown"]
+        assert made == [Workers]
+        assert engine.model_executor.calls == ["determine_available_memory"]
+        assert tries == [[200, 200], [600, 600]]
+        assert engine.available_gpu_memory_for_kv_cache == 600
+        assert config.scheduler_config.max_num_scheduled_tokens == 8192
+    else:
+        assert old.calls == ["prefill_lane_running", "drop_prefill_lane"]
+        assert made == []
+        assert tries == [[200, 200], [500, 500]]
+        assert config.scheduler_config.max_num_scheduled_tokens == 1760
+
+
+@pytest.mark.parametrize(
     "fixed, expected",
     [
         (

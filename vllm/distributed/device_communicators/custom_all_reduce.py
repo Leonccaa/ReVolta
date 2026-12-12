@@ -290,8 +290,8 @@ def _sm70_hc_ll_requested() -> bool:
     ):
         return False
     from vllm.config import get_current_vllm_config_or_none
-    from vllm.config.vllm import _is_sm70_qwen38_decode_compile_contract
     from vllm.model_executor.models.config import sm70_flash_next_batch_qualified
+    from vllm.revolta_profiles.qwen_qsa import _is_sm70_qwen38_decode_compile_contract
 
     config = get_current_vllm_config_or_none()
     if config is None:

@@ -4444,7 +4444,8 @@ environment_variables: dict[str, Callable[[], Any]] = {
         ),
         automatic_conditions=(
             (
-                "vllm/config/vllm.py:_apply_sm70_qwen38_decode_defaults sets '1' "
+                "vllm/revolta_profiles/qwen_qsa.py:"
+                "_apply_sm70_qwen38_decode_defaults sets '1' "
                 "when name not in os.environ; automatic defaults apply only when "
                 "the environment override is absent."
             ),
@@ -4470,7 +4471,8 @@ environment_variables: dict[str, Callable[[], Any]] = {
         ),
         automatic_conditions=(
             (
-                "vllm/config/vllm.py:_apply_sm70_qwen38_decode_defaults sets '1' "
+                "vllm/revolta_profiles/qwen_qsa.py:"
+                "_apply_sm70_qwen38_decode_defaults sets '1' "
                 "when name not in os.environ; automatic defaults apply only when "
                 "the environment override is absent."
             ),
@@ -5188,7 +5190,8 @@ environment_variables: dict[str, Callable[[], Any]] = {
         ),
         automatic_conditions=(
             (
-                "vllm/config/vllm.py:_apply_sm70_qwen38_decode_defaults sets '1' "
+                "vllm/revolta_profiles/qwen_qsa.py:"
+                "_apply_sm70_qwen38_decode_defaults sets '1' "
                 "when name not in os.environ; automatic defaults apply only when "
                 "the environment override is absent."
             ),
@@ -8977,7 +8980,8 @@ environment_variables: dict[str, Callable[[], Any]] = {
         ),
         automatic_conditions=(
             (
-                "vllm/config/vllm.py:_apply_sm70_qwen38_decode_defaults sets '1' "
+                "vllm/revolta_profiles/qwen_qsa.py:"
+                "_apply_sm70_qwen38_decode_defaults sets '1' "
                 "when name not in os.environ; automatic defaults apply only when "
                 "the environment override is absent."
             ),
@@ -13060,7 +13064,8 @@ environment_variables: dict[str, Callable[[], Any]] = {
             "vllm/revolta_profiles enables the AWQ+DFlash2 "
             "profile setting under the conditions above. Other TP4 profile "
             "configurations receive '0'.",
-            "vllm/config/vllm.py:_apply_sm70_qwen38_decode_defaults can enable "
+            "vllm/revolta_profiles/qwen_qsa.py:"
+            "_apply_sm70_qwen38_decode_defaults can enable "
             "overlap for eligible decode with expert parallelism and DBO disabled "
             "when the environment value is still unset.",
         ),
@@ -13275,7 +13280,8 @@ environment_variables: dict[str, Callable[[], Any]] = {
         ),
         automatic_conditions=(
             (
-                "vllm/config/vllm.py:_apply_sm70_qwen38_hybrid_ple_defaults sets '1' "
+                "vllm/revolta_profiles/qwen_qsa.py:"
+                "_apply_sm70_qwen38_hybrid_ple_defaults sets '1' "
                 "when owner policy; automatic defaults apply only when the "
                 "environment override is absent."
             ),
@@ -16068,7 +16074,8 @@ environment_variables: dict[str, Callable[[], Any]] = {
         ),
         automatic_conditions=(
             (
-                "vllm/config/vllm.py:_apply_sm70_qwen38_hybrid_ple_defaults sets "
+                "vllm/revolta_profiles/qwen_qsa.py:"
+                "_apply_sm70_qwen38_hybrid_ple_defaults sets "
                 "'1' when owner policy; automatic defaults apply only when the "
                 "environment override is absent."
             ),
@@ -16093,7 +16100,8 @@ environment_variables: dict[str, Callable[[], Any]] = {
         ),
         automatic_conditions=(
             (
-                "vllm/config/vllm.py:_apply_sm70_qwen38_hybrid_ple_defaults sets "
+                "vllm/revolta_profiles/qwen_qsa.py:"
+                "_apply_sm70_qwen38_hybrid_ple_defaults sets "
                 "'1' when owner policy; automatic defaults apply only when the "
                 "environment override is absent."
             ),

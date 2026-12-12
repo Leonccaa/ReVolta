@@ -1092,7 +1092,9 @@ def _plan_for(prefix: str, shape: tuple[int, int]) -> _GemvPlan | None:
 def _exact_runtime_contract(vllm_config=None) -> bool:
     try:
         config = vllm_config or get_current_vllm_config()
-        from vllm.config.vllm import _is_sm70_qwen38_decode_compile_contract
+        from vllm.revolta_profiles.qwen_qsa import (
+            _is_sm70_qwen38_decode_compile_contract,
+        )
 
         return _is_sm70_qwen38_decode_compile_contract(
             config.model_config, config.speculative_config, config.parallel_config

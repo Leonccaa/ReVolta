@@ -909,6 +909,146 @@ def test_sm70_layered_context_k_norm_uses_each_weight_row():
     torch.testing.assert_close(actual, expected, rtol=0, atol=0)
 
 
+def test_qwen4_context_projection_tp4(monkeypatch):
+    import vllm.distributed.parallel_state as ps
+    from vllm.config.sm70_dflash2 import SM70_DFLASH2_LEGACY_FIELDS, Sm70DFlash2Config
+    from vllm.model_executor.layers.linear import ColumnParallelLinear, ReplicatedLinear
+    from vllm.model_executor.layers.utils import default_unquantized_gemm
+
+    monkeypatch.setattr(
+        "vllm.model_executor.layers.linear.dispatch_unquantized_gemm",
+        lambda: default_unquantized_gemm,
+    )
+    model = _bare_dflash2_model()
+    policy = Sm70DFlash2Config(sharded_context_fc=True)
+    cfg = SimpleNamespace(
+        parallel_config=SimpleNamespace(tensor_parallel_size=4),
+        model_config=SimpleNamespace(dtype=torch.float16),
+        kernel_config=SimpleNamespace(sm70_nvlink_hc_active=True),
+        speculative_config=SimpleNamespace(sm70_dflash2=policy),
+    )
+    monkeypatch.setattr(
+        dflash2_model,
+        "current_platform",
+        SimpleNamespace(
+            is_cuda=lambda: True,
+            is_device_capability=(70).__eq__,
+        ),
+    )
+    main = SimpleNamespace(
+        unique_name="tp", world_size=4, rank_in_group=0, all_gather=Mock()
+    )
+    lane = SimpleNamespace(world_size=4, rank_in_group=0, all_gather=Mock())
+    monkeypatch.setattr(ps, "_TP", main)
+    monkeypatch.setattr(ps, "_TP_LANE", lane)
+    monkeypatch.setattr(ps, "_DCP", None)
+
+    def projection():
+        return model._make_context_projection(
+            vllm_config=cfg, input_size=10240, output_size=2048, prefix="model.fc"
+        )
+
+    assert policy.qwen4_sharded_context_fc is False
+    assert policy.qwen4_context_push is False
+    original = {
+        name: getattr(policy, name) for name in SM70_DFLASH2_LEGACY_FIELDS.values()
+    }
+    original["sharded_selector_codebook"] = True
+    assert policy.graph_options() == original
+    full = projection()
+    assert type(full) is ReplicatedLinear
+    assert list(full.state_dict()) == ["weight"]
+    policy.qwen4_context_push = True
+    assert type(projection()) is ReplicatedLinear
+    assert policy.graph_options() == original
+    policy.qwen4_context_push = False
+    policy.qwen4_sharded_context_fc = True
+    assert policy.graph_options() == {**original, "qwen4_sharded_context_fc": True}
+    main.rank_in_group = 3  # Compare both gather paths on the last shard.
+    plain = projection()
+    assert type(plain) is ColumnParallelLinear and plain.gather_output
+    policy.qwen4_context_push = True
+    assert policy.graph_options() == {**original, "qwen4_sharded_context_fc": True}
+    policy.sharded_context_fc = False
+    cfg.kernel_config.sm70_nvlink_hc_active = False
+    assert type(projection()) is ReplicatedLinear
+    cfg.kernel_config.sm70_nvlink_hc_active = True
+    cfg.model_config.dtype = torch.bfloat16
+    assert type(projection()) is ReplicatedLinear
+    cfg.model_config.dtype = torch.float16
+    cfg.parallel_config.tensor_parallel_size = 2
+    assert type(projection()) is ReplicatedLinear
+    cfg.parallel_config.tensor_parallel_size = 4
+
+    # Feed the same dense checkpoint tensor to the four real weight loaders.
+    gen = torch.Generator().manual_seed(184)
+    weight = torch.randn(2048, 10240, generator=gen, dtype=torch.float16).mul_(0.01)
+    x = torch.randn(3, 10240, generator=gen, dtype=torch.float16)
+    full.weight.weight_loader(full.weight, weight)
+    expected = full(x)
+    pieces = []
+    for rank, shard in enumerate(weight.chunk(4)):
+        main.rank_in_group = rank
+        layer = projection()
+        assert isinstance(layer, ColumnParallelLinear) and not layer.gather_output
+        assert list(layer.state_dict()) == ["weight"]
+        layer.weight.weight_loader(layer.weight, weight)
+        assert torch.equal(layer.weight, shard)
+        pieces.append(torch.nn.functional.linear(x, layer.weight))
+
+    def gather(local, dim):
+        assert dim == -1
+        torch.testing.assert_close(local, pieces[-1])
+        return torch.cat([*pieces[:-1], local], dim=dim)
+
+    from vllm.distributed.device_communicators import custom_all_reduce as car
+    from vllm.v1.lane.scope import RunnerScope, lane_scope
+
+    ca = car.CustomAllreduce.__new__(car.CustomAllreduce)
+    ca.disabled = False
+    ca._ptr = 0
+    ca.sm70_nvlink_tp4 = True
+    ca.sm70_tp4_push_buffer_ptrs = None
+    main.device_communicator = SimpleNamespace(ca_comm=ca)
+    main.all_gather.side_effect = lane.all_gather.side_effect = gather
+    lane.rank_in_group = main.rank_in_group
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
+
+    def push(ptr, src, dst):
+        torch.testing.assert_close(src.view(torch.float16), pieces[-1])
+        dst.view(torch.float16).copy_(torch.stack(pieces))
+
+    native = Mock(side_effect=push)
+    monkeypatch.setattr(car.ops, "sm70_tp4_push_allgather", native)
+    torch.testing.assert_close(layer(x), expected)  # no push buffer
+    main.all_gather.assert_called_once()
+    ca.sm70_tp4_push_buffer_ptrs = [1, 2, 3, 4]
+    # With push available, the sharding-only arm still gathers on the current group.
+    plain.weight.weight_loader(plain.weight, weight)
+    torch.testing.assert_close(plain(x), expected)
+    with lane_scope(RunnerScope("draft"), workspace_manager=Mock()):
+        torch.testing.assert_close(plain(x), expected)
+    assert main.all_gather.call_count == 2
+    lane.all_gather.assert_called_once()
+    lane.all_gather.reset_mock()
+    main.all_gather.reset_mock()
+    with lane_scope(RunnerScope("draft"), workspace_manager=Mock()):
+        torch.testing.assert_close(layer(x), expected)
+    main.all_gather.assert_not_called()
+    lane.all_gather.assert_called_once()
+    native.assert_not_called()
+    torch.testing.assert_close(layer(x), expected)
+    native.assert_called_once()
+    main.all_gather.assert_not_called()
+
+    main.all_gather.side_effect = lambda local, dim: torch.cat([local] * 4, dim=dim)
+    assert layer(x[:1].expand(257, -1)).shape == (257, 2048)
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: True)
+    assert layer(x).shape == expected.shape
+    assert main.all_gather.call_count == 2
+    native.assert_called_once()
+
+
 @pytest.mark.parametrize(("input_size", "output_size"), [(25600, 5120), (20480, 4096)])
 def test_sm70_tp4_shards_only_compatible_dflash2_context_projection(
     monkeypatch, input_size, output_size

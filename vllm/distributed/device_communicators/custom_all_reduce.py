@@ -1088,6 +1088,25 @@ class CustomAllreduce:
     def try_sm70_tp4_push_allgather(self, inp: torch.Tensor) -> torch.Tensor | None:
         if not self._can_sm70_tp4_push_allgather(inp):
             return None
+        return self._sm70_tp4_push_allgather(inp)
+
+    def try_sm70_dflash2_context_gather(self, inp: torch.Tensor) -> torch.Tensor | None:
+        """Gather Qwen4 draft FC columns before context graph replay."""
+        if (
+            self.disabled
+            or not self.sm70_nvlink_tp4
+            or self.sm70_tp4_push_buffer_ptrs is None
+            or inp.ndim != 2
+            or inp.shape[1] != 512
+            or not 1 <= inp.shape[0] <= 256
+            or inp.dtype != torch.float16
+            or torch.cuda.is_current_stream_capturing()
+        ):
+            return None
+        shards = self._sm70_tp4_push_allgather(inp.contiguous())
+        return shards.transpose(0, 1).reshape(inp.shape[0], 2048)
+
+    def _sm70_tp4_push_allgather(self, inp: torch.Tensor) -> torch.Tensor:
         out = torch.empty((4, *inp.shape), dtype=inp.dtype, device=inp.device)
         ops.sm70_tp4_push_allgather(
             self._ptr, inp.view(torch.uint8), out.view(torch.uint8)

@@ -1850,6 +1850,11 @@ class EngineArgs:
         """
         if self.speculative_config is None:
             return None
+        if revolta_hybrid_serving and self.speculative_config == {}:
+            logger.info(
+                "ReVolta: speculative decoding disabled by --speculative-config '{}'"
+            )
+            return None
 
         from vllm.config.dflash2_lookup import capture_lookup_source
 

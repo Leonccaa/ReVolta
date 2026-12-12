@@ -26,6 +26,7 @@ from vllm.engine import arg_utils
 from vllm.engine.arg_utils import EngineArgs
 from vllm.platforms.interface import DeviceCapability
 from vllm.platforms.sm70_interconnect import _InterconnectDecision
+from vllm.revolta_profiles import qwen_mtp
 from vllm.usage.usage_lib import UsageContext
 
 SNAPSHOT = Path(__file__).with_name("baseline_snapshot.json")
@@ -321,7 +322,28 @@ def evaluate(root, patch, case, *, env=None, **overrides):
     architecture, quant, method, width, placement, dtype, link, api = case
     family = MODELS[architecture]
     root = root / architecture / quant
-    target = write_config(root / "target", target_metadata(architecture, family, quant))
+    metadata = target_metadata(architecture, family, quant)
+    # Exercise the documented views for automatic MTP. Preserve the original
+    # explicit-draft fixtures, including mixed targets with BF16 draft experts.
+    if api and method == "none":
+        if family == "qwen4" and quant == "fp8":
+            metadata["quantization_config"] = {
+                **metadata["quantization_config"],
+                "modules_to_not_convert": ["mtp.layers.0.mlp.experts"],
+            }
+        if family == "qfn" and quant == "mixed":
+            config = metadata["quantization_config"]
+            metadata["quantization_config"] = {
+                **config,
+                "quantized_layers": {
+                    **config["quantized_layers"],
+                    "mtp.layers.0.mlp.experts": {
+                        "quant_algo": "W4A16_NVFP4",
+                        "group_size": 16,
+                    },
+                },
+            }
+    target = write_config(root / "target", metadata)
     spec = speculative_args(root, architecture, family, quant, method, width)
     kernel = {}
     if placement == "host":
@@ -389,6 +411,7 @@ def evaluate(root, patch, case, *, env=None, **overrides):
 
 def evaluate_matrix(root, patch):
     set_platform(patch)
+    patch.setattr(qwen_mtp, "_check_index", lambda *_: None)
     envs.disable_envs_cache()
     skipped: Counter[str] = Counter()
     cases = {}

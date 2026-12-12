@@ -177,7 +177,11 @@ def add_interconnect_and_serving_defaults(
 
 
 def apply_serving_arguments(
-    engine_args: "EngineArgs", model_config: Any, ctx: "RevoltaProfileContext"
+    engine_args: "EngineArgs",
+    model_config: Any,
+    ctx: "RevoltaProfileContext",
+    *,
+    qwen4: bool,
 ) -> None:
     if not is_hybrid_serving(model_config, ctx):
         return
@@ -190,6 +194,50 @@ def apply_serving_arguments(
         and engine_args.enable_chunked_prefill is not False
     ):
         engine_args.max_num_batched_tokens = SERVING_MAX_NUM_BATCHED_TOKENS
+
+    if engine_args.speculative_config is not None:
+        return
+
+    from vllm import revolta_profile
+    from vllm.revolta_profiles.qwen_mtp import unavailable_reason
+
+    ec = engine_args.ec_transfer_config
+    reason: str | None
+    if engine_args.mm_encoder_only or (ec is not None and ec.is_encode_only):
+        reason = "encoder-only instances do not decode"
+    elif engine_args.pipeline_parallel_size != 1:
+        reason = "dynamic MTP requires one pipeline stage"
+    elif not engine_args.enable_prefix_caching or engine_args.mamba_cache_mode == "all":
+        reason = "dynamic MTP requires prefix caching and aligned Mamba state"
+    else:
+        reason = unavailable_reason(
+            model_config, engine_args.kv_cache_dtype, qwen4=qwen4
+        )
+    if reason:
+        logger.info("ReVolta: not enabling MTP automatically: %s", reason)
+        return
+
+    k = 3 if qwen4 else 4
+    spec: dict[str, Any] = {
+        "method": "mtp",
+        "revision": model_config.revision,
+        "num_speculative_tokens": k,
+        "draft_sample_method": "greedy",
+        "attention_backend": "FLASH_ATTN_V100",
+    }
+    if qwen4:
+        n = engine_args.max_num_seqs
+        spec["num_speculative_tokens_per_batch_size"] = [
+            (start, min(end, n), width)
+            for start, end, width in ((1, 1, 3), (2, 4, 2), (5, n, 1))
+            if start <= n
+        ]
+        if ctx.tensor_parallel_size == 2 and revolta_profile.has_nvfp4_weights(
+            model_config
+        ):
+            spec["use_local_argmax_reduction"] = False
+    engine_args.speculative_config = spec
+    logger.info("ReVolta: automatically enabling MTP%d per the serving guide", k)
 
 
 def speculative_config_defaults(

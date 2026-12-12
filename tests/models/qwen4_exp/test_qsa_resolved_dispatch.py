@@ -79,6 +79,7 @@ def test_qwen4_prefill_page4_dispatch(
     )
     metadata = NS(
         num_actual_tokens=rows,
+        max_query_len=rows,
         max_seq_len=rows,
         block_table=torch.zeros((1, 1), dtype=torch.int32),
     )

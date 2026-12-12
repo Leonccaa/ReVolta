@@ -126,6 +126,51 @@ def test_per_vector_native_reader_dispatch(
     assert calls == [expected]
 
 
+@pytest.mark.parametrize(
+    "rows,heads,single,xqa_page4,expected",
+    [
+        (8, 4, True, True, "decode"),
+        (8, 6, True, True, "decode"),
+        (8, 4, False, True, "grouped"),
+    ],
+)
+def test_single_row_requests_take_the_decode_reader(
+    rows, heads, single, xqa_page4, expected, monkeypatch
+):
+    """A decode step without speculative tokens (one row per request) reads
+    with the decode reader at any row count; rows of one request (a
+    verification batch or a prefill) keep the grouped reader from eight."""
+    from vllm.forward_context import ForwardContext, override_forward_context
+    from vllm.models.qwen4_exp.nvidia.ops import qsa
+
+    monkeypatch.setattr(qsa, "_SM70_QSA_XQA_PAGE4", xqa_page4)
+    monkeypatch.setattr(qsa, "_SM70_QSA_GROUPED_PAGE4", True)
+    _, _, view = cache()
+    calls = []
+    monkeypatch.setattr(reader, "native_decode", lambda *a, **k: calls.append("decode"))
+    monkeypatch.setattr(
+        reader, "native_grouped", lambda *a, **k: calls.append("grouped")
+    )
+    monkeypatch.setattr(
+        reader, "triton_attention", lambda *a, **k: calls.append("triton")
+    )
+    with override_forward_context(ForwardContext({}, None, {})):
+        qsa.qsa_sparse_paged_attention(
+            torch.empty((rows, heads, 256), dtype=torch.float16),
+            view.key,
+            view.value,
+            torch.empty((rows, 2051), dtype=torch.int32),
+            torch.zeros((rows, 1), dtype=torch.int32),
+            torch.arange(rows, dtype=torch.int32),
+            query_positions=torch.zeros(rows, dtype=torch.int64),
+            sequence_lengths=torch.ones(rows, dtype=torch.int32),
+            kv_cache_dtype=INT8.name,
+            single_row_requests=single,
+            **view.scale_kwargs,
+        )
+    assert calls == [expected]
+
+
 def test_reused_scalar_e4m3_selection_falls_back_without_batch_xqa(monkeypatch):
     from vllm.forward_context import ForwardContext, override_forward_context
     from vllm.models.qwen4_exp.nvidia.ops import qsa

@@ -116,6 +116,7 @@ class FutureWrapper(Future):
 class MultiprocExecutor(Executor):
     supports_pp: bool = True
     _defer_worker_reap: bool = False
+    _finalizer: Callable[[], object]
 
     def __init__(self, vllm_config: VllmConfig, monitor_workers: bool = True):
         self._shutdown_lock = threading.Lock()

@@ -198,6 +198,11 @@ VALUE_FENCE = (
     + _wrap(_block("Example", body=f"{FENCE}\ncode\n{FENCE}"))
     + f"\n{LONG_FENCE}\nmore"
 )
+TAIL_OPENER = (
+    f"{LONG_FENCE}md\n{FENCE}xml\n<tool_call>\n<function=Example>\n"
+    f"{FENCE}\n{LONG_FENCE}"
+)
+INLINE_TAIL_OPENER = TAIL_OPENER.replace("md\n", "md\nSyntax: <parameter=x>\n", 1)
 
 CASES: dict[str, tuple[str, list, list, list]] = {
     # P1-1: an example opener in a fence does not pair with the outer close.
@@ -304,6 +309,23 @@ CASES: dict[str, tuple[str, list, list, list]] = {
         f"<parameter=content>{VALUE_FENCE}\n</parameter>\n</function>\n</tool_call>",
         WRITE,
         [("Write", {"file_path": "a", "content": VALUE_FENCE})],
+        [],
+    ),
+    # An example opener whose fence closes right before </parameter>.
+    "opener_before_parameter_close": (
+        "<tool_call>\n<function=Write>\n<parameter=file_path>\na\n</parameter>\n"
+        f"<parameter=content>\n{TAIL_OPENER}</parameter>\n</function>\n</tool_call>",
+        WRITE,
+        [("Write", {"file_path": "a", "content": TAIL_OPENER})],
+        [],
+    ),
+    # The same with a parameter tag in a line of text before the example.
+    "inline_tag_opener_before_parameter_close": (
+        "<tool_call>\n<function=Write>\n<parameter=file_path>\na\n</parameter>\n"
+        f"<parameter=content>\n{INLINE_TAIL_OPENER}</parameter>\n</function>\n"
+        "</tool_call>",
+        WRITE,
+        [("Write", {"file_path": "a", "content": INLINE_TAIL_OPENER})],
         [],
     ),
     # </tool_call> ends the text of an XML call missing </function>.

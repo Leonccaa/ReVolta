@@ -133,6 +133,9 @@ class Qwen3CoderToolParser(ToolParser):
         self._nested_call_re = re.compile(r"\s*" + re.escape(self.tool_call_prefix))
         # A line that starts with backticks: a code fence opens or closes.
         self._fence_line_re = re.compile(r"^[ \t]*(`{3,})(.*)$", re.MULTILINE)
+        self._parameter_tag_re = re.compile(
+            re.escape(self.parameter_prefix) + "|" + re.escape(self.parameter_end_token)
+        )
         # A sibling function right after a closed one in the same block.
         self._sibling_function_re = re.compile(
             re.escape(self.function_end_token)
@@ -353,6 +356,20 @@ class Qwen3CoderToolParser(ToolParser):
                 return line.start()
         return -1
 
+    def _unopened_parameter_close(self, text: str, start: int, end: int) -> int:
+        """The first </parameter> in text[start:end] that no parameter tag there
+        opened, or -1. It closes the argument value an example is written in.
+        """
+        depth = 0
+        for tag in self._parameter_tag_re.finditer(text, start, end):
+            if tag.group() == self.parameter_prefix:
+                depth += 1
+            elif depth:
+                depth -= 1
+            else:
+                return tag.start()
+        return -1
+
     def _protected_ranges(
         self, text: str, *, complete: bool = True
     ) -> list[tuple[int, int]]:
@@ -404,11 +421,25 @@ class Qwen3CoderToolParser(ToolParser):
                         text, wrapped_body_start, match.start(), ranges
                     )
                     limit = len(text) if fence == -1 else fence
+                    # Nor past the argument value it is written in.
+                    value_end = self._unopened_parameter_close(text, end, limit)
+                    if value_end != -1:
+                        limit = value_end
                     close = text.find(self.tool_call_end_token, end, limit)
                     if close != -1:
                         end = close + len(self.tool_call_end_token)
-                    elif not complete and fence == -1:
-                        end = len(text)
+                    elif not complete and limit == len(text):
+                        # Until then it runs to the end, short of a
+                        # </parameter> that has not fully arrived.
+                        tail = self.parameter_end_token
+                        end = len(text) - next(
+                            (
+                                n
+                                for n in range(len(tail) - 1, 0, -1)
+                                if text.endswith(tail[:n])
+                            ),
+                            0,
+                        )
                 ranges.append((match.start(), end))
                 skip_until = end
             elif in_wrapped_function and token == self.tool_call_end_token:

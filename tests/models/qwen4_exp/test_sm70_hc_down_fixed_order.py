@@ -13,6 +13,7 @@ from types import SimpleNamespace
 import pytest
 import torch
 from torch import nn
+from torch._inductor import config as inductor_config
 from torch._subclasses.fake_tensor import FakeTensorMode
 
 from vllm import _custom_ops as ops
@@ -222,12 +223,9 @@ def test_qwen4_prefill_project_selects_large_batch_up_gate(
     reason="drives the dispatch with CPU tensors; on a CUDA host the custom "
     "operators register for CUDA only",
 )
-def test_fallback_under_inductor_size_asserts(env, monkeypatch):
+@inductor_config.patch(size_asserts=True, alignment_asserts=True)
+def test_fallback_under_inductor_size_asserts(env):
     """The fallback output must satisfy Inductor's stride asserts."""
-    import torch._inductor.config as ind
-
-    monkeypatch.setattr(ind, "size_asserts", True)
-    monkeypatch.setattr(ind, "alignment_asserts", True)
     env.ctx["qsa_has_prefill"] = False
     down, _ = _layers()
     x = _x(6)

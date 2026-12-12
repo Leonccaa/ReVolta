@@ -578,19 +578,19 @@ def split_graph(
         if node.op in ("output", "placeholder"):
             continue
 
-        # Narrow upstream vLLM #28533 to unpacking multi-output values for
-        # standalone compilation. A tensor slice can depend on bounds computed
-        # after a split (e.g. a lane all-gather), so hoisting it can form a cycle.
+        # Keep upstream vLLM #28533 grouping unless it would introduce a
+        # backward dependency. A slice bound computed after an all-gather
+        # can form a cycle if moved to the output buffer's partition.
         if node.op == "call_function" and node.target == operator.getitem:
-            input_node, index = node.args
-            value = input_node.meta.get("example_value", input_node.meta.get("val"))
-            if (
-                input_node.op != "placeholder"
-                and isinstance(value, (tuple, list))
-                and isinstance(index, int)
-            ):
-                node_to_subgraph_id[node] = node_to_subgraph_id[input_node]
-                continue
+            input_node = node.args[0]
+            if input_node.op != "placeholder":
+                producer_id = node_to_subgraph_id[input_node]
+                if all(
+                    arg.op == "placeholder" or node_to_subgraph_id[arg] <= producer_id
+                    for arg in node.all_input_nodes
+                ):
+                    node_to_subgraph_id[node] = producer_id
+                    continue
 
         if should_split(node, splitting_ops):
             subgraph_id += 1

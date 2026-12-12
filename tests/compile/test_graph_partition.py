@@ -94,6 +94,18 @@ def test_dynamic_slice_after_out_op():
         torch.testing.assert_close(split_gm(x), model_fn(x))
 
 
+def test_slice_with_available_bound_stays_with_producer():
+    def model_fn(x, rows):
+        out = torch.empty_like(x)
+        torch.ops.aten.neg.out(x, out=out)
+        cropped = out[:rows]
+        return cropped, torch.empty_like(cropped)
+
+    gm = fx.symbolic_trace(model_fn)
+    _, items = split_graph(gm, ["aten::neg.out"])
+    assert any(n.target == operator.getitem for n in items[0].graph.graph.nodes)
+
+
 def test_no_tuple_inputs_with_multiple_consumers():
     """
     Test that when a tuple is consumed by multiple split operations,

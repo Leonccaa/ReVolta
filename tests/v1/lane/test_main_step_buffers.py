@@ -372,6 +372,7 @@ def _qsa_layer(name, dcp, host_passes):
     layer.sm70_qsa_prefill_page4 = False
     layer._qsa_host_passes = host_passes
     layer._qsa_unflagged_rows = 48
+    layer._qsa_compilation_config = SimpleNamespace(uncaptured_warmup_sizes=list)
     layer.kv_cache_dtype = "float16"
     layer.num_heads = 4
     layer.sm70_qsa_tuning = None
@@ -466,3 +467,62 @@ def test_profiling_reserves_the_main_attention_workspaces_for_its_step(
         *want(draft_dcp, host_passes and draft_on_host),
         ("forward", step),
     ]
+
+
+@pytest.mark.parametrize(
+    "warmup, main_rows",
+    [
+        # No uncaptured compile size: decode steps and captured sizes only.
+        ([], 48),
+        # compile_sizes=[512]: warmed up after the KV cache without the
+        # prefill flag; a size beyond the step runs as the step.
+        ([512], 512),
+        ([512, 1 << 20], STEP),
+    ],
+)
+def test_main_reserve_covers_the_compile_warmups_and_the_lane_does_not(
+    monkeypatch, warmup, main_rows
+):
+    from vllm.models.qwen4_exp.nvidia import qsa as qsa_layer
+    from vllm.v1.attention.ops import dcp_alltoall
+
+    seen: list[int] = []
+    monkeypatch.setattr(
+        qsa_layer,
+        "reserve_qsa_prefill_workspaces",
+        lambda *a, unflagged_rows, **kw: seen.append(unflagged_rows),
+    )
+    monkeypatch.setattr(dcp_alltoall, "reserve_dcp_a2a_workspace", lambda *a: None)
+    layer = _qsa_layer("model.layers.3.self_attn", True, False)
+    layer._qsa_compilation_config = SimpleNamespace(
+        uncaptured_warmup_sizes=lambda: list(warmup)
+    )
+    layer.reserve_main_step_workspaces(STEP, False)
+    layer.reserve_lane_buffers(STEP)
+    assert seen == [main_rows, 48]
+
+
+def test_uncaptured_warmup_sizes_are_what_the_worker_warms_up():
+    from vllm.config.compilation import (
+        CompilationConfig,
+        CompilationMode,
+        CUDAGraphMode,
+    )
+
+    config = CompilationConfig()
+    config.mode = CompilationMode.VLLM_COMPILE
+    config.cudagraph_mode = CUDAGraphMode.FULL_AND_PIECEWISE
+    config.cudagraph_capture_sizes = [6, 12, 48]
+    config.compile_ranges_endpoints = [8192]
+    config.compile_sizes = []
+    # A captured size covers the compile range.
+    assert config.uncaptured_warmup_sizes() == []
+    config.compile_sizes = [512, 48]
+    assert config.uncaptured_warmup_sizes() == [512]
+    # Without graphs, nothing is captured: the compile sizes, and the end of
+    # a range none of them falls in.
+    config.cudagraph_mode = CUDAGraphMode.NONE
+    config.compile_ranges_endpoints = [8192, 16384]
+    assert config.uncaptured_warmup_sizes() == [512, 48, 16384]
+    config.mode = CompilationMode.NONE
+    assert config.uncaptured_warmup_sizes() == []

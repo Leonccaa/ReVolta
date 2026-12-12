@@ -1019,8 +1019,7 @@ def test_qsa_layer_reserves_the_readers_of_its_lane_prefill(
         (8, "int8", False, [(16384, 4)]),
         (8, "fp8_e4m3_per_token_head", False, []),
         (12, "int8", False, [(8192, 12)]),
-        # DCP: the gathered heads; an H8 prefill takes the row reader.
-        (12, "int8", True, [(8192, 12)]),
+        # DCP: an H8 prefill takes the row reader (H12: the test below).
         (8, "int8", True, []),
         # A KV cache without a native INT8 reader.
         (8, "auto", False, []),

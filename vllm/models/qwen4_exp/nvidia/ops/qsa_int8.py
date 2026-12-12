@@ -670,8 +670,7 @@ def _grouped_route(heads):
 def reserve_sparse_attention(rows, heads, out_dtype, device, *, codec=INT8):
     """Create the current stream's buffers sparse_attention's native route
     reads for a prefill batch of up to ``rows`` query rows. Without the
-    prefill flag (a prefill lane's warm-ups) it reads a subset: the same,
-    except nothing for H8."""
+    prefill flag it reads a subset: the same, except nothing for H8."""
     fold = _fold_h8(heads, rows, codec, True)
     if _grouped_heads(heads, codec, fold) and _grouped_route(heads):
         _reserve_native_grouped(

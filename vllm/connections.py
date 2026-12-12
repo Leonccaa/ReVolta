@@ -261,7 +261,7 @@ def _log_retry(
     )
     next_timeout = (
         f" with timeout={base_timeout * (_RETRY_BACKOFF_FACTOR ** (attempt + 1)):.3f}s"
-        if base_timeout is not None
+        if base_timeout is not None and kwargs.get("deadline") is None
         else ""
     )
     logger.warning(
@@ -322,6 +322,17 @@ def _sync_retry(
     return wrapper  # type: ignore[return-value]
 
 
+class MediaFetchDeadlineExceededError(ValueError):
+    """Raised when an async media download runs out of time."""
+
+
+def _remaining_media_timeout(deadline: float) -> float:
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise MediaFetchDeadlineExceededError("Media fetch exceeded its time limit")
+    return remaining
+
+
 def _async_retry(
     fn: Callable[_P, Coroutine[Any, Any, _T]],
 ) -> Callable[_P, Coroutine[Any, Any, _T]]:
@@ -336,6 +347,7 @@ def _async_retry(
     @functools.wraps(fn)
     async def wrapper(*args: Any, **kwargs: Any) -> _T:
         base_timeout: float | None = kwargs.get("timeout")
+        deadline: float | None = kwargs.get("deadline")
         max_retries = max(envs.VLLM_MEDIA_FETCH_MAX_RETRIES, 1)
 
         for attempt in range(max_retries):
@@ -344,13 +356,20 @@ def _async_retry(
                 if base_timeout is not None
                 else None
             )
+            if deadline is not None:
+                remaining = _remaining_media_timeout(deadline)
+                attempt_timeout = min(attempt_timeout or remaining, remaining)
             kwargs["timeout"] = attempt_timeout
             try:
                 return await fn(*args, **kwargs)
             except Exception as e:
+                if deadline is not None:
+                    remaining = _remaining_media_timeout(deadline)
                 if not _is_retryable(e) or attempt + 1 >= max_retries:
                     raise
                 backoff = _RETRY_BACKOFF_FACTOR**attempt
+                if deadline is not None:
+                    backoff = min(backoff, remaining)
                 _log_retry(
                     args,
                     kwargs,
@@ -430,7 +449,7 @@ class HTTPConnection:
         self,
         url: str,
         *,
-        timeout: float | None = None,
+        timeout: float | aiohttp.ClientTimeout | None = None,
         extra_headers: Mapping[str, str] | None = None,
         allow_redirects: bool = True,
         auto_decompress: bool = True,
@@ -478,10 +497,16 @@ class HTTPConnection:
         allow_redirects: bool = True,
         max_bytes: int | None = None,
         on_chunk: Callable[[int], None] | None = None,
+        deadline: float | None = None,
     ) -> bytes:
+        # aiohttp rounds timeouts of five seconds or more up to a whole second.
         async with await self.get_async_response(
             url,
-            timeout=timeout,
+            timeout=(
+                aiohttp.ClientTimeout(total=timeout, ceil_threshold=float("inf"))
+                if deadline is not None
+                else timeout
+            ),
             allow_redirects=allow_redirects,
             extra_headers={"Accept-Encoding": "identity"},
             auto_decompress=False,

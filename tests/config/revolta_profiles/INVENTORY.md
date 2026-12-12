@@ -333,7 +333,7 @@ BFLA geometry lie outside the five target architecture rows.
 ## CPU baseline snapshot
 
 The matrix crosses the five architecture names above with the checkpoint
-formats in `test_baseline.py`, no speculation, MTP K=1–5 and DFlash2 K=1–7
+formats in `test_baseline.py`, omitted speculative config (`none`), MTP K=1–5 and DFlash2 K=1–7
 (including omission of K for the native DFlash2 width), the listed target
 KV dtype and placement pairs, three interconnects and API versus library
 use. K=5 covers the highest MTP default-policy tier. The matrix uses FP16

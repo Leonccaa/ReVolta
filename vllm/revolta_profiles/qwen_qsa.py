@@ -201,6 +201,7 @@ def apply_serving_arguments(
     from vllm import revolta_profile
     from vllm.revolta_profiles.qwen_mtp import unavailable_reason
 
+    reason: str | None
     if engine_args.pipeline_parallel_size != 1:
         reason = "dynamic MTP requires MRv2 and PP1"
     elif not engine_args.enable_prefix_caching or engine_args.mamba_cache_mode == "all":

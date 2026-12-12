@@ -13,6 +13,7 @@ import vllm.config as config_module
 import vllm.config.vllm as vllm_config_module
 from vllm.config import (
     CompilationConfig,
+    DeviceConfig,
     SchedulerConfig,
     VllmConfig,
     set_current_vllm_config,
@@ -27,19 +28,20 @@ from vllm.models.qwen4_exp.nvidia import hyperconnection as hc
 from vllm.models.qwen4_exp.nvidia import sm70_fp16_hc
 from vllm.platforms import current_platform, sm70_interconnect
 from vllm.platforms.interface import DeviceCapability
+from vllm.triton_utils import HAS_TRITON
 
 _UUIDS = ["GPU-0", "GPU-1", "GPU-2", "GPU-3"]
 _MESH = set(combinations(range(4), 2))
 _HC_DEVICE = current_platform.dispatch_key.lower()
-_no_interpreter = os.environ.get("TRITON_INTERPRET") != "1"
 
-requires_hc_kernels = pytest.mark.skipif(
-    _HC_DEVICE == "cpu" and _no_interpreter,
-    reason="CPU HC kernels require TRITON_INTERPRET=1",
+requires_hc_device = pytest.mark.skipif(
+    _HC_DEVICE == "cuda" and not torch.cuda.is_available(),
+    reason="CUDA HC operators require a visible GPU",
 )
-requires_cpu_hc = pytest.mark.skipif(
-    _HC_DEVICE != "cpu" or _no_interpreter,
-    reason="CPU HC reference tensors require CPU custom ops and TRITON_INTERPRET=1",
+requires_hc_kernels = pytest.mark.skipif(
+    _HC_DEVICE == "cpu"
+    and (not HAS_TRITON or os.environ.get("TRITON_INTERPRET") != "1"),
+    reason="CPU HC kernels require Triton with TRITON_INTERPRET=1",
 )
 
 
@@ -123,6 +125,7 @@ def test_async_scheduling_warns_when_hc_ll_requested(
     monkeypatch.setattr(vllm_config_module.logger, "warning_once", warning_once)
 
     config = VllmConfig(
+        device_config=DeviceConfig(device=torch.device(_HC_DEVICE)),
         scheduler_config=SchedulerConfig(
             max_model_len=1024,
             is_encoder_decoder=False,
@@ -301,6 +304,7 @@ def test_lossless_tp4_packs_keep_checkpoint_weights():
 
 
 @pytest.mark.parametrize("rows,use_ll", [(5, True), (8, True), (40, True), (65, False)])
+@requires_hc_device
 @requires_hc_kernels
 def test_partial_is_reduced_once_with_legacy_fallback(monkeypatch, rows, use_ll):
     with torch.device(_HC_DEVICE):
@@ -433,6 +437,7 @@ def test_mrv2_capture_rows_reach_partial_hc(monkeypatch, method, widths, expecte
         assert use_ll.call_args.args[0].shape == (rows, 2560)
 
 
+@requires_hc_device
 @requires_hc_kernels
 def test_ll_projection_uses_tp_pack_with_legacy_route_intact(monkeypatch):
     with torch.device(_HC_DEVICE):
@@ -541,21 +546,17 @@ def _generic_final_mix(x, down_weight, up_weight):
     "rows,hc_sp,use_ll",
     [
         (64, False, True),
-        pytest.param(65, False, False, marks=requires_cpu_hc),
-        pytest.param(4, True, False, marks=requires_cpu_hc),
+        pytest.param(65, False, False, marks=requires_hc_kernels),
+        pytest.param(4, True, False, marks=requires_hc_kernels),
     ],
 )
+@requires_hc_device
 def test_final_mixer_uses_ll_projection(monkeypatch, rows, hc_sp, use_ll):
-    if use_ll and _HC_DEVICE != "cpu":
-        monkeypatch.setattr(
-            torch.ops.vllm,
-            "qwen38_sm70_fp16_fused_hc_no_combine",
-            sm70_fp16_hc._qwen38_sm70_fp16_fused_hc_no_combine,
-        )
-    x = torch.randn((rows, 10240)).half()
-    module = _final_mixer(monkeypatch)
+    with torch.device(_HC_DEVICE):
+        x = torch.randn((rows, 10240)).half()
+        module = _final_mixer(monkeypatch)
+        project = _mock_ll(monkeypatch, rows)
     down, up = module.input_mix_weight_down, module.input_mix_weight_up
-    project = _mock_ll(monkeypatch, rows)
 
     block, injection = hc.GatedResidual._project(module, x, hc_sp=hc_sp)
     assert injection is None
@@ -573,10 +574,12 @@ def test_final_mixer_uses_ll_projection(monkeypatch, rows, hc_sp, use_ll):
     )
 
 
-@requires_cpu_hc
+@requires_hc_device
+@requires_hc_kernels
 def test_final_mixer_keeps_lora_wrapped_projection(monkeypatch):
-    x = torch.randn((4, 10240)).half()
-    module = _final_mixer(monkeypatch)
+    with torch.device(_HC_DEVICE):
+        x = torch.randn((4, 10240)).half()
+        module = _final_mixer(monkeypatch)
     base = module.input_mix_weight_up
     module.input_mix_weight_up = ReplicatedLinearWithLoRA(base)
     # Stand-in for the adapter update; the wrapper's own forward must run.

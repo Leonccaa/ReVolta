@@ -17,6 +17,7 @@ from vllm.models.qwen4_exp.nvidia.host_kv.history import (
     HostHistoryStore,
     HostKVResourceError,
 )
+from vllm.triton_utils import HAS_TRITON
 from vllm.utils import host_memory
 from vllm.v1.attention.kv_cache_view import pack_page_payload
 from vllm.v1.kv_offload.host.page_table import PageHandle, SealTicket
@@ -115,6 +116,7 @@ def test_constructor_failure_closes_local_mapping_but_owner_unlinks(
 
 
 @requires_cpu_history
+@pytest.mark.skipif(not HAS_TRITON, reason="CPU history kernels require Triton")
 @pytest.mark.parametrize("ratio", [1, 2, 3])
 @pytest.mark.parametrize("dtype", [torch.uint8, torch.float16])
 def test_shared_alias_indirection_subpages_and_masked_writes(ratio, dtype):
@@ -191,6 +193,7 @@ def test_shared_alias_indirection_subpages_and_masked_writes(ratio, dtype):
 
 
 @requires_cpu_history
+@pytest.mark.skipif(not HAS_TRITON, reason="CPU history kernels require Triton")
 def test_seal_packs_subpage_padding_into_shared_logical_index_payload():
     shape = HostHistoryShape(
         num_blocks=4,

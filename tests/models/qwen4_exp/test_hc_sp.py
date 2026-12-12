@@ -381,6 +381,10 @@ def test_row_parallel_projection_reduction_override(monkeypatch):
     assert projection.reduce_results
 
 
+@pytest.mark.skipif(
+    current_platform.dispatch_key == "CUDA" and not torch.cuda.is_available(),
+    reason="CUDA GDN operator requires a visible GPU",
+)
 def test_gdn_opaque_output_contract(monkeypatch):
     from vllm.forward_context import ForwardContext, override_forward_context
     from vllm.model_executor.layers.mamba.gdn import qwen_gdn_linear_attn as gdn

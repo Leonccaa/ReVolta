@@ -3814,7 +3814,7 @@ class VllmConfig:
         # before the HMA check below, which inspects the connector class.
         self._post_init_kv_transfer_config()
         wide_verify = qwen_qsa_profile and model_profile.apply_late_defaults(
-            self, _participating_cuda_device_ids(self)
+            self, topology_mode
         )
         if self.kernel_config.sm70_gdn_input_v154 is None:
             self.kernel_config.sm70_gdn_input_v154 = wide_verify

@@ -334,13 +334,7 @@ def _resolve_interconnect(
             and not disable_custom_all_reduce
             and envs.VLLM_SM70_INTERCONNECT == "auto"
         ):
-            try:
-                topology_ids = _tp4_nvml_ids(
-                    physical_device_ids, visible_ids=device_ids
-                )
-            except ValueError as error:
-                # Mapping failures are not policy errors.
-                raise RuntimeError("cannot map CUDA devices to NVML") from error
+            topology_ids = _tp4_nvml_ids(physical_device_ids, visible_ids=device_ids)
         candidate = _select_interconnect(
             world_size, capability, topology_ids, disable_custom_all_reduce
         )

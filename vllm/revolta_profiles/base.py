@@ -162,7 +162,7 @@ class RevoltaModelProfile:
 
     @classmethod
     def apply_late_defaults(
-        cls, vllm_config: "VllmConfig", device_ids: tuple[int, ...]
+        cls, vllm_config: "VllmConfig", topology_mode: "InterconnectMode | None"
     ) -> bool:
         """Once the KV connector is known; reports whether it applied."""
         return False

@@ -252,6 +252,7 @@ def engine_config(monkeypatch, tmp_path):
         "dflash",
         "explicit_off",
         "nvlink",
+        "nvlink_subset",
         "dp2",
         "auto_nccl",
         "async_deferred",
@@ -278,10 +279,30 @@ def test_awq_mtp_wide_verify_defaults(engine_config, monkeypatch, case):
     monkeypatch.setattr(
         current_platform, "is_pcie_switch_connected", lambda ids: True, raising=False
     )
+    count = 8 if case == "nvlink_subset" else 4
+    monkeypatch.setattr(
+        current_platform,
+        "get_all_gpu_pci_bus_ids",
+        lambda: {i: f"0000:{i:02x}:00.0" for i in range(count)},
+    )
+    if case == "nvlink_subset":
+        from vllm.platforms import cuda_pci
+
+        monkeypatch.delenv("CUDA_DEVICE_ORDER", raising=False)
+        monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "4,5,6,7")
+        monkeypatch.setattr(
+            current_platform, "device_id_to_physical_device_id", lambda i: i + 4
+        )
+        monkeypatch.setattr(
+            cuda_pci,
+            "probe_cuda_pci_bus_ids",
+            lambda ids: [f"0000:{i:02x}:00.0" for i in ids],
+        )
     monkeypatch.setattr(
         current_platform,
         "is_fully_connected",
-        lambda ids: case == "nvlink",
+        lambda ids: case == "nvlink"
+        or (case == "nvlink_subset" and ids == [0, 1, 2, 3]),
         raising=False,
     )
     method = "dflash" if case == "dflash" else "mtp"

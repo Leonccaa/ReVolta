@@ -235,9 +235,7 @@ def frontend_interconnect_mode(
         return "nvlink"
     if requested == "auto" and device_ids:
         try:
-            decision = _select_sm70_interconnect(
-                device_ids, disable_custom_all_reduce, resolve_subset=True
-            )
+            decision = _select_sm70_interconnect(device_ids, disable_custom_all_reduce)
         except Exception as error:
             logger.warning_once(
                 "SM70 frontend topology query failed (%s: %s). Keeping PCIe "
@@ -283,9 +281,7 @@ def local_tp4_device_ids(parallel: "ParallelConfig") -> tuple[int, ...]:
 
 
 def _select_sm70_interconnect(
-    device_ids: tuple[int, ...],
-    disable_custom_all_reduce: bool,
-    resolve_subset: bool = False,
+    device_ids: tuple[int, ...], disable_custom_all_reduce: bool
 ) -> "_InterconnectDecision":
     from vllm.platforms import current_platform
     from vllm.platforms.interface import DeviceCapability
@@ -294,8 +290,7 @@ def _select_sm70_interconnect(
     physical_ids = [
         current_platform.device_id_to_physical_device_id(i) for i in device_ids
     ]
-    if resolve_subset:
-        physical_ids = _tp4_nvml_ids(physical_ids)
+    physical_ids = _tp4_nvml_ids(physical_ids)
     return _select_interconnect(
         len(physical_ids),
         DeviceCapability(7, 0),

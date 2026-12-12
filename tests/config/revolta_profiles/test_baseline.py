@@ -347,7 +347,7 @@ def evaluate(root, patch, case, *, env=None, **overrides):
     patch.setattr(
         revolta_profile,
         "_select_sm70_interconnect",
-        lambda *_args, **_kwargs: _InterconnectDecision(mode=link),
+        lambda *_args: _InterconnectDecision(mode=link),
     )
     initial_env = dict(os.environ)
     kernel.update(overrides.pop("kernel_config", {}))

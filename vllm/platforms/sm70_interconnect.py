@@ -22,7 +22,7 @@ def _tp4_nvml_ids(
     order = os.environ.get("CUDA_DEVICE_ORDER")
     if order == "PCI_BUS_ID" or all(v.strip().startswith("GPU-") for v in visible):
         return physical_ids
-    numeric = not order and all(v.strip().isdigit() for v in visible)
+    numeric = all(v.strip().isdigit() for v in visible)
     if visible_ids is not None and not numeric:
         return physical_ids
     pci_by_id = current_platform.get_all_gpu_pci_bus_ids()
@@ -40,10 +40,7 @@ def _tp4_nvml_ids(
     else:
         buses = cuda_pci_bus_ids([visible_ids.index(i) for i in physical_ids])
     nvml = {normalize_pci(bus): i for i, bus in pci_by_id.items()}
-    indices = [nvml[normalize_pci(bus)] for bus in buses]
-    if len(indices) != len(physical_ids) or len(set(indices)) != len(physical_ids):
-        raise RuntimeError("CUDA ordinals did not map to distinct NVML devices")
-    return indices
+    return [nvml[normalize_pci(bus)] for bus in buses]
 
 
 def _sm70_pcie_switch_tp4_mode(

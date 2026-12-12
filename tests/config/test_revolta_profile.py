@@ -2086,7 +2086,7 @@ def test_engineargs_cross_root_withdraws_custom_ar_defaults(
     monkeypatch.setattr(
         revolta_profile,
         "_select_sm70_interconnect",
-        lambda *args, **kwargs: SimpleNamespace(mode="no_p2p"),
+        lambda *_: SimpleNamespace(mode="no_p2p"),
     )
     monkeypatch.setattr(current_platform, "device_count", lambda: 4)
     # Without a GPU the platform turns the custom all-reduce off, which

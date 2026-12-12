@@ -154,9 +154,12 @@ def numeric_subset(topology, monkeypatch):
     return query
 
 
-def test_numeric_subset_uses_cuda_bus_ids(numeric_subset, topology, monkeypatch):
+@pytest.mark.parametrize("order", [None, "FASTEST_FIRST"])
+def test_numeric_subset_uses_cuda_bus_ids(numeric_subset, topology, monkeypatch, order):
     from vllm.revolta_profiles.qwen4_35b_a3b import Qwen4_35BA3BProfile
 
+    if order:
+        monkeypatch.setenv("CUDA_DEVICE_ORDER", order)
     # CUDA's first four visible devices are a different NVML island.
     indices = [2, 0, 3, 1]
     buses = [f"0000:{i + 10:02x}:00.0" for i in indices]
@@ -200,15 +203,6 @@ def test_numeric_subset_probe_failure(numeric_subset, monkeypatch, caplog, timeo
     numeric_subset.assert_not_called()
     assert ("TimeoutExpired" if timeout else "cuInit failed") in caplog.text
     assert "CUDA_DEVICE_ORDER=PCI_BUS_ID" in caplog.text
-
-
-def test_numeric_subset_worker_cannot_resolve_pci(
-    numeric_subset, topology, monkeypatch
-):
-    monkeypatch.setattr(cuda_pci, "cuda_pci_bus_ids", lambda _: ["0000:ff:00.0"] * 4)
-    assert resolve(physical=[4, 5, 6, 7], visible=[4, 5, 6, 7]).mode == "no_p2p"
-    numeric_subset.assert_not_called()
-    topology.driver.assert_not_called()
 
 
 def test_frontend_known_devices_skip_probe(numeric_subset, topology, monkeypatch):

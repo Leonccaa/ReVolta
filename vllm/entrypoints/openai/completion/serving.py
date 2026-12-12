@@ -302,6 +302,8 @@ class OpenAIServingCompletion(OpenAIServing):
         request_metadata: RequestResponseMetadata,
     ) -> AsyncGenerator[str, None]:
         num_choices = 1 if request.n is None else request.n
+        # The engine still samples a token for prompt-only echo requests.
+        echo_only = request.echo and request.max_tokens == 0
         previous_text_lens = [0] * num_choices * num_prompts
         previous_num_tokens = [0] * num_choices * num_prompts
         has_echoed = [False] * num_choices * num_prompts
@@ -345,13 +347,17 @@ class OpenAIServingCompletion(OpenAIServing):
                     prompt_token_ids_to_return: list[int] | None = None
 
                     assert request.max_tokens is not None
+                    generated_ids = [] if echo_only else output.token_ids
                     if request.echo and not has_echoed[i]:
                         assert prompt_token_ids is not None
                         if request.return_token_ids:
-                            prompt_text = ""
-                        assert prompt_text is not None
-                        if request.max_tokens == 0:
-                            # only return the prompt
+                            # The prompt goes in prompt_token_ids. Its logprobs
+                            # do not describe any of the returned text.
+                            delta_text = "" if echo_only else output.text
+                            delta_token_ids = generated_ids
+                            out_logprobs = [] if echo_only else output.logprobs
+                        elif echo_only:
+                            assert prompt_text is not None
                             delta_text = prompt_text
                             delta_token_ids = prompt_token_ids
                             out_logprobs = (
@@ -362,7 +368,7 @@ class OpenAIServingCompletion(OpenAIServing):
                                 else None
                             )
                         else:
-                            # echo the prompt and first token
+                            assert prompt_text is not None
                             delta_text = prompt_text + output.text
                             delta_token_ids = [
                                 *prompt_token_ids,
@@ -414,7 +420,7 @@ class OpenAIServingCompletion(OpenAIServing):
                         logprobs = None
 
                     previous_text_lens[i] += len(output.text)
-                    previous_num_tokens[i] += len(output.token_ids)
+                    previous_num_tokens[i] += len(generated_ids)
                     finish_reason = output.finish_reason
                     stop_reason = output.stop_reason
 
@@ -434,7 +440,7 @@ class OpenAIServingCompletion(OpenAIServing):
                                 stop_reason=stop_reason,
                                 prompt_token_ids=prompt_token_ids_to_return,
                                 token_ids=(
-                                    as_list(output.token_ids)
+                                    as_list(generated_ids)
                                     if request.return_token_ids
                                     else None
                                 ),
@@ -511,6 +517,7 @@ class OpenAIServingCompletion(OpenAIServing):
     ) -> CompletionResponse:
         choices: list[CompletionResponseChoice] = []
         num_prompt_tokens = 0
+        echo_only = request.echo and request.max_tokens == 0
         num_generated_tokens = 0
         kv_transfer_params = None
         ec_transfer_params = None
@@ -529,11 +536,10 @@ class OpenAIServingCompletion(OpenAIServing):
                 self._raise_if_error(output.finish_reason, request_id)
 
                 assert request.max_tokens is not None
-                if request.echo:
-                    if request.return_token_ids:
-                        prompt_text = ""
+                generated_ids = [] if echo_only else output.token_ids
+                if request.echo and not request.return_token_ids:
                     assert prompt_text is not None
-                    if request.max_tokens == 0:
+                    if echo_only:
                         token_ids = prompt_token_ids
                         out_logprobs = (
                             _padded_prompt_logprobs(
@@ -559,9 +565,9 @@ class OpenAIServingCompletion(OpenAIServing):
 
                         output_text = prompt_text + output.text
                 else:
-                    token_ids = output.token_ids
-                    out_logprobs = output.logprobs
-                    output_text = output.text
+                    token_ids = generated_ids
+                    out_logprobs = [] if echo_only else output.logprobs
+                    output_text = "" if echo_only else output.text
 
                 if request.logprobs is not None:
                     assert out_logprobs is not None, "Did not output logprobs"
@@ -598,13 +604,13 @@ class OpenAIServingCompletion(OpenAIServing):
                         prompt_token_ids if request.return_token_ids else None
                     ),
                     token_ids=(
-                        as_list(output.token_ids) if request.return_token_ids else None
+                        as_list(generated_ids) if request.return_token_ids else None
                     ),
                     routed_experts=routed_experts_b64,
                 )
                 choices.append(choice_data)
 
-                num_generated_tokens += len(output.token_ids)
+                num_generated_tokens += len(generated_ids)
 
             num_prompt_tokens += len(prompt_token_ids)
 

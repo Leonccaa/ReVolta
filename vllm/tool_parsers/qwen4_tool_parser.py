@@ -20,7 +20,7 @@ _TOOL_BOUNDARY = re.compile(r"</?tool_call>")
 
 class Qwen4ToolParser(Qwen3CoderToolParser):
     _allow_bare_function = False
-    _stream_mask = ""
+    _stream_literal_masked = ""
 
     def __init__(self, tokenizer: TokenizerLike, tools: list[Tool] | None = None):
         super().__init__(tokenizer, tools)
@@ -70,13 +70,13 @@ class Qwen4ToolParser(Qwen3CoderToolParser):
         token_ids: Sequence[int],
         request: ChatCompletionRequest,
     ) -> str:
-        self._stream_mask = self._mask_protected(
-            self._mask_literal_boundaries(text, token_ids, request)
+        self._stream_literal_masked = self._mask_literal_boundaries(
+            text, token_ids, request
         )
-        return self._stream_mask
+        return self._mask_protected(self._stream_literal_masked, complete=False)
 
     def _get_final_stream_mask(self) -> str:
-        return self._stream_mask
+        return self._mask_protected(self._stream_literal_masked)
 
     def _observe_boundaries(
         self,

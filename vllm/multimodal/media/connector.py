@@ -382,6 +382,11 @@ class MediaConnector:
             data = await connection.async_get_bytes(
                 url_spec.url,
                 timeout=fetch_timeout,
+                deadline=(
+                    time.monotonic() + 2 * fetch_timeout
+                    if fetch_timeout is not None
+                    else None
+                ),
                 allow_redirects=envs.VLLM_MEDIA_URL_ALLOW_REDIRECTS,
                 max_bytes=envs.VLLM_MAX_MEDIA_DOWNLOAD_SIZE_MB * 1024 * 1024 or None,
                 on_chunk=self.budget.charge_encoded,

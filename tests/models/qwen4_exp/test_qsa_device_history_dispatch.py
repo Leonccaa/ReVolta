@@ -474,7 +474,9 @@ def test_gpu_history_dispatch(rows, heads, dtype, enabled, prefill, hits, monkey
                 q,
                 q,
                 carrier,
-                SimpleNamespace(num_actual_tokens=rows, block_table=table),
+                SimpleNamespace(
+                    num_actual_tokens=rows, max_query_len=rows, block_table=table
+                ),
                 out,
                 requests,
                 gate,

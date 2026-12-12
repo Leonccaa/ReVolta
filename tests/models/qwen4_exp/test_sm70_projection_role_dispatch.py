@@ -421,6 +421,11 @@ def test_qwen4_qpn8_split_k_prepare(monkeypatch, tp, nvlink, enabled, expected):
         "prepare_row_group_int8_qpn8_weight",
         lambda _: (_meta(1), _meta(1)),
     )
+    ca = SimpleNamespace(
+        disabled=False, interconnect_mode="nvlink" if nvlink else "pex_p2p"
+    )
+    tp_group = SimpleNamespace(device_communicator=SimpleNamespace(ca_comm=ca))
+    monkeypatch.setattr("vllm.distributed.get_tp_group", lambda: tp_group)
     layer = torch.nn.Module()
     layer.sm70_qwen38_fp16_fused_input = True
     layer.in_proj_qkvz = torch.nn.Module()
@@ -432,7 +437,7 @@ def test_qwen4_qpn8_split_k_prepare(monkeypatch, tp, nvlink, enabled, expected):
         kernel_config=SimpleNamespace(
             sm70_qwen4_qpn8_projections=True,
             sm70_qwen4_qpn8_split_k=enabled,
-            sm70_nvlink_hc_active=nvlink,
+            sm70_nvlink_hc_active=False,
         ),
         parallel_config=SimpleNamespace(tensor_parallel_size=tp),
     )

@@ -617,7 +617,7 @@ def _refresh_qwen4_qsa_input_pack(layer: nn.Module) -> None:
 
 def _qwen4_qpn8_input(qpn8, x, qkv, z, b, a, ba_weight):
     codes, scales, split_k = qpn8
-    if split_k and 32 < x.shape[0] <= 40:
+    if split_k and x.shape[0] > 32:
         torch.ops._C.qwen4_qpn8_split_k_out(qkv, z, b, a, x, codes, scales, ba_weight)
     else:
         empty = x.new_empty((0,))
@@ -1371,11 +1371,18 @@ def prepare_qwen4_sm70_qpn8_inputs(module: nn.Module, vllm_config) -> int:
 
     from .qsa import Qwen4ExpQSAAttention
 
-    split_k = (
+    split_k = False
+    if (
         vllm_config.kernel_config.sm70_qwen4_qpn8_split_k
-        and vllm_config.kernel_config.sm70_nvlink_hc_active
         and vllm_config.parallel_config.tensor_parallel_size == 4
-    )
+    ):
+        from vllm.distributed import get_tp_group
+        from vllm.distributed.device_communicators.custom_all_reduce import (
+            get_sm70_interconnect_mode,
+        )
+
+        comm = get_tp_group().device_communicator
+        split_k = get_sm70_interconnect_mode(getattr(comm, "ca_comm", None)) == "nvlink"
 
     def add(role: str, layer: nn.Module, weight: torch.Tensor) -> None:
         codes, scales = prepare_row_group_int8_qpn8_weight(weight)

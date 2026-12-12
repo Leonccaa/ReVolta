@@ -21,6 +21,8 @@ from vllm.models.qwen4_exp.nvidia.mtp import (
     Qwen4ExpMultiTokenPredictor,
 )
 
+pytestmark = pytest.mark.usefixtures("default_vllm_config")
+
 EXPERT_PREFIX = "mtp.layers.0.mlp.experts."
 BODY_FILE = "model-00002-of-00002.safetensors"
 SCALE_FILE = "model-bf16-kvscales-mtp.safetensors"
@@ -75,6 +77,7 @@ def make_model(tp_size, rank, intermediate_size):
     predictor = Qwen4ExpMultiTokenPredictor.__new__(Qwen4ExpMultiTokenPredictor)
     nn.Module.__init__(predictor)
     predictor.config = SimpleNamespace(num_experts=2)
+    predictor.mtp_expert_format = None
     predictor.fp8_mtp_checkpoint_prefixes = set()
     predictor.fp8_mtp_tp_size = tp_size
     predictor._kv_cache_dtype = "float16"

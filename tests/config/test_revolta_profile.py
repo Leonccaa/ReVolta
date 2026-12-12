@@ -3258,14 +3258,18 @@ def test_qwen4_35b_admits_tp1_with_the_tp4_defaults():
 @pytest.mark.skip_global_cleanup
 @pytest.mark.parametrize(
     ("lane_flags", "lane_on"),
-    [([], False), (["--prefill-lane-config", '{"enabled": true}'], True)],
+    [
+        ([], True),
+        (["--prefill-lane-config", '{"enabled": false}'], False),
+        (["--prefill-lane-config", '{"enabled": true}'], True),
+    ],
 )
 def test_qwen4_35b_tp1_through_the_engine_config(
     profile, monkeypatch, tmp_path, lane_flags, lane_on
 ):
     # The documented one-GPU launch: NVFP4 + MTP3, INT8 KV, graphs of up to
     # 16 tokens. The profile admits it, reserves the TP1 graph tier and
-    # leaves the prefill lane off unless it is asked for.
+    # enables the prefill lane unless explicitly disabled.
     from vllm.platforms import current_platform
 
     monkeypatch.setattr(current_platform, "device_count", lambda: 1)
@@ -3347,8 +3351,7 @@ def test_lane_main_coresident_sms(profile_name, expected, tp, reserve, mode):
         tensor_parallel_size=tp,
     )
     lane = {
-        # Off by default on one GPU, where the KV cache has a few GiB.
-        "enabled": tp != 1,
+        "enabled": True,
         "main_coresident_sms": expected,
         "chunk_tokens": 8192,
         "multimodal": True,

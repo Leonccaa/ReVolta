@@ -1,9 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import asyncio
 from types import SimpleNamespace
 
-import aiohttp
 import pytest
 
 from vllm import connections, envs
@@ -12,7 +12,6 @@ from vllm.multimodal.media import ImageMediaIO, MediaConnector, connector
 pytestmark = pytest.mark.skip_global_cleanup
 
 
-@pytest.mark.asyncio
 @pytest.mark.parametrize(
     "fetch_timeout, media, attempts, sleeps",
     [
@@ -23,9 +22,7 @@ pytestmark = pytest.mark.skip_global_cleanup
         (5, False, [5, 20, 80], [1, 4]),
     ],
 )
-async def test_async_media_retry_budget(
-    monkeypatch, fetch_timeout, media, attempts, sleeps
-):
+def test_async_media_retry_budget(monkeypatch, fetch_timeout, media, attempts, sleeps):
     now = 100.0
     timeouts: list[float | None] = []
     backoffs = []
@@ -43,10 +40,6 @@ async def test_async_media_retry_budget(
 
     async def fail(url, *, timeout, **kwargs):
         nonlocal now
-        if media and fetch_timeout is not None:
-            assert isinstance(timeout, aiohttp.ClientTimeout)
-            assert timeout.ceil_threshold > timeout.total
-            timeout = timeout.total
         timeouts.append(timeout)
         # Fast failures can exhaust the budget during backoff alone.
         if timeout and fetch_timeout != 1:
@@ -64,13 +57,13 @@ async def test_async_media_retry_budget(
     loader = MediaConnector(connection=connection)
     monkeypatch.setattr(loader, "_get_cached_bytes", lambda url: None)
     url = "https://example.com/media"
+    fetch = (
+        loader.load_from_url_async(url, ImageMediaIO(), fetch_timeout=fetch_timeout)
+        if media
+        else connection.async_get_bytes(url, timeout=fetch_timeout)
+    )
     with pytest.raises((TimeoutError, ValueError)) as error:
-        if media:
-            await loader.load_from_url_async(
-                url, ImageMediaIO(), fetch_timeout=fetch_timeout
-            )
-        else:
-            await connection.async_get_bytes(url, timeout=fetch_timeout)
+        asyncio.run(fetch)
 
     if media and fetch_timeout is not None:
         assert now - 100 == 2 * fetch_timeout

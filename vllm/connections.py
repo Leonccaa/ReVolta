@@ -261,7 +261,7 @@ def _log_retry(
     )
     next_timeout = (
         f" with timeout={base_timeout * (_RETRY_BACKOFF_FACTOR ** (attempt + 1)):.3f}s"
-        if base_timeout is not None and kwargs.get("deadline") is None
+        if base_timeout is not None
         else ""
     )
     logger.warning(
@@ -363,13 +363,13 @@ def _async_retry(
             try:
                 return await fn(*args, **kwargs)
             except Exception as e:
-                if deadline is not None:
-                    remaining = _remaining_media_timeout(deadline)
+                if deadline is not None and time.monotonic() >= deadline:
+                    raise MediaFetchDeadlineExceededError(
+                        "Media fetch exceeded its time limit"
+                    ) from e
                 if not _is_retryable(e) or attempt + 1 >= max_retries:
                     raise
                 backoff = _RETRY_BACKOFF_FACTOR**attempt
-                if deadline is not None:
-                    backoff = min(backoff, remaining)
                 _log_retry(
                     args,
                     kwargs,
@@ -381,7 +381,7 @@ def _async_retry(
                     base_timeout,
                 )
                 if deadline is not None:
-                    backoff = min(backoff, _remaining_media_timeout(deadline))
+                    backoff = max(0.0, min(backoff, deadline - time.monotonic()))
                 await asyncio.sleep(backoff)
 
         raise AssertionError("unreachable")
@@ -451,7 +451,7 @@ class HTTPConnection:
         self,
         url: str,
         *,
-        timeout: float | aiohttp.ClientTimeout | None = None,
+        timeout: float | None = None,
         extra_headers: Mapping[str, str] | None = None,
         allow_redirects: bool = True,
         auto_decompress: bool = True,
@@ -501,14 +501,9 @@ class HTTPConnection:
         on_chunk: Callable[[int], None] | None = None,
         deadline: float | None = None,
     ) -> bytes:
-        # aiohttp rounds timeouts of five seconds or more up to a whole second.
         async with await self.get_async_response(
             url,
-            timeout=(
-                aiohttp.ClientTimeout(total=timeout, ceil_threshold=float("inf"))
-                if deadline is not None
-                else timeout
-            ),
+            timeout=timeout,
             allow_redirects=allow_redirects,
             extra_headers={"Accept-Encoding": "identity"},
             auto_decompress=False,

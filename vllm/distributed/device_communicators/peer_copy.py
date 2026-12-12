@@ -312,16 +312,19 @@ class PeerCopyCommunicator(DeviceCommunicatorBase):
                 except Exception as error:  # reported by every rank below
                     failure = str(error)
             dist.barrier(group=self.cpu_group)
-        failures: list[str] = [""] * self.world_size
-        dist.all_gather_object(failures, failure, group=self.cpu_group)
-        if any(failures):
-            reasons = "; ".join(
-                f"rank {rank}: {reason}"
-                for rank, reason in enumerate(failures)
-                if reason
-            )
+        reasons = self._failures_on_any_rank(failure)
+        if reasons:
             raise RuntimeError(f"peer-copy host staging failed ({reasons})")
         return staging
+
+    def _failures_on_any_rank(self, failure: str) -> str:
+        """Every rank's ``failure`` as one message, empty if no rank has one
+        (collective over the group)."""
+        failures: list[str] = [""] * self.world_size
+        dist.all_gather_object(failures, failure, group=self.cpu_group)
+        return "; ".join(
+            f"rank {rank}: {reason}" for rank, reason in enumerate(failures) if reason
+        )
 
     def _map_host_staging(self) -> list[torch.Tensor]:
         """Register the shared file's staging part with CUDA (in this rank's
@@ -385,7 +388,6 @@ class PeerCopyCommunicator(DeviceCommunicatorBase):
             except OSError as create_failure:
                 if fd >= 0:
                     os.close(fd)
-                    fd = -1
                 if path[0]:
                     os.unlink(path[0])
                 path[0], error = "", str(create_failure)
@@ -410,16 +412,10 @@ class PeerCopyCommunicator(DeviceCommunicatorBase):
         finally:
             if fd >= 0:
                 os.close(fd)
-        failures: list[str] = [""] * self.world_size
-        dist.all_gather_object(failures, map_failure, group=self.cpu_group)
+        reasons = self._failures_on_any_rank(map_failure)
         if self.rank == 0:
             os.unlink(path[0])
-        if any(failures):
-            reasons = "; ".join(
-                f"rank {rank}: {reason}"
-                for rank, reason in enumerate(failures)
-                if reason
-            )
+        if reasons:
             raise RuntimeError(f"peer-copy shared file could not be mapped ({reasons})")
         assert shared is not None
         return shared

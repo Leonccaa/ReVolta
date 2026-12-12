@@ -8,7 +8,7 @@ import importlib
 import math
 import os
 from dataclasses import replace
-from typing import TYPE_CHECKING, ClassVar, cast
+from typing import TYPE_CHECKING, Any, ClassVar, cast
 
 import torch
 from torch import nn
@@ -961,7 +961,7 @@ class Qwen4ExpQSAFlashAttentionImpl(FlashAttentionImpl):
             layer.cp_kv_cache_interleave_size,
             local_indices.shape[1],
         )
-        scale_kwargs = {}
+        scale_kwargs: dict[str, Any] = {}
         from vllm.v1.attention.kv_codecs import resolve_kv_codec
 
         codec = resolve_kv_codec(self.kv_cache_dtype)
@@ -1039,7 +1039,6 @@ class Qwen4ExpQSAFlashAttentionImpl(FlashAttentionImpl):
                 v_scale=layer._v_scale_float,
                 lse=partial_lse[grouped_rows:],
                 compacted_indices=True,
-                single_row_requests=False,
                 **scale_kwargs,
             )
         if dcp2 is not None:

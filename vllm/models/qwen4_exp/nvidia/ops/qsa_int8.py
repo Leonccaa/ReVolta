@@ -699,10 +699,8 @@ def sparse_attention(
     single_row_requests=False,
 ):
     """``single_row_requests``: every request has one query row (a decode step
-    without speculative tokens). The decode reader then takes any number of
-    rows. The grouped reader, built for prefill and verification batches,
-    packs eight query rows; on eight one-row decode requests it measured 2.7 ms
-    per call against 78 us for the decode reader at four."""
+    without speculative tokens); four- and six-head batches then take the
+    decode reader at any row count."""
     from .qsa import (
         _SM70_QSA_XQA_PAGE4,
         _qsa_is_page4_prefill,

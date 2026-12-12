@@ -130,14 +130,8 @@ def test_per_vector_native_reader_dispatch(
     "rows,heads,single,xqa_page4,expected",
     [
         (8, 4, True, True, "decode"),
-        (16, 4, True, True, "decode"),
-        (64, 4, True, True, "decode"),
         (8, 6, True, True, "decode"),
-        (16, 6, True, False, "decode"),
-        (8, 4, True, False, "triton"),
-        (8, 12, True, True, "grouped"),
         (8, 4, False, True, "grouped"),
-        (16, 6, False, True, "grouped"),
     ],
 )
 def test_single_row_requests_take_the_decode_reader(

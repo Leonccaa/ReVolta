@@ -131,6 +131,7 @@ class SingleTypeKVCacheManager(ABC):
         total_computed_tokens: int,
         num_tokens_main_model: int,
         apply_admission_cap: bool = False,
+        num_external_computed_tokens: int = 0,
     ) -> int:
         """
         Get the number of blocks needed to be allocated for the request.
@@ -146,6 +147,7 @@ class SingleTypeKVCacheManager(ABC):
             num_tokens_main_model: The number of tokens for the main model (aka target
                 model in spec decode). w/o spec decode, it is num_tokens;
                 with spec decode, it is num_tokens - num_lookahead_tokens.
+            num_external_computed_tokens: Tokens supplied by the KV connector.
             apply_admission_cap: Bound additional free-pool demand for
                 recycling-aware specs (SWA, chunked-local).
 
@@ -754,6 +756,7 @@ class CircularBufferManager(FullAttentionManager):
         total_computed_tokens: int,
         num_tokens_main_model: int,
         apply_admission_cap: bool = False,
+        num_external_computed_tokens: int = 0,
     ) -> int:
         del (
             num_tokens,
@@ -1128,6 +1131,7 @@ class KpoolTailManager(FullAttentionManager):
         total_computed_tokens: int,
         num_tokens_main_model: int,
         apply_admission_cap: bool = False,
+        num_external_computed_tokens: int = 0,
     ) -> int:
         del (
             num_tokens,
@@ -1466,6 +1470,7 @@ class MambaManager(SingleTypeKVCacheManager):
         total_computed_tokens: int,
         num_tokens_main_model: int,
         apply_admission_cap: bool = False,
+        num_external_computed_tokens: int = 0,
     ) -> int:
         assert isinstance(self.kv_cache_spec, MambaSpec)
         if (
@@ -1505,25 +1510,34 @@ class MambaManager(SingleTypeKVCacheManager):
             num_required_blocks = (
                 cdiv(num_tokens, self.block_size) + self.num_speculative_blocks
             )
-            num_new_blocks = (
-                num_required_blocks
-                - len(new_computed_blocks)
-                - len(self.req_to_blocks[request_id])
-            )
-            if num_new_blocks > 0:
-                if request_id in self._allocated_block_reqs:
-                    # Old request. Needs at most 1 more blocks as we can reuse the
-                    # speculative blocks in previous step.
-                    num_new_blocks = 1
-                else:
-                    # First prefill. Allocate 1 block for running state and the
-                    # speculative blocks.
-                    num_new_blocks = 1 + self.num_speculative_blocks
+            req_blocks = self.req_to_blocks[request_id]
+            num_hit_blocks = len(new_computed_blocks) + len(req_blocks)
+            num_external_blocks = 0
+            if num_external_computed_tokens and not req_blocks:
+                # Only the last hit state survives. Its external block is
+                # allocated before the chunk and is outside the per-step cap.
+                skipped = (
+                    self.get_num_skipped_tokens(total_computed_tokens)
+                    // self.block_size
+                )
+                new_computed_blocks = new_computed_blocks[skipped:]
+                num_hit_blocks = skipped + len(new_computed_blocks)
+                num_external_blocks = max(
+                    0, cdiv(total_computed_tokens, self.block_size) - num_hit_blocks
+                )
+                num_hit_blocks += num_external_blocks
 
+            # Running requests can reuse the previous speculative blocks.
+            cap = (
+                1
+                if request_id in self._allocated_block_reqs
+                else 1 + self.num_speculative_blocks
+            )
+            num_new_blocks = min(max(0, num_required_blocks - num_hit_blocks), cap)
             num_evictable_computed_blocks = self._get_num_evictable_blocks(
                 new_computed_blocks
             )
-            return max(0, num_new_blocks) + num_evictable_computed_blocks
+            return num_new_blocks + num_external_blocks + num_evictable_computed_blocks
 
     def allocate_new_blocks(
         self, request_id: str, num_tokens: int, num_tokens_main_model: int

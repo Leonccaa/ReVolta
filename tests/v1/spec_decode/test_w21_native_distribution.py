@@ -29,6 +29,13 @@ from vllm.v1.worker.gpu.spec_decode.rejection_sampler_utils import (
 
 pytestmark = pytest.mark.skip_global_cleanup
 
+_cpu_without_interpreter = os.environ.get("TRITON_INTERPRET") != "1"
+requires_test_device = pytest.mark.skipif(
+    torch.device(os.environ.get("W21_TEST_DEVICE", "cpu")).type == "cpu"
+    and _cpu_without_interpreter,
+    reason="CPU sampling kernels require TRITON_INTERPRET=1",
+)
+
 
 def make_selector_trial(n, device, speculator_class=DFlash2Speculator, steps=7):
     spec = object.__new__(speculator_class)
@@ -381,6 +388,10 @@ def distribution_suite(n, device, output):
     return results
 
 
+@pytest.mark.skipif(
+    _cpu_without_interpreter,
+    reason="CPU distribution smoke requires TRITON_INTERPRET=1",
+)
 @pytest.mark.parametrize("sparse", [False, True])
 def test_cpu_distribution_smoke(sparse):
     correct = run_distribution(64, torch.device("cpu"), sparse)
@@ -405,6 +416,7 @@ def test_cpu_distribution_smoke(sparse):
 
 @pytest.mark.parametrize("sparse", [False, True])
 @pytest.mark.parametrize("valid", [2, 7])
+@requires_test_device
 def test_full_accept_and_bonus(sparse, valid):
     device = torch.device(os.environ.get("W21_TEST_DEVICE", "cpu"))
     with interpreter_math(device):
@@ -452,6 +464,7 @@ def test_full_accept_and_bonus(sparse, valid):
         ),
     ],
 )
+@requires_test_device
 def test_compact_rejection_preserves_resampling_support(
     target_scores, draft_tokens, draft_scores, expected_support
 ):
@@ -652,6 +665,7 @@ def compatibility_trial(mode, device, speculator_class=DFlash2Speculator):
 
 
 @pytest.mark.parametrize("mode", ["off", "legacy_host", "legacy_gpu"])
+@requires_test_device
 def test_closed_and_legacy_match_fixed_main(mode):
     import importlib.util
     import os

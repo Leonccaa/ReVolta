@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Real shared host rows, alias strides, indirection, null and logical seals."""
 
+import os
 from contextlib import nullcontext
 from pathlib import Path
 from types import SimpleNamespace
@@ -21,8 +22,20 @@ from vllm.v1.attention.kv_cache_view import pack_page_payload
 from vllm.v1.kv_offload.host.page_table import PageHandle, SealTicket
 from vllm.v1.kv_offload.host.region import HostRegionLayout, HostRegionOwner
 
+requires_cpu_history = pytest.mark.skipif(
+    os.environ.get("TRITON_INTERPRET") != "1",
+    reason="CPU HostHistoryStore requires TRITON_INTERPRET=1",
+)
 
-@pytest.mark.parametrize("failure", ["registration", "metadata", "registered_metadata"])
+
+@pytest.mark.parametrize(
+    "failure",
+    [
+        "registration",
+        pytest.param("metadata", marks=requires_cpu_history),
+        "registered_metadata",
+    ],
+)
 def test_constructor_failure_closes_local_mapping_but_owner_unlinks(
     monkeypatch, failure
 ):
@@ -101,6 +114,7 @@ def test_constructor_failure_closes_local_mapping_but_owner_unlinks(
     assert not Path(owner.mmap_path).exists()
 
 
+@requires_cpu_history
 @pytest.mark.parametrize("ratio", [1, 2, 3])
 @pytest.mark.parametrize("dtype", [torch.uint8, torch.float16])
 def test_shared_alias_indirection_subpages_and_masked_writes(ratio, dtype):
@@ -176,6 +190,7 @@ def test_shared_alias_indirection_subpages_and_masked_writes(ratio, dtype):
     assert not Path(scheduler.mmap_path).exists()
 
 
+@requires_cpu_history
 def test_seal_packs_subpage_padding_into_shared_logical_index_payload():
     shape = HostHistoryShape(
         num_blocks=4,

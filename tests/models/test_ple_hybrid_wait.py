@@ -202,6 +202,7 @@ def test_speculative_capture_release_then_kernel_warmup(
         profile_num_tokens=64,
         compilation_config=SimpleNamespace(static_forward_context={}),
         kv_cache_config=SimpleNamespace(kv_cache_groups=[], num_blocks=64),
+        model_state=SimpleNamespace(),
         is_encoder_only=False,
         is_pooling_model=False,
         is_last_pp_rank=True,

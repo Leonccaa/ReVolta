@@ -198,6 +198,7 @@ If the startup log shows `CUDA graphs took … more than the reserve the KV cach
 | Option | Type | Reference value | Default on V100 | Since | Status | Effect and trade-offs |
 | --- | --- | --- | --- | --- | --- | --- |
 | `--limit-mm-per-prompt` | JSON | `{"image": 128, "video": 1}` | 128 images, 1 video (Hy4-flash: 16 images) | upstream | stable | Media items per request, counted when the request arrives ([what bounds a request first](multimodal.md#item-counts-per-request)). A modality left out keeps its default. A lower image count leaves more host memory for bursts of large images. |
+| `--mm-max-new-images` | integer ≥ 0 | not set | off | 0.3.0 | stable | Limits each request to this many images the frontend process has not seen before; a request over the limit gets HTTP 400. It bounds the frontend memory one request can need, because new images are preprocessed in the API server process. The set of seen images is per frontend process and is lost on restart, so a long chat that resends its earlier images can be rejected: use it with a single API server process only. See [Memory use](multimodal.md#memory-use). |
 
 Image resizing, video frames and per-request media budgets are in [Multimodal input limits](multimodal.md).
 

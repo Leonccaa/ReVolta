@@ -811,6 +811,7 @@ def qwen4_single_copy(config, monkeypatch):
         SimpleNamespace(
             rank_in_group=1,
             world_size=2,
+            emit_out_ops=False,
             device_communicator=SimpleNamespace(ca_comm=None),
         ),
     )

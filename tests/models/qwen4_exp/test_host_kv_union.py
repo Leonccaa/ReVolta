@@ -910,7 +910,9 @@ def test_union_bill_matches_the_grouped_reader_shapes(monkeypatch, rows, heads, 
         # The DCP grouped route plans whole groups of a six-head slice;
         # native_grouped (H12) keeps FP16 query and FP32 output scratch, and
         # the FP16 wrapper copies each six-head query slice.
-        qsa_int8.reserve_dcp_grouped(rows, heads, torch.float32, device)
+        qsa_int8.reserve_dcp_grouped(
+            rows, heads, torch.float32, device, codec=INT8, unflagged_rows=rows
+        )
         copies = rows // 8 * 8 * 6 * 256 * 2
     else:
         qsa_int8.reserve_sparse_attention(

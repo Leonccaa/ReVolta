@@ -3636,12 +3636,15 @@ def reserve_qsa_prefill_workspaces(
     local_width: int | None = None,
     width: int = 2051,
     tuning: Sm70QsaTuningConfig | None = None,
+    unflagged_rows: int,
 ) -> None:
     """Create the current stream's workspaces the native readers take for a
     batch of up to ``rows`` query rows of ``heads`` heads: those of
     ``qsa_sparse_paged_attention`` or, with ``dcp``, of
     ``qsa_dcp_sparse_paged_attention_sm70_grouped_page4`` (the gathered
-    heads; ``local_width`` and ``width`` as it is given them)."""
+    heads; ``local_width`` and ``width`` as it is given them).
+    ``unflagged_rows``: the largest batch read without the prefill flag or
+    inside a capture (a decode step, a captured size)."""
     codec = resolve_kv_codec(kv_cache_dtype)
     if codec not in _QSA_INT8_CODECS:
         _reserve_fp16_grouped_page4(
@@ -3651,7 +3654,9 @@ def reserve_qsa_prefill_workspaces(
     from .qsa_int8 import reserve_dcp_grouped, reserve_sparse_attention
 
     if dcp:
-        reserve_dcp_grouped(rows, heads, out_dtype, device)
+        reserve_dcp_grouped(
+            rows, heads, out_dtype, device, codec=codec, unflagged_rows=unflagged_rows
+        )
     else:
         reserve_sparse_attention(rows, heads, out_dtype, device, codec=codec)
 

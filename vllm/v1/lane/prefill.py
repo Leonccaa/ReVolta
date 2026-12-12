@@ -515,17 +515,20 @@ class PrefillLaneRunner(GPUModelRunner):
         return HC_SP_MIN_TOKENS
 
     def _prepare_forward_context(self, forward_context: ForwardContext) -> None:
-        """Full-tier forwards with graphs: the batch descriptor stays the
-        chunk size and the runner's dispatch stays eager (NONE); only here
-        does a captured size turn PIECEWISE, so the view's graph wrappers
-        capture or replay it. The eager warm-ups and the captures of dummy
-        chunks take prefill semantics, as the real chunks do, so the graphs
-        hold the prefill kernels (fixed-order HC down projection)."""
+        """Every lane forward is a prefill: the warm-ups, whose dummy batches
+        have no prefill rows, take prefill semantics as the real chunks do,
+        so they run (and size) the kernels the chunks run.
+
+        Full-tier forwards with graphs: the batch descriptor stays the chunk
+        size and the runner's dispatch stays eager (NONE); only here does a
+        captured size turn PIECEWISE, so the view's graph wrappers capture or
+        replay it. Their captures record the prefill kernels (fixed-order HC
+        down projection)."""
+        kwargs = forward_context.additional_kwargs
+        kwargs["qsa_has_prefill"] = True
         mode = self.full_tier_mode
         if mode is None:
             return
-        kwargs = forward_context.additional_kwargs
-        kwargs["qsa_has_prefill"] = True
         kwargs["prefill_capture"] = True
         descriptor = forward_context.batch_descriptor
         assert descriptor is not None

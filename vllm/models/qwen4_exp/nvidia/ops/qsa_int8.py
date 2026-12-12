@@ -784,10 +784,19 @@ def native_rows(q, k, v, sk, sv, indices, table, requests, out, lse):
     op(q, k, v, sk, sv, indices, table, requests, out, lse)
 
 
-def reserve_dcp_grouped(rows, heads, out_dtype, device):
+def _rows_reader(codec):
+    """Whether dcp_grouped reads a prefill batch outside a CUDA graph capture
+    with native_rows (INT8 on SM70); other batches take native_grouped."""
+    return codec is INT8 and current_platform.is_device_capability(70)
+
+
+def reserve_dcp_grouped(rows, heads, out_dtype, device, *, codec, unflagged_rows):
     """Create the current stream's buffers dcp_grouped reads for a batch of
-    up to ``rows`` query rows. Without the prefill flag (a prefill lane's
-    warm-ups) H6/H12 take native_grouped, whatever the codec."""
+    up to ``rows`` query rows. With the rows reader, only a batch without the
+    prefill flag or inside a capture takes native_grouped: at most
+    ``unflagged_rows`` rows (the largest decode step or captured size)."""
+    if _rows_reader(codec):
+        rows = min(rows, unflagged_rows)
     grouped = _dcp_grouped_rows(rows, heads)
     if grouped:
         _reserve_native_grouped(grouped, heads, out_dtype, device)
@@ -818,8 +827,7 @@ def dcp_grouped(
     if heads not in (6, 8, 12) or indices.shape[1] != 2051:
         return 0
     use_rows = (
-        codec is INT8
-        and current_platform.is_device_capability(70)
+        _rows_reader(codec)
         and not torch.cuda.is_current_stream_capturing()
         and is_forward_context_available()
         and get_forward_context().additional_kwargs.get("qsa_has_prefill", False)

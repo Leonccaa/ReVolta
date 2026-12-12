@@ -997,6 +997,7 @@ def test_qsa_layer_reserves_the_readers_of_its_lane_prefill(
     layer.sm70_qsa_prefill_page4 = False
     layer.sm70_qsa_tuning = qsa_layer.sm70_qsa_tuning()
     layer._qsa_host_passes = host_passes
+    layer._qsa_unflagged_rows = 48
     layer.kv_cache_dtype = "int8"
     layer.num_heads = 8
     layer.indexer = SimpleNamespace(token_topk=2048, compress_ratio=4)
@@ -1041,7 +1042,53 @@ def test_qsa_prefill_reserve_follows_the_reader_routes(
         lambda rows, h, out_dtype, device: seen.append((rows, h)),
     )
     qsa_ops.reserve_qsa_prefill_workspaces(
-        8192, heads, codec, torch.float16, torch.device("cpu"), dcp=dcp
+        8192,
+        heads,
+        codec,
+        torch.float16,
+        torch.device("cpu"),
+        dcp=dcp,
+        unflagged_rows=48,
+    )
+    assert seen == reads
+
+
+@pytest.mark.parametrize(
+    "codec, sm70, unflagged_rows, reads",
+    [
+        # INT8 on SM70: flagged prefill batches take native_rows; only a
+        # decode step or a capture would take native_grouped, under 256 rows.
+        ("int8", True, 48, []),
+        # Captured or decode batches of 256 rows and more do take it.
+        ("int8", True, 512, [(512, 12)]),
+        # E4M3 per token and head, or another device, have no rows reader.
+        ("fp8_per_token_head", True, 48, [(8192, 12)]),
+        ("int8", False, 48, [(8192, 12)]),
+    ],
+)
+def test_dcp_grouped_reserve_leaves_out_what_the_rows_reader_reads(
+    monkeypatch, codec, sm70, unflagged_rows, reads
+):
+    from vllm.models.qwen4_exp.nvidia.ops import qsa as qsa_ops
+    from vllm.models.qwen4_exp.nvidia.ops import qsa_int8
+
+    monkeypatch.setattr(
+        qsa_int8.current_platform, "is_device_capability", lambda c: sm70 and c == 70
+    )
+    seen: list[tuple[int, int]] = []
+    monkeypatch.setattr(
+        qsa_int8,
+        "_reserve_native_grouped",
+        lambda rows, h, out_dtype, device: seen.append((rows, h)),
+    )
+    qsa_ops.reserve_qsa_prefill_workspaces(
+        8192,
+        12,
+        codec,
+        torch.float16,
+        torch.device("cpu"),
+        dcp=True,
+        unflagged_rows=unflagged_rows,
     )
     assert seen == reads
 
@@ -1086,7 +1133,13 @@ def test_fp16_prefill_reserve_plans_the_grouped_reader(
     # FP16 takes no INT8 scratch.
     monkeypatch.setattr(qsa_int8, "_reserve_native_grouped", None)
     qsa_ops.reserve_qsa_prefill_workspaces(
-        rows, heads, codec, torch.float32, torch.device("cpu"), dcp=dcp
+        rows,
+        heads,
+        codec,
+        torch.float32,
+        torch.device("cpu"),
+        dcp=dcp,
+        unflagged_rows=48,
     )
     assert seen == plans
 

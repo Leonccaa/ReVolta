@@ -130,7 +130,7 @@ def _context(num_tokens):
 
 
 @pytest.mark.parametrize(
-    "tier_mode, tokens, mode, prefill_semantics",
+    "tier_mode, tokens, mode, prefill_capture",
     [
         # Full tier, a captured size: capture or replay.
         (PW, 2144, PW, True),
@@ -138,13 +138,12 @@ def _context(num_tokens):
         (PW, 2000, NONE, True),
         # The full tier's eager warm-ups.
         (NONE, 2144, NONE, True),
-        # Restricted tiers, or no graphs: untouched.
+        # Restricted tiers, or no graphs (their warm-ups' dummy batches too):
+        # prefill semantics, no capture.
         (None, 2144, NONE, False),
     ],
 )
-def test_forward_context_of_full_tier_forwards(
-    tier_mode, tokens, mode, prefill_semantics
-):
+def test_forward_context_of_lane_forwards(tier_mode, tokens, mode, prefill_capture):
     runner = object.__new__(PrefillLaneRunner)
     runner.graph_sizes = frozenset([1072, 2144])
     runner.full_tier_mode = tier_mode
@@ -152,8 +151,8 @@ def test_forward_context_of_full_tier_forwards(
     runner._prepare_forward_context(ctx)
     assert ctx.cudagraph_runtime_mode == mode
     assert ctx.batch_descriptor == BatchDescriptor(num_tokens=tokens)
-    assert ctx.additional_kwargs["qsa_has_prefill"] is prefill_semantics
-    assert ctx.additional_kwargs.get("prefill_capture", False) is prefill_semantics
+    assert ctx.additional_kwargs["qsa_has_prefill"] is True
+    assert ctx.additional_kwargs.get("prefill_capture", False) is prefill_capture
 
 
 def test_full_tier_forwards_take_the_sp_view_at_any_size():

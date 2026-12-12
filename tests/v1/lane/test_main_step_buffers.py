@@ -371,6 +371,7 @@ def _qsa_layer(name, dcp, host_passes):
     layer.qsa_dcp_sharded = dcp
     layer.sm70_qsa_prefill_page4 = False
     layer._qsa_host_passes = host_passes
+    layer._qsa_unflagged_rows = 48
     layer.kv_cache_dtype = "float16"
     layer.num_heads = 4
     layer.sm70_qsa_tuning = None

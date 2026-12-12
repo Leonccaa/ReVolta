@@ -1600,6 +1600,12 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
         )
         spec = vllm_config.speculative_config
         query_width = 1 if spec is None else spec.num_speculative_state_tokens() + 1
+        # The largest batch the readers see without the prefill flag or inside
+        # a capture: a decode step, or a CUDA graph's captured size.
+        self._qsa_unflagged_rows = max(
+            vllm_config.scheduler_config.max_num_seqs * query_width,
+            vllm_config.compilation_config.max_cudagraph_capture_size or 0,
+        )
         # The main path's largest step; a prefill lane's copy of the top-k
         # buffer has a row for each token of its largest chunk.
         max_tokens = vllm_config.main_step_buffer_rows()
@@ -1758,6 +1764,7 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
                     width,
                 ),
                 width=width,
+                unflagged_rows=self._qsa_unflagged_rows,
             )
             _reserve_dcp_a2a_workspace(self, max_tokens)
         elif not host_passes:
@@ -1770,6 +1777,7 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
                 self.topk_indices_buffer.device,
                 dcp=False,
                 tuning=self.sm70_qsa_tuning,
+                unflagged_rows=self._qsa_unflagged_rows,
             )
 
     def _warmup_sm70_qsa_folded8(self, vllm_config: VllmConfig) -> bool:

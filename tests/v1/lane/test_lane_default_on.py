@@ -137,15 +137,39 @@ def test_kv_cache_configs_drop_the_lane_when_short(
     [
         (
             None,
-            r"takes 1\.0 GiB per rank \(not enough KV cache memory\)\. Raise "
-            "gpu_memory_utilization or lower max_model_len",
+            r"with the lane \(cannot hold: \(1\) pool A short \(2\) pool B "
+            r"short\)\. With the lane off, the KV cache profiled again would be "
+            r"up to 1\.0 GiB larger on a rank\. Raise --gpu-memory-utilization, "
+            "lower --max-model-len, lower chunk_tokens and chunk_tokens_full in "
+            r"--prefill-lane-config \(now 2048 and 8192; smaller chunks",
         ),
-        (1 << 30, "Raise kv_cache_memory_bytes or lower max_model_len"),
+        (
+            1 << 30,
+            r"on \(cannot hold: \(1\) pool A short \(2\) pool B short\)\. Raise "
+            r"--kv-cache-memory-bytes or lower --max-model-len\. With Host KV "
+            "the lane's view takes room in it too: lower chunk_tokens",
+        ),
     ],
 )
 def test_explicit_lane_fails_start_up_when_the_kv_cache_is_short(
     monkeypatch, fixed, expected
 ):
+    _check_explicit_lane_error(
+        monkeypatch,
+        fixed,
+        expected,
+        ValueError("cannot hold:\n  - pool A short.\n  - pool B short."),
+    )
+
+
+def test_explicit_lane_error_keeps_an_empty_planning_error(monkeypatch):
+    # A planning error without text still names itself in the reason.
+    _check_explicit_lane_error(
+        monkeypatch, None, r"with the lane \(ValueError\)\.", ValueError()
+    )
+
+
+def _check_explicit_lane_error(monkeypatch, fixed, expected, error):
     # {"enabled": true}: no second plan without the lane; the error says why
     # and how to change it, the lane's memory included.
     from vllm.v1.engine import core
@@ -154,14 +178,21 @@ def test_explicit_lane_fails_start_up_when_the_kv_cache_is_short(
 
     def get_kv_cache_configs(vllm_config, specs, available):
         tries.append(list(available))
-        raise ValueError("not enough KV cache memory\nmore detail")
+        raise error
 
     monkeypatch.setattr(core, "get_kv_cache_configs", get_kv_cache_configs)
     engine = object.__new__(core.EngineCore)
     engine.model_executor = _Executor([(1 << 30) + 9, (1 << 29) + 9])
     config = SimpleNamespace(
-        prefill_lane_config=SimpleNamespace(enabled=True, enabled_by_default=False),
-        scheduler_config=SimpleNamespace(max_num_scheduled_tokens=1760),
+        prefill_lane_config=SimpleNamespace(
+            enabled=True,
+            enabled_by_default=False,
+            chunk_tokens=2048,
+            chunk_tokens_full=None,
+        ),
+        scheduler_config=SimpleNamespace(
+            max_num_batched_tokens=8192, max_num_scheduled_tokens=1760
+        ),
         cache_config=SimpleNamespace(kv_cache_memory_bytes=fixed),
         model_config=SimpleNamespace(max_model_len=1000),
     )
@@ -273,9 +304,23 @@ def test_kv_replan_profiles_the_main_path_again_as_if_lane_off(
         return ["kv"]
 
     monkeypatch.setattr(core, "get_kv_cache_configs", get_kv_cache_configs)
+    warnings: list[str] = []
+    monkeypatch.setattr(
+        core.logger, "warning", lambda msg, *args: warnings.append(msg % args)
+    )
     assert engine._kv_cache_configs_without_lane_if_needed(
         config, [None], [available]
     ) == ["kv"]
+    # The docs quote this line's start; the reason comes from the plan.
+    # The lane turned off after the buffers were sized: the main path keeps
+    # its step, and the second line says how to get the full one.
+    warning, kept = warnings
+    assert "keeps the prefill lane's step of 1760" in kept
+    assert warning.startswith("Prefill lane disabled: ")
+    assert "(not enough KV cache memory)" in warning
+    assert "--max-model-len request" in warning
+    if not fixed:
+        assert "up to 0.43 GiB larger on a rank" in warning
     freed = ["lane freed", "tiers released", "communicators freed"]
     if fixed:
         # A fixed size is kept: no second profile.

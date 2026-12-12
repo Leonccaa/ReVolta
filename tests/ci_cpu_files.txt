@@ -1,3 +1,8 @@
+tests/distributed/test_shutdown_entry_io_cpu.py
+tests/distributed/test_shutdown_lifecycle_cpu.py
+tests/distributed/test_shutdown_reaping_cpu.py
+tests/distributed/test_shutdown_runner_cpu.py
+tests/distributed/test_shutdown_worker_signals_cpu.py
 tests/kernels/ple/test_host_result.py
 tests/models/qwen4_exp/test_config_compat.py
 tests/models/qwen4_exp/test_e4m3_mtp_overlay.py
@@ -5,6 +10,7 @@ tests/models/qwen4_exp/test_host_kv_mark_rows_cpu.py
 tests/models/qwen4_exp/test_host_kv_planning.py
 tests/models/qwen4_exp/test_mtp_shard_selection.py
 tests/v1/core/test_host_kv_initialization.py
+tests/v1/executor/test_engine_exit_reaps_workers_cpu.py
 tests/v1/lane/test_lane_default_on.py
 tests/v1/lane/test_main_step.py
 tests/v1/lane/test_main_step_buffers.py

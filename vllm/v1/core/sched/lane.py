@@ -326,19 +326,22 @@ class PrefillLaneScheduler:
             num_blocks = self._hot_blocks(request, end)
             if num_blocks is None:
                 # The hot region cannot lend what the job needs now. Long
-                # prompts always take the lane. While lane jobs are in flight
-                # (each holds IDs it gives back), it waits at the head of the
-                # queue, so no later request takes the IDs they give back.
-                # While only main-path requests run (their blocks and hot
-                # floor), it waits beside the queue (deferred): those requests
-                # may run for long, and later requests are still admitted.
+                # prompts wait at the head of the queue for running lane
+                # jobs to return their IDs. While only the main path runs,
+                # later requests can pass and keep taking the freed slots,
+                # so bound that wait per request.
                 # With neither, waiting frees nothing (cached IDs may keep
                 # the region short), so it takes the main path; start-up
                 # checked that an idle region lends one row's working set
                 # beside a max_model_len request's own blocks.
                 if any(not state.settled for state in self.jobs.values()):
                     return LANE_WAIT
-                if self.main_busy is not None and self.main_busy():
+                if (
+                    self.main_busy is not None
+                    and self.main_busy()
+                    and request.lane_hot_wait_steps < self.config.host_hot_wait_steps
+                ):
+                    request.lane_hot_wait_steps += 1
                     self.deferred = True
                     return None
                 return self._main_path(request, "hot region")
@@ -362,11 +365,20 @@ class PrefillLaneScheduler:
             counts = self.stats.main_path
             reason = noted[1]
             counts[reason] = counts.get(reason, 0) + 1
-            if reason != self._last_main_path_reason:
+            if (
+                reason == "hot region"
+                and request.lane_hot_wait_steps == self.config.host_hot_wait_steps
+            ):
+                logger.info(
+                    "Prefill lane left a long prompt on the main path: "
+                    "hot region short after %d deferred steps",
+                    request.lane_hot_wait_steps,
+                )
+            elif reason != self._last_main_path_reason:
                 logger.info(
                     "Prefill lane left a long prompt on the main path: %s", reason
                 )
-                self._last_main_path_reason = reason
+            self._last_main_path_reason = reason
 
     def _full(self, encodes: bool) -> bool:
         """Whether a job (one with inputs to encode when ``encodes``) waits

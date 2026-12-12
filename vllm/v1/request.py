@@ -63,6 +63,9 @@ class Request:
     prefix_cache_recorded_attempt: int = -1
     store_attempt: Any = None
 
+    # Only requests deferred for scarce host KV hot slots set this field.
+    lane_hot_wait_steps: int = 0
+
     def __init__(
         self,
         request_id: str,

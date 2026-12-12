@@ -545,8 +545,7 @@ def test_an_idle_short_region_waits_while_the_main_path_runs():
     """Long prompts always take the lane: with no lane job running and the
     region short of one row's working set, a long prompt waits for the lane
     while main-path requests (which give blocks back) run, without holding
-    up the requests behind it, and takes the main path only when nothing
-    could free any."""
+    up the requests behind it. Once the main path drains, it stops waiting."""
     from tests.v1.core.test_long_context_admission import make_requests
 
     s, pool = _lane_scheduler()
@@ -566,6 +565,45 @@ def test_an_idle_short_region_waits_while_the_main_path_runs():
     out = _step(s)
     assert request.request_id in out.num_scheduled_tokens
     assert s.lane.stats.main_path == {"hot region": 1}
+
+
+@pytest.mark.parametrize("limit", [0, 2, None])
+def test_short_hot_region_cannot_defer_a_prompt_forever(limit, caplog_vllm):
+    from tests.v1.core.test_long_context_admission import make_requests
+
+    s, _ = _lane_scheduler()
+    if limit is None:
+        limit = 32  # Default.
+    else:
+        s.lane.config.host_hot_wait_steps = limit
+    s.lane.host_spare = lambda request: 0
+    s.lane.main_busy = lambda: True
+    (request,) = make_requests(1, PROMPT, 4, tag="waiting")
+    s.add_request(request)
+    for _ in range(limit):
+        assert request.request_id not in _step(s).num_scheduled_tokens
+        assert not s.lane.stats.main_path
+    out = _step(s)
+    assert not out.lane_jobs
+    assert request.request_id in out.num_scheduled_tokens
+    assert s.lane.stats.main_path == {"hot region": 1}
+    assert f"hot region short after {limit} deferred steps" in caplog_vllm.text
+
+
+def test_hot_slots_recovered_at_the_limit_still_take_the_lane():
+    from tests.v1.core.test_long_context_admission import make_requests
+
+    s, _ = _lane_scheduler()
+    s.lane.config.host_hot_wait_steps = 1
+    spare = s.lane.host_spare
+    s.lane.host_spare = lambda request: 0
+    s.lane.main_busy = lambda: True
+    (request,) = make_requests(1, PROMPT, 4, tag="recover")
+    s.add_request(request)
+    assert request.request_id not in _step(s).num_scheduled_tokens
+    s.lane.host_spare = spare
+    assert _step(s).lane_jobs
+    assert not s.lane.stats.main_path
 
 
 def test_a_returned_request_does_not_wait_for_itself():

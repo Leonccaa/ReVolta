@@ -1014,9 +1014,8 @@ class EagleSpeculator:
         self.temperature.copy_(temperature)
         self.seeds.copy_(seeds)
         self.idx_mapping[:num_reqs].copy_(input_batch.idx_mapping)
-        # CUDA-graph padded rows point to -1, which sampling ignores. A stale
-        # index would let a padded row overwrite a live request's draft_logits.
-        self.idx_mapping[num_reqs:].fill_(-1)
+        if self.draft_logits is not None and self._draft_vocab_tail is not None:
+            self.idx_mapping[num_reqs:].fill_(-1)
 
         # Get the input ids and last token indices for the speculator.
         prepare_eagle_inputs(
@@ -1403,8 +1402,7 @@ def _update_eagle_draft_inputs_kernel(
     tl.store(positions_ptr + req_idx, position)
 
     seq_len = tl.load(seq_lens_ptr + req_idx)
-    # Padded rows keep seq_len 0 so they stay inert in later draft steps.
-    seq_len = tl.where(seq_len > 0, tl.minimum(seq_len + 1, max_model_len), seq_len)
+    seq_len = tl.minimum(seq_len + 1, max_model_len)
     tl.store(seq_lens_ptr + req_idx, seq_len)
 
 

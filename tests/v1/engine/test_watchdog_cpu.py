@@ -169,7 +169,7 @@ def test_engine_idle_queue_and_step_timeout(tmp_path, monkeypatch):
     release = threading.Event()
     engine = SimpleNamespace(
         has_work=consumed.is_set,
-        _lane_can_wait=None,
+        _can_block_for_lane=lambda: False,
         scheduler=SimpleNamespace(
             get_idle_stats=lambda: (None, None), get_kv_connector=lambda: None
         ),

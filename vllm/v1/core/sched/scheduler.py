@@ -3888,6 +3888,17 @@ class Scheduler(SchedulerInterface):
 
     def set_pause_state(self, pause_state: PauseState) -> None:
         self._pause_state = pause_state
+        if (
+            pause_state != PauseState.UNPAUSED
+            and self.lane is not None
+            and self.lane.encodes_to_host
+        ):
+            # A promoted request may be waiting for the save to land.
+            # It will check the host cache again on admission.
+            assert self.ec_connector is not None
+            for request in itertools.chain(self.waiting, self.skipped_waiting):
+                if request.status in (RequestStatus.WAITING, RequestStatus.PREEMPTED):
+                    self.ec_connector.unpin_request(request, request.num_tokens)
         self._unpin_paused_lane_inputs()
 
     def _unpin_paused_lane_inputs(self) -> None:
@@ -3923,11 +3934,22 @@ class Scheduler(SchedulerInterface):
         )
         return num_waiting + len(self.running)
 
-    def can_wait_for_lane(self) -> bool:
-        """Wait only after publishing zero main load and all control work.
+    def has_requests(self) -> bool:
+        if self.lane is None or self._pause_state == PauseState.UNPAUSED:
+            return super().has_requests()
+        # Paused requests leave the runnable count before their transfers
+        # finish. Keep collecting worker receipts until both paths drain.
+        return (
+            self.has_unfinished_requests()
+            or self.has_finished_requests()
+            or self._lane_transfers_pending()
+        )
 
-        Worker receipts (EC and KV), request cleanup and Host KV role
-        changes still require steps. Only lane reports wake us independently.
+    def can_wait_for_lane(self) -> bool:
+        """Wait only after publishing zero main load, finish and preemption IDs.
+
+        EC polling, KV and EC receipts and Host KV role changes still
+        require steps. Only lane reports wake us independently.
         """
         lane = self.lane
         if (
@@ -3949,23 +3971,31 @@ class Scheduler(SchedulerInterface):
             job.settled for job in lane.jobs.values()
         ):
             return False
-        ec = self.ec_connector
-        if ec is not None and (ec.has_pending_push_work() or ec.needs_idle_poll()):
+        if self.ec_connector is not None and self.ec_connector.needs_idle_poll():
             return False
-        # The lane only supports the offloading connector. A pending load or
-        # store still needs worker receipts, even after the request is gone.
-        if self.connector is not None:
-            from vllm.distributed.kv_transfer.kv_connector.v1 import (
-                offloading_connector,
-            )
-
-            if (
-                not isinstance(self.connector, offloading_connector.OffloadingConnector)
-                or self.connector.has_pending_transfers()
-            ):
-                return False
+        if self._lane_transfers_pending():
+            return False
         pool = self.host_history_pool
         return pool is None or not pool.has_pending_role_updates()
+
+    def _lane_transfers_pending(self) -> bool:
+        ec = self.ec_connector
+        if ec is not None:
+            if self._pause_state == PauseState.UNPAUSED:
+                if ec.has_pending_push_work():
+                    return True
+            elif ec.has_pending_pause_work():
+                return True
+        if self.connector is None:
+            return False
+        # The lane only supports the offloading connector. Transfers can
+        # still need worker receipts after the request is gone.
+        from vllm.distributed.kv_transfer.kv_connector.v1 import offloading_connector
+
+        return (
+            not isinstance(self.connector, offloading_connector.OffloadingConnector)
+            or self.connector.has_pending_transfers()
+        )
 
     def has_finished_requests(self) -> bool:
         if self.finished_req_ids:
@@ -4009,15 +4039,17 @@ class Scheduler(SchedulerInterface):
                 request.async_tokens_to_discard = request.num_output_placeholders
                 request.num_output_placeholders = 0
 
-            # Settled lane requests still own KV in the waiting queue.
-            # Release it through the usual recompute path, keeping their place.
+            # A lane or remote load may have finished without a main
+            # batch admitting its request. Recompute in place after reset.
+            # In-flight loads are not holders and still reject a direct reset.
             if self.lane is not None:
-                for job in list(self.lane.jobs.values()):
-                    if job.settled:
-                        request = job.request
+                for request in itertools.chain(self.waiting, self.skipped_waiting):
+                    if not self._is_waiting_kv_holder(request):
+                        continue
+                    if self._is_blocked_waiting_status(request.status):
                         self._try_promote_blocked_waiting_request(request)
-                        if request.num_computed_tokens:
-                            self._preempt_request(request, timestamp, enqueue=False)
+                    if request.num_computed_tokens:
+                        self._preempt_request(request, timestamp, enqueue=False)
 
             # Clear scheduled request ids cache. Since we are forcing preemption
             # + resumption in the same step, we must act as if these requests were

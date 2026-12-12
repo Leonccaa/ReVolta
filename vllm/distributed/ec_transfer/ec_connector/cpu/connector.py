@@ -233,6 +233,10 @@ class ECCPUConnector(ECConnectorBase):
             return self.connector_scheduler.has_pending_push_work()
         return False
 
+    def has_pending_pause_work(self) -> bool:
+        assert self.connector_scheduler is not None
+        return self.connector_scheduler.has_pending_pause_work()
+
     def needs_idle_poll(self) -> bool:
         if self.connector_scheduler is not None:
             return self.connector_scheduler.needs_idle_poll()

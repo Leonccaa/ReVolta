@@ -1929,6 +1929,15 @@ class EngineCoreProc(EngineCore):
 
         raise SystemExit
 
+    def _can_block_for_lane(self) -> bool:
+        # Shutdown never blocks here. Drain queued results before waiting.
+        return (
+            self._lane_can_wait is not None
+            and self.is_running()
+            and not self.batch_queue
+            and self._lane_can_wait()
+        )
+
     def _process_input_queue(self):
         """Exits when an engine step needs to be performed."""
 
@@ -1938,11 +1947,7 @@ class EngineCoreProc(EngineCore):
             # shutdown. It can still sleep here until a report or client input.
             waiting_for_lane = self.has_work()
             if waiting_for_lane:
-                if not (
-                    self._lane_can_wait
-                    and not self.batch_queue
-                    and self._lane_can_wait()
-                ):
+                if not self._can_block_for_lane():
                     break
             else:
                 self._notify_idle_state_callbacks()
@@ -2016,10 +2021,7 @@ class EngineCoreProc(EngineCore):
         if (
             not model_executed
             and self._has_scheduler_work()
-            # Shutdown drains without blocking on the input queue.
-            and not (
-                self._lane_can_wait and self.is_running() and self._lane_can_wait()
-            )
+            and not self._can_block_for_lane()
         ):
             time.sleep(0.001)
 
@@ -2443,24 +2445,29 @@ class EngineCoreProc(EngineCore):
     ) -> Future | None:
         """Pause generation; behavior depends on mode.
 
-        All pause modes queue new adds -- "abort" and "keep" skip step();
-        "wait" allows step() so in-flight requests can drain.
+        All modes queue new adds. "wait" drains running requests. Even
+        when generation is frozen, issued lane jobs and worker transfers
+        must finish before the engine can clear caches.
 
         - ``abort``: Set PAUSED_NEW, abort all requests, wait for abort
           outputs to be sent (when running with output_queue), optionally
           clear caches, then complete the returned Future.
         - ``wait``: Set PAUSED_NEW (queue adds, keep stepping); when drained,
           optionally clear caches, then complete the returned Future.
-        - ``keep``: Set PAUSED_ALL; return a Future that completes when the
-          output queue is empty.
+        - ``keep``: Set PAUSED_ALL, freeze running requests, then complete
+          after outstanding work drains and optional cache clearing.
         """
         if mode not in ("keep", "abort", "wait"):
             raise ValueError(f"Invalid pause mode: {mode}")
 
         def engine_idle_callback(engine: "EngineCoreProc", future: Future[Any]) -> None:
-            if clear_cache:
-                engine._reset_caches()
-            future.set_result(None)
+            try:
+                if clear_cache:
+                    engine._reset_caches()
+            except Exception as error:
+                future.set_exception(error)
+            else:
+                future.set_result(None)
 
         if mode == "abort":
             aborted_reqs = self.scheduler.finish_requests(

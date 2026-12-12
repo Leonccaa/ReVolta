@@ -14,6 +14,13 @@ import pytest
 import zmq
 
 from tests.v1.core.test_long_context_admission import make_requests
+from tests.v1.kv_connector.unit.offloading_connector.test_reset_lifecycle import TP4
+from tests.v1.kv_connector.unit.offloading_connector.test_unified_lifecycle import (
+    advance,
+)
+from tests.v1.kv_connector.unit.offloading_connector.utils import (
+    request_runner,  # noqa: F401
+)
 from tests.v1.lane.test_lane_host_kv import (
     PROMPT,
     _admit,
@@ -33,8 +40,9 @@ from tests.v1.lane.test_lane_scheduler import (
     _step,
 )
 from tests.v1.lane.test_prefill_lane import _runtime, _whole, tp_groups  # noqa: F401
+from vllm.config import PrefillLaneConfig
 from vllm.v1.core.encoder_cache_manager import EncoderCacheManager
-from vllm.v1.core.sched.lane import LaneReportAggregator
+from vllm.v1.core.sched.lane import LaneReportAggregator, PrefillLaneScheduler
 from vllm.v1.engine import EngineCoreRequestType
 from vllm.v1.engine.core import EngineCoreProc, EngineShutdownState
 from vllm.v1.executor.multiproc_executor import MultiprocExecutor
@@ -42,6 +50,7 @@ from vllm.v1.executor.uniproc_executor import UniProcExecutor
 from vllm.v1.lane.jobs import LaneReport
 from vllm.v1.lane.prefill import PrefillLane
 from vllm.v1.outputs import EMPTY_MODEL_RUNNER_OUTPUT, ModelRunnerOutput
+from vllm.v1.request import RequestStatus
 from vllm.v1.worker.gpu_worker import Worker
 
 
@@ -159,8 +168,8 @@ def test_sleep_reclaims_settled_lane_kv_and_recomputes(placement, mode):
     assert request.request_id in out.num_scheduled_tokens
 
 
-@pytest.mark.parametrize("pause_first", [True, False])
-def test_pause_releases_encode_only_pins_but_waits_for_save(monkeypatch, pause_first):
+@pytest.mark.parametrize("pause_at", ["running", "settled", "promoted"])
+def test_pause_releases_encode_only_pins_but_waits_for_save(monkeypatch, pause_at):
     scheduler, _, host = _encoding_to_host(monkeypatch)
     scheduler.ec_connector = host
     host.is_consumer = True
@@ -173,20 +182,202 @@ def test_pause_releases_encode_only_pins_but_waits_for_save(monkeypatch, pause_f
     assert host._request_pins["R"] == {"A"}
     core = _engine(scheduler)
     report = LaneReport(finished={job.job_id})
-    if not pause_first:
+    if pause_at != "running":
         core._handle_client_request(EngineCoreRequestType.WAKEUP, report)
+    if pause_at == "promoted":
+        _step(scheduler)
+        assert not scheduler.lane.jobs and host._request_pins["R"] == {"A"}
+        _ready(host, "B")
     paused = core.pause_scheduler("wait", clear_cache=False)
-    if pause_first:
+    if pause_at == "running":
         core._handle_client_request(EngineCoreRequestType.WAKEUP, report)
     assert not host._request_pins["R"]
-    assert paused is not None and not paused.done()
-    assert core.has_work() and not scheduler.can_wait_for_lane()
-    _ready(host, "B")
-    core.process_input_queue_block = False
-    core._process_input_queue()
-    assert paused.done()
+    if pause_at == "promoted":
+        assert paused is None
+    else:
+        assert paused is not None and not paused.done()
+        assert core.has_work() and not scheduler.can_wait_for_lane()
+        _ready(host, "B")
+        core.process_input_queue_block = False
+        core._process_input_queue()
+        assert paused.done()
     core.resume_scheduler()
     assert _step(scheduler).num_scheduled_tokens == {"R": 200}
+
+
+@pytest.mark.parametrize("placement", ["gpu", "lend", "shared"])
+def test_sleep_reclaims_kv_after_lane_promotion(placement, monkeypatch):
+    if placement == "gpu":
+        s = _scheduler()
+        request = _long()
+        step = _step
+    else:
+        s = _start(placement, 2000, by_default=False)
+        (request,) = make_requests(1, PROMPT, 4)
+        step = _host_step
+    s.add_request(request)
+    (job,) = step(s).lane_jobs
+    s.lane_report_received(LaneReport(finished={job.job_id}), None)
+    # The main batch has already used the prefill budget. The request
+    # leaves the lane but cannot join the running batch yet.
+    with monkeypatch.context() as m:
+        m.setattr(s, "_get_prefill_pressure_token_budget", lambda: 0)
+        step(s)
+    assert not s.lane.jobs and not s.running
+    assert request.status == RequestStatus.WAITING and request.num_computed_tokens
+    core = _engine(s)
+    core.model_executor = Mock()
+    core.mm_receiver_cache = None
+    paused = core.sleep(1, "wait")
+    if placement != "gpu":
+        # Promotion started stores. Complete their worker receipts too.
+        assert paused is not None and not paused.done()
+        advance(s)
+        assert not core.has_work()
+        core._notify_idle_state_callbacks()
+        paused.result(timeout=1)
+    core.model_executor.sleep.assert_called_once_with(1)
+    core.resume_scheduler()
+    assert request.request_id in s.schedule().num_scheduled_tokens
+
+
+def test_idle_reset_failure_replies_to_utility_caller():
+    scheduler = _scheduler()
+    scheduler.add_request(_long())
+    (job,) = _step(scheduler).lane_jobs
+    core = _engine(scheduler)
+    core.model_executor = Mock()
+    core._reset_caches = Mock(side_effect=RuntimeError("reset failed"))
+    core._handle_client_request(
+        EngineCoreRequestType.UTILITY, (0, 42, "sleep", (1, "keep"))
+    )
+    assert core.output_queue.empty()
+    core._wake_for_lane(LaneReport(finished={job.job_id}))
+    core.process_input_queue_block = False
+    core._process_input_queue()
+    core._process_input_queue()
+    _, outputs = core.output_queue.get_nowait()
+    assert outputs.utility_output.call_id == 42
+    assert "reset failed" in outputs.utility_output.failure_message
+    core.model_executor.sleep.assert_not_called()
+
+
+@pytest.mark.parametrize("mode", ["wait", "keep"])
+@pytest.mark.parametrize("lane_first", [True, False])
+def test_pause_drains_lane_and_remote_load(
+    request_runner,  # noqa: F811
+    monkeypatch,
+    mode,
+    lane_first,
+):
+    from vllm.platforms import current_platform
+
+    monkeypatch.setattr(current_platform, "support_hybrid_kv_cache", lambda: True)
+    h = TP4(request_runner, "single")
+    s = h.sched
+    config = s.vllm_config.prefill_lane_config = PrefillLaneConfig(
+        enabled=True, min_prompt_tokens=257
+    )
+    config.resolve({})
+    s.lane = PrefillLaneScheduler(
+        s.vllm_config, mamba_align=False, mamba_state_block_size=4, use_eagle=False
+    )
+    h.miss()
+    long_id = h.add(270, 1)
+    (job,) = h.step().lane_jobs
+    h.hit(1)
+    remote_id = h.add(h.obs * 2, 2)
+    h.step(complete=(True, True, True, False))
+    assert s.requests[remote_id].status == RequestStatus.WAITING_FOR_REMOTE_KVS
+    assert h.cs._jobs
+    core = _engine(s)
+    core.model_executor = Mock()
+    core.mm_receiver_cache = None
+    future = core.sleep(1, mode)
+    assert future is not None and not future.done()
+    report = LaneReport(finished={job.job_id})
+    if lane_first:
+        s.lane_report_received(report, None)
+        assert core.has_work() and not s.can_wait_for_lane()
+    h.step()
+    assert h.recv_count(remote_id) == 1
+    if not lane_first:
+        assert core.has_work()
+        s.lane_report_received(report, None)
+    assert not core.has_work()
+    core._notify_idle_state_callbacks()
+    future.result(timeout=1)
+    core.model_executor.sleep.assert_called_once_with(1)
+    core.resume_scheduler()
+    h.miss()
+    assert h.step().num_scheduled_tokens == {long_id: 270, remote_id: 24}
+
+
+def test_keep_preserves_frozen_image_pins_but_waits_for_load(monkeypatch):
+    from vllm.distributed.ec_transfer.ec_connector.cpu.common import ECCPUWorkerMetadata
+
+    scheduler, _, host = _encoding_to_host(monkeypatch)
+    scheduler.ec_connector = host
+    host.is_consumer = True
+    scheduler.max_num_encoder_input_tokens = 1024
+    scheduler.encoder_cache_manager = EncoderCacheManager(cache_size=1024)
+    for key in ("A", "B"):
+        host._cache.alloc(key, 1, (HOST_ROWS, 32))
+    _ready(host, "A", "B")
+    scheduler.max_num_scheduled_tokens = 64
+    request = _images("R", ["A", "B"])
+    scheduler.add_request(request)
+    assert _step(scheduler).num_scheduled_tokens == {"R": 64}
+    # An independent load of the same pinned image still needs its receipt.
+    meta = host.build_lane_meta(request, 0, 125)
+    transfer_id = meta.loads["A"][0]
+    core = _engine(scheduler)
+    paused = core.sleep(0, "keep")
+    assert paused is not None and not paused.done() and core.has_work()
+    host.update_connector_output(
+        SimpleNamespace(
+            ec_connector_worker_meta=ECCPUWorkerMetadata(completed_loads=[transfer_id])
+        )
+    )
+    assert host._request_pins["R"] == {"A", "B"}
+    assert not core.has_work()
+    core._notify_idle_state_callbacks()
+    assert paused.done()
+    core.resume_scheduler()
+    assert _step(scheduler).num_scheduled_tokens == {"R": 64}
+
+
+@pytest.mark.parametrize("mode", ["lend", "shared"])
+def test_lane_wait_skips_only_empty_steps_during_pause(mode):
+    scheduler = _start(mode, 2000, by_default=False)
+    scheduler.lane.max_jobs = 2
+    first, second = make_requests(2, PROMPT, 4)
+    scheduler.add_request(first)
+    (job,) = _host_step(scheduler).lane_jobs
+    scheduler.add_request(second)
+    assert _host_step(scheduler).lane_jobs
+    core = _engine(scheduler)
+    assert core.sleep(0, "wait") is not None
+    assert scheduler.can_wait_for_lane()
+
+    # One job is still active. The return of the other's hot slots must
+    # reach the workers before the engine can go back to waiting.
+    scheduler.lane_report_received(LaneReport(finished={job.job_id}), None)
+    assert not scheduler.can_wait_for_lane()
+    roles = _host_step(scheduler).host_kv
+    returned = roles.donate if mode == "lend" else roles.unlend
+    assert set(job.host_hot_ids) <= set(returned)
+    assert scheduler.can_wait_for_lane()
+
+    # Inspect the actual step the engine would now skip.
+    out = scheduler.schedule()
+    assert not (out.num_scheduled_tokens or out.lane_jobs)
+    assert not (out.finished_req_ids or out.preempted_req_ids)
+    kv = out.kv_connector_metadata
+    assert not (kv.load_jobs or kv.store_jobs or kv.jobs_to_flush)
+    roles = out.host_kv
+    assert not (roles.bindings or roles.seals or roles.donate or roles.claim)
+    assert not (roles.lend or roles.unlend or roles.requests)
 
 
 def test_pending_control_work_prevents_lane_wait():

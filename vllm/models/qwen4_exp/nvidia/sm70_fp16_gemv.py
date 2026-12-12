@@ -70,10 +70,10 @@ _QWEN4_QSA_INPUT_SHAPES = ((2560, 2048), (640, 2048))
 # TP2: 8 query heads (+gate) and one KV head per rank; the index projection
 # is the same 640 rows.
 _QWEN4_QSA_INPUT_SHAPES_TP2 = ((4608, 2048), (640, 2048))
-# Per role: FP16 weight data_ptr -> (QPN8 codes, K=128 row-group scales).
+# Per role: FP16 weight data_ptr -> (codes, K=128 row-group scales, split K).
 # Filled only by prepare_qwen4_sm70_qpn8_inputs(); the FP16 weights and their
 # packed copies stay. The QSA entry holds the merged qkv + index projection.
-_QWEN4_QPN8: dict[str, dict[int, tuple[torch.Tensor, torch.Tensor]]] = {
+_QWEN4_QPN8: dict[str, dict[int, tuple[torch.Tensor, torch.Tensor, bool]]] = {
     "gdn": {},
     "qsa": {},
     "out": {},
@@ -615,6 +615,17 @@ def _refresh_qwen4_qsa_input_pack(layer: nn.Module) -> None:
     layer._sm70_qsa_input_packed.copy_(_pack_qsa_input_weight(layer.weight))
 
 
+def _qwen4_qpn8_input(qpn8, x, qkv, z, b, a, ba_weight):
+    codes, scales, split_k = qpn8
+    if split_k and x.shape[0] > 32:
+        torch.ops._C.qwen4_qpn8_split_k_out(qkv, z, b, a, x, codes, scales, ba_weight)
+    else:
+        empty = x.new_empty((0,))
+        torch.ops._C.fp8_qpn8_dispatch_ba_split_sm70_out(
+            qkv, z, b, a, empty, empty, 0, x, codes, scales, ba_weight
+        )
+
+
 def _qwen38_sm70_fp16_qsa_input(
     x: torch.Tensor,
     qkv_weight: torch.Tensor,
@@ -630,23 +641,12 @@ def _qwen38_sm70_fp16_qsa_input(
         and x.is_contiguous()
         and is_sm70_decode_graph_compiling()
     ):
-        # One launch writes qkv and the index projection (ba_n = 0).
+        # The second output holds the index projection (ba_n = 0).
         qkv = x.new_empty((x.shape[0], qkv_weight.shape[0]))
         index = x.new_empty((x.shape[0], index_weight.shape[0]))
         no_ba = x.new_empty((x.shape[0], 0))
-        empty = x.new_empty((0,))
-        torch.ops._C.fp8_qpn8_dispatch_ba_split_sm70_out(
-            qkv,
-            index,
-            no_ba,
-            no_ba,
-            empty,
-            empty,
-            0,
-            x,
-            qpn8[0],
-            qpn8[1],
-            x.new_empty((0, x.shape[1])),
+        _qwen4_qpn8_input(
+            qpn8, x, qkv, index, no_ba, no_ba, x.new_empty((0, x.shape[1]))
         )
         logger.info_once("SM70 Qwen4 QSA K=128 signed-INT8 QPN8 input enabled.")
         return qkv, index
@@ -824,10 +824,7 @@ def _qwen38_sm70_fp16_gdn_input(
         qkv, z, b, a = (
             x.new_empty((x.shape[0], n)) for n in GDN_INPUT_OUTPUT_COLS[shapes]
         )
-        empty = x.new_empty((0,))
-        torch.ops._C.fp8_qpn8_dispatch_ba_split_sm70_out(
-            qkv, z, b, a, empty, empty, 0, x, qpn8[0], qpn8[1], ba_weight
-        )
+        _qwen4_qpn8_input(qpn8, x, qkv, z, b, a, ba_weight)
         logger.info_once(
             "SM70 Qwen4 GDN K=128 signed-INT8 QPN8 + FP16 b/a input enabled."
         )
@@ -1374,11 +1371,24 @@ def prepare_qwen4_sm70_qpn8_inputs(module: nn.Module, vllm_config) -> int:
 
     from .qsa import Qwen4ExpQSAAttention
 
+    split_k = False
+    if (
+        vllm_config.kernel_config.sm70_qwen4_qpn8_split_k
+        and vllm_config.parallel_config.tensor_parallel_size == 4
+    ):
+        from vllm.distributed import get_tp_group
+        from vllm.distributed.device_communicators.custom_all_reduce import (
+            get_sm70_interconnect_mode,
+        )
+
+        comm = get_tp_group().device_communicator
+        split_k = get_sm70_interconnect_mode(getattr(comm, "ca_comm", None)) == "nvlink"
+
     def add(role: str, layer: nn.Module, weight: torch.Tensor) -> None:
         codes, scales = prepare_row_group_int8_qpn8_weight(weight)
         layer.register_buffer("_sm70_qwen4_qpn8_codes", codes, persistent=False)
         layer.register_buffer("_sm70_qwen4_qpn8_scales", scales, persistent=False)
-        _QWEN4_QPN8[role][layer.weight.data_ptr()] = (codes, scales)
+        _QWEN4_QPN8[role][layer.weight.data_ptr()] = (codes, scales, split_k)
 
     counts = [0, 0, 0]
     for child in module.modules():

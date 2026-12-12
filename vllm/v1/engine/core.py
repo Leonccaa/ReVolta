@@ -83,6 +83,7 @@ from vllm.v1.engine.utils import (
 )
 from vllm.v1.executor import Executor
 from vllm.v1.kv_cache_interface import KVCacheConfig, get_kv_cache_spec_kind
+from vllm.v1.lane import prefill_lane_chunk_limits
 from vllm.v1.metrics.stats import SchedulerStats
 from vllm.v1.outputs import ModelRunnerOutput
 from vllm.v1.request import Request, RequestStatus
@@ -404,8 +405,6 @@ class EngineCore:
             fixed = vllm_config.cache_config.kv_cache_memory_bytes
             if not lane.enabled_by_default:
                 off = "--prefill-lane-config '{\"enabled\": false}'"
-                from vllm.v1.lane import prefill_lane_chunk_limits
-
                 chunk, full = prefill_lane_chunk_limits(vllm_config)
                 smaller = (
                     "lower chunk_tokens and chunk_tokens_full in "

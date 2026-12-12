@@ -304,6 +304,7 @@ def test_kv_replan_profiles_the_main_path_again_as_if_lane_off(
     (warning,) = warnings
     assert warning.startswith("Prefill lane disabled: ")
     assert "(not enough KV cache memory)" in warning
+    assert "--max-model-len request" in warning
     if not fixed:
         assert "up to 0.43 GiB larger on a rank" in warning
     freed = ["lane freed", "tiers released", "communicators freed"]

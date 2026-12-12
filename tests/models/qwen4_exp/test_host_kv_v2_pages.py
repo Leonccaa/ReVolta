@@ -193,7 +193,6 @@ def test_shared_alias_indirection_subpages_and_masked_writes(ratio, dtype):
 
 
 @requires_cpu_history
-@pytest.mark.skipif(not HAS_TRITON, reason="CPU history kernels require Triton")
 def test_seal_packs_subpage_padding_into_shared_logical_index_payload():
     shape = HostHistoryShape(
         num_blocks=4,

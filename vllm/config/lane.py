@@ -72,6 +72,11 @@ class PrefillLaneConfig:
     after the engine handshake; a field still holding its filled value is the
     profile's there, not the user's (as for KernelConfig)."""
 
+    _scheduled_tokens_from_lane: bool = Field(default=False, init=False, repr=False)
+    """Set by ``VllmConfig``: max_num_scheduled_tokens was derived from
+    ``main_step_tokens``, so a lane turned off before the main path's
+    buffers exist gives it back (``VllmConfig.drop_prefill_lane_step``)."""
+
     multimodal: bool | None = None
     """For debugging, not kept long term: ``{"multimodal": false}`` keeps
     prompts with images or video on the main path while the lane still takes

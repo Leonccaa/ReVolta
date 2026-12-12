@@ -139,3 +139,16 @@ def test_flash_next_scalar_kv_needs_both_draft_scales(tmp_path, kv):
         serve(target, "--kv-cache-dtype", kv, qwen4=False)["num_speculative_tokens"]
         == 4
     )
+
+
+def test_only_decoding_instances_get_automatic_mtp(tmp_path):
+    write_draft(tmp_path, "BF16")
+    target = model(tmp_path)
+    assert serve(target, "--mm-encoder-only") is None
+    for role in ("ec_producer", "ec_consumer", "ec_both"):
+        ec = json.dumps({"ec_connector": "ECExampleConnector", "ec_role": role})
+        spec = serve(target, "--ec-transfer-config", ec)
+        if role == "ec_producer":
+            assert spec is None
+        else:
+            assert spec["num_speculative_tokens"] == 3

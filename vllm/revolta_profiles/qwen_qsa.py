@@ -201,8 +201,11 @@ def apply_serving_arguments(
     from vllm import revolta_profile
     from vllm.revolta_profiles.qwen_mtp import unavailable_reason
 
+    ec = engine_args.ec_transfer_config
     reason: str | None
-    if engine_args.pipeline_parallel_size != 1:
+    if engine_args.mm_encoder_only or (ec is not None and ec.is_encode_only):
+        reason = "encoder-only instances do not decode"
+    elif engine_args.pipeline_parallel_size != 1:
         reason = "dynamic MTP requires one pipeline stage"
     elif not engine_args.enable_prefix_caching or engine_args.mamba_cache_mode == "all":
         reason = "dynamic MTP requires prefix caching and aligned Mamba state"

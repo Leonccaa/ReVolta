@@ -1083,6 +1083,10 @@ class KernelConfig:
     with a bias keep the dense head. Shares the FP8 copy of the head with the
     draft QPN8 head, else adds it (about 0.16 GB per rank at TP4)."""
 
+    sm70_qwen4_qpn8_split_k: bool = False
+    """Use six K partitions for 33..40 row Qwen4 INT8 QPN8 input projections
+    on SM70 TP4 NVLink. Requires sm70_qwen4_qpn8_projections."""
+
     sm70_qwen4_qpn8_projections: bool = False
     """Run the SM70 Qwen4 H=2048 GDN/QSA input and output projections for
     1..40 decode rows from load-time per-row K=128 signed-INT8 QPN8 copies of
@@ -1250,6 +1254,8 @@ class KernelConfig:
             ignored_factors.add("sm70_qsa_paged_h6_dcp1")
         if not self.sm70_gdn_input_skinny_k4:
             ignored_factors.add("sm70_gdn_input_skinny_k4")
+        if not self.sm70_qwen4_qpn8_split_k:
+            ignored_factors.add("sm70_qwen4_qpn8_split_k")
         if not self.sm70_qwen4_qpn8_projections:
             ignored_factors.add("sm70_qwen4_qpn8_projections")
         if not self.sm70_skinny_moe_applicable:

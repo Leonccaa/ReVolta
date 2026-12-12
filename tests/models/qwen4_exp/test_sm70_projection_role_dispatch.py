@@ -230,6 +230,7 @@ def _record_qpn8_ops(monkeypatch):
         torch.ops,
         "_C",
         SimpleNamespace(
+            qwen4_qpn8_split_k_out=lambda *args: calls.append("split"),
             fp8_qpn8_gemm_sm70_out=lambda *args: calls.append("out"),
             fp8_qpn8_dispatch_ba_split_sm70_out=lambda *args: calls.append("ba"),
         ),
@@ -242,8 +243,8 @@ def _meta(*shape):
     return torch.empty(*shape, dtype=torch.float16, device="meta")
 
 
-def _registry(role=None):
-    entry = {0: (_meta(1), _meta(1))}  # meta data_ptr() is 0
+def _registry(role=None, split_k=False):
+    entry = {0: (_meta(1), _meta(1), split_k)}  # meta data_ptr() is 0
     return {name: entry if name == role else {} for name in ("gdn", "qsa", "out")}
 
 
@@ -303,12 +304,52 @@ def test_qwen4_qpn8_gdn_input_rows(monkeypatch, rows, enabled, tp):
     assert calls == (["ba"] if enabled and rows <= 40 else ["fp16"])
 
 
+@pytest.mark.parametrize("rows", [32, *range(33, 41), 41, 64])
+def test_qwen4_qpn8_split_k_rows(monkeypatch, rows):
+    calls = _record_qpn8_ops(monkeypatch)
+    registry = _registry()
+    for role in ("gdn", "qsa"):
+        registry[role] = _registry(role, split_k=True)[role]
+    monkeypatch.setattr(gemv, "_QWEN4_QPN8", registry)
+    monkeypatch.setattr(gemv, "_can_use_packed_gdn_input", lambda *args: True)
+    monkeypatch.setattr(
+        gemv,
+        "ops",
+        SimpleNamespace(
+            qwen4_gdn_input_splitk4_sm70_out=lambda *args: calls.append("fp16")
+        ),
+    )
+    with sm70_decode_graph_compilation():
+        x = _meta(rows, 2048)
+        gemv._qwen38_sm70_fp16_qsa_input(
+            x, _meta(2560, 2048), _meta(640, 2048), _meta(1), _meta(1)
+        )
+        gemv._qwen38_sm70_fp16_gdn_input(
+            x, _meta(3072, 2048), _meta(16, 2048), _meta(1), _meta(1)
+        )
+    if rows > 40:
+        assert calls == ["fp16"]
+    else:
+        assert calls == ["split" if rows > 32 else "ba"] * 2
+
+
+def test_qwen4_qpn8_split_k_hash():
+    from vllm.config.kernel import KernelConfig
+
+    base = KernelConfig(sm70_qwen4_qpn8_projections=True)
+    assert not base.sm70_qwen4_qpn8_split_k
+    enabled = KernelConfig(
+        sm70_qwen4_qpn8_projections=True, sm70_qwen4_qpn8_split_k=True
+    )
+    assert base.compute_hash() != enabled.compute_hash()
+
+
 def test_qwen4_qpn8_keeps_fp16_outside_the_decode_graph(monkeypatch):
     # Prefill and eager steps keep the FP16 projections, also when the dual
     # compile lane is turned off.
     monkeypatch.setenv("VLLM_SM70_QWEN38_DUAL_COMPILE", "0")
     calls = _record_qpn8_ops(monkeypatch)
-    entry = {0: (_meta(1), _meta(1))}
+    entry = {0: (_meta(1), _meta(1), True)}
     monkeypatch.setattr(gemv, "_QWEN4_QPN8", {"gdn": entry, "qsa": entry, "out": entry})
     monkeypatch.setattr(gemv, "_can_use_packed_gdn_input", lambda *args: True)
     monkeypatch.setattr(
@@ -358,3 +399,42 @@ def test_row_group_int8_quantization_round_trip(monkeypatch):
     assert torch.all(error <= step / 2 + 1e-6)
     sqnr = 10 * torch.log10(weight.float().pow(2).sum() / error.pow(2).sum())
     assert sqnr > 40
+
+
+@pytest.mark.parametrize(
+    "tp,nvlink,enabled,expected",
+    [
+        (4, True, True, True),
+        (4, False, True, False),
+        (2, True, True, False),
+        (4, True, False, False),
+    ],
+)
+def test_qwen4_qpn8_split_k_prepare(monkeypatch, tp, nvlink, enabled, expected):
+    from vllm.model_executor.layers.quantization import sm70_online_qpn8
+
+    monkeypatch.setattr(gemv.current_platform, "is_device_capability", lambda _: True)
+    monkeypatch.setattr(gemv.envs, "VLLM_BATCH_INVARIANT", False)
+    monkeypatch.setattr(gemv, "_QWEN4_QPN8", _registry())
+    monkeypatch.setattr(
+        sm70_online_qpn8,
+        "prepare_row_group_int8_qpn8_weight",
+        lambda _: (_meta(1), _meta(1)),
+    )
+    layer = torch.nn.Module()
+    layer.sm70_qwen38_fp16_fused_input = True
+    layer.in_proj_qkvz = torch.nn.Module()
+    layer.in_proj_qkvz.weight = SimpleNamespace(
+        shape=(12288 // tp, 2048), is_cuda=True, dtype=torch.float16, data_ptr=lambda: 1
+    )
+    layer.in_proj_ba = SimpleNamespace(weight=_meta(64 // tp, 2048))
+    config = SimpleNamespace(
+        kernel_config=SimpleNamespace(
+            sm70_qwen4_qpn8_projections=True,
+            sm70_qwen4_qpn8_split_k=enabled,
+            sm70_nvlink_hc_active=nvlink,
+        ),
+        parallel_config=SimpleNamespace(tensor_parallel_size=tp),
+    )
+    assert gemv.prepare_qwen4_sm70_qpn8_inputs(layer, config) == 1
+    assert gemv._QWEN4_QPN8["gdn"][1][2] is expected

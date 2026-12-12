@@ -2191,7 +2191,6 @@ class VllmConfig:
             apply_revolta_nvlink_kernel_profile,
             apply_revolta_skinny_moe_profile,
             has_nvfp4_weights,
-            local_tp4_device_ids,
             resolve_unset_kernel_fields,
         )
         from vllm.revolta_profiles import (
@@ -2213,20 +2212,18 @@ class VllmConfig:
             get_revolta_model_profile(self.model_config) or RevoltaModelProfile
         )
         if not self.is_speculative_draft:
-            device_ids = local_tp4_device_ids(self.parallel_config)
+            topology_mode = self.parallel_config.sm70_tp4_topology
             ctx = revolta_profile_context(
                 self.model_config,
                 self.parallel_config.tensor_parallel_size,
                 disable_custom_all_reduce=self.parallel_config.disable_custom_all_reduce,
                 serving=revolta_hybrid_serving or revolta_profile_serving,
-                device_ids=device_ids,
+                topology_mode=topology_mode,
                 decode_context_parallel_size=(
                     self.parallel_config.decode_context_parallel_size
                 ),
             )
             interconnect_mode = ctx.interconnect_mode
-            if device_ids:
-                topology_mode = interconnect_mode
             if ctx.admitted:
                 revolta_profile_enabled = True
                 model_profile.refine_config(self, ctx)

@@ -40,7 +40,7 @@ def revolta_profile_context(
     *,
     disable_custom_all_reduce: bool,
     serving: bool,
-    device_ids: tuple[int, ...] = (),
+    topology_mode: "InterconnectMode | None" = None,
     decode_context_parallel_size: int = 1,
 ) -> RevoltaProfileContext:
     import torch
@@ -60,10 +60,10 @@ def revolta_profile_context(
             and revolta_profile.has_qsa_capability(model_config)
             and getattr(model_config, "dtype", None) == torch.float16
         ),
-        interconnect_mode=revolta_profile.frontend_interconnect_mode(
+        interconnect_mode=topology_mode
+        or revolta_profile.frontend_interconnect_mode(
             tensor_parallel_size=tensor_parallel_size,
             disable_custom_all_reduce=disable_custom_all_reduce,
-            device_ids=device_ids,
         ),
         serving=serving,
         tensor_parallel_size=tensor_parallel_size,

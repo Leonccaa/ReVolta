@@ -186,10 +186,14 @@ def test_numeric_subset_uses_cuda_bus_ids(numeric_subset, topology, monkeypatch,
 
 
 @pytest.mark.parametrize("timeout", [False, True])
-def test_numeric_subset_probe_failure(numeric_subset, monkeypatch, caplog, timeout):
+@pytest.mark.parametrize(("policy", "expected"), [("auto", "pex_p2p"), ("0", "no_p2p")])
+def test_numeric_subset_probe_failure(
+    numeric_subset, monkeypatch, caplog, timeout, policy, expected
+):
     from vllm.revolta_profile import logger
 
     monkeypatch.setattr(logger, "warning_once", logger.warning)
+    monkeypatch.setenv("VLLM_SM70_PCIE_SWITCH_CUSTOM_AR", policy)
     child = Mock(
         return_value=subprocess.CompletedProcess([], 1, stderr="cuInit failed")
     )
@@ -198,7 +202,7 @@ def test_numeric_subset_probe_failure(numeric_subset, monkeypatch, caplog, timeo
     monkeypatch.setattr(subprocess, "run", child)
     assert (
         frontend_interconnect_mode(tensor_parallel_size=4, device_ids=(0, 1, 2, 3))
-        == "pex_p2p"
+        == expected
     )
     numeric_subset.assert_not_called()
     assert ("TimeoutExpired" if timeout else "cuInit failed") in caplog.text

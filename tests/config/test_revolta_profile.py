@@ -2280,6 +2280,9 @@ def test_engineargs_nvlink_profile(
             args.create_engine_config(usage_context=context)
         return
     config = args.create_engine_config(usage_context=context)
+    if case == "nvlink" and not declared:
+        # The MTP schedule and the final profile share the same topology.
+        topology.assert_called_once()
     kernel = config.kernel_config
     enabled = case in ("nvlink", "assigned", "deferred")
     assert (

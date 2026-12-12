@@ -244,6 +244,9 @@ def frontend_interconnect_mode(
                 type(error).__name__,
                 str(error),
             )
+            # A failed NVLink probe cannot override an explicit PCIe opt-out.
+            if envs.VLLM_SM70_PCIE_SWITCH_CUSTOM_AR == "0":
+                return "no_p2p"
             return "pex_p2p"
         if decision.mode == "nvlink":
             return "nvlink"

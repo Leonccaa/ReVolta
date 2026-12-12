@@ -743,3 +743,76 @@ def test_qwen4_stream_keeps_a_call_whose_argument_holds_the_end_token():
     assert [call.function.name for call in output.tool_calls] == ["f"]
     arguments = "".join(call.function.arguments or "" for call in output.tool_calls)
     assert json.loads(arguments) == {"x": "a</think>b"}
+
+
+@pytest.mark.parametrize("step", [1, 8])
+def test_qwen4_example_call_with_literal_delimiters_in_an_argument(step):
+    """A fenced example call written with ordinary tokens stays argument text."""
+    tokenizer = _byte_tokenizer()
+    parser_cls = ParserManager.get_parser(
+        tool_parser_name="qwen4", reasoning_parser_name=None, enable_auto_tools=True
+    )
+    assert parser_cls is not None
+    request = ChatCompletionRequest(
+        messages=[{"role": "user", "content": "hi"}],
+        tools=[
+            {
+                "type": "function",
+                "function": {
+                    "name": "Write",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "file_path": {"type": "string"},
+                            "content": {"type": "string"},
+                        },
+                    },
+                },
+            }
+        ],
+    )
+    request = parser_cls(tokenizer, request.tools).adjust_request(request)
+    fence = "`" * 3
+    content = (
+        f"Example:\n{fence}xml\n<tool_call>\n<function=Write>\n"
+        f"<parameter=content>\nhi\n</parameter>\n</function>\n</tool_call>\n"
+        f"{fence}\nDone."
+    )
+    ids = (
+        tokenizer.encode("<tool_call>")
+        + tokenizer.encode(
+            "\n<function=Write>\n<parameter=file_path>\na.md\n</parameter>\n"
+            "<parameter=content>\n"
+        )
+        + [i for char in content for i in tokenizer.encode(char)]
+        + tokenizer.encode("\n</parameter>\n</function>\n")
+        + tokenizer.encode("</tool_call>")
+    )
+    expected = {"file_path": "a.md", "content": content}
+    text = tokenizer.decode(ids, clean_up_tokenization_spaces=False)
+
+    tool_parser = qwen4_tool_parser.Qwen4ToolParser(tokenizer, request.tools)
+    full = tool_parser.extract_tool_calls_with_token_ids(text, ids, request)
+    assert [json.loads(c.function.arguments) for c in full.tool_calls] == [expected]
+
+    parser = parser_cls(tokenizer, request.tools)
+    names, arguments, emitted = [], "", ""
+    for i in range(0, len(ids), step):
+        chunk = ids[i : i + step]
+        output = parser.parse_delta(
+            tokenizer.decode(chunk, clean_up_tokenization_spaces=False),
+            chunk,
+            request,
+            [],
+            finished=i + step >= len(ids),
+        )
+        if output is None:
+            continue
+        emitted += output.content or ""
+        for call in output.tool_calls:
+            if call.function.name:
+                names.append(call.function.name)
+            arguments += call.function.arguments or ""
+    assert emitted.strip() == ""
+    assert names == ["Write"]
+    assert json.loads(arguments) == expected

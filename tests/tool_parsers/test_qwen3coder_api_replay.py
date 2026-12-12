@@ -190,6 +190,13 @@ FENCED_EXAMPLE = (
     + f"\n{LONG_FENCE}\nDone."
 )
 CRLF_OPENER = EXAMPLE_OPENER.replace("\n", "\r\n")
+EDIT = [_tool("Edit", ("old_string", "new_string"))]
+UNCLOSED_FENCE = f"{LONG_FENCE}md\nunclosed"
+VALUE_FENCE = (
+    f"{LONG_FENCE}md\n"
+    + _wrap(_block("Example", body=f"{FENCE}\ncode\n{FENCE}"))
+    + f"\n{LONG_FENCE}\nmore"
+)
 
 CASES: dict[str, tuple[str, list, list, list]] = {
     # P1-1: an example opener in a fence does not pair with the outer close.
@@ -274,6 +281,29 @@ CASES: dict[str, tuple[str, list, list, list]] = {
             ("Write", {"file_path": "a", "content": "XML"}),
             ("Write", {"file_path": "b", "content": "JSON"}),
         ],
+        [],
+    ),
+    # A fence left open in one argument does not hold an example in the next.
+    "fence_in_previous_argument": (
+        _wrap(_block("Edit", old_string=UNCLOSED_FENCE, new_string=EXAMPLE_OPENER)),
+        EDIT,
+        [("Edit", {"old_string": UNCLOSED_FENCE, "new_string": EXAMPLE_OPENER})],
+        [],
+    ),
+    # A fence right after the parameter tag holds a whole example call.
+    "fence_at_value_start": (
+        "<tool_call>\n<function=Write>\n<parameter=file_path>\na\n</parameter>\n"
+        f"<parameter=content>{VALUE_FENCE}\n</parameter>\n</function>\n</tool_call>",
+        WRITE,
+        [("Write", {"file_path": "a", "content": VALUE_FENCE})],
+        [],
+    ),
+    # </tool_call> ends the text of an XML call missing </function>.
+    "xml_wrapper_close_at_end": (
+        "<tool_call>\n<function=Write>\n<parameter=file_path>\na\n</parameter>\n"
+        "<parameter=content>\nXML\n</parameter>\n</tool_call>",
+        WRITE,
+        [("Write", {"file_path": "a", "content": "XML"})],
         [],
     ),
     # P1-5: a dynamic key takes the additionalProperties type.

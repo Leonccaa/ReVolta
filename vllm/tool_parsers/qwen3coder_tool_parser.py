@@ -304,16 +304,32 @@ class Qwen3CoderToolParser(ToolParser):
             return -1
         return position
 
-    def _example_fence_close(self, text: str, body_start: int, start: int) -> int:
+    def _example_fence_close(
+        self,
+        text: str,
+        body_start: int,
+        start: int,
+        ranges: list[tuple[int, int]],
+    ) -> int:
         """Where the code fence holding an example call at start closes, or -1.
 
-        The fence is the one still open at start in the argument value from
-        body_start; without one, the next fence line closes the example. A
-        fence closes on a line of at least as many backticks and nothing else,
-        as outside calls.
+        The fence is the one still open at start in the argument value that
+        holds the example, which starts after the last parameter tag from
+        body_start outside the protected ranges. Without one, the next fence
+        line closes the example. A fence closes on a line of at least as many
+        backticks and nothing else, as outside calls.
         """
+        tag = start
+        while True:
+            tag = text.rfind(self.parameter_prefix, body_start, tag)
+            if tag == -1 or not any(a <= tag < b for a, b in ranges):
+                break
+        if tag != -1:
+            header_end = text.find(">", tag, start)
+            body_start = tag if header_end == -1 else header_end + 1
         ticks = ""
-        for line in self._fence_line_re.finditer(text, body_start, start):
+        # The value starts a line: slice it so that ^ matches there.
+        for line in self._fence_line_re.finditer(text[body_start:start]):
             if not ticks:
                 if "`" not in line.group(2):
                     ticks = line.group(1)
@@ -372,7 +388,7 @@ class Qwen3CoderToolParser(ToolParser):
                 end = match.end()
                 if self._nested_call_re.match(text, end):
                     fence = self._example_fence_close(
-                        text, wrapped_body_start, match.start()
+                        text, wrapped_body_start, match.start(), ranges
                     )
                     limit = len(text) if fence == -1 else fence
                     close = text.find(self.tool_call_end_token, end, limit)
@@ -1341,7 +1357,7 @@ class Qwen3CoderToolParser(ToolParser):
         tool_text = self._fallback_text[start:end]
         tool_mask = masked[start:end]
         func_start = tool_mask.find(self.tool_call_prefix) + len(self.tool_call_prefix)
-        func_end = self._function_close(tool_mask, func_start)
+        func_end = self._function_end(tool_mask, func_start)
         if func_end == -1:
             return None
         parsed = self._parse_xml_function_call(

@@ -374,8 +374,7 @@ class EngineCore:
         """The prefill lane on by default does not fit and the main path's
         step came from it: restart the workers with the lane off and the
         main path's full step, so that its buffers, graphs and compile cache
-        are built for that step, and plan the KV cache again. The model loads
-        a second time."""
+        are built for that step, and plan the KV cache again."""
         logger.warning(
             "Prefill lane disabled: the KV cache would not hold a "
             "--max-model-len request with it (%s). Restarting the workers "
@@ -431,8 +430,11 @@ class EngineCore:
         max_model_len request) and the lane is on by the model profile's
         default, turn it off on every worker, profile the main path again as
         if the lane had been off from the start and plan once more without
-        it. A fixed KV cache size is planned again with the same size. Turned
-        on explicitly, the lane makes start-up fail there instead."""
+        it; where the main path's step came from the lane and this engine owns
+        its workers' processes, restart them without the lane instead
+        (_kv_cache_configs_after_restart_without_lane). A fixed KV cache size
+        is planned again with the same size. Turned on explicitly, the lane
+        makes start-up fail there instead."""
         lane = vllm_config.prefill_lane_config
         if lane.enabled:
             running, steps = zip(
@@ -466,10 +468,17 @@ class EngineCore:
             vllm_config.model_config.max_model_len = max_model_len
             from vllm.v1.executor.multiproc_executor import MultiprocExecutor
 
+            # Restart only workers this engine owns in full, in their own
+            # processes: an in-process executor cannot initialize again here,
+            # and other data-parallel ranks or nodes would not restart with
+            # it. A fixed KV cache size stays the same without the lane.
             if (
                 lane.enabled_by_default
                 and lane._scheduled_tokens_from_lane
+                and not vllm_config.cache_config.kv_cache_memory_bytes
                 and isinstance(self.model_executor, MultiprocExecutor)
+                and vllm_config.parallel_config.data_parallel_size == 1
+                and vllm_config.parallel_config.nnodes == 1
             ):
                 return self._kv_cache_configs_after_restart_without_lane(
                     vllm_config, reason, available_gpu_memory

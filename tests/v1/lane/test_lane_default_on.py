@@ -133,15 +133,23 @@ def test_kv_cache_configs_drop_the_lane_when_short(
 
 
 @pytest.mark.parametrize(
-    "from_lane, restart",
+    "by_default, from_lane, fixed, dp, outcome",
     [
         # The main step came from the lane: restart the workers without it.
-        (True, True),
+        (True, True, None, 1, "restart"),
         # A given max_num_scheduled_tokens: the step stays, no restart.
-        (False, False),
+        (True, False, None, 1, "in_place"),
+        # A fixed KV cache size stays the same without the lane: no restart.
+        (True, True, 1 << 30, 1, "in_place"),
+        # Other data-parallel ranks would not restart with this engine.
+        (True, True, None, 2, "in_place"),
+        # Turned on explicitly: start-up fails, nothing restarts.
+        (False, True, None, 1, "error"),
     ],
 )
-def test_default_lane_short_restarts_multiproc_workers(monkeypatch, from_lane, restart):
+def test_default_lane_short_restarts_multiproc_workers(
+    monkeypatch, by_default, from_lane, fixed, dp, outcome
+):
     from vllm.v1.engine import core
     from vllm.v1.executor.multiproc_executor import MultiprocExecutor
 
@@ -169,15 +177,22 @@ def test_default_lane_short_restarts_multiproc_workers(monkeypatch, from_lane, r
 
     monkeypatch.setattr(core, "get_kv_cache_configs", get_kv_cache_configs)
     engine = object.__new__(core.EngineCore)
-    engine.model_executor = old = Workers([500, 500])
+    engine.model_executor = old = Workers([fixed or 500] * 2)
     lane = SimpleNamespace(
-        enabled=True, enabled_by_default=True, _scheduled_tokens_from_lane=from_lane
+        enabled=True,
+        enabled_by_default=by_default,
+        _scheduled_tokens_from_lane=from_lane,
+        chunk_tokens=2048,
+        chunk_tokens_full=None,
     )
     config = SimpleNamespace(
         prefill_lane_config=lane,
-        cache_config=SimpleNamespace(kv_cache_memory_bytes=None),
+        cache_config=SimpleNamespace(kv_cache_memory_bytes=fixed),
         model_config=SimpleNamespace(max_model_len=1000),
-        scheduler_config=SimpleNamespace(max_num_scheduled_tokens=1760),
+        scheduler_config=SimpleNamespace(
+            max_num_batched_tokens=8192, max_num_scheduled_tokens=1760
+        ),
+        parallel_config=SimpleNamespace(data_parallel_size=dp, nnodes=1),
     )
 
     def drop_prefill_lane_step():
@@ -192,12 +207,17 @@ def test_default_lane_short_restarts_multiproc_workers(monkeypatch, from_lane, r
         return Workers([0, 0])
 
     engine._make_executor = make_executor
-
-    assert engine._kv_cache_configs_without_lane_if_needed(
+    run = lambda: engine._kv_cache_configs_without_lane_if_needed(  # noqa: E731
         config, [None, None], [200, 200]
-    ) == ["kv", "kv"]
+    )
+    if outcome == "error":
+        with pytest.raises(ValueError, match="Prefill lane cannot run"):
+            run()
+        assert made == []
+        return
+    assert run() == ["kv", "kv"]
     assert lane.enabled is False
-    if restart:
+    if outcome == "restart":
         assert old.calls == ["prefill_lane_running", "shutdown"]
         assert made == [Workers]
         assert engine.model_executor.calls == ["determine_available_memory"]
@@ -207,7 +227,6 @@ def test_default_lane_short_restarts_multiproc_workers(monkeypatch, from_lane, r
     else:
         assert old.calls == ["prefill_lane_running", "drop_prefill_lane"]
         assert made == []
-        assert tries == [[200, 200], [500, 500]]
         assert config.scheduler_config.max_num_scheduled_tokens == 1760
 
 

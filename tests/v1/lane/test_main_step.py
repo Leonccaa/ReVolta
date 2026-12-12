@@ -160,3 +160,48 @@ def test_a_changed_profile_value_is_given():
 def test_threshold_follows_a_given_main_step(step, seqs, drafts, want):
     config = PrefillLaneConfig(enabled=True, main_step_tokens=step)
     assert config.threshold_for_main_step(seqs, drafts) == want
+
+
+@pytest.mark.parametrize("default", [True, False])
+@pytest.mark.parametrize("reason", ["max_num_seqs is under 2", None])
+def test_unsupported_default_lane_turns_off_before_the_step(
+    monkeypatch, default, reason
+):
+    # A lane on by the profile's default that the configuration cannot run
+    # turns off before the step is derived from it: the main path keeps
+    # max_num_batched_tokens. Turned on explicitly, it stays on here (the
+    # worker fails start-up with the reason).
+    from vllm.v1 import lane as lane_module
+
+    monkeypatch.setattr(lane_module, "lane_unsupported_reason", lambda c: reason)
+    config = _config(True, 1200)
+    config.prefill_lane_config.enabled_by_default = default
+    config._drop_unsupported_default_lane()
+    config._set_max_num_scheduled_tokens()
+    off = default and reason is not None
+    assert config.prefill_lane_config.enabled is not off
+    assert config.scheduler_config.max_num_scheduled_tokens == (None if off else 1200)
+
+
+@pytest.mark.parametrize(
+    "scheduled, slots, want",
+    [
+        # The step came from the lane: the main path gets its full step.
+        (None, None, None),
+        (None, 1, 8192 - 16),
+        # A given step stays.
+        (6000, None, 6000),
+    ],
+)
+def test_drop_prefill_lane_step(scheduled, slots, want):
+    config = _config(True, 1200, scheduled=scheduled, slots=slots)
+    config._set_max_num_scheduled_tokens()
+    if scheduled is None:
+        assert config.scheduler_config.max_num_scheduled_tokens == 1200 - (
+            16 if slots else 0
+        )
+    config.drop_prefill_lane_step()
+    assert not config.prefill_lane_config.enabled
+    assert config.scheduler_config.max_num_scheduled_tokens == want
+    assert config.scheduler_config.main_step_buffer_tokens == 8192
+    assert not config.prefill_lane_config._scheduled_tokens_from_lane

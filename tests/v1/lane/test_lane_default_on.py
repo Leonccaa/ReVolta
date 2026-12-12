@@ -55,11 +55,12 @@ def test_lane_off_with_a_single_request_slot(monkeypatch, max_num_seqs, off):
 
 
 class _Executor:
-    def __init__(self, without_lane, running=(True, True)):
+    def __init__(self, without_lane, running=(True, True), step=1760):
         # What drop_prefill_lane returns: each rank's KV cache memory without
         # the lane, profiled again.
         self.without_lane = without_lane
-        self.running = list(running)
+        # What prefill_lane_running returns: each rank's lane and main step.
+        self.running = [(r, step) for r in running]
         self.calls: list[str] = []
 
     def collective_rpc(self, method):
@@ -101,7 +102,9 @@ def test_kv_cache_configs_drop_the_lane_when_short(
     engine = object.__new__(core.EngineCore)
     engine.model_executor = _Executor(without_lane)
     config = SimpleNamespace(
-        prefill_lane_config=SimpleNamespace(enabled=enabled, enabled_by_default=True),
+        prefill_lane_config=SimpleNamespace(
+            enabled=enabled, enabled_by_default=True, _scheduled_tokens_from_lane=True
+        ),
         cache_config=SimpleNamespace(kv_cache_memory_bytes=fixed),
         model_config=SimpleNamespace(max_model_len=1000),
         scheduler_config=SimpleNamespace(max_num_scheduled_tokens=1760),
@@ -158,6 +161,7 @@ def test_explicit_lane_fails_start_up_when_the_kv_cache_is_short(
     engine.model_executor = _Executor([(1 << 30) + 9, (1 << 29) + 9])
     config = SimpleNamespace(
         prefill_lane_config=SimpleNamespace(enabled=True, enabled_by_default=False),
+        scheduler_config=SimpleNamespace(max_num_scheduled_tokens=1760),
         cache_config=SimpleNamespace(kv_cache_memory_bytes=fixed),
         model_config=SimpleNamespace(max_model_len=1000),
     )
@@ -177,7 +181,10 @@ def test_lane_missing_on_a_worker_is_dropped_before_planning(monkeypatch):
     seen: list[bool] = []
     budgets: list[list[int]] = []
     config = SimpleNamespace(
-        prefill_lane_config=SimpleNamespace(enabled=True, enabled_by_default=True),
+        prefill_lane_config=SimpleNamespace(
+            enabled=True, enabled_by_default=True, _scheduled_tokens_from_lane=True
+        ),
+        scheduler_config=SimpleNamespace(max_num_scheduled_tokens=1760),
         cache_config=SimpleNamespace(kv_cache_memory_bytes=None),
         model_config=SimpleNamespace(max_model_len=1000),
     )
@@ -233,7 +240,10 @@ def test_kv_replan_profiles_the_main_path_again_as_if_lane_off(
         profile_encoder_in_lane=encoder_in_lane
     )
     worker.vllm_config = config = SimpleNamespace(
-        prefill_lane_config=SimpleNamespace(enabled=True, enabled_by_default=True),
+        prefill_lane_config=SimpleNamespace(
+            enabled=True, enabled_by_default=True, _scheduled_tokens_from_lane=True
+        ),
+        scheduler_config=SimpleNamespace(max_num_scheduled_tokens=1760),
         cache_config=worker.cache_config,
         model_config=SimpleNamespace(max_model_len=1000),
     )
@@ -360,3 +370,89 @@ def test_main_path_takes_the_encoder_when_the_lane_stops_late(
     worker.model_runner.profile_encoder_in_lane = False
     lane.activation_peak = 0
     worker.prefill_lane_left_out()
+
+
+@pytest.mark.parametrize(
+    "tp, reachable, default, dropped",
+    [
+        # No peer access: a profile-default lane turns off and gives the
+        # main path its step back before the runner sizes its buffers.
+        (4, False, True, True),
+        # Peer access: nothing changes; create gets the answer.
+        (4, True, True, False),
+        # One GPU has no peers to reach: not asked.
+        (1, False, True, False),
+    ],
+)
+def test_lane_peer_access_is_asked_before_the_buffers(
+    monkeypatch, tp, reachable, default, dropped
+):
+    from vllm.v1.lane import prefill
+
+    asked: list[int] = []
+
+    def peer_access(device, timeout):
+        asked.append(tp)
+        return reachable, None
+
+    monkeypatch.setattr(prefill, "_peer_access", peer_access)
+    drops: list[bool] = []
+    lane = PrefillLaneConfig(enabled=True, comm_backend="peer_copy")
+    lane.enabled_by_default = default
+    config = SimpleNamespace(
+        prefill_lane_config=lane,
+        parallel_config=SimpleNamespace(
+            tensor_parallel_size=tp, cpu_distributed_timeout_seconds=None
+        ),
+        drop_prefill_lane_step=lambda: drops.append(True),
+    )
+    got = prefill.check_lane_peer_access(config, torch.device("cpu"))
+    assert asked == ([] if tp == 1 else [tp])
+    assert got == (None if tp == 1 else (reachable, None))
+    assert drops == ([True] if dropped else [])
+
+
+def test_explicit_lane_without_peer_access_fails_before_the_buffers(monkeypatch):
+    from vllm.v1.lane import prefill
+
+    monkeypatch.setattr(prefill, "_peer_access", lambda device, timeout: (False, None))
+    config = SimpleNamespace(
+        prefill_lane_config=PrefillLaneConfig(enabled=True, comm_backend="peer_copy"),
+        parallel_config=SimpleNamespace(
+            tensor_parallel_size=4, cpu_distributed_timeout_seconds=None
+        ),
+    )
+    with pytest.raises(RuntimeError, match="no peer-to-peer access"):
+        prefill.check_lane_peer_access(config, torch.device("cpu"))
+
+
+@pytest.mark.parametrize("step, kept", [(8192, False), (1760, True)])
+def test_core_schedules_the_workers_step_without_the_lane(monkeypatch, step, kept):
+    # Workers that turned the lane off before sizing their buffers report the
+    # full step: the scheduler takes it. Workers that dropped it later keep
+    # the lane's step, and the log says how to get the full one.
+    from vllm.v1.engine import core
+
+    warnings: list[str] = []
+    monkeypatch.setattr(
+        core.logger, "warning", lambda msg, *args: warnings.append(msg % args)
+    )
+    config = SimpleNamespace(
+        prefill_lane_config=SimpleNamespace(
+            enabled=True, enabled_by_default=True, _scheduled_tokens_from_lane=True
+        ),
+        scheduler_config=SimpleNamespace(max_num_scheduled_tokens=1760),
+        cache_config=SimpleNamespace(kv_cache_memory_bytes=None),
+        model_config=SimpleNamespace(max_model_len=1000),
+    )
+    monkeypatch.setattr(core, "get_kv_cache_configs", lambda *args: ["kv"])
+    engine = object.__new__(core.EngineCore)
+    engine.model_executor = _Executor([None, None], running=(False, False), step=step)
+    assert engine._kv_cache_configs_without_lane_if_needed(
+        config, [None, None], [200, 200]
+    ) == ["kv"]
+    assert config.scheduler_config.max_num_scheduled_tokens == step
+    assert config.prefill_lane_config._scheduled_tokens_from_lane is kept
+    assert ["keeps the prefill lane's step of 1760" in w for w in warnings] == (
+        [True] if kept else []
+    )

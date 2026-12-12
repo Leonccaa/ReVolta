@@ -176,6 +176,13 @@ class MultiprocExecutor(Executor):
         # Create workers
         context = get_mp_context()
         shared_worker_lock = context.Lock()
+        # One writer per rank. The core's input poller reads these separately
+        # from the ordered RPC response queues, including while a batch runs.
+        self.lane_readers: list[Connection] = []
+        local_lane = (
+            self.vllm_config.prefill_lane_config.enabled
+            and self.local_world_size == self.world_size
+        )
         unready_workers: list[UnreadyWorkerProcHandle] = []
         success = False
         try:
@@ -194,6 +201,12 @@ class MultiprocExecutor(Executor):
             for local_rank in range(self.local_world_size):
                 global_rank = global_start_rank + local_rank
                 is_driver_worker = self._is_driver_worker(global_rank)
+                lane_writer = None
+                if local_lane:
+                    reader, lane_writer = context.Pipe(duplex=False)
+                    self.lane_readers.append(reader)
+                    if inherited_fds is not None:
+                        inherited_fds.append(reader.fileno())
                 with cpu_omp_manager.configure_omp_envs(
                     rank=global_rank, local_rank=local_rank
                 ):
@@ -206,7 +219,10 @@ class MultiprocExecutor(Executor):
                         shared_worker_lock=shared_worker_lock,
                         is_driver_worker=is_driver_worker,
                         inherited_fds=inherited_fds,
+                        lane_writer=lane_writer,
                     )
+                if lane_writer is not None:
+                    lane_writer.close()
                 unready_workers.append(unready_worker_handle)
                 if inherited_fds is not None:
                     inherited_fds.append(unready_worker_handle.death_writer.fileno())
@@ -704,6 +720,7 @@ class WorkerProc:
         input_shm_handle: Handle,
         shared_worker_lock: LockType,
         is_driver_worker: bool,
+        lane_writer: Connection | None = None,
     ):
         self.rank = rank
         wrapper = WorkerWrapperBase(rpc_rank=local_rank, global_rank=rank)
@@ -720,6 +737,8 @@ class WorkerProc:
             "shared_worker_lock": shared_worker_lock,
         }
         wrapper.init_worker(all_kwargs)
+        if lane_writer is not None:
+            cast(Any, wrapper.worker)._lane_report_sender = lane_writer.send
         self.worker = wrapper
 
         self.setup_proc_title_and_log_prefix(
@@ -780,6 +799,7 @@ class WorkerProc:
         shared_worker_lock: LockType,
         is_driver_worker: bool,
         inherited_fds: list[int] | None = None,
+        lane_writer: Connection | None = None,
     ) -> UnreadyWorkerProcHandle:
         context = get_mp_context()
         # Ready pipe to communicate readiness from child to parent
@@ -803,6 +823,7 @@ class WorkerProc:
             "distributed_init_method": distributed_init_method,
             "input_shm_handle": input_shm_handle,
             "ready_pipe": ready_writer,
+            "lane_writer": lane_writer,
             "death_pipe": death_reader,
             "retirement_pipe": retirement_writer,
             "shared_worker_lock": shared_worker_lock,

@@ -15,6 +15,7 @@ from enum import IntEnum
 from functools import partial
 from inspect import isclass, signature
 from logging import DEBUG
+from multiprocessing.connection import Connection
 from multiprocessing.queues import Queue
 from typing import TYPE_CHECKING, Any, TypeVar, cast
 
@@ -58,6 +59,7 @@ from vllm.v1.core.kv_cache_utils import (
     resolve_kv_cache_block_sizes,
 )
 from vllm.v1.core.sched.interface import PauseState, SchedulerInterface
+from vllm.v1.core.sched.lane import LaneReportAggregator
 from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.engine import (
     EEP_NOTIFICATION_CALL_ID,
@@ -84,6 +86,7 @@ from vllm.v1.engine.utils import (
 from vllm.v1.executor import Executor
 from vllm.v1.kv_cache_interface import KVCacheConfig, get_kv_cache_spec_kind
 from vllm.v1.lane import prefill_lane_chunk_limits
+from vllm.v1.lane.jobs import LaneReport
 from vllm.v1.metrics.stats import SchedulerStats
 from vllm.v1.outputs import ModelRunnerOutput
 from vllm.v1.request import Request, RequestStatus
@@ -117,6 +120,8 @@ _R = TypeVar("_R")  # Return type for collective_rpc
 
 class EngineCore:
     """Inner loop of vLLM's Engine."""
+
+    _lane_can_wait: Callable[[], bool] | None = None
 
     def __init__(
         self,
@@ -801,7 +806,9 @@ class EngineCore:
 
         model_executed = False
         deferred_scheduler_output = None
-        if self._has_scheduler_work():
+        if self._has_scheduler_work() and not (
+            batch_queue and self._lane_can_wait and self._lane_can_wait()
+        ):
             trace_schedule_t0 = time.perf_counter() if trace_log else 0.0
             scheduler_output = self.scheduler.schedule()
             if trace_log:
@@ -1524,6 +1531,7 @@ class EngineCoreProc(EngineCore):
                 internal_dp_balancing,
             )
 
+            self._lane_readers = self._start_lane_reports()
             # Background Threads and Queues for IO. These enable us to
             # overlap ZMQ socket IO with GPU since they release the GIL,
             # and to overlap some serialization/deserialization with the
@@ -1872,6 +1880,31 @@ class EngineCoreProc(EngineCore):
         if isinstance(executor, MultiprocExecutor):
             executor.reap_workers()
 
+    def _start_lane_reports(self) -> list[Connection]:
+        """Route local workers' completions through the engine input queue."""
+        if getattr(self.scheduler, "lane", None) is None or (
+            self.vllm_config.parallel_config.data_parallel_size != 1
+        ):
+            return []
+
+        from vllm.v1.executor.multiproc_executor import MultiprocExecutor
+        from vllm.v1.executor.uniproc_executor import UniProcExecutor
+
+        executor = self.model_executor
+        readers: list[Connection] = []
+        if isinstance(executor, MultiprocExecutor) and executor.lane_readers:
+            readers = executor.lane_readers
+            executor.collective_rpc("enable_lane_reports")
+        elif isinstance(executor, UniProcExecutor):
+            executor.collective_rpc("enable_lane_reports", args=(self._wake_for_lane,))
+        else:
+            return []
+        self._lane_can_wait = cast(Any, self.scheduler).can_wait_for_lane
+        return readers
+
+    def _wake_for_lane(self, report: LaneReport) -> None:
+        self.input_queue.put_nowait((EngineCoreRequestType.WAKEUP, report))
+
     def _init_data_parallel(self, vllm_config: VllmConfig):
         pass
 
@@ -1899,9 +1932,16 @@ class EngineCoreProc(EngineCore):
         """Exits when an engine step needs to be performed."""
 
         waited = False
-        while not self.has_work() and self.is_running():
-            # Notify callbacks waiting for engine to become idle.
-            self._notify_idle_state_callbacks()
+        while self.is_running():
+            # An outstanding lane job keeps the engine busy for pause and
+            # shutdown. It can still sleep here until a report or client input.
+            waiting_for_lane = self.has_work()
+            if waiting_for_lane:
+                can_wait = getattr(self, "_lane_can_wait", None)
+                if not (can_wait and not self.batch_queue and can_wait()):
+                    break
+            else:
+                self._notify_idle_state_callbacks()
             stats, stats_timeout = self.scheduler.get_idle_stats()
             if stats is not None:
                 # Like step statistics, send once through a frontend channel.
@@ -1937,6 +1977,8 @@ class EngineCoreProc(EngineCore):
                     persistence_step = getattr(connector, "persistence_step", None)
                     if persistence_step is not None:
                         persistence_step()
+                if waiting_for_lane and block:
+                    continue
                 break
             if not block:
                 break
@@ -1967,7 +2009,11 @@ class EngineCoreProc(EngineCore):
         # If no model execution happened but there is still scheduler work
         # (e.g. WAITING_FOR_REMOTE_KVS or delayed KV connector frees), yield
         # the GIL briefly to allow background transfer threads to make progress.
-        if not model_executed and self._has_scheduler_work():
+        if (
+            not model_executed
+            and self._has_scheduler_work()
+            and not (self._lane_can_wait and self._lane_can_wait())
+        ):
             time.sleep(0.001)
 
         return model_executed
@@ -2038,6 +2084,9 @@ class EngineCoreProc(EngineCore):
         """Dispatch request from client."""
 
         if request_type == EngineCoreRequestType.WAKEUP:
+            if isinstance(request, LaneReport):
+                after = self.batch_queue[0][1] if self.batch_queue else None
+                cast(Any, self.scheduler).lane_report_received(request, after)
             return
         elif request_type == EngineCoreRequestType.ADD:
             req, request_wave = request
@@ -2202,10 +2251,32 @@ class EngineCoreProc(EngineCore):
                 assert coord_socket.recv() == b"READY"
                 poller.register(coord_socket, zmq.POLLIN)
 
+            # A rank's pipe has one writer (its lane thread) and one reader
+            # (this thread). Keep main RPC replies on their original FIFO.
+            readers = {
+                reader.fileno(): (rank, reader)
+                for rank, reader in enumerate(self._lane_readers)
+            }
+            for fd in readers:
+                poller.register(fd, zmq.POLLIN)
+            reports = LaneReportAggregator(len(readers))
             ready_event.set()
             del ready_event
             while True:
                 for input_socket, _ in poller.poll():
+                    if isinstance(input_socket, int):
+                        rank, reader = readers[input_socket]
+                        try:
+                            report = reader.recv()
+                        except (EOFError, OSError):
+                            # The worker monitor owns process failure and exit.
+                            poller.unregister(input_socket)
+                            reader.close()
+                            continue
+                        reports.add(rank, report)
+                        if ready := reports.take_ready():
+                            self._wake_for_lane(ready)
+                        continue
                     self._read_input(
                         input_socket, coord_socket, add_request_decoder, generic_decoder
                     )

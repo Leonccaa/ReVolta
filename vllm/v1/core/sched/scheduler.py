@@ -72,6 +72,7 @@ from vllm.v1.kv_cache_interface import (
     MambaSpec,
 )
 from vllm.v1.lane import lane_encodes_for_main
+from vllm.v1.lane.jobs import LaneReport
 from vllm.v1.metrics.perf import ModelMetrics, PerfStats
 from vllm.v1.metrics.stats import PrefixCacheStats, SchedulerStats
 from vllm.v1.metrics.store import CPU_SAMPLE_STRIDE, StoreMetrics
@@ -483,6 +484,7 @@ class Scheduler(SchedulerInterface):
             next(iter(mamba_state_block_sizes)) if mamba_state_block_sizes else None
         )
         self.lane: PrefillLaneScheduler | None = None
+        self._lane_reports: dict[int, list[LaneReport]] = {}
         if vllm_config.prefill_lane_config.enabled:
             # Host KV: lane jobs borrow hot slots from the shared hot region.
             ledger = self.kv_cache_manager.admission_ledger
@@ -2086,6 +2088,8 @@ class Scheduler(SchedulerInterface):
         )
         if self.lane is not None:
             scheduler_output.lane_jobs = self.lane.take_jobs()
+            # The worker samples main_load on submission, including zero.
+            self.lane.main_idle = not num_scheduled_tokens
 
         # NOTE(Kuntai): this function is designed for multiple purposes:
         # 1. Plan the KV cache store
@@ -3310,29 +3314,15 @@ class Scheduler(SchedulerInterface):
             self._update_from_kv_xfer_finished(kv_connector_output)
 
         if self.lane is not None:
-            # Aborted while in the lane: every rank is done with the blocks.
-            for request in self.lane.update(model_runner_output.lane_report):
-                self._free_blocks(request)
+            self.lane.record_main_step()
+            self.settle_lane_report(model_runner_output.lane_report)
+            for report in self._lane_reports.pop(id(scheduler_output), ()):
+                self.settle_lane_report(report)
 
         if self.ec_connector is not None and ec_connector_output:
             self.ec_connector.update_connector_output(ec_connector_output)
 
-        # collect KV cache events from KV cache manager
-        events = self.kv_cache_manager.take_events()
-
-        # collect KV cache events from connector
-        if self.connector is not None:
-            connector_events = self.connector.take_events()
-            if connector_events:
-                if events is None:
-                    events = list(connector_events)
-                else:
-                    events.extend(connector_events)
-
-        # publish collected KV cache events
-        if events:
-            batch = KVEventBatch(ts=time.time(), events=events)
-            self.kv_event_publisher.publish(batch)
+        self._publish_kv_events()
 
         # Create EngineCoreOutputs for all clients that have requests with
         # outputs in this step.
@@ -3845,6 +3835,45 @@ class Scheduler(SchedulerInterface):
 
         return kv_xfer_params, ec_xfer_params
 
+    def _publish_kv_events(self) -> None:
+        # collect KV cache events from KV cache manager
+        events = self.kv_cache_manager.take_events()
+
+        # collect KV cache events from connector
+        if self.connector is not None:
+            connector_events = self.connector.take_events()
+            if connector_events:
+                if events is None:
+                    events = list(connector_events)
+                else:
+                    events.extend(connector_events)
+
+        # publish collected KV cache events
+        if events:
+            batch = KVEventBatch(ts=time.time(), events=events)
+            self.kv_event_publisher.publish(batch)
+
+    def lane_report_received(
+        self, report: LaneReport, after: SchedulerOutput | None
+    ) -> None:
+        """Fence success behind batches already issued when the report arrived.
+
+        The newest of those batches retires after all earlier ones, including
+        the step that issued the job. Later batches cannot extend this wait.
+        A failure stops the engine without returning any blocks.
+        """
+        if after is not None and not report.failed:
+            self._lane_reports.setdefault(id(after), []).append(report)
+            return
+        self.settle_lane_report(report)
+        self._publish_kv_events()
+
+    def settle_lane_report(self, report: LaneReport | None) -> None:
+        """On the scheduler thread, settle one complete group report."""
+        assert self.lane is not None
+        for request in self.lane.update(report):
+            self._free_blocks(request)
+
     def _free_blocks(self, request: Request):
         assert request.is_finished()
         self.kv_cache_manager.free(request)
@@ -3862,13 +3891,51 @@ class Scheduler(SchedulerInterface):
         if self._pause_state == PauseState.PAUSED_ALL:
             return 0
         if self._pause_state == PauseState.PAUSED_NEW:
-            return len(self.running)
+            # A waiting lane job is still using the model. Once settled it
+            # cannot rejoin the main path until resume. Aborts are covered
+            # separately by has_finished_requests().
+            active = 0
+            if self.lane is not None:
+                active = sum(
+                    not job.settled and not job.aborted
+                    for job in self.lane.jobs.values()
+                )
+            return len(self.running) + active
         num_waiting = (
             len(self.waiting)
             + len(self.skipped_waiting)
             - self.num_waiting_for_streaming_input
         )
         return num_waiting + len(self.running)
+
+    def can_wait_for_lane(self) -> bool:
+        """Only pending lane jobs remain and no worker needs a control step."""
+        lane = self.lane
+        if (
+            lane is None
+            or not lane.main_idle
+            or not lane.jobs
+            or len(self.requests) != len(lane.jobs)
+            or self.finished_req_ids
+            or self._pending_preempted_req_ids
+            or any(job.settled for job in lane.jobs.values())
+        ):
+            return False
+        ec = self.ec_connector
+        if ec is not None and (ec.has_pending_push_work() or ec.needs_idle_poll()):
+            return False
+        # The lane only supports the offloading connector. A pending load or
+        # store still needs worker receipts, even after the request is gone.
+        if self.connector is not None:
+            from vllm.distributed.kv_transfer.kv_connector.v1 import (
+                offloading_connector,
+            )
+
+            assert isinstance(self.connector, offloading_connector.OffloadingConnector)
+            if self.connector.has_pending_transfers():
+                return False
+        pool = self.host_history_pool
+        return pool is None or not pool.has_pending_role_updates()
 
     def has_finished_requests(self) -> bool:
         if self.finished_req_ids:

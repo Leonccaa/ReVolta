@@ -460,6 +460,9 @@ class HistoryBlockPool(BlockPool):
         self.donated_queue.append_n(blocks)
         self._dirty.update(b.block_id for b in blocks)
 
+    def has_pending_role_updates(self) -> bool:
+        return bool(self.binding_updates or (self.elastic and self._dirty))
+
     def finish_roles(self) -> SharedRegionStep:
         """Net role changes against the worker's view, after the final
         executed set and job tracking of this step are known."""

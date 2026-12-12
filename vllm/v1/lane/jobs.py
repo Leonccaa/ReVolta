@@ -3,7 +3,8 @@
 """Messages between the scheduler and the lanes on the workers.
 
 A ``LaneJob`` in ``SchedulerOutput.lane_jobs`` reaches every TP rank in the
-same order; ranks answer with ``LaneReport`` in ``ModelRunnerOutput``.
+same order. Ranks return ``LaneReport`` independently to the local engine
+process, or in ``ModelRunnerOutput`` for executors without that channel.
 Invariants: the scheduler allocates the job's blocks on the normal path and
 keeps the request out of the main batch while the job runs; the main runner
 zeroes the job's new blocks before the lane starts; lane forwards have at

@@ -392,24 +392,32 @@ class EngineCore:
                 max(0, without - memory)
                 for without, memory in zip(without_lane, available_gpu_memory)
             ]
-            reason = str(error).splitlines()[0]
+            # One line: a planning error may put its list of problems on the
+            # lines after a header that ends with a colon.
+            lines = [s.strip() for s in str(error).splitlines() if s.strip()]
+            items = "; ".join(s.removeprefix("- ") for s in lines[1:])
+            reason = " ".join(lines[:1] + [items]).strip()
             fixed = vllm_config.cache_config.kv_cache_memory_bytes
             if not lane.enabled_by_default:
                 off = "--prefill-lane-config '{\"enabled\": false}'"
+                smaller = (
+                    "lower chunk_tokens and chunk_tokens_full in --prefill-lane-config"
+                )
                 if fixed:
                     raise ValueError(
                         "Prefill lane cannot run: the fixed KV cache size "
-                        "would not hold a max_model_len request with the lane "
-                        f"on ({reason}). Raise "
-                        "kv_cache_memory_bytes or lower max_model_len, or turn "
-                        f"the lane off with {off}."
+                        "would not hold a --max-model-len request with the lane "
+                        f"on ({reason}). Raise --kv-cache-memory-bytes, lower "
+                        f"--max-model-len, {smaller}, or turn the lane off with "
+                        f"{off}."
                     ) from error
                 raise ValueError(
                     "Prefill lane cannot run: the KV cache would not hold a "
-                    "max_model_len request with the lane, which takes "
-                    f"{format_gib(max(lane_bytes))} GiB per rank ({reason}). Raise "
-                    "gpu_memory_utilization or lower max_model_len, or turn "
-                    f"the lane off with {off}."
+                    f"--max-model-len request with the lane ({reason}). Without "
+                    f"it the KV cache would have {format_gib(max(lane_bytes))} "
+                    "GiB more per rank (profiled again). Raise "
+                    f"--gpu-memory-utilization, lower --max-model-len, {smaller}, "
+                    f"or turn the lane off with {off}."
                 ) from error
             # An auto-fit context length from the failed plan does not carry
             # over.

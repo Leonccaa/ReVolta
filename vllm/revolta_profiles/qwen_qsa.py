@@ -6,12 +6,17 @@ Each model class references these tables and helpers; the values a model
 takes alone stay in its class. No profile class inherits from another.
 """
 
+import json
+import os
 from collections.abc import Callable
+from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+import vllm.envs as envs
 from vllm.logger import init_logger
 
 if TYPE_CHECKING:
+    from vllm.config.parallel import ParallelConfig
     from vllm.config.vllm import VllmConfig
     from vllm.engine.arg_utils import EngineArgs
     from vllm.revolta_profile import InterconnectMode
@@ -94,10 +99,12 @@ DFLASH2_K7_LOOKUP = {
     "collect_stats": True,
     "max_requests": 1,
 }
-# Dynamic MTP schedules: four drafts with the prefix cache, and NVLink
-# MTP4/MTP5 serving.
-MTP4_PREFIX_CACHE_SCHEDULE = [(1, 3, 4), (4, 8, 3)]
-NVLINK_MTP_SCHEDULE = [(1, 8, 3)]
+# A null upper bound extends the final tier to max_num_seqs.
+_MTP_SCHEDULES = json.loads(
+    Path(__file__).with_name("mtp_schedules.json").read_text(encoding="utf-8")
+)
+MTP4_PREFIX_CACHE_SCHEDULE = [tuple(row) for row in _MTP_SCHEDULES["mtp4_prefix_cache"]]
+NVLINK_MTP_SCHEDULE = [tuple(row) for row in _MTP_SCHEDULES["nvlink_mtp"]]
 # Serving arguments, filled only when unset; the token budget only while
 # chunked prefill stays on.
 SERVING_ENABLE_PREFIX_CACHING = True
@@ -177,7 +184,11 @@ def add_interconnect_and_serving_defaults(
 
 
 def apply_serving_arguments(
-    engine_args: "EngineArgs", model_config: Any, ctx: "RevoltaProfileContext"
+    engine_args: "EngineArgs",
+    model_config: Any,
+    ctx: "RevoltaProfileContext",
+    *,
+    qwen4: bool,
 ) -> None:
     if not is_hybrid_serving(model_config, ctx):
         return
@@ -190,6 +201,50 @@ def apply_serving_arguments(
         and engine_args.enable_chunked_prefill is not False
     ):
         engine_args.max_num_batched_tokens = SERVING_MAX_NUM_BATCHED_TOKENS
+
+    if engine_args.speculative_config is not None:
+        return
+
+    from vllm import revolta_profile
+    from vllm.revolta_profiles.qwen_mtp import unavailable_reason
+
+    ec = engine_args.ec_transfer_config
+    reason: str | None
+    if engine_args.mm_encoder_only or (ec is not None and ec.is_encode_only):
+        reason = "encoder-only instances do not decode"
+    elif engine_args.pipeline_parallel_size != 1:
+        reason = "dynamic MTP requires one pipeline stage"
+    elif not engine_args.enable_prefix_caching or engine_args.mamba_cache_mode == "all":
+        reason = "dynamic MTP requires prefix caching and aligned Mamba state"
+    else:
+        reason = unavailable_reason(
+            model_config, engine_args.kv_cache_dtype, qwen4=qwen4
+        )
+    if reason:
+        logger.info("ReVolta: not enabling MTP automatically: %s", reason)
+        return
+
+    k = 3 if qwen4 else 4
+    spec: dict[str, Any] = {
+        "method": "mtp",
+        "revision": model_config.revision,
+        "num_speculative_tokens": k,
+        "draft_sample_method": "greedy",
+        "attention_backend": "FLASH_ATTN_V100",
+    }
+    if qwen4:
+        n = engine_args.max_num_seqs
+        spec["num_speculative_tokens_per_batch_size"] = [
+            (start, n if end is None else min(end, n), width)
+            for start, end, width in _MTP_SCHEDULES["qwen4_mtp3"]
+            if start <= n
+        ]
+        if ctx.tensor_parallel_size == 2 and revolta_profile.has_nvfp4_weights(
+            model_config
+        ):
+            spec["use_local_argmax_reduction"] = False
+    engine_args.speculative_config = spec
+    logger.info("ReVolta: automatically enabling MTP%d per the serving guide", k)
 
 
 def speculative_config_defaults(
@@ -220,10 +275,9 @@ def speculative_config_defaults(
     nvlink_mtp = False
     async_mtp_default = False
     if mtp_with_prefix_cache:
-        mode = revolta_profile.frontend_interconnect_mode(
+        mode = parallel.sm70_tp4_topology or revolta_profile.frontend_interconnect_mode(
             tensor_parallel_size=parallel.tensor_parallel_size,
             disable_custom_all_reduce=parallel.disable_custom_all_reduce,
-            device_ids=revolta_profile.local_tp4_device_ids(parallel),
         )
         nvlink_mtp = nvlink_auto(mode)
         async_mtp_default = async_mtp(mode)
@@ -276,3 +330,85 @@ def refine_resolved_args(vllm_config: "VllmConfig") -> dict[str, Any]:
             vllm_config.scheduler_config.mixed_prefill_step_latency_ms
         ),
     }
+
+
+def _is_sm70_qwen38_decode_compile_contract(
+    model_config: Any,
+    speculative_config: Any,
+    parallel_config: Any,
+) -> bool:
+    """Select the FP16 Qwen4Exp lane; each operator validates its own geometry.
+
+    Quantization and KV precision do not describe the unquantized checkpoint
+    projections. TP, model dimensions and speculative width are likewise not
+    requirements of an M=1 GEMV. Do not gate all operators on one benchmark.
+    """
+    import torch
+
+    if model_config is None or parallel_config is None:
+        return False
+    architectures = set(getattr(model_config, "architectures", ()) or ())
+    multimodal_config = getattr(model_config, "multimodal_config", None)
+    is_multimodal_class = bool(
+        architectures
+        & {"Qwen4ExpForConditionalGeneration", "Qwen4MoeForConditionalGeneration"}
+    )
+    supported_architecture = "Qwen4ExpForCausalLM" in architectures or (
+        is_multimodal_class
+        and multimodal_config is not None
+        and getattr(multimodal_config, "language_model_only", False)
+    )
+    # The lane serves the language model only; the vision tower of the
+    # multimodal class runs outside it (ReVolta's validated multimodal deployment).
+    if (
+        not supported_architecture
+        and envs.VLLM_SM70_QWEN38_CONTRACT_MULTIMODAL
+        and is_multimodal_class
+    ):
+        supported_architecture = True
+    return bool(
+        supported_architecture and getattr(model_config, "dtype", None) == torch.float16
+    )
+
+
+def _apply_sm70_qwen38_decode_defaults(
+    cfg: "VllmConfig", *, is_sm70: bool
+) -> tuple[str, ...]:
+    """Enable shape-checked FP16 routes without coupling them to MoE/KV policy."""
+    if not is_sm70 or not _is_sm70_qwen38_decode_compile_contract(
+        cfg.model_config, cfg.speculative_config, cfg.parallel_config
+    ):
+        return ()
+    parallel = cfg.parallel_config
+    defaults = {
+        "VLLM_SM70_QWEN38_FP16_GEMV": "1",
+        "VLLM_SM70_QWEN38_FUSED_GDN_INPUT_FP16": "1",
+        "VLLM_SM70_QWEN38_FUSED_HC_FP16": "1",
+    }
+    # These are collective/stream policies, not FP16 projection requirements.
+    if not parallel.enable_expert_parallel and not parallel.enable_dbo:
+        defaults["VLLM_QWEN3NEXT_ENABLE_SHARED_MOE_OVERLAP"] = "1"
+        defaults["VLLM_SM70_MOE_ADD_ALLREDUCE"] = "1"
+    if cfg.speculative_config is not None and cfg.speculative_config.method == "mtp":
+        # Keep M=1 draft graphs independently of the verifier query width.
+        # Otherwise the prepared single-token operators never reach capture.
+        defaults["VLLM_SM70_MTP_SPLIT_DRAFT_CUDAGRAPHS"] = "1"
+    applied = []
+    for name, value in defaults.items():
+        if name not in os.environ:
+            os.environ[name] = value
+            applied.append(name)
+    return tuple(applied)
+
+
+def _apply_sm70_qwen38_hybrid_ple_defaults(
+    parallel_config: "ParallelConfig",
+) -> None:
+    """Enable hybrid PLE and complete its late-bound parallel config."""
+    os.environ["VLLM_SM70_QWEN38_HYBRID_PLE"] = "1"
+    os.environ["VLLM_PLE_CPU_OFFLOAD"] = "1"
+    os.environ["VLLM_PLE_DISK_OFFLOAD"] = "1"
+    # ParallelConfig is validated before these model-aware defaults are
+    # applied, so initialize the endpoint that its validator would have
+    # created for an explicit PLE configuration.
+    parallel_config.ensure_ple_offload_ipc_path()

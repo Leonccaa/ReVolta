@@ -4,6 +4,7 @@ from types import SimpleNamespace as NS
 
 import pytest
 import torch
+from torch._inductor import config as inductor_config
 
 from vllm import envs
 from vllm.config.compilation import CompilationMode, CUDAGraphMode
@@ -353,9 +354,9 @@ def test_release_status_counts_only_expected_paths(config, monkeypatch):
 
 
 @pytest.mark.parametrize("disabled_by", ["eager", "mode", "config", "torch"])
+@inductor_config.patch(force_disable_caches=False)
 def test_compile_cache_reports_effective_disable(config, monkeypatch, disabled_by):
     monkeypatch.setenv("VLLM_DISABLE_COMPILE_CACHE", "0")
-    monkeypatch.setattr(torch._inductor.config, "force_disable_caches", False)
     assert acc.build_report(config)["paths"]["compile_cache"]["enabled"]
     if disabled_by == "eager":
         config.model_config.enforce_eager = True
@@ -364,7 +365,7 @@ def test_compile_cache_reports_effective_disable(config, monkeypatch, disabled_b
     elif disabled_by == "config":
         config.compilation_config.inductor_compile_config["force_disable_caches"] = True
     else:
-        monkeypatch.setattr(torch._inductor.config, "force_disable_caches", True)
+        inductor_config.force_disable_caches = True
     row = acc.build_report(config)["paths"]["compile_cache"]
     assert not row["enabled"]
     assert row["switches"]["torch_force_disable_caches"] == (disabled_by == "torch")
@@ -415,7 +416,7 @@ def test_flash_next_batch_memory_and_explicit_off(config, monkeypatch):
     assert memory["components"]["hc_draft"] == int(6.875 * 1024**2)
     assert memory["components"]["router"] == int(122.5 * 1024**2)
     assert memory["components"]["shared_expert"] == int(76.5625 * 1024**2)
-    assert len(report["controls"]) == 14
+    assert len(report["controls"]) == 13
     for name in report["controls"]:
         monkeypatch.setenv(name, "0")
     report = acc.build_report(config)["flash_next_batch"]

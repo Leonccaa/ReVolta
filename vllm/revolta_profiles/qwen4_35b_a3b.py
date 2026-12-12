@@ -410,6 +410,7 @@ class Qwen4_35BA3BProfile(RevoltaModelProfile):
     def apply_engine_defaults(
         cls, engine_args: "EngineArgs", model_config: Any, ctx: RevoltaProfileContext
     ) -> None:
+        qwen_qsa.apply_serving_arguments(engine_args, model_config, ctx, qwen4=True)
         cls.apply_env_defaults(
             model_config,
             engine_args.tensor_parallel_size,
@@ -420,7 +421,6 @@ class Qwen4_35BA3BProfile(RevoltaModelProfile):
                 engine_args.enable_expert_parallel or engine_args.enable_dbo
             ),
         )
-        qwen_qsa.apply_serving_arguments(engine_args, model_config, ctx)
 
     @classmethod
     def speculative_config_defaults(

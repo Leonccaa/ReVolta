@@ -4170,6 +4170,7 @@ def qsa_sparse_paged_attention(
     k_scale_cache: torch.Tensor | None = None,
     v_scale_cache: torch.Tensor | None = None,
     compacted_indices: bool = False,
+    single_row_requests: bool = False,
 ) -> torch.Tensor:
     """Run sparse GQA, optionally returning base-2 LSE for a cross-rank merge.
 
@@ -4198,6 +4199,7 @@ def qsa_sparse_paged_attention(
             lse,
             codec=codec,
             compacted_indices=compacted_indices,
+            single_row_requests=single_row_requests,
         )
 
     if not q.is_cuda or not HAS_TRITON:

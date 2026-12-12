@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Phase-2 CPU tests for the MTP KV-scale overlay (D3 draft visibility + D4
 materializer). Builds a tiny synthetic base checkpoint + scale pack and proves:
-the drafter-visible shard is selected by the first allow-pattern, MTP scales are
+the first allow-pattern selects both body and scale shards, MTP scales are
 written under mtp.layers.0.self_attn.{k,v}_scale, the target path is unchanged,
 provenance labels the source, and an existing output dir is refused."""
 
@@ -176,13 +176,12 @@ def test_materialize_refuses_existing_dir(tmp_path):
         mat.materialize(_ns(mat, base, pack, out, mtp_unit_scale=True))
 
 
-def test_draft_first_allow_pattern_selects_mtp_shard():
-    patterns = Qwen4ExpMTP.allow_patterns_overrides
-    assert patterns[0] == "model-bf16-*.safetensors"
-    # The MTP scale shard is matched by the drafter's FIRST pattern; the target
-    # scale shard is NOT (so the drafter never loads target scales).
-    assert fnmatch.fnmatch("model-bf16-kvscales-mtp.safetensors", patterns[0])
-    assert not fnmatch.fnmatch("model-kvscales.safetensors", patterns[0])
+def test_draft_first_allow_pattern_selects_body_and_scale_shards():
+    # A BF16-named shard can contain just the scales. The drafter filters
+    # target tensors by name after selecting the checkpoint shards.
+    pattern = Qwen4ExpMTP.allow_patterns_overrides[0]
+    assert fnmatch.fnmatch("model-00002-of-00002.safetensors", pattern)
+    assert fnmatch.fnmatch("model-bf16-kvscales-mtp.safetensors", pattern)
 
 
 def test_mtp_shard_names_map_onto_draft_modules():

@@ -696,7 +696,11 @@ def sparse_attention(
     *,
     codec=INT8,
     compacted_indices=False,
+    single_row_requests=False,
 ):
+    """``single_row_requests``: every request has one query row (a decode step
+    without speculative tokens); four- and six-head batches then take the
+    decode reader at any row count."""
     from .qsa import (
         _SM70_QSA_XQA_PAGE4,
         _qsa_is_page4_prefill,
@@ -722,6 +726,7 @@ def sparse_attention(
     if native_shape and lse is None:
         use_decode = heads in (4, 6) and (
             q.shape[0] < 8
+            or single_row_requests
             or get_forward_context().additional_kwargs.get("sm70_qsa_draft_decode")
         )
         if use_decode:

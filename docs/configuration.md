@@ -38,13 +38,14 @@ The profile applies these defaults to the OpenAI-compatible server (`vllm serve`
 
 | Option | Profile default | Effect |
 | --- | --- | --- |
+| `--speculative-config` | [Automatic MTP](speculative-decoding.md#automatic-mtp) for verified built-in drafts | MTP3 on Qwen4-35B-A3B or MTP4 on Flash-Next FP4-Local and NVFP4-QAD. Pass `--speculative-config '{}'` to disable speculative decoding. |
 | `--enable-prefix-caching` | `true` | Reuses cached prompt prefixes. With speculative decoding, the hybrid model checks then select `--mamba-cache-mode align`. |
 | `--max-num-seqs` | `8` | Maximum number of scheduled sequences. |
 | `--max-num-batched-tokens` | `8192`, unless chunked prefill is disabled | Total token budget per scheduler step. |
 | `--long-prefill-token-threshold` | `4896`, capped at `--max-model-len` | Caps one long prefill when other requests may need the step. |
 | `--attention-backend` | `FLASH_ATTN_V100` | Selects the V100 FlashAttention backend for the target model. |
 | `gdn_state_replay` in `--speculative-config` | `true` for MTP with prefix caching, except by default on NVLink and for Qwen4-35B-A3B, which use async scheduling | Replays accepted GDN tokens instead of storing one state per draft position. Replay needs synchronous scheduling; pass `--no-async-scheduling` to select it where the default is async. |
-| `num_speculative_tokens_per_batch_size` | A schedule for MTP with K=4 (also K=5 on fully connected NVLink TP4) with prefix caching, and for DFlash2 with K=7 | Chooses the number of drafts from the number of scheduled requests. The schedules are in [Default schedules](dynamic-speculative-decoding.md#default-schedules). |
+| `num_speculative_tokens_per_batch_size` | A schedule for automatic Qwen4 MTP3, MTP with K=4 (also K=5 on fully connected NVLink TP4) with prefix caching, and for DFlash2 with K=7 | Chooses the number of drafts from the number of scheduled requests. The schedules are in [Default schedules](dynamic-speculative-decoding.md#default-schedules). |
 | `dflash2_lookup` and the `sm70_dflash2` verifier options | Native history lookup for single requests and the verifier fast paths, for the DFlash2 selector | See [What the profile sets](dflash2.md#what-the-profile-sets). |
 | `sm70_sparse_target_sampling` in `--kernel-config` | `"device_top64"` for MTP | Samples MTP verification on the GPU from the exact 64-candidate window (`compact_window`) instead of the full vocabulary, at any batch size and number of drafts, also while a request is reasoning. It applies to requests with a `top_k` of at most `compact_window` (2 less while the request is still reasoning), any positive `temperature` and `top_p`, and no penalties, logit bias, bad words or logprobs; a batch with any other request samples over the full vocabulary. `true` selects the same mode, `false` turns it off. Before 0.2.2 this default applied only with the NVLink profile. |
 | `qsa_index_int8` in `--kernel-config` | `true` | Stores each 128-wide FP16 NVIDIA QSA compressed index key in 132 bytes: 128 signed codes and one FP32 scale. Set `false` to retain FP16 index pages. Does not change the raw key ring or main K/V. |
@@ -119,6 +120,12 @@ The experimental `VLLM_SM70_QWEN4_HC_ALLREDUCE_COMBINE` switch defaults to `0`. 
 
 For Qwen4-35B-A3B with MTP or DFlash2 on SM70 TP4, the ReVolta profile turns on the routes that were measured together: in `--kernel-config`, `sm70_qsa_device_history`, `sm70_qsa_input_batch`, `sm70_hc_down_fixed_order` and, for NVFP4 weights, `sm70_skinny_moe`; in the environment, `VLLM_SM70_QWEN4_HC_ALLREDUCE_COMBINE=1` and `VLLM_SM70_QWEN38_GDN_NO_PACK=0`. MTP adds `VLLM_SM70_MTP_DRAFT_SINGLE_GRAPH=1` and `VLLM_SM70_MTP_STATIC_DRAFT_VOCAB_RANKING=qwen4_bpe_special`. With FP8 weights, both methods add `VLLM_SM70_QWEN4_FP8_MOE_FUSED_DECODE=1` with `VLLM_SM70_FP8_MOE_LEGACY_SINGLE_TOKEN_COMPACT=0`. A value given explicitly always wins, and the startup profile line reports each one with its source.
 
+### Qwen4 DFlash2 context projection
+
+For Qwen4-35B-A3B with an unquantized FP16 DFlash2 drafter, set `"qwen4_sharded_context_fc": true` in the `sm70_dflash2` object of `--speculative-config` to split the 10240-to-2048 projection across four SM70 GPUs. This requires fully connected NVLink and the active HC low-latency communicator. Each rank loads 512 output rows from the full checkpoint and gathers the projected columns on its current TP group.
+
+To test the push buffer, also set `"qwen4_context_push": true` in the same object. This applies to eager main-group calls with 1–256 rows. The prefill lane uses its own all-gather. Graph capture, larger batches and a missing buffer use the ordinary all-gather. Both options default to `false`. Setting only the push option leaves the projection replicated.
+
 ## Launch options
 
 All options in this section are deployment scope.
@@ -191,6 +198,7 @@ If the startup log shows `CUDA graphs took … more than the reserve the KV cach
 | Option | Type | Reference value | Default on V100 | Since | Status | Effect and trade-offs |
 | --- | --- | --- | --- | --- | --- | --- |
 | `--limit-mm-per-prompt` | JSON | `{"image": 128, "video": 1}` | 128 images, 1 video (Hy4-flash: 16 images) | upstream | stable | Media items per request, counted when the request arrives ([what bounds a request first](multimodal.md#item-counts-per-request)). A modality left out keeps its default. A lower image count leaves more host memory for bursts of large images. |
+| `--mm-max-new-images` | integer ≥ 0 | not set | off | 0.3.0 | stable | Limits each request to this many images the frontend process has not seen before; a request over the limit gets HTTP 400. It bounds the frontend memory one request can need, because new images are preprocessed in the API server process. The set of seen images is per frontend process and is lost on restart, so a long chat that resends its earlier images can be rejected: use it with a single API server process only. See [Memory use](multimodal.md#memory-use). |
 
 Image resizing, video frames and per-request media budgets are in [Multimodal input limits](multimodal.md).
 
@@ -213,6 +221,7 @@ Image resizing, video frames and per-request media budgets are in [Multimodal in
 
 - `qsa_index_int8` in `--kernel-config` (default `true`, since 0.2.1, [#414](https://github.com/Leonccaa/ReVolta/pull/414)) stores the compressed index keys as 132-byte INT8 rows, about 48% smaller than FP16. With Host KV the GPU history segment holds about 1.8 times as many blocks. Offline top-k recall was 0.994 on average. `false` keeps FP16 pages. The format is part of the SSD page identity, so the two are never mixed across restarts. See [Host KV](host-kv.md#int8-index-keys-021).
 - `sm70_mtp_draft_qpn8` (default on) stores the MTP draft projections as per-channel INT8 since 0.2.1, except `fc_hidden`, which stays FP8 ([#410](https://github.com/Leonccaa/ReVolta/pull/410)). The SSD identity of MTP draft pages records the scheme.
+- To try six-way split-K on the Qwen4 GDN and QSA input projections, set both `sm70_qwen4_qpn8_projections` and `sm70_qwen4_qpn8_split_k` to `true` in `--kernel-config`. Both default to `false`. Split-K applies to 33–40 decode rows on four fully NVLink-connected V100s (TP4), with input width 2048 and output width 3072 or 3200. Other batch sizes and PCIe systems keep the existing projection path.
 - With 49–64 target rows (16 requests with three drafts each), the native H12 paged reader and the GDN input projection now serve up to 64 rows instead of 48 ([#411](https://github.com/Leonccaa/ReVolta/pull/411), [#412](https://github.com/Leonccaa/ReVolta/pull/412)). `VLLM_SM70_NVFP4_RAW_GROUPED_M48_V154` is on by default and, for NVFP4 deployments that meet its admission conditions, applies from 41 to 64 rows ([#413](https://github.com/Leonccaa/ReVolta/pull/413)). AWQ is not affected by it.
 
 ### Shutdown and diagnostics
@@ -325,7 +334,7 @@ If your requests stay within 262,144 tokens, do not make YaRN views: use `--max-
 
 Automatic FP8 PLE placement pins the whole table in host memory when the disk cascade is inactive. Startup reports an error if available host memory cannot hold the table across local ranks plus the host reserve. Free host memory, or set `VLLM_QWEN4EXP_PLE_HOST_GIB` to a smaller per-rank cap to keep the remaining rows on the GPU. FP4-Local keeps its full NVFP4 PLE table in host memory, about 26.8 GiB across four ranks.
 
-The startup host memory check (`VLLM_HOST_MEMORY_PREFLIGHT`) reads the limits it can see from inside the serving process: the container's cgroup memory limit, the memory of the NUMA nodes the process may use, and `/proc/meminfo` when LXCFS shows a limit there. **When Docker runs inside an LXC container or a VM, give the Docker container a `--memory` limit no larger than the outer limit.** The outer LXC or VM limit is outside the Docker container's view, so without `--memory` the check can accept a CPU KV pool or PLE table that the outer limit then cannot hold. Also leave room for anything else that runs inside the same outer container.
+The startup host memory check (`VLLM_HOST_MEMORY_PREFLIGHT`) reads the limits it can see from inside the serving process: the container's cgroup memory limit, the memory of the NUMA nodes the process may use, and `/proc/meminfo` when LXCFS shows a limit there. **When Docker runs inside an LXC container or a VM, give the Docker container a `--memory` limit no larger than the outer limit.** The outer LXC or VM limit is outside the Docker container's view, so without `--memory` the check can accept a CPU KV pool or PLE table that the outer limit then cannot hold. For a hidden outer limit, set `VLLM_HOST_MEMORY_LIMIT_GIB` to the total memory this container may use, in GiB. Preflight subtracts the container's cgroup usage, excluding active and inactive file cache when reported. If preflight cannot read the cgroup's `memory.current` counter, set `VLLM_HOST_MEMORY_LIMIT_GIB` to the remaining allowance in GiB instead. Parent limits still apply independently. This setting does not enforce a runtime memory limit.
 
 | Container memory limit | KV offload | Result | Release |
 | --- | --- | --- | --- |
@@ -376,6 +385,7 @@ Every variable below is read once per process (deployment scope). Columns: type 
 | Name | Type | Default | Range | Category | Since | Effect and trade-off |
 |---|---|---|---|---|---|---|
 | `VLLM_1CAT_ADAPTIVE_MTP` | str | `off` | off/0/false/no, on/1/true/yes, auto | experimental | 0.2.0 | Adapts the draft width of a single decoding request to its recent acceptance. Needs a draft-width schedule and synchronous scheduling; `auto` acts only on SM70 with at least 5 draft tokens. See [Adaptive MTP depth](dynamic-speculative-decoding.md#adaptive-mtp-depth). |
+| `VLLM_HOST_MEMORY_LIMIT_GIB` | float \| None | `None` | non-negative GiB or unset | configuration | 0.3.1 | Caps the host memory budget for the service cgroup. Preflight subtracts visible usage and still honors tighter limits. |
 | `VLLM_HOST_MEMORY_PREFLIGHT` | str | `'error'` | error, warn, off | configuration | 0.2.2 | Checks the CPU KV pool, explicit PLE host budget, and reserves before workers start. `error` stops startup on shortage, `warn` logs it, and `off` skips the combined check. The separate automatic full-table PLE check still applies. |
 | `VLLM_HOST_MEMORY_WORKER_RESERVE_GIB` | float | `0.0` | non-negative GiB per local worker | configuration | 0.2.2 | Adds host-memory headroom for each local worker's runtime growth in the combined startup check. The default 0 adds no reserve. |
 | `VLLM_PLE_OFFLOAD_READY_TIMEOUT` | float | `600.0` | seconds | configuration | 1Cat | How long startup waits for the PLE offload worker. Raise it on slow storage; the reference deployment uses 1200. |

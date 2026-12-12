@@ -211,14 +211,9 @@ def test_example_call_in_string_argument(chunk_size):
 
 
 @pytest.mark.parametrize("chunk_size", [1, 7, 1000])
-@pytest.mark.xfail(
-    strict=True,
-    reason="a complete example call in an argument ends it early, and the fence "
-    "after the example then hides the next call; main keeps that call only when "
-    "not streaming",
-)
 def test_call_after_a_complete_example_call(chunk_size):
-    # Known limitation: the second call should be sent.
+    # The example still ends its argument early (the test above), but the
+    # fence after it does not hide the next call.
     request = _write_request()
     example = (
         "```\n<tool_call>\n<function=Write>\n<parameter=file_path>\nx\n"

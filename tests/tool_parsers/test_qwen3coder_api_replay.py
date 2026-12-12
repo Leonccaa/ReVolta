@@ -202,6 +202,7 @@ INLINE_TAG_IN_EXAMPLE = (
 )
 UNFENCED_EXAMPLE = "Example:\n<tool_call>\n<function=Example>\n<parameter=a>\nv"
 LITERAL_THEN_TAG = "<tool_call><parameter=new_string>"
+MISSING_CLOSE_OLD = "abc</parameter><tool_call>"
 
 CASES: dict[str, tuple[str, list, list, list]] = {
     # P1-1: an example opener in a fence does not pair with the outer close.
@@ -346,6 +347,15 @@ CASES: dict[str, tuple[str, list, list, list]] = {
         [],
     ),
     # </tool_call> ends the text of an XML call missing </function>.
+    # old_string misses its </parameter>; its value ends at a literal opener.
+    "missing_close_before_literal_opener": (
+        "<tool_call>\n<function=Edit>\n<parameter=old_string>\n"
+        f"{MISSING_CLOSE_OLD}\n<parameter=new_string>\nnext\n</parameter>\n"
+        "</function>\n</tool_call>",
+        EDIT,
+        [("Edit", {"old_string": MISSING_CLOSE_OLD, "new_string": "next"})],
+        [],
+    ),
     "xml_wrapper_close_at_end": (
         "<tool_call>\n<function=Write>\n<parameter=file_path>\na\n</parameter>\n"
         "<parameter=content>\nXML\n</parameter>\n</tool_call>",
@@ -370,13 +380,6 @@ CASES: dict[str, tuple[str, list, list, list]] = {
 }
 
 MODES = [1, 7, 1000, ("interval", 8)]
-# Responses streaming puts the undeclared X text, which arrives with the tail
-# of the Edit arguments, before that tail and fails on a call item without a
-# name. That ordering is in the Responses event code, not in this parser.
-RESPONSES_TEXT_ORDER = {
-    ("sibling_after_undeclared", "7"),
-    ("sibling_after_undeclared", "interval-8"),
-}
 
 
 def _mode_id(mode):
@@ -392,8 +395,6 @@ def _mode_id(mode):
     ids=lambda value: value if isinstance(value, str) else _mode_id(value),
 )
 def test_api_replay(tok, api, case, mode):
-    if api == "responses" and (case, _mode_id(mode)) in RESPONSES_TEXT_ORDER:
-        pytest.xfail("Responses text before the previous call's argument tail")
     text, tools, expected, _ = CASES[case]
     api = _chat if api == "chat" else _responses
     final, streamed = api(tok, text, tools, mode)

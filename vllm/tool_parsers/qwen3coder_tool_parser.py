@@ -181,6 +181,9 @@ class Qwen3CoderToolParser(ToolParser):
         self._string_waiting_header = False
         self._fallback_text = ""
         self._content_chars_sent = 0
+        # Text that came after a call's arguments in the same delta. It goes
+        # out first in the next one: a delta cannot order text after calls.
+        self._held_content = ""
         # The stream wraps its calls in <tool_call>. Then a </function> waits
         # until the text after it shows whether it closes (_function_close).
         self._wrapped_calls = False
@@ -342,8 +345,11 @@ class Qwen3CoderToolParser(ToolParser):
                 if depth == 0 and not in_function and "`" not in rest:
                     opened = (match.start(), ticks)
             elif in_wrapped_function and token == self.tool_call_start_token:
-                # A call cannot open inside an argument value.
+                # A call cannot open inside an argument value. Count it, as on
+                # main, so a fence after an example call is not taken for one
+                # outside the calls.
                 ranges.append(match.span())
+                depth += 1
             elif in_wrapped_function and token == self.tool_call_end_token:
                 # For a function whose </function> is missing, the wrapper
                 # closes the call after a complete argument, or when no
@@ -1032,12 +1038,14 @@ class Qwen3CoderToolParser(ToolParser):
             _TYPE_ALIASES.get(t.strip().lower(), t.strip().lower()) for t in types
         } == {"string"}
 
-    def _safe_string_end(self, text: str, start: int) -> tuple[int, bool]:
+    def _safe_string_end(self, text: str, start: int, raw: str) -> tuple[int, bool]:
         """Hold the earliest unresolved structural suffix, not just the last <.
 
         A literal </parameter> is released only when lookahead disproves a
         structural close. Retain all whitespace after a possible close. This
         intentionally cannot promise bounded silence for ambiguous input.
+        ``text`` is masked; parameter tags are judged in ``raw``, as in the
+        non-streaming path.
         """
         markers = (
             self.parameter_end_token,
@@ -1057,8 +1065,8 @@ class Qwen3CoderToolParser(ToolParser):
             if suffix.startswith(self.parameter_prefix):
                 end = text.find(">", position)
                 if end == -1:
-                    line_start = text.rfind("\n", 0, position) + 1
-                    if text[line_start:position].strip() and not text[
+                    line_start = raw.rfind("\n", 0, position) + 1
+                    if raw[line_start:position].strip() and not raw[
                         :position
                     ].rstrip().endswith(self.parameter_end_token):
                         # Mid-line and not after a close tag, so it can never
@@ -1072,7 +1080,7 @@ class Qwen3CoderToolParser(ToolParser):
                     self.tools, self.current_function_name or ""
                 )
                 if position in self._parameter_start_positions(
-                    text, config, self.current_function_name or ""
+                    raw, config, self.current_function_name or ""
                 ):
                     return position, True
                 # A literal prefix is ordinary value text. Keep scanning right
@@ -1081,7 +1089,7 @@ class Qwen3CoderToolParser(ToolParser):
                 continue
             if suffix.startswith(self.parameter_end_token):
                 after = position + len(self.parameter_end_token)
-                while after < len(text) and text[after].isspace():
+                while after < len(raw) and raw[after].isspace():
                     after += 1
                 rest = text[after:]
                 if not rest or any(marker.startswith(rest) for marker in markers):
@@ -1129,7 +1137,9 @@ class Qwen3CoderToolParser(ToolParser):
         ):
             self._string_sent_to += 1
         if value_end is None:
-            safe_end, _ = self._safe_string_end(tool_mask, self._string_sent_to)
+            safe_end, _ = self._safe_string_end(
+                tool_mask, self._string_sent_to, tool_text
+            )
             if (
                 safe_end < len(tool_text)
                 and safe_end > 0
@@ -1185,6 +1195,8 @@ class Qwen3CoderToolParser(ToolParser):
         request: ChatCompletionRequest,
     ) -> DeltaMessage | None:
         result = DeltaMessage()
+        if self._held_content:
+            result.content, self._held_content = self._held_content, ""
         calls: dict[int, DeltaToolCall] = {}
         initial_previous_text = previous_text
         # Tag shaped text in a fence or a JSON argument is not markup. Work
@@ -1208,7 +1220,11 @@ class Qwen3CoderToolParser(ToolParser):
                 masked_text,
             )
             if delta is not None:
-                if delta.content is not None:
+                if delta.content and calls:
+                    # Responses would send this text before the arguments.
+                    self._held_content += delta.content
+                    self._content_chars_sent += len(delta.content)
+                elif delta.content is not None:
                     result.content = (result.content or "") + delta.content
                 for call in delta.tool_calls:
                     if call.index not in calls:
@@ -1328,6 +1344,9 @@ class Qwen3CoderToolParser(ToolParser):
         return self._mask_protected(self._fallback_text)
 
     def finish_streaming(self) -> DeltaMessage | None:
+        if self._held_content:
+            content, self._held_content = self._held_content, ""
+            return DeltaMessage(content=content)
         # The text is complete: no close waits for more text.
         self._wrapped_calls = False
         if self.in_function:
@@ -1448,7 +1467,9 @@ class Qwen3CoderToolParser(ToolParser):
             self._string_waiting_header = False
             tool_text = current_text[self._string_tool_start :]
             tool_mask = masked_text[self._string_tool_start :]
-            _, structural = self._safe_string_end(tool_mask, self._string_sent_to)
+            _, structural = self._safe_string_end(
+                tool_mask, self._string_sent_to, tool_text
+            )
             if not structural:
                 return self._record_string_delta(
                     self._string_fragment(
@@ -1814,7 +1835,7 @@ class Qwen3CoderToolParser(ToolParser):
                 ]
                 container_end = min(boundaries) if boundaries else None
                 value_end = self._find_structural_parameter_end(
-                    tool_mask,
+                    tool_text,
                     value_start=value_start,
                     next_parameter_start=next_param_idx,
                     container_end=container_end,

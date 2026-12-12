@@ -2577,7 +2577,7 @@ class Qwen4ExpPLELayer(nn.Module, MambaBase):
             and x_p.is_cuda
             and x_p.dtype == torch.float16
             and x_p.stride(1) == 1
-            and hidden_size == 10240
+            and hidden_size in (8192, 10240)
             and state_len == 9
             and self.short_conv_dilation == 3
             and conv_weights.shape == (hidden_size, 4)

@@ -1,8 +1,20 @@
 # Speculative decoding
 
-ReVolta speeds up generation with speculative decoding. A small draft model proposes several tokens, and the target model checks them in one forward pass; each accepted draft token saves a full decoding step. ReVolta supports two draft methods: MTP, which the reference launch uses, and DFlash2. Without `--speculative-config`, speculative decoding stays off. This page helps you choose between them and is the reference for MTP settings.
+ReVolta speeds up generation with speculative decoding. A small draft model proposes several tokens, and the target model checks them in one forward pass; each accepted draft token saves a full decoding step. ReVolta supports two draft methods: MTP, which the reference launch uses, and DFlash2. This page helps you choose between them and is the reference for MTP settings.
 
 Prerequisite: a working [reference launch](getting-started.md). It already uses MTP, so you need nothing else to start.
+
+## Automatic MTP
+
+On the [ReVolta Qwen serving profile](configuration.md#revolta-serving-defaults), omit `--speculative-config` to use a verified built-in draft. **Pass `--speculative-config '{}'` to turn speculative decoding off.** An explicit method or draft takes precedence. Offline `LLM` calls keep their existing defaults.
+
+| Checkpoint | What the API server selects |
+| --- | --- |
+| [Qwen4-35B-A3B](qwen4-35b-a3b.md#mtp) BF16, RadixArk NVFP4 or the FP8 view with BF16 MTP experts | MTP3 with a schedule based on `--max-num-seqs` |
+| [Flash-Next](checkpoints.md#mtp-drafts) FP4-Local or NVFP4-QAD | MTP4 with the existing [interconnect schedules](dynamic-speculative-decoding.md#default-schedules) |
+| Flash-Next AWQ or standard NVFP4 | No automatic draft. Pass the matching separate draft in `--speculative-config` as in [Checkpoints](checkpoints.md#launch). |
+
+Automatic MTP uses greedy drafts and `FLASH_ATTN_V100`. It requires prefix caching, aligned Mamba state and one pipeline stage. The server checks the local or cached safetensors index and the referenced MTP tensor headers. If it cannot verify the weights, it leaves speculative decoding off. The startup log names the selected draft width or explains why the server skipped it.
 
 ## The two methods
 

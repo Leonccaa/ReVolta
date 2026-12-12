@@ -26,6 +26,7 @@ from vllm.engine import arg_utils
 from vllm.engine.arg_utils import EngineArgs
 from vllm.platforms.interface import DeviceCapability
 from vllm.platforms.sm70_interconnect import _InterconnectDecision
+from vllm.revolta_profiles import qwen_mtp
 from vllm.usage.usage_lib import UsageContext
 
 SNAPSHOT = Path(__file__).with_name("baseline_snapshot.json")
@@ -43,7 +44,8 @@ QUANTIZATION = {
         "quant_method": "modelopt",
         "quant_algo": "MIXED_PRECISION",
         "quantized_layers": {
-            "model.layers.0.mlp.experts": {"quant_algo": "NVFP4", "group_size": 16}
+            "model.layers.0.mlp.experts": {"quant_algo": "NVFP4", "group_size": 16},
+            "mtp.layers.0.mlp.experts": {"quant_algo": "W4A16_NVFP4", "group_size": 16},
         },
     },
     "fp8": {
@@ -157,6 +159,12 @@ def target_metadata(architecture, family, quant):
             config["vision_config"] = {}
     if QUANTIZATION[quant] is not None:
         config["quantization_config"] = QUANTIZATION[quant]
+    if family == "qwen4" and quant == "fp8":
+        # The documented FP8 target view uses unconverted BF16 MTP experts.
+        config["quantization_config"] = {
+            **config["quantization_config"],
+            "modules_to_not_convert": ["mtp.layers.0.mlp.experts"],
+        }
     return config
 
 
@@ -389,6 +397,7 @@ def evaluate(root, patch, case, *, env=None, **overrides):
 
 def evaluate_matrix(root, patch):
     set_platform(patch)
+    patch.setattr(qwen_mtp, "_check_index", lambda *_: None)
     envs.disable_envs_cache()
     skipped: Counter[str] = Counter()
     cases = {}

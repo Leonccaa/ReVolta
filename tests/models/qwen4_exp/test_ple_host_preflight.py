@@ -10,9 +10,9 @@ import torch
 import vllm.models.qwen4_exp.common.ple as ple
 from tests.utils import set_lazy_env
 from vllm.config.kernel import LongContextKVConfig
-from vllm.config.vllm import _apply_sm70_qwen38_hybrid_ple_defaults
 from vllm.model_executor.layers.quantization.fp8 import Fp8Config
 from vllm.models.qwen4_exp.nvidia.ple_layer import Qwen4ExpPinnedHostEmbedding
+from vllm.revolta_profiles.qwen_qsa import _apply_sm70_qwen38_hybrid_ple_defaults
 
 GIB = 1 << 30
 

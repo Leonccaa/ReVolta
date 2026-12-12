@@ -174,43 +174,6 @@ def _configure_sm70_dflash2_graph_cache(
     return True
 
 
-def _is_sm70_qwen38_decode_compile_contract(
-    model_config: Any,
-    speculative_config: Any,
-    parallel_config: Any,
-) -> bool:
-    """Select the FP16 Qwen4Exp lane; each operator validates its own geometry.
-
-    Quantization and KV precision do not describe the unquantized checkpoint
-    projections. TP, model dimensions and speculative width are likewise not
-    requirements of an M=1 GEMV. Do not gate all operators on one benchmark.
-    """
-    if model_config is None or parallel_config is None:
-        return False
-    architectures = set(getattr(model_config, "architectures", ()) or ())
-    multimodal_config = getattr(model_config, "multimodal_config", None)
-    is_multimodal_class = bool(
-        architectures
-        & {"Qwen4ExpForConditionalGeneration", "Qwen4MoeForConditionalGeneration"}
-    )
-    supported_architecture = "Qwen4ExpForCausalLM" in architectures or (
-        is_multimodal_class
-        and multimodal_config is not None
-        and getattr(multimodal_config, "language_model_only", False)
-    )
-    # The lane serves the language model only; the vision tower of the
-    # multimodal class runs outside it (ReVolta's validated multimodal deployment).
-    if (
-        not supported_architecture
-        and envs.VLLM_SM70_QWEN38_CONTRACT_MULTIMODAL
-        and is_multimodal_class
-    ):
-        supported_architecture = True
-    return bool(
-        supported_architecture and getattr(model_config, "dtype", None) == torch.float16
-    )
-
-
 # Device memory budget (total memory times gpu_memory_utilization) at or below
 # which combo-kernel benchmarking is off by default: 16 GB V100s. It is computed
 # over the participating cards the front end sees (_participating_cuda_device_ids);
@@ -260,36 +223,6 @@ def _participating_cuda_device_ids(cfg: "VllmConfig") -> tuple[int, ...]:
             dp_rank * parallel.tensor_parallel_size * parallel.pipeline_parallel_size
         )
     return tuple(range(start, start + parallel.local_world_size))
-
-
-def _apply_sm70_qwen38_decode_defaults(
-    cfg: "VllmConfig", *, is_sm70: bool
-) -> tuple[str, ...]:
-    """Enable shape-checked FP16 routes without coupling them to MoE/KV policy."""
-    if not is_sm70 or not _is_sm70_qwen38_decode_compile_contract(
-        cfg.model_config, cfg.speculative_config, cfg.parallel_config
-    ):
-        return ()
-    parallel = cfg.parallel_config
-    defaults = {
-        "VLLM_SM70_QWEN38_FP16_GEMV": "1",
-        "VLLM_SM70_QWEN38_FUSED_GDN_INPUT_FP16": "1",
-        "VLLM_SM70_QWEN38_FUSED_HC_FP16": "1",
-    }
-    # These are collective/stream policies, not FP16 projection requirements.
-    if not parallel.enable_expert_parallel and not parallel.enable_dbo:
-        defaults["VLLM_QWEN3NEXT_ENABLE_SHARED_MOE_OVERLAP"] = "1"
-        defaults["VLLM_SM70_MOE_ADD_ALLREDUCE"] = "1"
-    if cfg.speculative_config is not None and cfg.speculative_config.method == "mtp":
-        # Keep M=1 draft graphs independently of the verifier query width.
-        # Otherwise the prepared single-token operators never reach capture.
-        defaults["VLLM_SM70_MTP_SPLIT_DRAFT_CUDAGRAPHS"] = "1"
-    applied = []
-    for name, value in defaults.items():
-        if name not in os.environ:
-            os.environ[name] = value
-            applied.append(name)
-    return tuple(applied)
 
 
 def _resolve_gdn_spec_state_replay(vllm_config: "VllmConfig") -> bool:
@@ -701,19 +634,6 @@ def checkpoint_kv_quant_allowed(cfg: "VllmConfig") -> bool:
     never reaches this policy.
     """
     return not _any_participating_device_is_pre_ampere(cfg)
-
-
-def _apply_sm70_qwen38_hybrid_ple_defaults(
-    parallel_config: ParallelConfig,
-) -> None:
-    """Enable hybrid PLE and complete its late-bound parallel config."""
-    os.environ["VLLM_SM70_QWEN38_HYBRID_PLE"] = "1"
-    os.environ["VLLM_PLE_CPU_OFFLOAD"] = "1"
-    os.environ["VLLM_PLE_DISK_OFFLOAD"] = "1"
-    # ParallelConfig is validated before these model-aware defaults are
-    # applied, so initialize the endpoint that its validator would have
-    # created for an explicit PLE configuration.
-    parallel_config.ensure_ple_offload_ipc_path()
 
 
 def _ple_disk_cascade_cuda_supported() -> bool:
@@ -2197,6 +2117,11 @@ class VllmConfig:
             RevoltaModelProfile,
             get_revolta_model_profile,
             revolta_profile_context,
+        )
+        from vllm.revolta_profiles.qwen_qsa import (
+            _apply_sm70_qwen38_decode_defaults,
+            _apply_sm70_qwen38_hybrid_ple_defaults,
+            _is_sm70_qwen38_decode_compile_contract,
         )
 
         # Apply engine defaults before overlap, hybrid-PLE and compilation.

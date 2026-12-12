@@ -4,6 +4,7 @@
 
 import copy
 from collections.abc import Callable
+from dataclasses import replace
 
 import pytest
 import torch
@@ -1006,6 +1007,60 @@ def test_prefill_hybrid_model_mamba_align():
     assert len(blocks.get_block_ids()) == 2  # full_attn + mamba groups
 
     manager.free(req0)
+
+
+@pytest.mark.parametrize(
+    "local,external,new,spec,needed",
+    [
+        (0, 64, 96, 0, 12),
+        (0, 64, 96, 2, 14),
+        (0, 70, 2, 0, 6),
+        (0, 70, 2, 2, 8),
+        (32, 48, 64, 0, 11),
+        (32, 17, 7, 2, 7),
+        (32, 0, 32, 0, 6),
+    ],
+)
+def test_mamba_align_external_hit_admission(local, external, new, spec, needed):
+    """Reserve the external state even when the chunk needs its own state."""
+    block_size = 16
+    config = _make_hybrid_kv_cache_config(block_size, 64, ["full", "mamba_align"])
+    group = config.kv_cache_groups[1]
+    group.kv_cache_spec = replace(group.kv_cache_spec, num_speculative_blocks=spec)
+    manager = KVCacheManager(
+        config, max_model_len=4096, enable_caching=True, hash_block_size=block_size
+    )
+    tokens = list(range(192))
+    if local:
+        warm = make_request("warm", tokens[:local] + [9999] * 3, block_size, sha256)
+        for count in (local, 3):
+            assert manager.allocate_slots(warm, count) is not None
+            warm.num_computed_tokens += count
+        manager.free(warm)
+        manager.new_step_starts()
+
+    req = make_request("req", tokens, block_size, sha256)
+    blocks, hit = manager.get_computed_blocks(req)
+    assert hit == local
+
+    def allocate():
+        return manager.allocate_slots(
+            req,
+            new,
+            num_new_computed_tokens=hit,
+            new_computed_blocks=blocks,
+            num_external_computed_tokens=external,
+        )
+
+    # Budget all attention pages, the last hit state, any new running
+    # state and the speculative blocks. One block short must defer cleanly.
+    pool = manager.block_pool
+    filler = pool.get_new_blocks(pool.get_num_free_blocks() - needed + 1)
+    assert allocate() is None
+    assert pool.get_num_free_blocks() == needed - 1
+    pool.free_blocks([filler.pop()])
+    assert allocate() is not None
+    assert pool.get_num_free_blocks() == 0
 
 
 def test_mamba_align_offload_handoff_tracks_relocated_mtp_boundary():

@@ -573,6 +573,7 @@ class KVCacheManager:
                     request_id=request.request_id,
                     num_tokens=reserve_num_tokens,
                     new_computed_blocks=new_computed_block_list,
+                    num_external_computed_tokens=num_external_computed_tokens,
                     num_encoder_tokens=num_encoder_tokens,
                     total_computed_tokens=total_computed_tokens,
                     num_tokens_main_model=full_num_tokens,
@@ -583,6 +584,7 @@ class KVCacheManager:
                     request_id=request.request_id,
                     num_tokens=reserve_num_tokens,
                     new_computed_blocks=new_computed_block_list,
+                    num_external_computed_tokens=num_external_computed_tokens,
                     num_encoder_tokens=num_encoder_tokens,
                     total_computed_tokens=total_computed_tokens,
                     num_tokens_main_model=full_num_tokens,
@@ -634,6 +636,7 @@ class KVCacheManager:
                 request_id=request.request_id,
                 num_tokens=num_tokens_need_slot,
                 new_computed_blocks=new_computed_block_list,
+                num_external_computed_tokens=num_external_computed_tokens,
                 num_encoder_tokens=num_encoder_tokens,
                 total_computed_tokens=num_local_computed_tokens
                 + num_external_computed_tokens,
@@ -644,6 +647,7 @@ class KVCacheManager:
                 request_id=request.request_id,
                 num_tokens=num_tokens_need_slot,
                 new_computed_blocks=new_computed_block_list,
+                num_external_computed_tokens=num_external_computed_tokens,
                 num_encoder_tokens=num_encoder_tokens,
                 total_computed_tokens=num_local_computed_tokens
                 + num_external_computed_tokens,

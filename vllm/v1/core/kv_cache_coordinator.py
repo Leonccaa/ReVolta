@@ -309,6 +309,7 @@ class KVCacheCoordinator(ABC):
         total_computed_tokens: int,
         num_tokens_main_model: int,
         apply_admission_cap: bool = False,
+        num_external_computed_tokens: int = 0,
     ) -> int:
         """
         Get the number of blocks needed to be allocated for the request.
@@ -322,6 +323,7 @@ class KVCacheCoordinator(ABC):
             num_encoder_tokens: The number of encoder tokens for allocating
                 blocks for cross-attention.
             total_computed_tokens: Include both local and external tokens.
+            num_external_computed_tokens: Tokens supplied by the KV connector.
             num_tokens_main_model: The number of tokens for the main model (aka target
                 model in spec decode). w/o spec decode, it is num_tokens;
                 with spec decode, it is num_tokens - num_lookahead_tokens.
@@ -345,6 +347,7 @@ class KVCacheCoordinator(ABC):
                 num_encoder_tokens,
                 total_computed_tokens,
                 num_tokens_main_model,
+                num_external_computed_tokens=num_external_computed_tokens,
                 apply_admission_cap=apply_admission_cap,
             )
         )
@@ -358,6 +361,7 @@ class KVCacheCoordinator(ABC):
         total_computed_tokens: int,
         num_tokens_main_model: int,
         apply_admission_cap: bool = False,
+        num_external_computed_tokens: int = 0,
     ) -> list[int]:
         """`get_num_blocks_to_allocate`, one count per KV cache group."""
         num_blocks_to_allocate: list[int] = []
@@ -383,6 +387,7 @@ class KVCacheCoordinator(ABC):
                         new_computed_blocks[i],
                         total_computed_tokens,
                         num_tokens_main_model,
+                        num_external_computed_tokens=num_external_computed_tokens,
                         apply_admission_cap=apply_admission_cap,
                     )
                 )

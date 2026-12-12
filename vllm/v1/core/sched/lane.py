@@ -205,7 +205,7 @@ class PrefillLaneScheduler:
         self.store_metrics: StoreMetrics | None = None
         self._next_job_id = 0
         self._pending: list[LaneJob] = []
-        self.main_idle = False
+        self.main_idle = True
         self._last_step_at: float | None = None
         # The main path's periodic state checkpoint interval in align mode
         # (prefix_cache_retention_interval; set by the scheduler). The lane

@@ -3942,6 +3942,9 @@ class Scheduler(SchedulerInterface):
         return (
             self.has_unfinished_requests()
             or self.has_finished_requests()
+            # V2 reports post-draft Host KV writes on the next step.
+            # They have no offloading job and can outlive the lane.
+            or (self.host_history_pool is not None and not self.lane.main_idle)
             or self._lane_transfers_pending()
         )
 

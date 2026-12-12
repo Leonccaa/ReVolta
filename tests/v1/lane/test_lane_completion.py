@@ -380,6 +380,76 @@ def test_lane_wait_skips_only_empty_steps_during_pause(mode):
     assert not (roles.lend or roles.unlend or roles.requests)
 
 
+@pytest.mark.parametrize("mode", ["lend", "shared"])
+def test_keep_drains_deferred_host_draft_writeback(monkeypatch, mode):
+    from tests.v1.core import test_long_context_admission as admission
+    from tests.v1.core.long_context_kv_utils import host_step_receipts, mtp_specs
+    from vllm.distributed.kv_transfer.kv_connector.v1.offloading.common import (
+        OffloadingWorkerMetadata,
+    )
+    from vllm.v1.outputs import KVConnectorOutput
+
+    make_config = admission.make_config
+
+    def with_lane(**kwargs):
+        cfg = make_config(**kwargs)
+        cfg.prefill_lane_config = PrefillLaneConfig(
+            enabled=True, min_prompt_tokens=5000
+        )
+        cfg.prefill_lane_config.resolve({})
+        return cfg
+
+    monkeypatch.setattr(admission, "make_config", with_lane)
+    monkeypatch.setattr(
+        admission, "mtp_specs", lambda **kw: mtp_specs(shard_draft=True, **kw)
+    )
+    s = admission.build(
+        admission.settings(
+            main_kv_placement="host", host_hot_mode=mode, hot_pool_gib="auto"
+        ),
+        max_num_seqs=4,
+        speculative_tokens=4,
+        speculative_method="mtp",
+        with_connector=True,
+    )
+    assert s.kv_cache_config.long_context_plan.draft_main_on_host
+    core = _engine(s)
+    assert core.sleep(0, "keep") is None
+    core.resume_scheduler()
+    s.add_request(make_requests(1, 10000, 4, tag="long")[0])
+    s.add_request(make_requests(1, 1665, 4, tag="main")[0])
+    first = s.schedule()
+    (job,) = first.lane_jobs
+    (ticket,) = first.host_kv.seals
+    assert first.num_scheduled_tokens == {"main0": 1665}
+    # V2 reports the step and its post-draft fence on the next worker output.
+    delayed = host_step_receipts(s, first)
+    output = _output(first)
+    output.kv_connector_output = KVConnectorOutput(
+        kv_connector_worker_meta=OffloadingWorkerMetadata()
+    )
+    s.update_from_output(first, output)
+    assert not s.connector.has_pending_transfers()
+
+    pause = core.sleep(0, "keep")
+    s.lane_report_received(LaneReport(finished={job.job_id}), None)
+    pages = s.host_history_pool.host_pages
+    assert pages.get(ticket.handle).ticket == ticket
+    assert pause is not None and not pause.done() and core.has_work()
+    second = s.schedule()
+    assert not second.total_num_scheduled_tokens and not second.lane_jobs
+    result = _output(second)
+    result.kv_connector_output = KVConnectorOutput(
+        kv_connector_worker_meta=delayed.aggregate(host_step_receipts(s, second))
+    )
+    s.update_from_output(second, result)
+    assert pages.get(ticket.handle).ticket is None
+    assert pages.watermark == second.host_kv.step
+    assert not core.has_work()
+    core._notify_idle_state_callbacks()
+    pause.result(timeout=1)
+
+
 def test_pending_control_work_prevents_lane_wait():
     scheduler = _start("shared", 2000, by_default=False)
     (request,) = make_requests(1, PROMPT, 4)

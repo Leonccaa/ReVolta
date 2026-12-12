@@ -977,7 +977,7 @@ def test_unsupported_awq_shape_keeps_explicit_fail_closed_request(profile, monke
 def test_upstream_still_owns_fp16_projection_gates(
     profile, monkeypatch, is_sm70, dtype, override
 ):
-    from vllm.config.vllm import _apply_sm70_qwen38_decode_defaults
+    from vllm.revolta_profiles.qwen_qsa import _apply_sm70_qwen38_decode_defaults
 
     target = model(dtype=dtype)
     target.architectures = ["Qwen4ExpForConditionalGeneration"]

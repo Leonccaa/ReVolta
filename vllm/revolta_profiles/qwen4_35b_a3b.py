@@ -185,10 +185,7 @@ class Qwen4_35BA3BProfile(RevoltaModelProfile):
         # and seven blocks gave 2329, 3966 and 4684 lane tokens/s over NVLink
         # with decode TPOT unchanged; lane memory is sized by the full tier.
         return {
-            # One 32 GB card holds the NVFP4 weights with a few GiB left, about
-            # what a 16 GB card has at TP2, where the lane does not fit beside
-            # a long request. --prefill-lane-config turns it on.
-            "enabled": ctx.tensor_parallel_size != 1,
+            "enabled": True,
             "main_coresident_sms": 1,
             "chunk_tokens": 8192,
             # Long prompts take turns in the lane instead of prefilling on the

@@ -406,13 +406,13 @@ At `--tensor-parallel-size 1` the ReVolta profile applies the TP2 and TP4 values
 
 - **Packed weight copies off.** One 32 GB card has the memory of two 16 GB cards, where the packed copies did not fit. The profile sets `VLLM_SM70_QWEN38_GDN_NO_PACK=1`, `VLLM_SM70_QWEN38_BATCH_FASTPATH=0`, `VLLM_SM70_MTP_HC_BATCH=0`, `VLLM_SM70_MTP_ROUTER_BATCH=0`, `VLLM_SM70_MTP_SHARED_BATCH=0` and `VLLM_SM70_MTP_STATIC_DRAFT_VOCAB_RANKING=` (empty: the drafter reads the main `lm_head`). Setting one of them in the environment overrides it.
 - **CUDA graph reserve.** With NVFP4 weights, MTP and a planar KV cache (INT8 or `fp8_per_token_head`) only: 400 MiB with capture sizes up to 16, as above (the graphs took about 0.29 GiB on one card), and 3000 MiB for larger or default sizes (twice the TP2 value, not measured). `VLLM_V2_CUDAGRAPH_MEM_MIB` overrides it.
-- **Prefill lane off.** The lane's memory comes from the KV budget, which is a few GiB here, as on 16 GB cards. With one GPU it has no collectives to wait on, so it would run; `--prefill-lane-config '{"enabled": true}'` turns it on (its CUDA graphs need TP4). One measurement of the option, with Host KV and the NVFP4 checkpoint on one V100 32 GB card, one run for each setting: while a prompt of about 101K tokens was prefilled, three decoding requests had a median time per output token of 211 ms with the lane off and 19.9 ms with it on. The lane has a cost. The time to the first token of that long prompt went from 72.0 s to 82.6 s, four prompts of about 157K tokens sent together were all answered after 489 s instead of 385 s, and the GPU KV budget went from 5.91 GiB to 5.40 GiB. It was not measured with GPU KV. The lane stays off by default.
+- **Prefill lane on by default.** The lane lets active requests keep decoding while a long prompt is processed. It uses part of the GPU KV budget and can increase the long prompt's time to first token. To disable it, pass `--prefill-lane-config '{"enabled": false}'`. Lane CUDA graphs require TP4. One measurement of the option, with Host KV and the NVFP4 checkpoint on one V100 32 GB card, one run for each setting: while a prompt of about 101K tokens was prefilled, three decoding requests had a median time per output token of 211 ms with the lane off and 19.9 ms with it on. The lane has a cost. The time to the first token of that long prompt went from 72.0 s to 82.6 s, four prompts of about 157K tokens sent together were all answered after 489 s instead of 385 s, and the GPU KV budget went from 5.91 GiB to 5.40 GiB.
 
 At one GPU the shape-specific SM70 kernels measured at TP4 and TP2 do not apply and the general kernels run, so expect lower speed per request than at TP2. There is no all-reduce.
 
 ### Measured on one card
 
-One V100 32 GB PCIe card, NVFP4, MTP3, INT8 KV, the command above (Host KV) and its GPU KV variant (`--max-model-len 65536`), on a 0.3.0 candidate:
+One V100 32 GB PCIe card, NVFP4, MTP3, INT8 KV, the command above (Host KV) and its GPU KV variant (`--max-model-len 65536`), on a 0.3.0 candidate with the prefill lane off:
 
 | | Host KV, `--max-model-len 262144` | GPU KV, `--max-model-len 65536` |
 | --- | --- | --- |

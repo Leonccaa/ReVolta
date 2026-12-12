@@ -64,6 +64,10 @@ class LazyMediaWithBytes(MediaWithBytes[_T]):
             self._loader = None
         return self._media  # type: ignore[return-value]
 
+    def load_for_processing(self) -> _T:
+        """Load a raster without keeping it on the request's media wrapper."""
+        return self._loader() if self._loader is not None else self.media
+
     def __reduce__(self):
         return MediaWithBytes, (self.media, self.original_bytes)
 

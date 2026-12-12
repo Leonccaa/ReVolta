@@ -299,7 +299,11 @@ def fetch_image(
         media_io_kwargs=media_io_kwargs,
         allowed_local_media_path="/",
     )
-    return media_connector.fetch_image(image_url)
+    image = media_connector.fetch_image(image_url)
+    # User code can reuse this object across requests; decode it now so a
+    # later processor cache miss does not charge the decode budget again.
+    _ = image.media
+    return image
 
 
 def fetch_video(

@@ -390,6 +390,7 @@ class ModelConfig:
     media_io_kwargs: InitVar[dict[str, dict[str, Any]] | None] = None
     mm_processor_kwargs: InitVar[dict[str, Any] | None] = None
     mm_processor_cache_gb: InitVar[float | None] = None
+    mm_max_new_images: InitVar[int | None] = None
     mm_processor_cache_type: InitVar[MMCacheType | None] = None
     mm_shm_cache_max_object_size_mb: InitVar[int | None] = None
     mm_encoder_only: InitVar[bool | None] = None
@@ -449,6 +450,7 @@ class ModelConfig:
             "media_io_kwargs",
             "mm_processor_kwargs",
             "mm_processor_cache_gb",
+            "mm_max_new_images",
             "mm_processor_cache_type",
             "mm_shm_cache_max_object_size_mb",
             "mm_encoder_tp_mode",
@@ -523,6 +525,7 @@ class ModelConfig:
         media_io_kwargs: dict[str, dict[str, Any]] | None,
         mm_processor_kwargs: dict[str, Any] | None,
         mm_processor_cache_gb: float | None,
+        mm_max_new_images: int | None,
         mm_processor_cache_type: MMCacheType | None,
         mm_shm_cache_max_object_size_mb: int | None,
         mm_encoder_only: bool | None,
@@ -669,7 +672,21 @@ class ModelConfig:
             elif arch == "MoonshotKimiaForCausalLM":
                 self.tokenizer_mode = "kimi_audio"
             elif arch == "Qwen4MoeForConditionalGeneration":
-                self.tokenizer_mode = "qwen4"
+                # Only a tokenizer that encodes chat itself can use the qwen4
+                # renderer; without a tokenizer there is nothing to check.
+                reason = None
+                if not self.skip_tokenizer_init:
+                    reason = _no_native_chat_encoding(
+                        self.tokenizer, self.tokenizer_revision, self.trust_remote_code
+                    )
+                if reason is None:
+                    self.tokenizer_mode = "qwen4"
+                else:
+                    logger.info(
+                        "Not defaulting to tokenizer_mode='qwen4' for %s: %s.",
+                        arch,
+                        reason,
+                    )
             elif arch == "QwenVLForConditionalGeneration":
                 self.tokenizer_mode = "qwen_vl"
             elif arch == "DeepseekV32ForCausalLM":
@@ -756,6 +773,7 @@ class ModelConfig:
                 media_io_kwargs=media_io_kwargs,
                 mm_processor_kwargs=mm_processor_kwargs,
                 mm_processor_cache_gb=mm_processor_cache_gb,
+                mm_max_new_images=mm_max_new_images,
                 mm_processor_cache_type=mm_processor_cache_type,
                 mm_shm_cache_max_object_size_mb=mm_shm_cache_max_object_size_mb,
                 mm_encoder_only=mm_encoder_only,
@@ -1952,6 +1970,48 @@ class ModelConfig:
             and quant_config is not None
             and "nvfp4" in quant_config.get("format", "").lower()
         )
+
+
+def _no_native_chat_encoding(
+    tokenizer: str, revision: str | None, trust_remote_code: bool
+) -> str | None:
+    """Why the tokenizer class has no native chat encoding, or None if it has.
+
+    Resolves the class from tokenizer_config.json as AutoTokenizer does,
+    without loading the vocabulary. The qwen4 renderer needs the class to define its own
+    apply_chat_template.
+    """
+    from transformers import PreTrainedTokenizerBase
+    from transformers.dynamic_module_utils import get_class_from_dynamic_module
+    from transformers.models.auto.tokenization_auto import (
+        get_tokenizer_config,
+        tokenizer_class_from_name,
+    )
+
+    try:
+        tokenizer_config = get_tokenizer_config(tokenizer, revision=revision)
+        auto_map = tokenizer_config.get("auto_map", {})
+        class_ref = (
+            auto_map if isinstance(auto_map, list) else auto_map.get("AutoTokenizer")
+        )
+        if class_ref:
+            # Like AutoTokenizer, prefer the fast class.
+            class_ref = class_ref[1] or class_ref[0]
+        if class_ref and trust_remote_code:
+            tokenizer_cls = get_class_from_dynamic_module(
+                class_ref, tokenizer, revision=revision
+            )
+        else:
+            class_name = tokenizer_config.get("tokenizer_class") or ""
+            tokenizer_cls = tokenizer_class_from_name(class_name)
+    except Exception as e:
+        return f"the tokenizer class could not be resolved ({e})"
+    if tokenizer_cls is None:
+        needs = " without trust_remote_code" if class_ref else ""
+        return f"tokenizer class {class_name!r} is not available{needs}"
+    if tokenizer_cls.apply_chat_template is PreTrainedTokenizerBase.apply_chat_template:
+        return f"{tokenizer_cls.__name__} has no native chat encoding"
+    return None
 
 
 def get_served_model_name(model: str, served_model_name: str | list[str] | None):

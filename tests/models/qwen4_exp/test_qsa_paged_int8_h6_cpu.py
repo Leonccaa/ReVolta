@@ -156,7 +156,9 @@ def test_int8_h6_dispatch(monkeypatch, enabled, phase, marker, rows, width, nati
             None,
             None,
             carrier,
-            SimpleNamespace(num_actual_tokens=rows, block_table=table),
+            SimpleNamespace(
+                num_actual_tokens=rows, max_query_len=rows, block_table=table
+            ),
             output,
             requests,
             output_gate=gate,

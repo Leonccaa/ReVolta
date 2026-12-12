@@ -83,6 +83,7 @@ from vllm.v1.engine.utils import (
 )
 from vllm.v1.executor import Executor
 from vllm.v1.kv_cache_interface import KVCacheConfig, get_kv_cache_spec_kind
+from vllm.v1.lane import prefill_lane_chunk_limits
 from vllm.v1.metrics.stats import SchedulerStats
 from vllm.v1.outputs import ModelRunnerOutput
 from vllm.v1.request import Request, RequestStatus
@@ -205,9 +206,12 @@ class EngineCore:
                 block_size=scheduler_block_size,
                 hash_block_size=hash_block_size,
             )
-            if getattr(self.scheduler, "lane", None) is not None and not all(
+            lane_states: list[tuple[bool, int | None]] = (
                 self.collective_rpc("prefill_lane_running")
-            ):
+                if getattr(self.scheduler, "lane", None) is not None
+                else []
+            )
+            if lane_states and not all(running for running, _ in lane_states):
                 # A worker found the lane unsupported or over its memory budget.
                 cast(Any, self.scheduler).lane = None
             elif (
@@ -357,6 +361,28 @@ class EngineCore:
         # environment variable overrides after this point)
         enable_envs_cache()
 
+    @staticmethod
+    def _schedule_main_step_without_lane(
+        vllm_config: VllmConfig, step: int | None
+    ) -> None:
+        """The prefill lane is off; ``step`` is the workers' main step. Where
+        they turned the lane off before sizing the main path's buffers (GPUs
+        without peer access), they gave the main path its full step back:
+        schedule that. Elsewhere the main path keeps the lane's step, which
+        its buffers and graphs were built for."""
+        scheduler = vllm_config.scheduler_config
+        old = scheduler.max_num_scheduled_tokens
+        scheduler.max_num_scheduled_tokens = step
+        lane = vllm_config.prefill_lane_config
+        if step == old and lane._scheduled_tokens_from_lane:
+            logger.warning(
+                "The main path keeps the prefill lane's step of %s tokens "
+                "(max_num_scheduled_tokens; its buffers were sized before the "
+                "lane turned off). For its full step, start with "
+                "--prefill-lane-config '{\"enabled\": false}'.",
+                step,
+            )
+
     def _kv_cache_configs_without_lane_if_needed(
         self,
         vllm_config: VllmConfig,
@@ -371,13 +397,16 @@ class EngineCore:
         it. A fixed KV cache size is planned again with the same size. Turned
         on explicitly, the lane makes start-up fail there instead."""
         lane = vllm_config.prefill_lane_config
-        if lane.enabled and not all(
-            self.model_executor.collective_rpc("prefill_lane_running")
-        ):
-            # A worker found the lane unsupported: plan the KV cache (host
-            # KV's lane view included) without it.
-            self.model_executor.collective_rpc("drop_prefill_lane")
-            lane.enabled = False
+        if lane.enabled:
+            running, steps = zip(
+                *self.model_executor.collective_rpc("prefill_lane_running")
+            )
+            if not all(running):
+                # A worker found the lane unsupported: plan the KV cache (host
+                # KV's lane view included) without it.
+                self.model_executor.collective_rpc("drop_prefill_lane")
+                lane.enabled = False
+                self._schedule_main_step_without_lane(vllm_config, steps[0])
         max_model_len = vllm_config.model_config.max_model_len
         try:
             return get_kv_cache_configs(
@@ -392,24 +421,41 @@ class EngineCore:
                 max(0, without - memory)
                 for without, memory in zip(without_lane, available_gpu_memory)
             ]
-            reason = str(error).splitlines()[0]
+            # A planning error may list its problems below a header line.
+            head, *items = [
+                s.strip().removeprefix("- ").rstrip(".")
+                for s in str(error).splitlines()
+                if s.strip()
+            ] or [type(error).__name__]
+            reason = " ".join(
+                [head] + [f"({i}) {item}" for i, item in enumerate(items, 1)]
+            )
             fixed = vllm_config.cache_config.kv_cache_memory_bytes
             if not lane.enabled_by_default:
                 off = "--prefill-lane-config '{\"enabled\": false}'"
+                chunk, full = prefill_lane_chunk_limits(vllm_config)
+                smaller = (
+                    "lower chunk_tokens and chunk_tokens_full in "
+                    f"--prefill-lane-config (now {chunk} and {full}; smaller "
+                    "chunks leave more KV cache but slow down an idle long "
+                    "prompt)"
+                )
                 if fixed:
                     raise ValueError(
                         "Prefill lane cannot run: the fixed KV cache size "
-                        "would not hold a max_model_len request with the lane "
-                        f"on ({reason}). Raise "
-                        "kv_cache_memory_bytes or lower max_model_len, or turn "
-                        f"the lane off with {off}."
+                        "would not hold a --max-model-len request with the lane "
+                        f"on ({reason}). Raise --kv-cache-memory-bytes or lower "
+                        "--max-model-len. With Host KV the lane's view takes "
+                        f"room in it too: {smaller}, or turn the lane off with "
+                        f"{off}."
                     ) from error
                 raise ValueError(
                     "Prefill lane cannot run: the KV cache would not hold a "
-                    "max_model_len request with the lane, which takes "
-                    f"{format_gib(max(lane_bytes))} GiB per rank ({reason}). Raise "
-                    "gpu_memory_utilization or lower max_model_len, or turn "
-                    f"the lane off with {off}."
+                    f"--max-model-len request with the lane ({reason}). With the "
+                    "lane off, the KV cache profiled again would be up to "
+                    f"{format_gib(max(lane_bytes))} GiB larger on a rank. Raise "
+                    f"--gpu-memory-utilization, lower --max-model-len, {smaller}, "
+                    f"or turn the lane off with {off}."
                 ) from error
             # An auto-fit context length from the failed plan does not carry
             # over.
@@ -420,21 +466,24 @@ class EngineCore:
                 # lane, with the same size.
                 logger.warning(
                     "Prefill lane disabled: the fixed KV cache size would not "
-                    "hold a max_model_len request with it (%s); planning it "
+                    "hold a --max-model-len request with it (%s); planning it "
                     "again without the lane, with the same size.",
                     reason,
                 )
             else:
                 logger.warning(
                     "Prefill lane disabled: the KV cache would not hold a "
-                    "max_model_len request with it (%s). Without it the KV "
-                    "cache has %s GiB more per rank (profiled again); planning "
-                    "it again without the lane.",
+                    "--max-model-len request with it (%s). With the lane off, "
+                    "the KV cache profiled again is up to %s GiB larger on a "
+                    "rank; planning it again without the lane.",
                     reason,
                     format_gib(max(lane_bytes)),
                 )
             available_gpu_memory = without_lane
             self.available_gpu_memory_for_kv_cache = available_gpu_memory[0]
+            self._schedule_main_step_without_lane(
+                vllm_config, vllm_config.scheduler_config.max_num_scheduled_tokens
+            )
             return get_kv_cache_configs(
                 vllm_config, kv_cache_specs, available_gpu_memory
             )
@@ -675,77 +724,28 @@ class EngineCore:
         was executed.
         """
 
-        profile_ddtree_engine = (
-            os.getenv("VLLM_DFLASH_DDTREE_ENGINE_PROFILE", "0") == "1"
-        )
-        profile_step = 0
-        profile_t0 = 0.0
-        profile_schedule_ms = 0.0
-        profile_execute_submit_ms = 0.0
-        profile_grammar_ms = 0.0
-        profile_wait_ms = 0.0
-        profile_sample_ms = 0.0
-        profile_update_ms = 0.0
-        if profile_ddtree_engine:
-            profile_step = getattr(self, "_dflash_ddtree_engine_profile_step", 0) + 1
-            self._dflash_ddtree_engine_profile_step = profile_step
-            profile_t0 = time.perf_counter()
-
         # Check for any requests remaining in the scheduler - unfinished,
         # or finished and not yet removed from the batch.
         if not self._has_scheduler_work():
             return {}, False
-        profile_part_t0 = time.perf_counter() if profile_ddtree_engine else 0.0
         scheduler_output = self.scheduler.schedule()
-        if profile_ddtree_engine:
-            profile_schedule_ms = (time.perf_counter() - profile_part_t0) * 1000.0
-            profile_part_t0 = time.perf_counter()
         future = self.model_executor.execute_model(scheduler_output, non_block=True)
-        if profile_ddtree_engine:
-            profile_execute_submit_ms = (time.perf_counter() - profile_part_t0) * 1000.0
-            profile_part_t0 = time.perf_counter()
         grammar_output = self.scheduler.get_grammar_bitmask(scheduler_output)
-        if profile_ddtree_engine:
-            profile_grammar_ms = (time.perf_counter() - profile_part_t0) * 1000.0
         with (
             self.log_error_detail(scheduler_output),
             self.log_iteration_details(scheduler_output),
         ):
-            profile_part_t0 = time.perf_counter() if profile_ddtree_engine else 0.0
             model_output = future.result()
-            if profile_ddtree_engine:
-                profile_wait_ms = (time.perf_counter() - profile_part_t0) * 1000.0
             if model_output is None:
-                profile_part_t0 = time.perf_counter() if profile_ddtree_engine else 0.0
                 model_output = self.model_executor.sample_tokens(grammar_output)
-                if profile_ddtree_engine:
-                    profile_sample_ms = (time.perf_counter() - profile_part_t0) * 1000.0
 
         # Before processing the model output, process any aborts that happened
         # during the model execution.
         self._process_aborts_queue()
-        profile_part_t0 = time.perf_counter() if profile_ddtree_engine else 0.0
         merge_output(self, model_output)
         engine_core_outputs = self.scheduler.update_from_output(
             scheduler_output, model_output
         )
-        if profile_ddtree_engine:
-            profile_update_ms = (time.perf_counter() - profile_part_t0) * 1000.0
-            logger.info(
-                "DFLASH_DDTREE_ENGINE_PROFILE step=%d scheduled_tokens=%d "
-                "total_ms=%.3f schedule_ms=%.3f execute_submit_ms=%.3f "
-                "grammar_ms=%.3f model_wait_ms=%.3f sample_ms=%.3f "
-                "scheduler_update_ms=%.3f",
-                profile_step,
-                scheduler_output.total_num_scheduled_tokens,
-                (time.perf_counter() - profile_t0) * 1000.0,
-                profile_schedule_ms,
-                profile_execute_submit_ms,
-                profile_grammar_ms,
-                profile_wait_ms,
-                profile_sample_ms,
-                profile_update_ms,
-            )
 
         return engine_core_outputs, scheduler_output.total_num_scheduled_tokens > 0
 
@@ -754,37 +754,10 @@ class EngineCore:
         # so we update draft token ids in the worker process and don't
         # need to update draft token ids here.
         if not self.async_scheduling and self.use_spec_decode and model_executed:
-            profile_ddtree_engine = (
-                os.getenv("VLLM_DFLASH_DDTREE_ENGINE_PROFILE", "0") == "1"
-            )
-            profile_step = getattr(self, "_dflash_ddtree_engine_profile_step", 0)
-            profile_t0 = time.perf_counter() if profile_ddtree_engine else 0.0
             # Take the draft token ids.
-            profile_part_t0 = time.perf_counter() if profile_ddtree_engine else 0.0
             draft_token_ids = self.model_executor.take_draft_token_ids()
-            profile_take_draft_ms = (
-                (time.perf_counter() - profile_part_t0) * 1000.0
-                if profile_ddtree_engine
-                else 0.0
-            )
-            profile_update_draft_ms = 0.0
             if draft_token_ids is not None:
-                profile_part_t0 = time.perf_counter() if profile_ddtree_engine else 0.0
                 self.scheduler.update_draft_token_ids(draft_token_ids)
-                if profile_ddtree_engine:
-                    profile_update_draft_ms = (
-                        time.perf_counter() - profile_part_t0
-                    ) * 1000.0
-            if profile_ddtree_engine:
-                logger.info(
-                    "DFLASH_DDTREE_ENGINE_PROFILE post_step=%d total_ms=%.3f "
-                    "take_draft_ms=%.3f update_draft_ms=%.3f has_draft=%s",
-                    profile_step,
-                    (time.perf_counter() - profile_t0) * 1000.0,
-                    profile_take_draft_ms,
-                    profile_update_draft_ms,
-                    draft_token_ids is not None,
-                )
 
     def step_with_batch_queue(
         self,

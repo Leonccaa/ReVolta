@@ -1,7 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import uuid
+from pathlib import Path
 
+import pytest
 import torch
 
 import vllm.distributed.ec_transfer.ec_connector.cpu.scheduler as sched_mod
@@ -9,6 +11,7 @@ from tests.v1.ec_connector.unit.utils import create_ec_vllm_config, scheduler_st
 from vllm.config.ec_transfer import ECRole
 from vllm.distributed.ec_transfer.ec_connector.cpu.common import (
     ECCPUWorkerMetadata,
+    create_ec_shared_region,
 )
 from vllm.distributed.ec_transfer.ec_connector.cpu.ec_shared_region import (
     ECSharedRegion,
@@ -568,6 +571,32 @@ def test_shutdown_disables_roles_and_cleans_region(monkeypatch):
 
     s.shutdown()
     assert s.has_cache_item("a") is False  # consumer role disabled
+
+
+@pytest.mark.parametrize("keep_mapping", [False, True])
+def test_scheduler_unlinks_region_created_by_worker(keep_mapping):
+    config = create_ec_vllm_config()
+    config.ec_transfer_config.ec_connector_extra_config["ec_cpu_bytes"] = _N * _BS
+    worker_region = create_ec_shared_region(config)
+    try:
+        path = Path(worker_region._mmap_path)
+        assert path.exists()
+        scheduler = ECCPUScheduler(config)
+        try:
+            assert not path.exists()
+            worker_region.blocks[0, 0] = 42
+            assert scheduler._region.blocks[0, 0].item() == 42
+
+            scheduler._region_in_use = keep_mapping
+            scheduler.shutdown()
+
+            assert not path.exists()
+            assert worker_region.blocks[0, 0].item() == 42
+            assert (scheduler._region._mmap_obj is not None) is keep_mapping
+        finally:
+            scheduler._region.cleanup()
+    finally:
+        worker_region.cleanup()
 
 
 def _at(mm_hash, offset, length):

@@ -230,7 +230,7 @@ def _select_topk_score_id_keys(
 
 
 def _ddtree_worker_profile_enabled() -> bool:
-    return os.getenv("VLLM_DFLASH_DDTREE_WORKER_PROFILE", "0") == "1"
+    return False
 
 
 def _cuda_profile_enabled(tensor: torch.Tensor) -> bool:

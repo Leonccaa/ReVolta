@@ -6,6 +6,7 @@ from tests.entrypoints.openai.chat_completion.test_output_correctness import (
     _byte_tokenizer,
 )
 from vllm.entrypoints.openai.chat_completion.protocol import ChatCompletionRequest
+from vllm.parser.abstract_parser import _WrappedParser
 from vllm.reasoning import ReasoningParserManager
 from vllm.sampling_params import SamplingParams
 from vllm.tokenizers.detokenizer_utils import decode_spaced_prefix
@@ -147,3 +148,39 @@ def test_qwen_content_ids_start_at_the_first_tool_call():
 
     assert content_ids == ids[ids.index(opener) :]
     assert content_ids.count(opener) == 2
+
+
+@pytest.mark.parametrize("structural", [True, False])
+@pytest.mark.parametrize("split", [0, 3, 8])
+@pytest.mark.parametrize("spaced", [False, True])
+def test_qwen4_preclosed_answer_only_drops_initial_special_end(
+    monkeypatch, structural, split, spaced
+):
+    tokenizer = _byte_tokenizer()
+    tokenizer.add_special_tokens({"additional_special_tokens": ["</think>"]})
+    parser_cls = ReasoningParserManager.get_reasoning_parser("qwen4")
+    monkeypatch.setattr(_WrappedParser, "reasoning_parser_cls", parser_cls)
+    kwargs = {"enable_thinking": False}
+    parser = parser_cls(tokenizer, chat_template_kwargs=kwargs)
+    stream = _WrappedParser(tokenizer, chat_template_kwargs=kwargs)
+    request = ChatCompletionRequest(messages=[{"role": "user", "content": "hi"}])
+    prompt = tokenizer.encode("<think></think>")
+    marker = "</think>"
+    ids = (
+        tokenizer.encode(marker)
+        if structural
+        else [i for char in marker for i in tokenizer.encode(char)]
+    )
+    request.spaces_between_special_tokens = spaced
+    if spaced and structural:
+        marker = decode_spaced_prefix(tokenizer, ids, "")
+    suffix = "answer</think>"
+    expected = suffix if structural else marker + suffix
+    assert parser.extract_reasoning_with_token_ids(
+        marker + suffix, ids + tokenizer.encode(suffix), request, prompt
+    ) == (None, expected)
+    chunks = [
+        stream.parse_delta(marker[:split], ids, request, prompt),
+        stream.parse_delta(marker[split:] + suffix, tokenizer.encode(suffix), request),
+    ]
+    assert "".join(chunk.content or "" for chunk in chunks if chunk) == expected

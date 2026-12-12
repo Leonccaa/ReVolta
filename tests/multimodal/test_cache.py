@@ -17,6 +17,7 @@ from vllm.multimodal.cache import (
     MultiModalProcessorCacheInItem,
     MultiModalProcessorCacheItem,
     MultiModalProcessorCacheItemMetadata,
+    MultiModalProcessorOnlyCache,
     MultiModalProcessorSenderCache,
     MultiModalReceiverCache,
     ShmObjectStoreReceiverCache,
@@ -604,6 +605,29 @@ class _MetadataStubModelConfig:
         return self._mm_config
 
 
+@pytest.mark.skip_global_cleanup
+def test_oversized_item_bypasses_lru_caches():
+    config = _MetadataStubModelConfig(False, cache_gb=8 / GiB_bytes)
+    local = MultiModalProcessorOnlyCache(config)
+    sender = MultiModalProcessorSenderCache(config)
+    receiver = MultiModalReceiverCache(config)
+    fits = _dummy_item({"pixels": 8})
+    oversized = _dummy_item({"pixels": 9})
+
+    for key, item in [("large", oversized), ("fits", fits), ("large", oversized)]:
+        assert local.get_and_update_item((item, []), key)[0] is item
+        payload, _ = sender.get_and_update_item((item, []), key)
+        assert payload is item
+        assert receiver.get_and_update_item(payload, key) is item
+
+    assert not local.is_cached_item("large")
+    assert not sender.is_cached_item("large")
+    assert "large" not in receiver._cache
+    assert local.get_and_update_item(None, "fits")[0] is fits
+    assert sender.get_and_update_item(None, "fits")[0] is None
+    assert receiver.get_and_update_item(None, "fits") is fits
+
+
 def _image_feature(
     data: MultiModalKwargsItem | None, mm_hash: str, modality: str = "image"
 ):
@@ -624,6 +648,28 @@ def _grid_item() -> MultiModalKwargsItem:
             )
         }
     )
+
+
+def test_receiver_cache_takes_duplicate_payload_from_any_copy():
+    """A duplicate's payload can come on a later copy in the prompt, as with
+    `<|image_2|>` before `<|image_1|>`."""
+    model_config = ModelConfig(
+        model="llava-hf/llava-onevision-qwen2-0.5b-ov-hf", mm_processor_cache_gb=1
+    )
+    p1 = MultiModalReceiverCache(model_config)
+    item = MultiModalKwargsItem.dummy(nbytes=64)
+    features = [
+        MultiModalFeatureSpec(
+            data=data,
+            modality="image",
+            identifier="A",
+            mm_position=PlaceholderRange(offset=offset, length=1),
+            mm_hash="A",
+        )
+        for offset, data in ((0, None), (1, item))
+    ]
+    p1.get_and_update_features(features)
+    assert [feature.data for feature in features] == [item, item]
 
 
 @pytest.mark.skip_global_cleanup

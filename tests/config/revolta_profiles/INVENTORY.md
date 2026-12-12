@@ -34,8 +34,9 @@ affect those paths.
   [Early VllmConfig call](../../../vllm/config/vllm.py#L2080)
   [KV refinement](../../../vllm/config/vllm.py#L2184)
 - “API” means the OpenAI API usage context, with hybrid generation for
-  Qwen or Hy4 admission. “NVLink auto” requires the detected NVLink mode,
-  interconnect policy `auto` and AWQ, ModelOpt NVFP4 or Qwen4-35B FP8.
+  Qwen or Hy4 admission. “NVLink auto” requires the NVLink mode (detected,
+  or declared with `VLLM_SM70_INTERCONNECT=nvlink`) and AWQ, ModelOpt NVFP4
+  or Qwen4-35B FP8.
   “Planar” in the graph reserve means the resolved target dtype
   `int8` or `fp8_per_token_head`. K is the maximum configured draft
   count. DFlash2 uses method `dflash`.
@@ -153,12 +154,12 @@ key and its deprecated `dflash_concurrency_drafts` input. Explicit
 `null` blocks schedule or lookup insertion because those are presence
 checks. DFlash2 K7 takes its native K from the draft block size minus
 one if K is omitted. For a draft with `n_predict`, speculative
-configuration can derive K from that field. The profile does not
-select a speculative method for these models.
-
-Qwen4-35B's documented FP8 MTP3 launch supplies
-`[[1,1,3],[2,4,2],[5,16,1]]` explicitly. The engine has no default MTP3
-schedule for that shape.
+configuration can derive K from that field. With the Qwen API profile, `{}` disables speculation.
+Omitting the option selects [automatic MTP](../../../docs/speculative-decoding.md#automatic-mtp)
+when the built-in draft can be verified. The snapshot simulates the
+Qwen4 BF16, NVFP4 and FP8 with BF16 MTP checkpoints (MTP3) and
+Flash-Next FP4-Local (MTP4). Explicit MTP3 still needs an explicit
+schedule to use dynamic widths.
 
 [Engine scheduler and backend](../../../vllm/engine/arg_utils.py#L2185)
 [Fixed prefill](../../../vllm/engine/arg_utils.py#L2484)
@@ -332,7 +333,7 @@ BFLA geometry lie outside the five target architecture rows.
 ## CPU baseline snapshot
 
 The matrix crosses the five architecture names above with the checkpoint
-formats in `test_baseline.py`, no speculation, MTP K=1–5 and DFlash2 K=1–7
+formats in `test_baseline.py`, omitted speculative config (`none`), MTP K=1–5 and DFlash2 K=1–7
 (including omission of K for the native DFlash2 width), the listed target
 KV dtype and placement pairs, three interconnects and API versus library
 use. K=5 covers the highest MTP default-policy tier. The matrix uses FP16

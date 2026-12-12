@@ -289,7 +289,7 @@ def _unwrap_pipeline_intermediate_hidden_states(
 
 
 def _dflash_ddtree_debug_enabled() -> bool:
-    return os.getenv("VLLM_DFLASH_DDTREE_DEBUG", "0") == "1"
+    return False
 
 
 def _dflash_ddtree_debug_log(message: str, *args: object) -> None:
@@ -299,7 +299,7 @@ def _dflash_ddtree_debug_log(message: str, *args: object) -> None:
 
 
 def _dflash_ddtree_trace_path() -> str | None:
-    return os.getenv("VLLM_DFLASH_DDTREE_TRACE_JSONL")
+    return None
 
 
 def _dflash_ddtree_trace_enabled() -> bool:
@@ -307,15 +307,11 @@ def _dflash_ddtree_trace_enabled() -> bool:
 
 
 def _dflash_ddtree_verify_row_trace_enabled() -> bool:
-    return os.getenv("VLLM_DFLASH_DDTREE_VERIFY_ROW_TRACE", "0") == "1"
+    return False
 
 
 def _dflash_ddtree_verify_row_trace_context_limit() -> int:
-    raw = os.getenv("VLLM_DFLASH_DDTREE_VERIFY_ROW_TRACE_CONTEXT", "128")
-    try:
-        return int(raw)
-    except ValueError:
-        return 128
+    return 128
 
 
 def _dflash_ddtree_trace_event(
@@ -393,26 +389,23 @@ def _sm70_mtp_profile_interval() -> int:
 
 
 def _dflash_ddtree_profile_enabled() -> bool:
-    return os.getenv("VLLM_DFLASH_DDTREE_PROFILE", "0") == "1"
+    return False
 
 
 def _dflash_ddtree_worker_profile_enabled() -> bool:
-    return os.getenv("VLLM_DFLASH_DDTREE_WORKER_PROFILE", "0") == "1"
+    return False
 
 
 def _dflash_ddtree_metadata_profile_enabled() -> bool:
-    return os.getenv("VLLM_DFLASH_DDTREE_METADATA_PROFILE", "0") == "1"
+    return False
 
 
 def _dflash_ddtree_target_forward_nvtx_enabled() -> bool:
-    return os.getenv("VLLM_DFLASH_DDTREE_TARGET_FORWARD_NVTX", "0") == "1"
+    return False
 
 
 def _dflash_ddtree_target_forward_profiler_step() -> int:
-    raw = os.getenv(
-        "VLLM_SM70_SPEC_TARGET_FORWARD_PROFILER_STEP",
-        os.getenv("VLLM_DFLASH_DDTREE_TARGET_FORWARD_PROFILER_STEP", "0"),
-    )
+    raw = os.getenv("VLLM_SM70_SPEC_TARGET_FORWARD_PROFILER_STEP", "0")
     try:
         return max(0, int(raw))
     except ValueError:
@@ -2302,7 +2295,6 @@ class GPUModelRunner(
         if (
             spec_config is not None
             and spec_config.use_dflash_ddtree()
-            and os.getenv("VLLM_DFLASH_DDTREE_GPU_SAMPLER", "1") != "0"
             and warmup_ddtree_single_top_token_sampler(
                 device=self.device,
                 max_rows=self.max_spec_state_slots,
@@ -3579,8 +3571,6 @@ class GPUModelRunner(
             )
             else "branched"
         )
-        if os.getenv("VLLM_DFLASH_DDTREE_ENABLE_HYBRID_TREE_STATE", "0") == "1":
-            return
         raise RuntimeError(
             "Branched DDTree verification for hybrid models requires "
             "tree-aware GDN/Mamba parent-state computation and accepted-path "
@@ -3778,79 +3768,6 @@ class GPUModelRunner(
             return "kv_blocks_block_batched"
         return None
 
-    @staticmethod
-    def _attention_kv_slot_memcpy_specs(
-        kv_cache: torch.Tensor,
-        *,
-        slot_copy_pairs: Sequence[tuple[int, int, int, int]],
-        block_size: int,
-    ) -> tuple[list[int], list[int], list[int], str] | None:
-        if not slot_copy_pairs or kv_cache.ndim < 5:
-            return None
-
-        expected_stride = 1
-        token_numel = 1
-        for dim_size, dim_stride in reversed(
-            list(zip(kv_cache.shape[3:], kv_cache.stride()[3:]))
-        ):
-            if dim_stride != expected_stride:
-                return None
-            dim_size = int(dim_size)
-            token_numel *= dim_size
-            expected_stride *= dim_size
-        if token_numel <= 0:
-            return None
-
-        elem_size = kv_cache.element_size()
-        size_bytes = token_numel * elem_size
-        strides = kv_cache.stride()
-        base_ptr = kv_cache.data_ptr()
-        src_ptrs: list[int] = []
-        dst_ptrs: list[int] = []
-        sizes: list[int] = []
-
-        if kv_cache.shape[1] == 2 and kv_cache.shape[2] == block_size:
-            for _, _, src_slot, dst_slot in slot_copy_pairs:
-                src_block, src_offset = divmod(src_slot, block_size)
-                dst_block, dst_offset = divmod(dst_slot, block_size)
-                for kv_idx in range(2):
-                    src_elem = (
-                        src_block * strides[0]
-                        + kv_idx * strides[1]
-                        + src_offset * strides[2]
-                    )
-                    dst_elem = (
-                        dst_block * strides[0]
-                        + kv_idx * strides[1]
-                        + dst_offset * strides[2]
-                    )
-                    src_ptrs.append(base_ptr + src_elem * elem_size)
-                    dst_ptrs.append(base_ptr + dst_elem * elem_size)
-                    sizes.append(size_bytes)
-            return src_ptrs, dst_ptrs, sizes, "blocks_kv_block_memcpy_batched"
-
-        if kv_cache.shape[0] == 2 and kv_cache.shape[2] == block_size:
-            for _, _, src_slot, dst_slot in slot_copy_pairs:
-                src_block, src_offset = divmod(src_slot, block_size)
-                dst_block, dst_offset = divmod(dst_slot, block_size)
-                for kv_idx in range(2):
-                    src_elem = (
-                        kv_idx * strides[0]
-                        + src_block * strides[1]
-                        + src_offset * strides[2]
-                    )
-                    dst_elem = (
-                        kv_idx * strides[0]
-                        + dst_block * strides[1]
-                        + dst_offset * strides[2]
-                    )
-                    src_ptrs.append(base_ptr + src_elem * elem_size)
-                    dst_ptrs.append(base_ptr + dst_elem * elem_size)
-                    sizes.append(size_bytes)
-            return src_ptrs, dst_ptrs, sizes, "kv_blocks_block_memcpy_batched"
-
-        return None
-
     def _compact_ddtree_accepted_attention_kv(
         self,
         sampler_output: SamplerOutput,
@@ -3931,16 +3848,6 @@ class GPUModelRunner(
             src_slots = [src_slot for _, _, src_slot, _ in slot_copy_pairs]
             dst_slots = [dst_slot for _, _, _, dst_slot in slot_copy_pairs]
             index_device = getattr(self, "device", slot_mapping.device)
-            can_batch_memcpy = (
-                os.getenv("VLLM_DFLASH_DDTREE_ATTN_COMPACT_BATCH", "0") == "1"
-                and len(slot_copy_pairs) > 1
-                and slot_mapping.is_cuda
-                and index_device.type == "cuda"
-                and not (set(src_slots) & set(dst_slots))
-            )
-            batch_src_ptrs: list[int] = []
-            batch_dst_ptrs: list[int] = []
-            batch_sizes: list[int] = []
             if len(slot_copy_pairs) > 1 and not (set(src_slots) & set(dst_slots)):
                 src_blocks_offsets = [
                     divmod(src_slot, block_size) for src_slot in src_slots
@@ -3976,25 +3883,12 @@ class GPUModelRunner(
                 if not isinstance(kv_cache, torch.Tensor):
                     continue
                 data_ptr = kv_cache.data_ptr()
-                copied_layout = None
-                if can_batch_memcpy:
-                    memcpy_specs = self._attention_kv_slot_memcpy_specs(
-                        kv_cache,
-                        slot_copy_pairs=slot_copy_pairs,
-                        block_size=block_size,
-                    )
-                    if memcpy_specs is not None:
-                        src_ptrs, dst_ptrs, sizes, copied_layout = memcpy_specs
-                        batch_src_ptrs.extend(src_ptrs)
-                        batch_dst_ptrs.extend(dst_ptrs)
-                        batch_sizes.extend(sizes)
-                if copied_layout is None:
-                    copied_layout = self._copy_attention_kv_slots(
-                        kv_cache,
-                        slot_copy_pairs=slot_copy_pairs,
-                        block_size=block_size,
-                        slot_copy_tensors=slot_copy_tensors,
-                    )
+                copied_layout = self._copy_attention_kv_slots(
+                    kv_cache,
+                    slot_copy_pairs=slot_copy_pairs,
+                    block_size=block_size,
+                    slot_copy_tensors=slot_copy_tensors,
+                )
                 for src_local, dst_local, src_slot, dst_slot in slot_copy_pairs:
                     trace_records.append(
                         {
@@ -4010,26 +3904,6 @@ class GPUModelRunner(
                             "copied_layout": copied_layout,
                         }
                     )
-            if batch_src_ptrs:
-                index_device = getattr(self, "device", slot_mapping.device)
-                mamba_utils.batch_memcpy(
-                    torch.tensor(
-                        batch_src_ptrs,
-                        dtype=torch.int64,
-                        device=index_device,
-                    ),
-                    torch.tensor(
-                        batch_dst_ptrs,
-                        dtype=torch.int64,
-                        device=index_device,
-                    ),
-                    torch.tensor(
-                        batch_sizes,
-                        dtype=torch.int64,
-                        device=index_device,
-                    ),
-                    max_size=max(batch_sizes),
-                )
         if _dflash_ddtree_trace_enabled():
             _dflash_ddtree_trace_event(
                 "attention_kv_compact",
@@ -4070,26 +3944,7 @@ class GPUModelRunner(
             scheduler_output
         ):
             return False
-        if os.getenv("VLLM_DFLASH_DDTREE_SKIP_MAMBA_COMPACT", "0") == "1":
-            if _dflash_ddtree_trace_enabled():
-                _dflash_ddtree_trace_event(
-                    "mamba_state_compact",
-                    {
-                        "accepted_node_indices": (
-                            copy_plan.accepted_rows
-                            if copy_plan is not None
-                            else accepted_node_indices.detach().cpu().tolist()
-                        ),
-                        "copies": [],
-                        "skipped": [{"reason": "env_skip_mamba_compact"}],
-                        "mamba_cache_mode": self.cache_config.mamba_cache_mode,
-                    },
-                )
-            return False
-        if (
-            self.cache_config.mamba_cache_mode == "align"
-            and os.getenv("VLLM_DFLASH_DDTREE_FORCE_MAMBA_COMPACT", "0") != "1"
-        ):
+        if self.cache_config.mamba_cache_mode == "align":
             if _dflash_ddtree_trace_enabled():
                 _dflash_ddtree_trace_event(
                     "mamba_state_compact",
@@ -4120,11 +3975,7 @@ class GPUModelRunner(
         copied_any = False
         compacted_any = False
         batch_copy_bufs = None
-        if (
-            os.getenv("VLLM_DFLASH_DDTREE_MAMBA_COMPACT_BATCH", "1") != "0"
-            and getattr(self, "device", None) is not None
-            and self.device.type == "cuda"
-        ):
+        if getattr(self, "device", None) is not None and self.device.type == "cuda":
             batch_copy_bufs = self._get_ddtree_mamba_compact_copy_bufs()
             batch_copy_bufs.offset = 0
         for kv_cache_gid, kv_cache_group in enumerate(
@@ -4332,8 +4183,6 @@ class GPUModelRunner(
         copy_plan: DDTreeAcceptedCopyPlan | None = None,
     ) -> None:
         """Compact DDTree branch hidden states before the next DFlash draft."""
-        if not envs.VLLM_DFLASH_DDTREE_COMPACT_DRAFTER_CONTEXT:
-            return
         accepted_node_indices = sampler_output.ddtree_accepted_node_indices
         if (
             accepted_node_indices is None
@@ -7174,33 +7023,7 @@ class GPUModelRunner(
         scheduler_output: "SchedulerOutput",
         spec_decode_metadata: SpecDecodeMetadata | None,
     ) -> bool:
-        spec_config = self.speculative_config
-        if (
-            spec_config is None
-            or not spec_config.use_dflash_ddtree()
-            or spec_config.ddtree_disable_tree_verify
-            or spec_decode_metadata is None
-            or not scheduler_output.scheduled_ddtree_payloads
-        ):
-            return False
-        if _dflash_ddtree_trace_path() is not None or _dflash_ddtree_debug_enabled():
-            return False
-        if scheduler_output.has_structured_output_requests:
-            return False
-        if os.getenv("VLLM_DFLASH_DDTREE_STOCHASTIC_TOPK_LOGITS", "0") != "1":
-            return False
-        if self.device.type != "cuda":
-            return False
-        if torch.cuda.get_device_capability(self.device) != (7, 0):
-            return False
-        if not hasattr(self.model, "get_topk_tokens_and_logits"):
-            return False
-        sampling_metadata = self.input_batch.sampling_metadata
-        if sampling_metadata.generators:
-            return False
-        if not self._ddtree_stochastic_sampling_supported(sampling_metadata):
-            return False
-        return self._ddtree_stochastic_topk_width(sampling_metadata) is not None
+        return False
 
     def _prepare_dynamic_draft_vocab_prefill_bootstrap(
         self,
@@ -7369,11 +7192,7 @@ class GPUModelRunner(
             sampler_kind = "cpu"
             ddtree_result = None
             ddtree_sampler_output = None
-            if (
-                os.getenv("VLLM_DFLASH_DDTREE_GPU_SAMPLER", "1") != "0"
-                and logits_indices is not None
-                and self._ddtree_parent_metadata is not None
-            ):
+            if logits_indices is not None and self._ddtree_parent_metadata is not None:
                 ddtree_sampler_output = (
                     greedy_sample_ddtree_payloads_from_top_tokens_gpu(
                         compact_top_tokens=top_tokens,

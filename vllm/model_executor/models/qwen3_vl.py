@@ -166,7 +166,7 @@ DUMMY_VIDEO_NUM_FRAMES = 2048
 
 if HAS_TRITON:
 
-    @triton.jit
+    @triton.jit(do_not_specialize=["H", "W"])
     def _bilinear_pos_embed_kernel(
         embed_ptr,
         output_ptr,
@@ -1267,6 +1267,8 @@ class Qwen3VLDummyInputsBuilder(BaseDummyInputsBuilder[Qwen3VLProcessingInfo]):
 
 
 class Qwen3VLMultiModalProcessor(BaseMultiModalProcessor[Qwen3VLProcessingInfo]):
+    supports_image_batch_splitting = True
+
     def _apply_hf_processor_main(
         self,
         prompt: str | list[int],

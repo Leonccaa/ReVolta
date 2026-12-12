@@ -1098,6 +1098,7 @@ def test_propose_stores_probabilistic_draft_probs(monkeypatch):
         )
 
 
+@pytest.mark.skip(reason="The V1 DFlash proposer requires the retired DDTree route.")
 def test_set_inputs_first_pass_dflash():
     """
     Test for DFlash set_inputs_first_pass.

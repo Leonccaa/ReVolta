@@ -120,6 +120,16 @@ MultiModalCacheValue: TypeAlias = (
 _V = TypeVar("_V", bound=MultiModalCacheValue)
 
 
+def _cache_if_fits(cache: LRUCache[str, _V], mm_hash: str, item: _V) -> None:
+    # Use the same byte budget for the sender's metadata and receiver's data.
+    # Only remeasure on rejection, not on every successful insert.
+    try:
+        cache[mm_hash] = item
+    except ValueError:
+        if cache.getsizeof(item) <= cache.maxsize:
+            raise
+
+
 class MultiModalCache:
     @classmethod
     def get_leaf_size(cls, leaf: object) -> int:
@@ -214,8 +224,9 @@ class BaseMultiModalCache(ABC, Generic[_I, _O]):
     ```
 
     `is_cached()` can be called any number of times in P0. However,
-    `get_and_update()` must be called in P0 and P1 one after another
-    so that their cache eviction order remains the same.
+    `get_and_update()` must be called in P0 and P1 one after another,
+    over a request's hits and then its misses, each sorted by key, so that
+    their cache eviction order remains the same.
 
     This ensures that the keys in P0 and P1 caches are mirrored,
     allowing us to determine whether a key is cached in P1 by looking
@@ -393,7 +404,7 @@ class MultiModalProcessorOnlyCache(BaseMultiModalProcessorCache):
 
         assert mm_item is not None, f"Expected a cached item for {mm_hash=}"
 
-        self._cache[mm_hash] = MultiModalProcessorCacheItem(*mm_item)
+        _cache_if_fits(self._cache, mm_hash, MultiModalProcessorCacheItem(*mm_item))
 
         return mm_item
 
@@ -451,7 +462,9 @@ class MultiModalProcessorSenderCache(BaseMultiModalProcessorCache):
 
         assert mm_item is not None, f"Expected a cached item for {mm_hash=}"
 
-        self._cache[mm_hash] = MultiModalProcessorCacheItemMetadata(*mm_item)
+        _cache_if_fits(
+            self._cache, mm_hash, MultiModalProcessorCacheItemMetadata(*mm_item)
+        )
 
         return mm_item
 
@@ -638,13 +651,20 @@ class BaseMultiModalReceiverCache(
         Uses mm_hash for cache key to share across LoRAs (falls back to
         identifier for backward compatibility).
         """
-        for feature in mm_features:
-            cache_key = feature.mm_hash or feature.identifier
+        cached_features = [
+            (feature.mm_hash or feature.identifier, feature) for feature in mm_features
+        ]
+        # P0 sent data for its misses, with the first copy of a duplicate.
+        sent = {key for key, feature in cached_features if feature.data is not None}
+        # Same order as the sender (see `BaseMultiModalProcessor._merge_mm_kwargs`).
+        cached_features.sort(
+            key=lambda item: (item[0] in sent, item[0], item[1].data is None)
+        )
+        for cache_key, feature in cached_features:
             self.touch_receiver_cache_item(cache_key, feature.data)
 
         missing_mm_hashes: list[str] = []
-        for feature in mm_features:
-            cache_key = feature.mm_hash or feature.identifier
+        for cache_key, feature in cached_features:
             try:
                 feature.data = self.get_and_update_item(feature.data, cache_key)
             except MultiModalCacheMissError as e:
@@ -738,7 +758,7 @@ class MultiModalReceiverCache(BaseMultiModalReceiverCache):
             # item: the caches drifted. Fail this request recoverably.
             raise MultiModalCacheMissError([mm_hash])
 
-        self._cache[mm_hash] = mm_item
+        _cache_if_fits(self._cache, mm_hash, mm_item)
         return mm_item
 
     @override

@@ -97,6 +97,12 @@ def test_qwen4_tool_call_opens_on_the_control_token():
         token_id for char in _WRAPPED_CALL for token_id in tokenizer.encode(char)
     ]
     control_ids = tokenizer.encode(_WRAPPED_CALL)
+    tokenizer.add_special_tokens({"additional_special_tokens": ["</think>"]})
+    content, names, arguments = stream(tokenizer.encode("</think>") + control_ids)
+    assert content == ""
+    assert names == ["f"]
+    assert json.loads(arguments) == {"a": 1}
+
     assert stream(tokenizer.encode(_CALL)) == (_CALL, [], "")
     assert stream(ordinary_ids) == (_WRAPPED_CALL, [], "")
     content, names, arguments = stream(ordinary_ids + control_ids)

@@ -32,7 +32,7 @@ _DEBUG_MAMBA_ALIGN = envs.VLLM_MAMBA_ALIGN_DEBUG
 
 
 def _ddtree_trace_path() -> str | None:
-    return os.getenv("VLLM_DFLASH_DDTREE_TRACE_JSONL")
+    return None
 
 
 def _trace_tensor(value: torch.Tensor | None) -> object:

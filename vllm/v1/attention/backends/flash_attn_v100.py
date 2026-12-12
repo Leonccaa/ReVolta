@@ -656,15 +656,15 @@ def _dflash_prefix_dump_enabled() -> bool:
 
 
 def _dflash_ddtree_triton_branch_attn_enabled() -> bool:
-    return os.getenv("VLLM_DFLASH_DDTREE_TRITON_BRANCH_ATTN", "1") != "0"
+    return True
 
 
 def _dflash_ddtree_triton_branch_attn_strict() -> bool:
-    return os.getenv("VLLM_DFLASH_DDTREE_TRITON_BRANCH_ATTN_STRICT", "0") == "1"
+    return False
 
 
 def _dflash_ddtree_worker_profile_enabled() -> bool:
-    return os.getenv("VLLM_DFLASH_DDTREE_WORKER_PROFILE", "0") == "1"
+    return False
 
 
 def _format_tensor_debug(tensor: torch.Tensor | None, name: str) -> str:
@@ -999,23 +999,6 @@ def _record_route(route: str) -> None:
     if not _route_summary_registered:
         atexit.register(_log_route_summary)
         _route_summary_registered = True
-
-
-def _ddtree_trace_event(event: str, payload: dict[str, object]) -> None:
-    trace_path = os.getenv("VLLM_DFLASH_DDTREE_TRACE_JSONL")
-    if not trace_path:
-        return
-    record = {"event": event, "pid": os.getpid(), **payload}
-    try:
-        with open(trace_path, "a", encoding="utf-8") as trace_file:
-            json.dump(record, trace_file, ensure_ascii=True, sort_keys=True)
-            trace_file.write("\n")
-    except OSError:
-        logger.exception("Failed to write DDTree trace event to %s", trace_path)
-
-
-def _ddtree_trace_enabled() -> bool:
-    return bool(os.getenv("VLLM_DFLASH_DDTREE_TRACE_JSONL"))
 
 
 def _decode_active_trace_enabled() -> bool:
@@ -7775,26 +7758,6 @@ class FlashAttnV100Impl(TritonAttentionImpl):
                 except Exception:
                     if is_capturing or _dflash_ddtree_triton_branch_attn_strict():
                         raise
-                    if _ddtree_trace_enabled():
-                        _ddtree_trace_event(
-                            "flash_ddtree_attention_route",
-                            {
-                                "route": "triton_exception_fallback",
-                                "num_reqs": num_reqs,
-                                "num_actual_tokens": int(
-                                    getattr(attn_metadata, "num_actual_tokens", 0)
-                                ),
-                                "query_start_loc": query_start_loc.detach()
-                                .cpu()
-                                .tolist(),
-                                "seq_lens": seq_lens.detach().cpu().tolist(),
-                                "tree_tokens": (
-                                    num_tree_tokens_cpu.detach().cpu().tolist()
-                                    if num_tree_tokens_cpu is not None
-                                    else None
-                                ),
-                            },
-                        )
                     if not _logged_prefill_ddtree_triton_fallback:
                         logger.exception(
                             "FLASH_ATTN_V100 DDTree Triton verifier failed; "
@@ -7809,26 +7772,6 @@ class FlashAttnV100Impl(TritonAttentionImpl):
                         )
                     _logged_prefill_ddtree_triton = True
                     _record_route("prefill_ddtree_triton")
-                    if _ddtree_trace_enabled():
-                        _ddtree_trace_event(
-                            "flash_ddtree_attention_route",
-                            {
-                                "route": "triton",
-                                "num_reqs": num_reqs,
-                                "num_actual_tokens": int(
-                                    getattr(attn_metadata, "num_actual_tokens", 0)
-                                ),
-                                "query_start_loc": query_start_loc.detach()
-                                .cpu()
-                                .tolist(),
-                                "seq_lens": seq_lens.detach().cpu().tolist(),
-                                "tree_tokens": (
-                                    num_tree_tokens_cpu.detach().cpu().tolist()
-                                    if num_tree_tokens_cpu is not None
-                                    else None
-                                ),
-                            },
-                        )
                     return output
 
         if is_capturing:
@@ -7852,21 +7795,6 @@ class FlashAttnV100Impl(TritonAttentionImpl):
             _logged_prefill_ddtree_dense = True
 
         _record_route("prefill_ddtree_dense")
-        if _ddtree_trace_enabled():
-            _ddtree_trace_event(
-                "flash_ddtree_attention_route",
-                {
-                    "route": "dense",
-                    "num_reqs": num_reqs,
-                    "num_actual_tokens": int(
-                        getattr(attn_metadata, "num_actual_tokens", 0)
-                    ),
-                    "query_start_loc": query_start_loc.detach().cpu().tolist(),
-                    "seq_lens": seq_lens.detach().cpu().tolist(),
-                    "tree_tokens": num_tree_tokens_cpu.detach().cpu().tolist(),
-                },
-            )
-        trace_kv_diff = os.getenv("VLLM_DFLASH_DDTREE_TRACE_KV_CACHE_DIFF", "0") == "1"
         profile_enabled = envs.VLLM_FLASH_V100_PREFILL_CHUNK_PROFILE
         profile_start: torch.cuda.Event | None = None
         profile_end: torch.cuda.Event | None = None
@@ -7903,55 +7831,6 @@ class FlashAttnV100Impl(TritonAttentionImpl):
                 if req_idx < int(parent_ids_cpu.shape[0])
                 else None
             )
-
-            if trace_kv_diff:
-                slot_mapping = getattr(attn_metadata, "slot_mapping", None)
-                if (
-                    slot_mapping is not None
-                    and key is not None
-                    and value is not None
-                    and end <= int(slot_mapping.numel())
-                ):
-                    slot_slice = slot_mapping[start:end].to(torch.long)
-                    valid_slots = slot_slice >= 0
-                    if bool(valid_slots.all().item()):
-                        slot_blocks = torch.div(
-                            slot_slice,
-                            key_cache.shape[1],
-                            rounding_mode="floor",
-                        )
-                        slot_offsets = torch.remainder(slot_slice, key_cache.shape[1])
-                        cache_k_by_slot = key_cache[slot_blocks, slot_offsets]
-                        cache_v_by_slot = value_cache[slot_blocks, slot_offsets]
-                        cache_k_by_slot, cache_v_by_slot = (
-                            _dequantize_fp8_contiguous_kv(
-                                cache_k_by_slot,
-                                cache_v_by_slot,
-                                self.kv_cache_dtype,
-                                float(layer._k_scale_float),
-                                float(layer._v_scale_float),
-                            )
-                        )
-                        key_diff = (cache_k_by_slot - key[start:end]).abs()
-                        value_diff = (cache_v_by_slot - value[start:end]).abs()
-                        _ddtree_trace_event(
-                            "flash_ddtree_kv_cache_diff",
-                            {
-                                "layer": str(
-                                    self._layer_debug_info(layer).get("layer_name")
-                                ),
-                                "req_idx": req_idx,
-                                "query_start": start,
-                                "query_end": end,
-                                "seq_len": seq_len,
-                                "prefix_len": prefix_len,
-                                "tree_len": tree_len,
-                                "key_max_diff": float(key_diff.max().item()),
-                                "key_mean_diff": float(key_diff.mean().item()),
-                                "value_max_diff": float(value_diff.max().item()),
-                                "value_mean_diff": float(value_diff.mean().item()),
-                            },
-                        )
 
             k_cont, v_cont = _extract_contiguous_kv_from_paged_cache(
                 (key_cache, value_cache),

@@ -537,28 +537,35 @@ def cgroup_host_memory(
     A container may mount only its own cgroup at root. Always inspect that
     root too; membership paths need not exist in the container's namespace.
     """
+    outer = env_gib_bytes("VLLM_HOST_MEMORY_LIMIT_GIB")
     limits, remaining = [], []
     for node in _cgroup_ancestors(root, membership):
         try:
             limit = int((node / "memory.max").read_text())
-            if limit >= 0:
-                try:
-                    used = int((node / "memory.current").read_text())
-                except (OSError, ValueError):
-                    used = 0
-                try:
-                    file_bytes = 0
-                    for line in (node / "memory.stat").read_text().splitlines():
-                        key, _, value = line.partition(" ")
-                        if key in ("active_file", "inactive_file"):
-                            file_bytes += int(value)
-                    used = max(0, used - file_bytes)
-                except (OSError, ValueError):
-                    pass
-                limits.append(limit)
-                remaining.append(max(0, limit - used))
+        except (OSError, ValueError):
+            limit = -1
+        if outer is not None:
+            # Only the service cgroup can charge its usage to this budget.
+            # Parent groups bound headroom independently, including siblings.
+            limit = min(limit, outer) if limit >= 0 else outer
+            outer = None
+        if limit < 0:
+            continue
+        try:
+            used = int((node / "memory.current").read_text())
+        except (OSError, ValueError):
+            used = 0
+        try:
+            file_bytes = 0
+            for line in (node / "memory.stat").read_text().splitlines():
+                key, _, value = line.partition(" ")
+                if key in ("active_file", "inactive_file"):
+                    file_bytes += int(value)
+            used = max(0, used - file_bytes)
         except (OSError, ValueError):
             pass
+        limits.append(limit)
+        remaining.append(max(0, limit - used))
     return (min(limits), min(remaining)) if limits else (None, None)
 
 
@@ -719,6 +726,11 @@ def preflight_host_memory(
     host_available = available_host_bytes(meminfo)
     if total is not None:
         source = "cgroup v2 memory.max/memory.current"
+        if envs.VLLM_HOST_MEMORY_LIMIT_GIB is not None:
+            source = "cgroup v2 and VLLM_HOST_MEMORY_LIMIT_GIB"
+            visible = total_host_bytes(meminfo)
+            if visible is not None:
+                total = min(total, visible)
         if (
             host_available is not None
             and available is not None
@@ -769,6 +781,7 @@ def _host_preflight_settings() -> str:
     ple_reserve = envs.VLLM_QWEN4EXP_PLE_HOST_RESERVE_GIB
     return (
         " Current settings: "
+        f"VLLM_HOST_MEMORY_LIMIT_GIB={envs.VLLM_HOST_MEMORY_LIMIT_GIB}, "
         f"VLLM_HOST_MEMORY_WORKER_RESERVE_GIB={worker_reserve}, "
         f"VLLM_QWEN4EXP_PLE_HOST_RESERVE_GIB={ple_reserve} (None means automatic). "
         "Check /dev/shm/vllm_offload_host_v2_* for files left by a killed process."

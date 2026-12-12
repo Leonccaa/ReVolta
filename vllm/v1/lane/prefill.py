@@ -207,6 +207,33 @@ def _peer_access(
     return results[0]
 
 
+_NO_PEER_ACCESS = (
+    "the GPUs have no peer-to-peer access between them (the tensor-parallel "
+    "GPUs cannot all map each other's memory through CUDA IPC, which the "
+    "lane's collectives need; the experimental "
+    '{"peer_copy_staging": "host"} works without it)'
+)
+
+
+def check_lane_peer_access(
+    vllm_config: VllmConfig, device: torch.device
+) -> tuple[bool, bool | None] | None:
+    """_peer_access, asked before the main path's buffers exist (collective).
+    Without peer access the lane turns off and the main path gets its full
+    step back. None where not asked (another backend)."""
+    config = vllm_config.prefill_lane_config
+    if config.comm_backend != "peer_copy":
+        return None
+    access = _peer_access(
+        device, vllm_config.parallel_config.cpu_distributed_timeout_seconds
+    )
+    # Staging in host shared memory needs no peer access.
+    if not access[0] and config.peer_copy_staging == "device":
+        _turn_off(config, _NO_PEER_ACCESS)
+        vllm_config.drop_prefill_lane_step()
+    return access
+
+
 def _default_pairwise_min_kib(nvlink: bool | None) -> int | None:
     """prefill_lane_config.peer_copy_pairwise_min_kib when unset: 1024 on
     PCIe (one peer at a time gets each GPU about 10 GiB/s, three at once
@@ -1318,13 +1345,18 @@ class PrefillLane:
 
     @classmethod
     def create(
-        cls, main: GPUModelRunner, vllm_config: VllmConfig
+        cls,
+        main: GPUModelRunner,
+        vllm_config: VllmConfig,
+        peer_access: tuple[bool, bool | None] | None = None,
     ) -> PrefillLane | None:
         """Start the lane when it is enabled and possible; else log why not.
 
         Call on every rank at the same point: the lane groups are created
         collectively. The checks depend only on the configuration, the model
         and the platform, so all ranks of a deployment decide alike.
+        ``peer_access``: check_lane_peer_access's answer, None where it was
+        not asked (asked here then).
         """
         config = vllm_config.prefill_lane_config
         if not config.enabled:
@@ -1348,19 +1380,13 @@ class PrefillLane:
         staging = config.peer_copy_staging
         if config.comm_backend == "peer_copy":
             # Collective, so every rank runs it.
-            reachable, nvlink = _peer_access(
+            reachable, nvlink = peer_access or _peer_access(
                 main.device,
                 vllm_config.parallel_config.cpu_distributed_timeout_seconds,
             )
             # Staging in host shared memory needs no peer access.
             if staging == "device" and reason is None and not reachable:
-                reason = (
-                    "the GPUs have no peer-to-peer access between them (the "
-                    "tensor-parallel GPUs cannot all map each other's memory "
-                    "through CUDA IPC, which the lane's collectives need; "
-                    'the experimental {"peer_copy_staging": "host"} works '
-                    "without it)"
-                )
+                reason = _NO_PEER_ACCESS
         tiers: list[SmPartition] = []
         if reason is None:
             from vllm.v1.lane.partition import create_partition, full_partition

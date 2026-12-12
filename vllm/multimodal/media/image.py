@@ -92,7 +92,13 @@ class ImageMediaIO(MediaIO[Image.Image]):
         # Some formats (e.g. ICO) already load the pixels while opening.
         if image._im is not None:
             return MediaWithBytes(self._decode(image), data)
-        return LazyMediaWithBytes(partial(self._decode, image), data)
+        image.close()
+        return LazyMediaWithBytes(partial(self._decode_bytes, data), data)
+
+    def _decode_bytes(self, data: bytes) -> Image.Image:
+        with _image_load_errors():
+            image = Image.open(BytesIO(data))
+        return self._decode(image)
 
     def _decode(self, image: Image.Image) -> Image.Image:
         with _image_load_errors():

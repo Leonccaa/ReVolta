@@ -78,6 +78,22 @@ def test_getitem_moved_to_producer_subgraph():
     assert torch.allclose(output_original, output_split), "Output mismatch"
 
 
+def test_dynamic_slice_after_out_op():
+    def model_fn(x):
+        out = torch.empty_like(x)
+        torch.ops.aten.neg.out(x, out=out)
+        # Like the lane all-gather, the output is allocated before the
+        # split but the shard bounds are computed after it.
+        chunk = x.shape[0] // 2
+        return out[:chunk].clone()
+
+    gm = fx.symbolic_trace(model_fn)
+    split_gm, _ = split_graph(gm, ["aten::neg.out"])
+    for rows in (4, 8):
+        x = torch.arange(rows)
+        torch.testing.assert_close(split_gm(x), model_fn(x))
+
+
 def test_no_tuple_inputs_with_multiple_consumers():
     """
     Test that when a tuple is consumed by multiple split operations,

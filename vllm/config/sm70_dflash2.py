@@ -120,6 +120,12 @@ class Sm70DFlash2Config:
     sparse_target_rejection: bool | None = None
     """Policy for sparse target rejection; None retains automatic qualification."""
 
+    qwen4_context_push: bool = False
+    """Use the TP4 push buffer for eligible sharded Qwen4 context projections."""
+
+    qwen4_sharded_context_fc: bool = False
+    """Shard the FP16 Qwen4 context projection on SM70 NVLink TP4."""
+
     sharded_context_fc: bool | None = None
     """Policy for sharded context fc; None retains automatic qualification."""
 
@@ -207,6 +213,10 @@ class Sm70DFlash2Config:
         # Listed only when on, so turning it off keeps the earlier compile keys.
         if self.sharded_selector_codebook:
             options["sharded_selector_codebook"] = True
+        if self.qwen4_sharded_context_fc:
+            options["qwen4_sharded_context_fc"] = True
+            if self.qwen4_context_push:
+                options["qwen4_context_push"] = True
         return options
 
 

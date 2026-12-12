@@ -119,6 +119,12 @@ The experimental `VLLM_SM70_QWEN4_HC_ALLREDUCE_COMBINE` switch defaults to `0`. 
 
 For Qwen4-35B-A3B with MTP or DFlash2 on SM70 TP4, the ReVolta profile turns on the routes that were measured together: in `--kernel-config`, `sm70_qsa_device_history`, `sm70_qsa_input_batch`, `sm70_hc_down_fixed_order` and, for NVFP4 weights, `sm70_skinny_moe`; in the environment, `VLLM_SM70_QWEN4_HC_ALLREDUCE_COMBINE=1` and `VLLM_SM70_QWEN38_GDN_NO_PACK=0`. MTP adds `VLLM_SM70_MTP_DRAFT_SINGLE_GRAPH=1` and `VLLM_SM70_MTP_STATIC_DRAFT_VOCAB_RANKING=qwen4_bpe_special`. With FP8 weights, both methods add `VLLM_SM70_QWEN4_FP8_MOE_FUSED_DECODE=1` with `VLLM_SM70_FP8_MOE_LEGACY_SINGLE_TOKEN_COMPACT=0`. A value given explicitly always wins, and the startup profile line reports each one with its source.
 
+### Qwen4 DFlash2 context projection
+
+For Qwen4-35B-A3B with an unquantized FP16 DFlash2 drafter, set `"qwen4_sharded_context_fc": true` in the `sm70_dflash2` object of `--speculative-config` to split the 10240-to-2048 projection across four SM70 GPUs. This requires fully connected NVLink and the active HC low-latency communicator. Each rank loads 512 output rows from the full checkpoint and gathers the projected columns on its current TP group.
+
+To test the push buffer, also set `"qwen4_context_push": true` in the same object. This applies to eager main-group calls with 1–256 rows. The prefill lane uses its own all-gather. Graph capture, larger batches and a missing buffer use the ordinary all-gather. Both options default to `false`. Setting only the push option leaves the projection replicated.
+
 ## Launch options
 
 All options in this section are deployment scope.

@@ -169,7 +169,10 @@ def test_qsa_forward_splits_local_flash_cache_layout(monkeypatch) -> None:
         kv_cache_dtype,
         k_scale,
         v_scale,
+        single_row_requests,
     ):
+        # A one-token decode step: the decode reader takes any row count.
+        assert single_row_requests is True
         captured["key_cache"] = key_cache_arg
         captured["value_cache"] = value_cache_arg
         assert torch.equal(query_arg, query)
@@ -205,7 +208,7 @@ def test_qsa_forward_splits_local_flash_cache_layout(monkeypatch) -> None:
         query[:, :1],
         query[:, :1],
         kv_cache,
-        SimpleNamespace(num_actual_tokens=1, block_table=block_table),
+        SimpleNamespace(num_actual_tokens=1, max_query_len=1, block_table=block_table),
         output,
         token_to_req,
         query_positions=query_positions,

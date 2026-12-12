@@ -2083,7 +2083,6 @@ def test_engineargs_cross_root_withdraws_custom_ar_defaults(
     from vllm.platforms import current_platform
 
     monkeypatch.setattr(revolta_profile, "local_tp4_device_ids", lambda _: (0, 1, 2, 3))
-    monkeypatch.setattr(revolta_profile, "_cuda_ids_name_nvml_devices", lambda _: True)
     monkeypatch.setattr(
         revolta_profile,
         "_select_sm70_interconnect",
@@ -2281,6 +2280,9 @@ def test_engineargs_nvlink_profile(
             args.create_engine_config(usage_context=context)
         return
     config = args.create_engine_config(usage_context=context)
+    if case == "nvlink" and not declared:
+        # The MTP schedule and the final profile share the same topology.
+        topology.assert_called_once()
     kernel = config.kernel_config
     enabled = case in ("nvlink", "assigned", "deferred")
     assert (

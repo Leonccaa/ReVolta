@@ -4,6 +4,7 @@
 import os
 import socket
 from collections.abc import Callable
+from functools import cached_property
 from typing import TYPE_CHECKING, Any, Literal, overload
 
 import regex as re
@@ -22,6 +23,7 @@ if TYPE_CHECKING:
     from ray.runtime_env import RuntimeEnv
     from ray.util.placement_group import PlacementGroup
 
+    from vllm.revolta_profile import InterconnectMode
     from vllm.v1.executor import Executor
 else:
     RuntimeEnv = Any
@@ -524,6 +526,23 @@ class ParallelConfig:
         """
         if self.dcp_comm_backend is None:
             self.dcp_comm_backend = comm_backend
+
+    @cached_property
+    def sm70_tp4_topology(self) -> "InterconnectMode | None":
+        """Share one frontend decision across the MTP and model defaults."""
+        from vllm.revolta_profile import (
+            frontend_interconnect_mode,
+            local_tp4_device_ids,
+        )
+
+        device_ids = local_tp4_device_ids(self)
+        if not device_ids:
+            return None
+        return frontend_interconnect_mode(
+            tensor_parallel_size=self.tensor_parallel_size,
+            disable_custom_all_reduce=self.disable_custom_all_reduce,
+            device_ids=device_ids,
+        )
 
     @property
     def world_size_across_dp(self) -> int:

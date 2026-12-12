@@ -281,7 +281,6 @@ def set_platform(patch):
     delattr(backends, "fa_utils")
     patch.setattr(torch.accelerator, "current_device_index", lambda: 0)
     patch.setattr("vllm.config.vllm.HAS_TRITON", True)
-    patch.setattr(revolta_profile, "_cuda_ids_name_nvml_devices", lambda _: True)
 
 
 def speculative_args(root, architecture, family, quant, method, width):

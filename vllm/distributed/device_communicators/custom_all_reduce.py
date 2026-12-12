@@ -23,7 +23,11 @@ from vllm.distributed.parallel_state import in_the_same_node_as
 from vllm.logger import init_logger
 from vllm.platforms import current_platform
 from vllm.platforms.interface import DeviceCapability
-from vllm.platforms.sm70_interconnect import _InterconnectDecision, _select_interconnect
+from vllm.platforms.sm70_interconnect import (
+    _InterconnectDecision,
+    _select_interconnect,
+    _tp4_nvml_ids,
+)
 
 try:
     ops.meta_size()
@@ -322,8 +326,17 @@ def _resolve_interconnect(
     checks disagree or fail. No PEX probe reads or writes the persistent cache.
     """
     try:
+        # Map only the NVML query. P2P admission below needs CUDA ordinals.
+        topology_ids = physical_device_ids
+        if (
+            world_size == 4
+            and capability == DeviceCapability(7, 0)
+            and not disable_custom_all_reduce
+            and envs.VLLM_SM70_INTERCONNECT == "auto"
+        ):
+            topology_ids = _tp4_nvml_ids(physical_device_ids, visible_ids=device_ids)
         candidate = _select_interconnect(
-            world_size, capability, physical_device_ids, disable_custom_all_reduce
+            world_size, capability, topology_ids, disable_custom_all_reduce
         )
     except ValueError as error:
         # Join the policy collective before reporting a typo. One rank with

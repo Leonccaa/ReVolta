@@ -309,7 +309,7 @@ class Qwen38FlashNextProfile(RevoltaModelProfile):
 
     @classmethod
     def apply_late_defaults(
-        cls, vllm_config: "VllmConfig", device_ids: tuple[int, ...]
+        cls, vllm_config: "VllmConfig", topology_mode: "InterconnectMode | None"
     ) -> bool:
         """The AWQ MTP4 wide verifier, once the KV connector is known."""
         from vllm import revolta_profile
@@ -318,7 +318,8 @@ class Qwen38FlashNextProfile(RevoltaModelProfile):
         spec = vllm_config.speculative_config
         parallel = vllm_config.parallel_config
         if (
-            spec is None
+            topology_mode != "pex_p2p"
+            or spec is None
             or not spec.use_qwen4_exp_mtp()
             or spec.num_speculative_tokens != 4
             or not spec.gdn_spec_state_replay
@@ -329,12 +330,6 @@ class Qwen38FlashNextProfile(RevoltaModelProfile):
             or vllm_config.kernel_config.long_context_kv.enabled
             or not cls.has_awq_qpn_shape(model, parallel.tensor_parallel_size)
         ):
-            return False
-
-        decision = revolta_profile._select_sm70_interconnect(
-            device_ids, parallel.disable_custom_all_reduce
-        )
-        if decision.mode != "pex_p2p":
             return False
 
         revolta_profile._apply_profile_defaults(cls.AWQ_MTP_WIDE_VERIFY_DEFAULTS)

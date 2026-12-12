@@ -966,7 +966,7 @@ class ECCPUScheduler:
         Count each ready entry once, even when resident and pinned by
         several requests. Saves are not ready, and loads have separate acks.
         """
-        if self._nixl_enabled or not self._request_pins:
+        if self._nixl_enabled:
             return self.has_pending_push_work()
         held = set(self._resident).union(*self._request_pins.values())
         return bool(self._load_acks) or self._cache.num_held_entries() > len(held)

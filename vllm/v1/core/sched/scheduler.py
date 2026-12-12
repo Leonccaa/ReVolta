@@ -3942,8 +3942,9 @@ class Scheduler(SchedulerInterface):
         return (
             self.has_unfinished_requests()
             or self.has_finished_requests()
-            # V2 reports post-draft Host KV writes on the next step.
-            # They have no offloading job and can outlive the lane.
+            # V2 reports post-draft Host KV writes on the next step, outside
+            # offloading jobs. After any nonempty main step, Host KV publishes
+            # zero main load once on pause, even without speculative decoding.
             or (self.host_history_pool is not None and not self.lane.main_idle)
             or self._lane_transfers_pending()
         )
@@ -3991,14 +3992,10 @@ class Scheduler(SchedulerInterface):
                 return True
         if self.connector is None:
             return False
-        # The lane only supports the offloading connector. Transfers can
-        # still need worker receipts after the request is gone.
         from vllm.distributed.kv_transfer.kv_connector.v1 import offloading_connector
 
-        return (
-            not isinstance(self.connector, offloading_connector.OffloadingConnector)
-            or self.connector.has_pending_transfers()
-        )
+        assert isinstance(self.connector, offloading_connector.OffloadingConnector)
+        return self.connector.has_pending_transfers()
 
     def has_finished_requests(self) -> bool:
         if self.finished_req_ids:

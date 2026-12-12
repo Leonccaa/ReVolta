@@ -1,3 +1,8 @@
+tests/distributed/test_shutdown_entry_io_cpu.py
+tests/distributed/test_shutdown_lifecycle_cpu.py
+tests/distributed/test_shutdown_reaping_cpu.py
+tests/distributed/test_shutdown_runner_cpu.py
+tests/distributed/test_shutdown_worker_signals_cpu.py
 tests/kernels/ple/test_host_result.py
 tests/models/qwen4_exp/test_config_compat.py
 tests/models/qwen4_exp/test_e4m3_mtp_overlay.py

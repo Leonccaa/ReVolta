@@ -282,6 +282,7 @@ def test_e4m3_forward_passes_planes_and_actual_rows(sharded, monkeypatch):
         topk_indices_buffer=ids,
         qsa_dcp_sharded=sharded,
         sm70_qsa_paged_int8_h6=False,
+        sm70_qsa_prefill_page4=False,
         _k_scale_float=1.0,
         _v_scale_float=1.0,
         qsa_draft_native_scales=None,
@@ -316,7 +317,12 @@ def test_e4m3_forward_passes_planes_and_actual_rows(sharded, monkeypatch):
         calls.append("combine")
         return partial[:, :6]
 
-    monkeypatch.setattr(qsa, "_qsa_output_gate", lambda *a: calls.append("gate"))
+    def gate(output, output_gate, *, merged=None):
+        calls.append("gate")
+        if merged is not None:
+            output.copy_(merged)
+
+    monkeypatch.setattr(qsa, "_qsa_output_gate", gate)
     impl = SimpleNamespace(
         head_size=256,
         kv_cache_dtype=FP8_E4M3_PER_TOKEN_HEAD.name,
@@ -328,9 +334,12 @@ def test_e4m3_forward_passes_planes_and_actual_rows(sharded, monkeypatch):
         dcp_combine=combine,
     )
     impl._forward_qsa_dcp = lambda *a, **kw: Impl._forward_qsa_dcp(impl, *a, **kw)
+    impl._dcp_combine_gate = Impl._dcp_combine_gate.__get__(impl)
     out = torch.empty_like(q)
     metadata = SimpleNamespace(
-        num_actual_tokens=5, block_table=torch.zeros(1, 153, dtype=torch.int32)
+        num_actual_tokens=5,
+        max_query_len=1,
+        block_table=torch.zeros(1, 153, dtype=torch.int32),
     )
     Impl.forward_qsa(
         impl,

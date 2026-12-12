@@ -29,6 +29,9 @@ def _scheduler(lane: bool = True, lane_kwargs=None, **kwargs):
         block_size=BLOCK,
         **kwargs,
     )
+    # Mixed prefill pacing runs only on CUDA hosts; these cases expect the
+    # token counts of the plain scheduler on every host.
+    scheduler.mixed_prefill_enabled = False
     if lane:
         config = PrefillLaneConfig(
             enabled=True, min_prompt_tokens=MIN_TOKENS, **(lane_kwargs or {})

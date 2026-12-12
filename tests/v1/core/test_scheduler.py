@@ -398,6 +398,9 @@ def test_schedule_partial_requests():
         model="llava-hf/llava-1.5-7b-hf",
         max_num_batched_tokens=1024,
     )
+    # Mixed prefill pacing runs only on CUDA hosts; this case expects the
+    # token counts of the plain scheduler on every host.
+    scheduler.mixed_prefill_enabled = False
     mm_positions = [[PlaceholderRange(offset=100, length=600)] for _ in range(3)]
     requests = create_requests(
         num_requests=3,

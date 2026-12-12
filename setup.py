@@ -1327,7 +1327,7 @@ def get_requirements() -> list[str]:
         return resolved_requirements
 
     if _no_device():
-        requirements = _read_requirements("common.txt") + ["torchvision"]
+        requirements = _read_requirements("common.txt") + ["torchvision==0.25.0"]
     elif _is_cuda():
         requirements = _read_requirements("cuda.txt")
         cuda_major, cuda_minor = torch.version.cuda.split(".")

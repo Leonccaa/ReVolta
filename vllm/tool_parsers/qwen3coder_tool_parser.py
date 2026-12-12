@@ -315,14 +315,27 @@ class Qwen3CoderToolParser(ToolParser):
 
         The fence is the one still open at start in the argument value that
         holds the example, which starts after the last parameter tag from
-        body_start outside the protected ranges. Without one, the next fence
-        line closes the example. A fence closes on a line of at least as many
-        backticks and nothing else, as outside calls.
+        body_start that starts a parameter, outside the protected ranges.
+        Without one, the next fence line closes the example. A fence closes on
+        a line of at least as many backticks and nothing else, as outside
+        calls.
         """
+        header_end = text.find(">", body_start, start)
         tag = start
         while True:
             tag = text.rfind(self.parameter_prefix, body_start, tag)
-            if tag == -1 or not any(a <= tag < b for a, b in ranges):
+            if tag == -1:
+                break
+            if any(a <= tag < b for a, b in ranges):
+                continue
+            # A parameter tag starts a line, follows a close, or follows the
+            # function header; one inside a line of text is argument text.
+            line_start = text.rfind("\n", 0, tag) + 1
+            if (
+                not text[line_start:tag].strip()
+                or text[:tag].rstrip().endswith(self.parameter_end_token)
+                or not text[header_end + 1 : tag].strip()
+            ):
                 break
         if tag != -1:
             header_end = text.find(">", tag, start)
@@ -1341,7 +1354,7 @@ class Qwen3CoderToolParser(ToolParser):
         )
 
     def _finish_held_function(self) -> DeltaMessage | None:
-        """Close a streamed XML function whose </function> ended the text.
+        """Close a streamed XML function whose close tag ended the text.
 
         While streaming, that close waited for the text after it; now that the
         text is complete it closes. Send the arguments not sent yet.

@@ -119,32 +119,10 @@ class Qwen4ToolParser(Qwen3CoderToolParser):
         if not _TOOL_BOUNDARY.search(text):
             return text
 
-        # Inside a real call, a literal example call is argument text: keep its
-        # delimiters so that it is masked as one example, not as loose tags.
-        boundaries = self._boundaries
-        keep: set[int] = set()
-        in_call = in_example = False
-        for match in _TOOL_BOUNDARY.finditer(text):
-            if boundaries.get(match.start()) == match[0]:
-                in_call = match[0] == self.tool_call_start_token
-                in_example = False
-            elif not in_call:
-                continue
-            elif match[0] == self.tool_call_start_token:
-                in_example = bool(self._nested_call_re.match(text, match.end()))
-                if in_example:
-                    keep.add(match.start())
-            elif in_example:
-                keep.add(match.start())
-                in_example = False
-
         # Blanking literal delimiters preserves offsets in the original text.
+        boundaries = self._boundaries
         return _TOOL_BOUNDARY.sub(
-            lambda m: (
-                m[0]
-                if boundaries.get(m.start()) == m[0] or m.start() in keep
-                else " " * len(m[0])
-            ),
+            lambda m: m[0] if boundaries.get(m.start()) == m[0] else " " * len(m[0]),
             text,
         )
 

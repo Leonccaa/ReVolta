@@ -190,6 +190,7 @@ FENCED_EXAMPLE = (
     + f"\n{LONG_FENCE}\nDone."
 )
 CRLF_OPENER = EXAMPLE_OPENER.replace("\n", "\r\n")
+INLINE_TAG_EXAMPLE = FENCED_EXAMPLE.replace("md\n", "md\nSyntax: <parameter=x>\n", 1)
 EDIT = [_tool("Edit", ("old_string", "new_string"))]
 UNCLOSED_FENCE = f"{LONG_FENCE}md\nunclosed"
 VALUE_FENCE = (
@@ -248,6 +249,13 @@ CASES: dict[str, tuple[str, list, list, list]] = {
         _wrap(_block("Write", file_path="doc.md", content=FENCED_EXAMPLE)),
         WRITE,
         [("Write", {"file_path": "doc.md", "content": FENCED_EXAMPLE})],
+        [],
+    ),
+    # A parameter tag inside a line of text does not start a new value.
+    "inline_parameter_tag": (
+        _wrap(_block("Write", file_path="doc.md", content=INLINE_TAG_EXAMPLE)),
+        WRITE,
+        [("Write", {"file_path": "doc.md", "content": INLINE_TAG_EXAMPLE})],
         [],
     ),
     # An example opener in a fence, with CRLF line ends.

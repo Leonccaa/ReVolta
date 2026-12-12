@@ -2226,7 +2226,7 @@ class VllmConfig:
                 ),
             )
             interconnect_mode = ctx.interconnect_mode
-            if device_ids or interconnect_mode == "nvlink":
+            if device_ids:
                 topology_mode = interconnect_mode
             if ctx.admitted:
                 revolta_profile_enabled = True
@@ -3602,6 +3602,11 @@ class VllmConfig:
         else:
             self.compilation_config.cudagraph_mode = CUDAGraphMode.NONE
 
+        if revolta_profile_enabled:
+            # The graph reserve tier follows the largest capture size, which
+            # is only now final when it was not configured.
+            model_profile.refine_resolved_config(self, ctx)
+
         if self.cache_config.kv_sharing_fast_prefill:
             if (
                 self.speculative_config is not None
@@ -3936,6 +3941,9 @@ class VllmConfig:
                 profile_audit(
                     enabled=revolta_profile_enabled,
                     interconnect_mode=interconnect_mode,
+                    disable_custom_all_reduce=(
+                        self.parallel_config.disable_custom_all_reduce
+                    ),
                     quantization=getattr(self.model_config, "quantization", None),
                     kernel_config=self.kernel_config,
                     config_values=config_values,

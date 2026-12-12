@@ -309,8 +309,13 @@ def _maybe_dump_selector_alignment(
 def _supports_sparse_sampling_contract(
     rejection_sampler: RejectionSampler,
     input_batch: InputBatch,
+    max_top_k: int | None = None,
 ) -> bool:
-    """Whether compact logits preserve every requested sampling transform."""
+    """Whether compact logits preserve every requested sampling transform.
+
+    Without max_top_k every request must use the verifier's target top-k;
+    with it, any top-k up to max_top_k qualifies.
+    """
     if rejection_sampler.rejection_sample_method != "standard":
         return False
     # Requests in prefill qualify: each has one logits row and samples only its
@@ -324,7 +329,10 @@ def _supports_sparse_sampling_contract(
     top_p = states.top_p.np[idx]
     if np.any(temperatures <= 0.0):
         return False
-    if np.any(top_k != _TARGET_TOP_K):
+    if max_top_k is None:
+        if np.any(top_k != _TARGET_TOP_K):
+            return False
+    elif np.any(top_k > max_top_k):
         return False
     if np.any((top_p <= 0.0) | (top_p > 1.0)):
         return False

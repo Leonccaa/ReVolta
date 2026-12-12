@@ -1,6 +1,6 @@
 # Qwen4-35B-A3B
 
-This page shows how to serve [Qwen/Qwen4-35B-A3B](https://huggingface.co/Qwen/Qwen4-35B-A3B) on four V100 32 GB GPUs, with text and image input.
+This page shows how to serve [Qwen/Qwen4-35B-A3B](https://huggingface.co/Qwen/Qwen4-35B-A3B) on four V100 32 GB GPUs, with text and image input. Two GPUs and, with the NVFP4 checkpoint, [one 32 GB GPU](#one-32-gb-card-tp1) are also covered.
 
 **Status.** Experimental from 0.2.2rc1. The model uses the architecture Qwen3.8 Flash-Next introduced, at smaller dimensions, and runs on the same implementation with Model Runner V2. From 0.2.2rc2 it has its own SM70 kernels for decode and prompt processing, covering verification batches of up to 64 rows (16 concurrent requests), and with MTP or DFlash2 the ReVolta profile selects them without any extra option. The configuration on this page (FP8 checkpoint with the BF16 MTP layer, MTP) was validated on 4 × Tesla V100-PCIE-32GB at TP4 with a functional smoke test (text, reasoning split and every way of turning thinking off, streamed and non-streamed tool calls on Chat Completions and Responses, one and several images, 4, 8 and 16 concurrent requests, retrieval from a long prompt, prefix caching), 30 GSM8K problems at 1, 8 and 16 requests and three log-likelihood texts, and on four V100-SXM2 cards with NVLink. There is no quality benchmark against a BF16 reference yet, and video input was not tested.
 
@@ -171,7 +171,7 @@ The speeds on this page were measured with the command above, and most of its op
 - **Kernels and graphs.** `--dtype half`, `--tensor-parallel-size 4`, `--attention-backend FLASH_ATTN_V100`, `--compilation-config '{"mode": 3, "cudagraph_mode": "FULL_AND_PIECEWISE"}'` and `--kernel-config '{"ple_disk_cascade": false}'` without further keys.
 - **Prompt scheduling.** `--max-num-batched-tokens 8192`, `--enable-chunked-prefill`, `--prefill-pressure-token-budget 1024`, `--prefill-pressure-threshold 1`, `--long-prefill-token-threshold 0` and `--mixed-prefill-step-latency-ms 0`.
 - **Checkpoint.** The view prepared above. The FP8 release as published quantizes the MTP experts twice (see Prepare the checkpoint).
-- **Environment.** No `VLLM_SM70_*` or `VLLM_1CAT_*` variables beyond those the image sets. In particular, leave `VLLM_SM70_INTERCONNECT` unset: the automatic detection selects the NVLink paths.
+- **Environment.** No `VLLM_SM70_*` or `VLLM_1CAT_*` variables beyond those the image sets. In particular, leave `VLLM_SM70_INTERCONNECT` unset: the automatic detection selects the NVLink paths. Where NVML cannot report links that are there (for example a Slurm job that hands the GPUs over through a device cgroup, where `nvidia-smi topo -m` shows no `NV#` entries for them), that variable set to `nvlink` selects the same paths (experimental, not yet run on such a host); see [NVLink TP4 auto-configuration](configuration.md#nvlink-tp4-auto-configuration).
 
 These can be changed for the deployment: `--max-model-len` (validated up to 131072 with the GPU KV cache; [Host KV](#host-kv) was run at 262144), `--gpu-memory-utilization` (it sets the KV pool), `--max-num-seqs` 8 or 16 with the matching schedule, the model name, host, port and API key, `--limit-mm-per-prompt`, `--enable-prefix-caching`, the tool and reasoning parsers, and `--default-chat-template-kwargs` (thinking changes which schedule is fastest, see MTP). `--kv-cache-dtype float16` holds about 0.56 times the tokens and was not measured on the final build of 0.2.2rc2.
 
@@ -182,7 +182,7 @@ After startup, check the log for:
 - `Prepared N Qwen4 SM70 fused checkpoint-FP16 HC modules`.
 - `GPU KV cache size`: about the pool in the checkpoint table for 32 GB cards at `--gpu-memory-utilization 0.90`, with the lane on or off as in the table.
 - `Prefill lane ready` and `Prefill lane takes X GiB from the KV cache`, or `Prefill lane disabled: <reason>` when the lane turned itself off.
-- On NVLink machines: `SM70 interconnect=nvlink source=auto; NVML: NVLink=True; P2P: driver all peers=passed; group consensus passed` and `SM70 HC LL enabled: six direct NVLink pairs and peer atomics`.
+- On NVLink machines: `SM70 interconnect=nvlink source=auto; NVML: NVLink=True; P2P: driver all peers=passed; group consensus passed` and `SM70 HC LL enabled: six direct NVLink pairs and peer atomics`. With a declared mesh the first line reads `source=env:nvlink`, and its NVML part shows what NVML reported (`NVLink=False` or a failed query) rather than `NVLink=True`; the second reads `SM70 HC LL enabled: declared NVLink and peer atomics`.
 
 ### Thinking
 
@@ -330,7 +330,7 @@ Keep both options on 16 GB cards. Builds after 0.3.0.dev20261208 count more of t
 
 A lane that turns itself off at startup gives the memory it held back to the KV cache: startup profiles the main path again without it. At `--gpu-memory-utilization 0.468` with Host KV at 262,144 tokens, the 13.14 GiB weights (without the options above), `--max-num-batched-tokens 1024` and `VLLM_V2_CUDAGRAPH_MEM_MIB=300`, the GPU budget for Host KV was 0.99 GiB per card after the lane turned itself off, against 1.04 GiB with the lane off from the start. Development builds up to 0.3.0.dev20261209 did not profile again and kept less (0.95 against 1.09 GiB in an external test at the same budget).
 
-The memory reserved for CUDA graphs before the KV cache is sized follows the largest configured capture size: with 16 or less, as here, the profile reserves 350 MiB per card (capture sizes [4, 8, 16] took 0.22–0.23 GiB per card at four requests on the GPU KV cache and 0.29 GiB in this Host KV configuration, both measured when the graphs were captured at startup), and 1500 MiB for larger or default sizes. `VLLM_V2_CUDAGRAPH_MEM_MIB` overrides it. A value below what the graphs take lets them grow past the KV budget and can run out of memory on a 16 GB card; keep it at least 0.3 GiB with these capture sizes.
+The memory reserved for CUDA graphs before the KV cache is sized follows the largest capture size, configured or resolved from the defaults: with 16 or less, as here, the profile reserves 450 MiB per card, and 1500 MiB for larger sizes. Capture sizes [4, 8, 16] took 0.22–0.23 GiB per card at four requests on the GPU KV cache and 0.29 GiB in this Host KV configuration with the custom all-reduce, and about 369 MiB on NCCL, all measured when the graphs were captured at startup; sizes [4, 8, 12, 16] took about 414 MiB on NCCL in a 32 GB TP2 run with 16 requests. The reserve covers both all-reduce paths, since the front end cannot always tell which one the workers use. `VLLM_V2_CUDAGRAPH_MEM_MIB` overrides it. A value below what the graphs take lets them grow past the KV budget and can run out of memory on a 16 GB card.
 
 The first five variables turn off packed weight copies that the decode batch kernels read. Each trades memory for decode speed: on 32 GB cards they stay on, and on 16 GB cards they do not fit (with them, the KV cache budget was negative).
 
@@ -340,13 +340,87 @@ The first five variables turn off packed weight copies that the decode batch ker
 
 `VLLM_SM70_INTERCONNECT=nccl` keeps the all-reduce on NCCL on PCIe, the path these figures were measured with. At TP2 it applies on PCIe only: two cards joined by NVLink take the NVLink all-reduce regardless (not measured on 16 GB cards). With the PCIe push all-reduce, startup used about 2.4 GiB more for a few seconds. Prefix caching stays on. The figures below were measured with the Hugging Face tokenizer entry (`--tokenizer-mode hf`, the `qwen3_coder` tool parser and the `qwen3` reasoning parser on the compatibility tokenizer); the tokenizer entry does not change GPU memory.
 
-Smoke test, per card, on the simulated budget with the lane off and a 300 MiB graph reserve (before the 350 MiB default above): 13.14 GiB of weights and a 1.22 GiB GPU budget for Host KV, which the startup plan divides into GPU state for 4 requests, a history segment for 5 and a hot-page pool for 3 (arithmetic bounds at 262,144 tokens each); the CUDA graphs took 0.29 GiB. The server started in 241 s with no errors. Retrieval: 3 of 3 short prompts, and 4 of 4 prompts of about 200K tokens sent at once. Four requests decoding after prompts of about 200K tokens: 292.6 tokens per second in total. Acceptance prompts: 107.9 tokens per second at 1 request and 174.5 at 4. Three decodes with a 120K prompt arriving: its first token after 65 s, the decodes at about 111–123 ms per token while it prefilled (without the lane, the prefill shares the main path's steps).
+Smoke test, per card, on the simulated budget with the lane off and a 300 MiB graph reserve (before the profile default above): 13.14 GiB of weights and a 1.22 GiB GPU budget for Host KV, which the startup plan divides into GPU state for 4 requests, a history segment for 5 and a hot-page pool for 3 (arithmetic bounds at 262,144 tokens each); the CUDA graphs took 0.29 GiB. The server started in 241 s with no errors. Retrieval: 3 of 3 short prompts, and 4 of 4 prompts of about 200K tokens sent at once. Four requests decoding after prompts of about 200K tokens: 292.6 tokens per second in total. Acceptance prompts: 107.9 tokens per second at 1 request and 174.5 at 4. Three decodes with a 120K prompt arriving: its first token after 65 s, the decodes at about 111–123 ms per token while it prefilled (without the lane, the prefill shares the main path's steps).
 
 - **Memory margin.** Memory in use peaked at 15,870 MiB during startup, but at 16,318 MiB per card (device memory, including the allocator's cache) after the first long prefill, above the about 16,144 MiB a 16 GB V100 has free. Most of the rise after startup is the allocator caching temporary attention buffers (the QSA indexer's logits and score tiles), which it can free; the memory in use at once peaked with all four requests at about 200K tokens, at the edge of a 16 GB card (about 20 MiB above what it has free). The shorter contexts of this smoke test stayed within a 16 GB card. For more margin, `--gpu-memory-utilization 0.93` with `--max-num-seqs 3` (three requests of 262,144 tokens) gives an estimated peak of about 15,940 MiB; this was not run. Neither setting was run on 16 GB cards.
 - A first start with an empty compile cache needed more memory for a few seconds (up to about 17.5 GB in our runs) and may run out of memory on a 16 GB card; start it again.
 - **GPU KV cache instead of Host KV.** It starts with one request of 131,072 tokens (`--max-num-seqs 1`, a 1.38 GiB KV cache of 181,862 tokens, measured with an earlier build) but holds far fewer tokens; Host KV is the recommended form on 16 GB cards.
 
 **Four cards (TP4).** Not run. From the pool sizes measured on 32 GB cards, the NVFP4 checkpoint needs about 10.9 GiB per card outside the KV cache, which leaves about 3.3 GiB of a 16 GB card at `--gpu-memory-utilization 0.90`: about 0.50 million tokens with INT8 KV and 0.28 million with FP16, that is, about 3.8 and 2.2 requests at the full 131K context, with the prefill lane off. The lane, on by default, takes its memory from that remainder (about 1.6 GiB per card with FP8 on 32 GB cards; not measured with NVFP4 on 16 GB), so turn it off with `--prefill-lane-config '{"enabled": false}'` to keep these figures. `VLLM_SM70_QWEN38_GDN_NO_PACK=1` gives back about 0.36 GiB per card for under 2% of decode speed. The FP8 checkpoint does not fit.
+
+## One 32 GB card (TP1)
+
+One V100 32 GB card serves Qwen4-35B-A3B with the NVFP4 checkpoint at `--tensor-parallel-size 1`; the FP8 and BF16 weights do not fit one 32 GB card. Other models keep their own tensor-parallel sizes. The main K/V history stays in host memory ([Host KV](#host-kv)). The recipe below is set for four requests of up to 262,144 tokens each (see [Measured on one card](#measured-on-one-card)):
+
+```bash
+vllm serve /path/to/nvfp4 \
+  --trust-remote-code \
+  --tokenizer /path/to/native-tokenizer \
+  --tokenizer-mode qwen4 \
+  --served-model-name Qwen4-35B-A3B \
+  --dtype half \
+  --tensor-parallel-size 1 \
+  --gpu-memory-utilization 0.95 \
+  --max-model-len 262144 \
+  --max-num-seqs 4 \
+  --max-num-batched-tokens 1024 \
+  --enable-chunked-prefill \
+  --enable-prefix-caching \
+  --prefix-cache-retention-interval 0 \
+  --mamba-cache-mode align \
+  --no-language-model-only \
+  --limit-mm-per-prompt '{"image": 1, "video": 0}' \
+  --compilation-config '{"mode": 3, "cudagraph_mode": "FULL_AND_PIECEWISE", "cudagraph_capture_sizes": [4, 8, 16], "max_cudagraph_capture_size": 16}' \
+  --structured-outputs-config '{"backend": "xgrammar"}' \
+  --seed 0 \
+  --attention-backend FLASH_ATTN_V100 \
+  --long-prefill-token-threshold 0 \
+  --mixed-prefill-step-latency-ms 0 \
+  --kv-cache-dtype int8 \
+  --kernel-config '{"ple_disk_cascade": false, "long_context_kv": {"enabled": true, "host_store_gib": 28, "main_kv_placement": "host", "draft_main_placement": "host", "prefill_gather": "union"}}' \
+  --kv-transfer-config '{"kv_connector": "OffloadingConnector", "kv_role": "kv_both", "kv_connector_extra_config": {"spec_name": "TieringOffloadingSpec", "eviction_policy": "lru", "cpu.draft_offload": "window", "demote_superseded_states": true, "superseded_state_rule": "extend", "host_kv.ssd": {"enabled": false}}}' \
+  --speculative-config '{"method": "mtp", "num_speculative_tokens": 3, "draft_sample_method": "greedy", "attention_backend": "FLASH_ATTN_V100", "num_speculative_tokens_per_batch_size": [[1, 1, 3], [2, 4, 2]]}' \
+  --cpu-offload-gb 1 \
+  --cpu-offload-params embed_tokens \
+  --shutdown-timeout 30 \
+  --sanitize-control-tokens \
+  --enable-auto-tool-choice \
+  --tool-call-parser qwen4 \
+  --reasoning-parser qwen4 \
+  --default-chat-template-kwargs '{}' \
+  --enable-prompt-tokens-details \
+  --sse-keep-alive-interval 15 \
+  --host 0.0.0.0 --port 8000
+```
+
+- `--tokenizer`: a Qwen4-35B-A3B release whose root holds the native tokenizer files, as in [Launch](#launch).
+- `host_store_gib` 28 is the host memory for the four requests' K/V. It lives in `/dev/shm`, and so does the image encoder cache (ECCPU, on by default, about 2 GiB for this `--max-model-len`). Give the container room for both, for example `--shm-size 40g`.
+- Without Host KV, the GPU KV cache holds far fewer tokens: leave out the `long_context_kv` key and `--kv-transfer-config`, and set `--max-model-len 65536`. The image encoder cache still needs a few GiB of `--shm-size`. At startup the engine refuses to start when the KV cache does not hold one `--max-model-len` request.
+- `--cpu-offload-gb 1 --cpu-offload-params embed_tokens` keeps the input embedding in host memory (about 0.9 GiB less on the card), as on [16 GB cards](#16-gb-cards-experimental).
+
+At `--tensor-parallel-size 1` the ReVolta profile applies the TP2 and TP4 values with these differences; each can be overridden:
+
+- **Packed weight copies off.** One 32 GB card has the memory of two 16 GB cards, where the packed copies did not fit. The profile sets `VLLM_SM70_QWEN38_GDN_NO_PACK=1`, `VLLM_SM70_QWEN38_BATCH_FASTPATH=0`, `VLLM_SM70_MTP_HC_BATCH=0`, `VLLM_SM70_MTP_ROUTER_BATCH=0`, `VLLM_SM70_MTP_SHARED_BATCH=0` and `VLLM_SM70_MTP_STATIC_DRAFT_VOCAB_RANKING=` (empty: the drafter reads the main `lm_head`). Setting one of them in the environment overrides it.
+- **CUDA graph reserve.** With NVFP4 weights, MTP and a planar KV cache (INT8 or `fp8_per_token_head`) only: 400 MiB with capture sizes up to 16, as above (the graphs took about 0.29 GiB on one card), and 3000 MiB for larger or default sizes (twice the TP2 value, not measured). `VLLM_V2_CUDAGRAPH_MEM_MIB` overrides it.
+- **Prefill lane off.** The lane's memory comes from the KV budget, which is a few GiB here, as on 16 GB cards. With one GPU it has no collectives to wait on, so it would run; `--prefill-lane-config '{"enabled": true}'` turns it on (not measured; its CUDA graphs need TP4).
+
+At one GPU the shape-specific SM70 kernels measured at TP4 and TP2 do not apply and the general kernels run, so expect lower speed per request than at TP2. There is no all-reduce.
+
+### Measured on one card
+
+One V100 32 GB PCIe card, NVFP4, MTP3, INT8 KV, the command above (Host KV) and its GPU KV variant (`--max-model-len 65536`), on a 0.3.0 candidate:
+
+| | Host KV, `--max-model-len 262144` | GPU KV, `--max-model-len 65536` |
+| --- | --- | --- |
+| Startup peak on the card | 31,580 of 32,510 MiB | 31,568 of 32,510 MiB |
+| Weights / graph reserve / GPU KV | 23.4 / 0.7 / 5.6 GiB | 23.4 / 0.7 / 5.6 GiB (318,317 tokens) |
+| Text and image smoke | Correct | Correct |
+| Needle, one request | About 157K tokens, found | About 47K tokens, found |
+| Needle, four at once | 4 of 4 (about 157K each) | 4 of 4 (about 47K each) |
+| Four-request decode, total | 250 tok/s | 263 tok/s |
+| Long prompt alongside three decodes | About 101K tokens, first token 71.6 s; longest decode stall 0.69 s | About 30K tokens, first token 20.4 s; longest decode stall 0.66 s |
+
+The graph reserve in the table is the 700 MiB this run started with; the profile now reserves 400 MiB, which leaves about 0.3 GiB more for KV.
 
 ## Host KV
 
@@ -369,7 +443,7 @@ Start from the command in Launch and change or add:
 - `host_store_gib` is the host memory for Host KV (K/V, recurrent states and draft pages), summed over all workers. Give the container a `--shm-size` larger than it.
 - `--decode-context-parallel-size` 1 or 2 are both supported (below).
 - `--kv-cache-dtype` INT8 (the default) or `float16`. FP16 keeps about half the tokens in the same host memory.
-- With TP2, also set `--tensor-parallel-size 2`, `--max-model-len 131072`, `host_store_gib` 32 and `--gpu-memory-utilization` 0.95 (NVFP4) or 0.96 (FP8), as in the tested runs.
+- With TP2, also set `--tensor-parallel-size 2`, `--max-model-len 131072`, `host_store_gib` 32 and `--gpu-memory-utilization` 0.95 (NVFP4) or 0.96 (FP8), as in the tested runs. With the FP8 checkpoint, MTP and a planar KV cache, the profile reserves 600 MiB per card for CUDA graphs at capture sizes up to 16 and 1200 MiB above.
 - At startup the engine logs a Host KV plan for each worker: the pool sizes and, for each resource (host store, GPU history segment, hot page pool, GPU state slots, `--max-num-seqs`), an upper bound on how many requests of `--max-model-len` it allows. The engine refuses to start if one such request does not fit. When the host store is too small the message names `host_pool_gib`; with `host_store_gib` set, raise `host_store_gib` instead.
 
 ### Which configurations
@@ -381,6 +455,7 @@ Start from the command in Launch and change or add:
 | TP4 | 1 | BF16 | INT8 | Runs; not optimized |
 | TP2 | 1 | NVFP4; FP8 | INT8 (FP16 not run on this build); INT8, FP16 | Runs, not optimized: attention reads fall back to generic kernels |
 | TP2 | 2 | — | — | Not possible: with 2 KV heads, DCP can be at most TP ÷ 2 |
+| TP1 | 1 | NVFP4 | INT8 | Runs, not optimized; see [One 32 GB card](#one-32-gb-card-tp1) |
 
 MTP and DFlash2 both work with Host KV. Interconnect: PCIe, and NVLink (TP4 DCP1 FP8 INT8 and TP4 DCP2 FP8 INT8 with MTP; TP4 DCP2 NVFP4 FP16 with DFlash2).
 

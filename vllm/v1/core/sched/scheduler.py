@@ -1,7 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import itertools
-import os
 import time
 from collections import defaultdict, deque
 from collections.abc import Iterable
@@ -95,7 +94,7 @@ logger = init_logger(__name__)
 
 
 def _ddtree_debug_enabled() -> bool:
-    return os.getenv("VLLM_DFLASH_DDTREE_DEBUG", "0") == "1"
+    return False
 
 
 def _ddtree_debug_log(message: str, *args: object) -> None:
@@ -252,9 +251,7 @@ class Scheduler(SchedulerInterface):
         # DDTree KV rows in the worker. Hybrid models still need equivalent
         # GDN/Mamba state compaction, so keep them on flat-chain-equivalent
         # payloads for now.
-        self.dflash_ddtree_enable_hybrid_tree_state = (
-            os.getenv("VLLM_DFLASH_DDTREE_ENABLE_HYBRID_TREE_STATE", "0") == "1"
-        )
+        self.dflash_ddtree_enable_hybrid_tree_state = False
         self.dflash_ddtree_allow_branched_tree = self.dflash_ddtree_tree_verify and (
             not vllm_config.model_config.is_hybrid
             or self.dflash_ddtree_enable_hybrid_tree_state

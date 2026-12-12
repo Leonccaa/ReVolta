@@ -22,41 +22,6 @@ if TYPE_CHECKING:
     VLLM_CPU_CI_ENV: str | None = None
     VLLM_CPU_SIM_MULTI_NUMA: str | None = None
     VLLM_CUTLASS_SRC_DIR: str | None = None
-    VLLM_DFLASH_DDTREE_ATTN_COMPACT_BATCH: str | None = None
-    VLLM_DFLASH_DDTREE_CONV_KERNEL: str | None = None
-    VLLM_DFLASH_DDTREE_DISABLE_GDN_FAST_BUILD: str | None = None
-    VLLM_DFLASH_DDTREE_DISABLE_GDN_FAST_BUILD_CACHE: str | None = None
-    VLLM_DFLASH_DDTREE_ENABLE_GDN_FAST_BUILD: str | None = None
-    VLLM_DFLASH_DDTREE_ENABLE_GDN_FAST_BUILD_CACHE: str | None = None
-    VLLM_DFLASH_DDTREE_ENGINE_PROFILE: str | None = None
-    VLLM_DFLASH_DDTREE_FAST_BUILD_DEBUG: str | None = None
-    VLLM_DFLASH_DDTREE_FORCE_MAMBA_COMPACT: str | None = None
-    VLLM_DFLASH_DDTREE_GDN_FAST_BUILD_TRITON: str | None = None
-    VLLM_DFLASH_DDTREE_GDN_SHARED_COMMON: str | None = None
-    VLLM_DFLASH_DDTREE_GPU_SAMPLER: str | None = None
-    VLLM_DFLASH_DDTREE_LINEAR_GDN: str | None = None
-    VLLM_DFLASH_DDTREE_MAMBA_COMPACT_BATCH: str | None = None
-    VLLM_DFLASH_DDTREE_METADATA_PROFILE: str | None = None
-    VLLM_DFLASH_DDTREE_PATH_PROBE: str | None = None
-    VLLM_DFLASH_DDTREE_PATH_PROBE_LAYER: str | None = None
-    VLLM_DFLASH_DDTREE_PATH_PROBE_MAX_REPORTS: str | None = None
-    VLLM_DFLASH_DDTREE_PATH_PROBE_NODE_LIMIT: str | None = None
-    VLLM_DFLASH_DDTREE_PROFILE: str | None = None
-    VLLM_DFLASH_DDTREE_QLA_GDN: str | None = None
-    VLLM_DFLASH_DDTREE_SERIAL_GDN: str | None = None
-    VLLM_DFLASH_DDTREE_SKIP_MAMBA_COMPACT: str | None = None
-    VLLM_DFLASH_DDTREE_STOCHASTIC_TOPK_LOGITS: str | None = None
-    VLLM_DFLASH_DDTREE_TARGET_FORWARD_NVTX: str | None = None
-    VLLM_DFLASH_DDTREE_TARGET_FORWARD_PROFILER_STEP: str | None = None
-    VLLM_DFLASH_DDTREE_TRACE_JSONL: str | None = None
-    VLLM_DFLASH_DDTREE_TRACE_KV_CACHE_DIFF: str | None = None
-    VLLM_DFLASH_DDTREE_TRITON_SAMPLER: str | None = None
-    VLLM_DFLASH_DDTREE_VERIFY_ROW_TRACE: str | None = None
-    VLLM_DFLASH_DDTREE_VERIFY_ROW_TRACE_CONTEXT: str | None = None
-    VLLM_DFLASH_DDTREE_VERIFY_ROW_TRACE_TOPK: str | None = None
-    VLLM_DFLASH_DDTREE_WORKER_PROFILE: str | None = None
-    VLLM_DFLASH_DEBUG_COORD_TRACE: str | None = None
-    VLLM_DFLASH_DEBUG_PP_AUX_DUMP_LIMIT: str | None = None
     VLLM_DFLASH_DEBUG_PROPOSAL_STAGES: str | None = None
     VLLM_DFLASH_DEBUG_TARGET_LAYER_TRACE: str | None = None
     VLLM_DFLASH_DEBUG_TARGET_LOGITS: str | None = None
@@ -358,8 +323,6 @@ if TYPE_CHECKING:
     VLLM_SM70_QSA_SHARED_KEY: bool = False
     VLLM_QSA_INDEX_SHARD_DEBUG: bool = False
     VLLM_QSA_INDEX_SHARD_FUSED_MERGE: bool = True
-    REVOLTA_RESEARCH_HOST_DECODE_FAST: bool = False
-    REVOLTA_RESEARCH_QSA_LOCAL_INPUTS_FUSED: bool = False
     VLLM_DFLASH2_LOOKUP_ADAPTIVE: bool = True
     VLLM_DFLASH2_LOOKUP_NSTRONG: int = 6
     VLLM_DFLASH2_LOOKUP_AGREE: int = 0
@@ -379,8 +342,6 @@ if TYPE_CHECKING:
     VLLM_SM70_HOST_KV_HOT_MODE: str = ""
     VLLM_SM70_HOST_KV_SHARED_CHECK: bool = False
     VLLM_SM70_QSA_LOCAL_INPUTS_FUSED: bool = True
-    REVOLTA_QSA_GROUPED_LPT: bool = False
-    REVOLTA_SKINNY_MPLAN: bool = False
     VLLM_SM70_QSA_REQUEST_SEGMENTS: bool = False
     VLLM_SM70_QSA_COMPACT_TOPK: bool = False
     VLLM_SM70_PLE_NGRAM_BATCH: bool = False
@@ -636,10 +597,6 @@ if TYPE_CHECKING:
     VLLM_SM70_MTP_LEGACY_GDN_NON_SPEC_SLOT0: bool = True
     VLLM_SM70_MTP_LEGACY_GDN_MIXED_DECODE_ROUTING: bool = True
     VLLM_SM70_MTP_LEGACY_QWEN_STEP_IDX: bool = False
-    VLLM_DFLASH_DDTREE_FUSED_GDN: bool = True
-    VLLM_DFLASH_DDTREE_TRITON_BRANCH_ATTN: bool = True
-    VLLM_DFLASH_DDTREE_TRITON_BRANCH_ATTN_STRICT: bool = False
-    VLLM_DFLASH_DDTREE_COMPACT_DRAFTER_CONTEXT: bool = True
     VLLM_SM70_GDN_MIXED_QKV_CONTIGUOUS: bool = False
     VLLM_SM70_DECODE_TILE_PROFILE: bool = False
     VLLM_FLASH_V100_ROUTE_SUMMARY: bool = False
@@ -785,8 +742,6 @@ if TYPE_CHECKING:
     VLLM_DFLASH_DUMP_FIRST_PASS: bool = False
     VLLM_DFLASH_DISABLE_AUX_OUTPUTS: bool = False
     VLLM_DFLASH_DEBUG_STATE_TABLE: bool = False
-    VLLM_DFLASH_DDTREE_DEBUG: bool = False
-    VLLM_DFLASH_DDTREE_ENABLE_HYBRID_TREE_STATE: bool = False
     VLLM_SM70_DUMP_GDN_STATE_TABLE_DIR: str | None = None
     VLLM_SM70_DUMP_GDN_STATE_TABLE_START_SEQ: int = 0
     VLLM_SM70_DUMP_GDN_STATE_TABLE_END_SEQ: int = 0
@@ -1049,7 +1004,6 @@ if TYPE_CHECKING:
     VLLM_HOST_MEMORY_WORKER_RESERVE_GIB: float = 0.0
     VLLM_WORKER_MALLOC_MMAP_THRESHOLD: int = 0
     VLLM_SM70_CHECKPOINT_CACHE_DROP: bool = True
-    REVOLTA_RESEARCH_CHECKPOINT_CACHE_DROP: bool = False
     VLLM_LOG_MODEL_INSPECTION: bool = False
     VLLM_DEBUG_MFU_METRICS: bool = False
     VLLM_WEIGHT_OFFLOADING_DISABLE_PIN_MEMORY: bool = False
@@ -1196,48 +1150,6 @@ def deprecated_env(
         return getter()
 
     return _read
-
-
-# Research switches promoted to VLLM_SM70_* names (0.2.0rc5 and 0.2.0rc12):
-# old name -> registered name. The old names stay honoured, with a
-# FutureWarning, until 0.3.0; the new name wins when both are set.
-PROMOTED_RESEARCH_ENVS = {
-    "REVOLTA_QSA_GROUPED_LPT": "VLLM_SM70_QSA_GROUPED_LPT",
-    "REVOLTA_SKINNY_MPLAN": "VLLM_SM70_GDN_SKINNY_MPLAN",
-    "REVOLTA_RESEARCH_HOST_DECODE_FAST": "VLLM_SM70_HOST_DECODE_FAST",
-    "REVOLTA_RESEARCH_QSA_LOCAL_INPUTS_FUSED": "VLLM_SM70_QSA_LOCAL_INPUTS_FUSED",
-    "REVOLTA_RESEARCH_CHECKPOINT_CACHE_DROP": "VLLM_SM70_CHECKPOINT_CACHE_DROP",
-}
-# Release that drops each promoted switch's old alias, keyed by new name.
-_PROMOTED_REMOVALS = {
-    "VLLM_SM70_QSA_GROUPED_LPT": "0.3.0",
-    "VLLM_SM70_GDN_SKINNY_MPLAN": "0.3.0",
-    "VLLM_SM70_HOST_DECODE_FAST": "0.3.0",
-    "VLLM_SM70_QSA_LOCAL_INPUTS_FUSED": "0.3.0",
-    "VLLM_SM70_CHECKPOINT_CACHE_DROP": "0.3.0",
-}
-
-
-def _promoted_raw(new_name: str, default: str) -> str:
-    """Raw value of a promoted switch: new name first, then its old alias."""
-    if new_name in os.environ:
-        return os.environ[new_name]
-    old_name = next(
-        old for old, new in PROMOTED_RESEARCH_ENVS.items() if new == new_name
-    )
-    if old_name in os.environ:
-        warnings.warn(
-            f"{old_name} is deprecated and will be removed in "
-            f"{_PROMOTED_REMOVALS[new_name]}. Use {new_name}.",
-            FutureWarning,
-            stacklevel=3,
-        )
-        return os.environ[old_name]
-    return default
-
-
-def _promoted_flag(new_name: str, default: str = "0") -> Callable[[], bool]:
-    return lambda: _promoted_raw(new_name, default) == "1"
 
 
 def sm70_debug_enabled(channel: str, legacy_name: str) -> bool:
@@ -4747,7 +4659,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
         user_visible=False,
     ),
     "VLLM_SM70_HOST_DECODE_FAST": env_var(
-        _promoted_flag("VLLM_SM70_HOST_DECODE_FAST", "1"),
+        lambda: os.getenv("VLLM_SM70_HOST_DECODE_FAST", "1") == "1",
         description=(
             "Fuse host-history decode writes, marks and refill launches on "
             "the long-context host KV path. Set 0 to restore the original "
@@ -4756,9 +4668,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
         ),
         category="tuning",
         declared_default="True",
-        effective_default=(
-            "True; REVOLTA_RESEARCH_HOST_DECODE_FAST also controls it until 0.3.0."
-        ),
+        effective_default="True",
         automatic_conditions=(),
         acceleration_paths=("Host-history decode (host KV)",),
         user_visible=True,
@@ -4804,7 +4714,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
         user_visible=False,
     ),
     "VLLM_SM70_QSA_LOCAL_INPUTS_FUSED": env_var(
-        _promoted_flag("VLLM_SM70_QSA_LOCAL_INPUTS_FUSED", "1"),
+        lambda: os.getenv("VLLM_SM70_QSA_LOCAL_INPUTS_FUSED", "1") == "1",
         description=(
             "Fuse integer metadata conversion for the DCP-sharded shared-key "
             "scorer. Set 0 to use the torch reference. Promoted from "
@@ -4812,10 +4722,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
         ),
         category="tuning",
         declared_default="True",
-        effective_default=(
-            "True; REVOLTA_RESEARCH_QSA_LOCAL_INPUTS_FUSED also controls "
-            "it until 0.3.0."
-        ),
+        effective_default="True",
         automatic_conditions=(),
         acceleration_paths=("QSA shared-key scoring (DCP shard)",),
         user_visible=True,
@@ -4860,7 +4767,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
         user_visible=False,
     ),
     "VLLM_SM70_QSA_GROUPED_LPT": env_var(
-        _promoted_flag("VLLM_SM70_QSA_GROUPED_LPT"),
+        lambda: os.getenv("VLLM_SM70_QSA_GROUPED_LPT", "0") == "1",
         description=(
             "Launch the grouped page4 QSA CTAs in descending planned work "
             "(longest processing time first) instead of request order, so the "
@@ -4870,12 +4777,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
         ),
         category="tuning",
         declared_default="False",
-        effective_default=(
-            "False; REVOLTA_QSA_GROUPED_LPT=1 also enables it until 0.3.0."
-        ),
+        effective_default="False",
         automatic_conditions=(
             "vllm/revolta_profiles sets '1' for hybrid "
-            "serving if neither spelling is supplied.",
+            "serving if the variable is not set.",
         ),
         acceleration_paths=("SM70 QSA grouped page4 decode",),
         user_visible=True,
@@ -4914,7 +4819,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
         user_visible=False,
     ),
     "VLLM_SM70_GDN_SKINNY_MPLAN": env_var(
-        _promoted_flag("VLLM_SM70_GDN_SKINNY_MPLAN"),
+        lambda: os.getenv("VLLM_SM70_GDN_SKINNY_MPLAN", "0") == "1",
         description=(
             "Pick the column tiling of the row-major GDN input skinny dual GEMM "
             "(VLLM_SM70_QWEN38_GDN_NO_PACK path) by batch rows: ng=2 for "
@@ -4925,90 +4830,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
         ),
         category="tuning",
         declared_default="False",
-        effective_default=(
-            "False; REVOLTA_SKINNY_MPLAN=1 also enables it until 0.3.0."
-        ),
+        effective_default="False",
         automatic_conditions=(
             "vllm/revolta_profiles sets '1' for hybrid "
-            "serving if neither spelling is supplied.",
+            "serving if the variable is not set.",
         ),
         acceleration_paths=("SM70 Qwen3.8 GDN input projection",),
         user_visible=True,
-    ),
-    "REVOLTA_QSA_GROUPED_LPT": env_var(
-        deprecated_env(
-            "REVOLTA_QSA_GROUPED_LPT",
-            "0.3.0",
-            "Use VLLM_SM70_QSA_GROUPED_LPT.",
-            _promoted_flag("VLLM_SM70_QSA_GROUPED_LPT"),
-        ),
-        description="Deprecated alias of VLLM_SM70_QSA_GROUPED_LPT.",
-        category="deprecated",
-        declared_default="False",
-        effective_default="Same as VLLM_SM70_QSA_GROUPED_LPT.",
-        automatic_conditions=(),
-        acceleration_paths=(),
-        user_visible=False,
-    ),
-    "REVOLTA_SKINNY_MPLAN": env_var(
-        deprecated_env(
-            "REVOLTA_SKINNY_MPLAN",
-            "0.3.0",
-            "Use VLLM_SM70_GDN_SKINNY_MPLAN.",
-            _promoted_flag("VLLM_SM70_GDN_SKINNY_MPLAN"),
-        ),
-        description="Deprecated alias of VLLM_SM70_GDN_SKINNY_MPLAN.",
-        category="deprecated",
-        declared_default="False",
-        effective_default="Same as VLLM_SM70_GDN_SKINNY_MPLAN.",
-        automatic_conditions=(),
-        acceleration_paths=(),
-        user_visible=False,
-    ),
-    "REVOLTA_RESEARCH_HOST_DECODE_FAST": env_var(
-        deprecated_env(
-            "REVOLTA_RESEARCH_HOST_DECODE_FAST",
-            "0.3.0",
-            "Use VLLM_SM70_HOST_DECODE_FAST.",
-            _promoted_flag("VLLM_SM70_HOST_DECODE_FAST", "1"),
-        ),
-        description="Deprecated alias of VLLM_SM70_HOST_DECODE_FAST.",
-        category="deprecated",
-        declared_default="False",
-        effective_default="Same as VLLM_SM70_HOST_DECODE_FAST.",
-        automatic_conditions=(),
-        acceleration_paths=(),
-        user_visible=False,
-    ),
-    "REVOLTA_RESEARCH_QSA_LOCAL_INPUTS_FUSED": env_var(
-        deprecated_env(
-            "REVOLTA_RESEARCH_QSA_LOCAL_INPUTS_FUSED",
-            "0.3.0",
-            "Use VLLM_SM70_QSA_LOCAL_INPUTS_FUSED.",
-            _promoted_flag("VLLM_SM70_QSA_LOCAL_INPUTS_FUSED", "1"),
-        ),
-        description="Deprecated alias of VLLM_SM70_QSA_LOCAL_INPUTS_FUSED.",
-        category="deprecated",
-        declared_default="False",
-        effective_default="Same as VLLM_SM70_QSA_LOCAL_INPUTS_FUSED.",
-        automatic_conditions=(),
-        acceleration_paths=(),
-        user_visible=False,
-    ),
-    "REVOLTA_RESEARCH_CHECKPOINT_CACHE_DROP": env_var(
-        deprecated_env(
-            "REVOLTA_RESEARCH_CHECKPOINT_CACHE_DROP",
-            "0.3.0",
-            "Use VLLM_SM70_CHECKPOINT_CACHE_DROP.",
-            _promoted_flag("VLLM_SM70_CHECKPOINT_CACHE_DROP", "1"),
-        ),
-        description="Deprecated alias of VLLM_SM70_CHECKPOINT_CACHE_DROP.",
-        category="deprecated",
-        declared_default="False",
-        effective_default="Same as VLLM_SM70_CHECKPOINT_CACHE_DROP.",
-        automatic_conditions=(),
-        acceleration_paths=(),
-        user_visible=False,
     ),
     "VLLM_SM70_QSA_REQUEST_SEGMENTS": env_var(
         lambda: bool(int(os.getenv("VLLM_SM70_QSA_REQUEST_SEGMENTS", "0"))),
@@ -7950,8 +7778,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
         declared_default="False",
         effective_default="False",
         automatic_conditions=(
-            "ReVolta sets '1' for AWQ/NVFP4 MTP or DFlash on detected direct "
-            "NVLink SM70 TP4. Workers must admit P2P and HC LL.",
+            "ReVolta sets '1' for AWQ/NVFP4 MTP or DFlash on a direct NVLink "
+            "SM70 TP4 mesh, detected or declared with "
+            "VLLM_SM70_INTERCONNECT=nvlink. The workers still check P2P for "
+            "the group and native peer atomics for HC LL.",
         ),
         acceleration_paths=("SM70 collectives",),
         user_visible=False,
@@ -7978,7 +7808,8 @@ environment_variables: dict[str, Callable[[], Any]] = {
             "all-peer IPC validation; pex bypasses topology but still requires "
             "fresh P2P and retains the PCIe payload/graph limits; nccl disables "
             "custom AR; nvlink forces the upstream fully-connected path but "
-            "still checks P2P. Auto preserves the legacy PCIe-switch switch; "
+            "still checks P2P, and takes the NVLink profile on local TP4. "
+            "Auto preserves the legacy PCIe-switch switch; "
             "explicit modes override it. disable-custom-all-reduce wins. "
             "Use an explicit mode for diagnostics or unavailable NVML; auto "
             "is the safe default. On PCIe-only SM70 TP2, auto and pex require "
@@ -12126,126 +11957,6 @@ environment_variables: dict[str, Callable[[], Any]] = {
         category="debug",
         declared_default="False",
         effective_default="False",
-        automatic_conditions=(),
-        acceleration_paths=("DFlash2 verifier",),
-        user_visible=False,
-    ),
-    "VLLM_DFLASH_DDTREE_DEBUG": env_var(
-        deprecated_env(
-            "VLLM_DFLASH_DDTREE_DEBUG",
-            "0.3.0",
-            "DDTree (speculative method dflash_ddtree) is retired.",
-            lambda: bool(int(os.getenv("VLLM_DFLASH_DDTREE_DEBUG", "0"))),
-        ),
-        description=(
-            "Deprecated with DDTree (removed in 0.2.0rc6). DFlash tree "
-            "verifier: debug. The consumer locations and unset defaults are "
-            "listed below."
-        ),
-        category="deprecated",
-        declared_default="False",
-        effective_default="False",
-        automatic_conditions=(),
-        acceleration_paths=("DFlash2 verifier",),
-        user_visible=False,
-    ),
-    "VLLM_DFLASH_DDTREE_ENABLE_HYBRID_TREE_STATE": env_var(
-        deprecated_env(
-            "VLLM_DFLASH_DDTREE_ENABLE_HYBRID_TREE_STATE",
-            "0.3.0",
-            "DDTree (speculative method dflash_ddtree) is retired.",
-            lambda: bool(
-                int(os.getenv("VLLM_DFLASH_DDTREE_ENABLE_HYBRID_TREE_STATE", "0"))
-            ),
-        ),
-        description=(
-            "Deprecated with DDTree (removed in 0.2.0rc6). DFlash tree "
-            "verifier: enable hybrid tree state. The consumer locations and "
-            "unset defaults are listed below."
-        ),
-        category="deprecated",
-        declared_default="False",
-        effective_default="False",
-        automatic_conditions=(),
-        acceleration_paths=("DFlash2 verifier",),
-        user_visible=False,
-    ),
-    "VLLM_DFLASH_DDTREE_FUSED_GDN": env_var(
-        deprecated_env(
-            "VLLM_DFLASH_DDTREE_FUSED_GDN",
-            "0.3.0",
-            "DDTree (speculative method dflash_ddtree) is retired.",
-            lambda: bool(int(os.getenv("VLLM_DFLASH_DDTREE_FUSED_GDN", "1"))),
-        ),
-        description=(
-            "Deprecated with DDTree (removed in 0.2.0rc6). DFlash tree "
-            "verifier: fused gdn. The consumer locations and unset defaults are "
-            "listed below."
-        ),
-        category="deprecated",
-        declared_default="True",
-        effective_default="True",
-        automatic_conditions=(),
-        acceleration_paths=("DFlash2 verifier",),
-        user_visible=False,
-    ),
-    "VLLM_DFLASH_DDTREE_TRITON_BRANCH_ATTN": env_var(
-        deprecated_env(
-            "VLLM_DFLASH_DDTREE_TRITON_BRANCH_ATTN",
-            "0.3.0",
-            "DDTree (speculative method dflash_ddtree) is retired.",
-            lambda: bool(int(os.getenv("VLLM_DFLASH_DDTREE_TRITON_BRANCH_ATTN", "1"))),
-        ),
-        description=(
-            "Deprecated with DDTree (removed in 0.2.0rc6). DFlash tree "
-            "verifier: triton branch attn. The consumer locations and unset "
-            "defaults are listed below."
-        ),
-        category="deprecated",
-        declared_default="True",
-        effective_default="True",
-        automatic_conditions=(),
-        acceleration_paths=("DFlash2 verifier",),
-        user_visible=False,
-    ),
-    "VLLM_DFLASH_DDTREE_TRITON_BRANCH_ATTN_STRICT": env_var(
-        deprecated_env(
-            "VLLM_DFLASH_DDTREE_TRITON_BRANCH_ATTN_STRICT",
-            "0.3.0",
-            "DDTree (speculative method dflash_ddtree) is retired.",
-            lambda: bool(
-                int(os.getenv("VLLM_DFLASH_DDTREE_TRITON_BRANCH_ATTN_STRICT", "0"))
-            ),
-        ),
-        description=(
-            "Deprecated with DDTree (removed in 0.2.0rc6). DFlash tree "
-            "verifier: triton branch attn strict. The consumer locations and "
-            "unset defaults are listed below."
-        ),
-        category="deprecated",
-        declared_default="False",
-        effective_default="False",
-        automatic_conditions=(),
-        acceleration_paths=("DFlash2 verifier",),
-        user_visible=False,
-    ),
-    "VLLM_DFLASH_DDTREE_COMPACT_DRAFTER_CONTEXT": env_var(
-        deprecated_env(
-            "VLLM_DFLASH_DDTREE_COMPACT_DRAFTER_CONTEXT",
-            "0.3.0",
-            "DDTree (speculative method dflash_ddtree) is retired.",
-            lambda: bool(
-                int(os.getenv("VLLM_DFLASH_DDTREE_COMPACT_DRAFTER_CONTEXT", "1"))
-            ),
-        ),
-        description=(
-            "Deprecated with DDTree (removed in 0.2.0rc6). DFlash tree "
-            "verifier: compact drafter context. The consumer locations and "
-            "unset defaults are listed below."
-        ),
-        category="deprecated",
-        declared_default="True",
-        effective_default="True",
         automatic_conditions=(),
         acceleration_paths=("DFlash2 verifier",),
         user_visible=False,
@@ -16595,7 +16306,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
         user_visible=True,
     ),
     "VLLM_SM70_CHECKPOINT_CACHE_DROP": env_var(
-        _promoted_flag("VLLM_SM70_CHECKPOINT_CACHE_DROP", "1"),
+        lambda: os.getenv("VLLM_SM70_CHECKPOINT_CACHE_DROP", "1") == "1",
         description=(
             "Startup-only checkpoint page-cache advice in GPU workers. After "
             "all ranks finish main and draft loading, advise DONTNEED on "
@@ -16607,9 +16318,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
         ),
         category="configuration",
         declared_default="True",
-        effective_default=(
-            "True; REVOLTA_RESEARCH_CHECKPOINT_CACHE_DROP also controls it until 0.3.0."
-        ),
+        effective_default="True",
         automatic_conditions=(),
         acceleration_paths=("Checkpoint loading (startup, GPU worker)",),
         user_visible=True,
@@ -17011,879 +16720,6 @@ environment_variables: dict[str, Callable[[], Any]] = {
         acceleration_paths=(),
         user_visible=True,
     ),
-    "VLLM_DFLASH_DDTREE_ATTN_COMPACT_BATCH": env_var(
-        deprecated_env(
-            "VLLM_DFLASH_DDTREE_ATTN_COMPACT_BATCH",
-            "0.3.0",
-            "DDTree (speculative method dflash_ddtree) is retired.",
-            lambda: os.getenv("VLLM_DFLASH_DDTREE_ATTN_COMPACT_BATCH"),
-        ),
-        description=(
-            "Deprecated with DDTree (removed in 0.2.0rc6). DFlash tree "
-            "verifier: attn compact batch. The consumer locations and unset "
-            "defaults are listed below."
-        ),
-        category="deprecated",
-        declared_default="None",
-        effective_default=("None"),
-        automatic_conditions=(
-            (
-                "'0' at vllm/v1/worker/gpu_model_runner.py:_compact_ddtree_accepte"
-                "d_attention_kv"
-            ),
-        ),
-        acceleration_paths=("DFlash2 verifier",),
-        user_visible=False,
-    ),
-    "VLLM_DFLASH_DDTREE_CONV_KERNEL": env_var(
-        deprecated_env(
-            "VLLM_DFLASH_DDTREE_CONV_KERNEL",
-            "0.3.0",
-            "DDTree (speculative method dflash_ddtree) is retired.",
-            lambda: os.getenv("VLLM_DFLASH_DDTREE_CONV_KERNEL"),
-        ),
-        description=(
-            "Deprecated with DDTree (removed in 0.2.0rc6). Select the "
-            "convolution implementation used by the DFlash tree verifier."
-        ),
-        category="deprecated",
-        declared_default="None",
-        effective_default=("None"),
-        automatic_conditions=(
-            (
-                "'0' at vllm/model_executor/layers/mamba/gdn/qwen_gdn_linear_attn."
-                "py:_dflash_ddtree_conv_kernel_enabled"
-            ),
-        ),
-        acceleration_paths=("DFlash2 verifier",),
-        user_visible=False,
-    ),
-    "VLLM_DFLASH_DDTREE_DISABLE_GDN_FAST_BUILD": env_var(
-        deprecated_env(
-            "VLLM_DFLASH_DDTREE_DISABLE_GDN_FAST_BUILD",
-            "0.3.0",
-            "DDTree (speculative method dflash_ddtree) is retired.",
-            lambda: os.getenv("VLLM_DFLASH_DDTREE_DISABLE_GDN_FAST_BUILD"),
-        ),
-        description=(
-            "Deprecated with DDTree (removed in 0.2.0rc6). DFlash tree "
-            "verifier: disable gdn fast build. The consumer locations and unset "
-            "defaults are listed below."
-        ),
-        category="deprecated",
-        declared_default="None",
-        effective_default=("None"),
-        automatic_conditions=(
-            (
-                "'0' at vllm/v1/attention/backends/gdn_attn.py:_dflash_ddtree_gdn_"
-                "fast_build_enabled"
-            ),
-        ),
-        acceleration_paths=("DFlash2 verifier",),
-        user_visible=False,
-    ),
-    "VLLM_DFLASH_DDTREE_DISABLE_GDN_FAST_BUILD_CACHE": env_var(
-        deprecated_env(
-            "VLLM_DFLASH_DDTREE_DISABLE_GDN_FAST_BUILD_CACHE",
-            "0.3.0",
-            "DDTree (speculative method dflash_ddtree) is retired.",
-            lambda: os.getenv("VLLM_DFLASH_DDTREE_DISABLE_GDN_FAST_BUILD_CACHE"),
-        ),
-        description=(
-            "Deprecated with DDTree (removed in 0.2.0rc6). DFlash tree "
-            "verifier: disable gdn fast build cache. The consumer locations and "
-            "unset defaults are listed below."
-        ),
-        category="deprecated",
-        declared_default="None",
-        effective_default=("None"),
-        automatic_conditions=(
-            (
-                "'0' at vllm/v1/attention/backends/gdn_attn.py:_dflash_ddtree_gdn_"
-                "fast_build_cache_enabled"
-            ),
-        ),
-        acceleration_paths=("DFlash2 verifier",),
-        user_visible=False,
-    ),
-    "VLLM_DFLASH_DDTREE_ENABLE_GDN_FAST_BUILD": env_var(
-        deprecated_env(
-            "VLLM_DFLASH_DDTREE_ENABLE_GDN_FAST_BUILD",
-            "0.3.0",
-            "DDTree (speculative method dflash_ddtree) is retired.",
-            lambda: os.getenv("VLLM_DFLASH_DDTREE_ENABLE_GDN_FAST_BUILD"),
-        ),
-        description=(
-            "Deprecated with DDTree (removed in 0.2.0rc6). DFlash tree "
-            "verifier: enable gdn fast build. The consumer locations and unset "
-            "defaults are listed below."
-        ),
-        category="deprecated",
-        declared_default="None",
-        effective_default=("None"),
-        automatic_conditions=(
-            (
-                "'0' at vllm/v1/attention/backends/gdn_attn.py:_dflash_ddtree_gdn_"
-                "fast_build_enabled"
-            ),
-        ),
-        acceleration_paths=("DFlash2 verifier",),
-        user_visible=False,
-    ),
-    "VLLM_DFLASH_DDTREE_ENABLE_GDN_FAST_BUILD_CACHE": env_var(
-        deprecated_env(
-            "VLLM_DFLASH_DDTREE_ENABLE_GDN_FAST_BUILD_CACHE",
-            "0.3.0",
-            "DDTree (speculative method dflash_ddtree) is retired.",
-            lambda: os.getenv("VLLM_DFLASH_DDTREE_ENABLE_GDN_FAST_BUILD_CACHE"),
-        ),
-        description=(
-            "Deprecated with DDTree (removed in 0.2.0rc6). DFlash tree "
-            "verifier: enable gdn fast build cache. The consumer locations and "
-            "unset defaults are listed below."
-        ),
-        category="deprecated",
-        declared_default="None",
-        effective_default=("None"),
-        automatic_conditions=(
-            (
-                "'0' at vllm/v1/attention/backends/gdn_attn.py:_dflash_ddtree_gdn_"
-                "fast_build_cache_enabled"
-            ),
-        ),
-        acceleration_paths=("DFlash2 verifier",),
-        user_visible=False,
-    ),
-    "VLLM_DFLASH_DDTREE_ENGINE_PROFILE": env_var(
-        deprecated_env(
-            "VLLM_DFLASH_DDTREE_ENGINE_PROFILE",
-            "0.3.0",
-            "DDTree (speculative method dflash_ddtree) is retired.",
-            lambda: os.getenv("VLLM_DFLASH_DDTREE_ENGINE_PROFILE"),
-        ),
-        description=(
-            "Deprecated with DDTree (removed in 0.2.0rc6). DFlash tree "
-            "verifier: engine profile. The consumer locations and unset "
-            "defaults are listed below."
-        ),
-        category="deprecated",
-        declared_default="None",
-        effective_default=("None"),
-        automatic_conditions=(
-            "'0' at vllm/v1/engine/core.py:step",
-            "'0' at vllm/v1/engine/core.py:post_step",
-        ),
-        acceleration_paths=("DFlash2 verifier",),
-        user_visible=False,
-    ),
-    "VLLM_DFLASH_DDTREE_FAST_BUILD_DEBUG": env_var(
-        deprecated_env(
-            "VLLM_DFLASH_DDTREE_FAST_BUILD_DEBUG",
-            "0.3.0",
-            "DDTree (speculative method dflash_ddtree) is retired.",
-            lambda: os.getenv("VLLM_DFLASH_DDTREE_FAST_BUILD_DEBUG"),
-        ),
-        description=(
-            "Deprecated with DDTree (removed in 0.2.0rc6). DFlash tree "
-            "verifier: fast build debug. The consumer locations and unset "
-            "defaults are listed below."
-        ),
-        category="deprecated",
-        declared_default="None",
-        effective_default=("None"),
-        automatic_conditions=("'0' at vllm/v1/attention/backends/gdn_attn.py:_miss",),
-        acceleration_paths=("DFlash2 verifier",),
-        user_visible=False,
-    ),
-    "VLLM_DFLASH_DDTREE_FORCE_MAMBA_COMPACT": env_var(
-        deprecated_env(
-            "VLLM_DFLASH_DDTREE_FORCE_MAMBA_COMPACT",
-            "0.3.0",
-            "DDTree (speculative method dflash_ddtree) is retired.",
-            lambda: os.getenv("VLLM_DFLASH_DDTREE_FORCE_MAMBA_COMPACT"),
-        ),
-        description=(
-            "Deprecated with DDTree (removed in 0.2.0rc6). DFlash tree "
-            "verifier: force mamba compact. The consumer locations and unset "
-            "defaults are listed below."
-        ),
-        category="deprecated",
-        declared_default="None",
-        effective_default=("None"),
-        automatic_conditions=(
-            (
-                "'0' at vllm/v1/worker/gpu_model_runner.py:_compact_ddtree_accepte"
-                "d_mamba_state"
-            ),
-        ),
-        acceleration_paths=("DFlash2 verifier",),
-        user_visible=False,
-    ),
-    "VLLM_DFLASH_DDTREE_GDN_FAST_BUILD_TRITON": env_var(
-        deprecated_env(
-            "VLLM_DFLASH_DDTREE_GDN_FAST_BUILD_TRITON",
-            "0.3.0",
-            "DDTree (speculative method dflash_ddtree) is retired.",
-            lambda: os.getenv("VLLM_DFLASH_DDTREE_GDN_FAST_BUILD_TRITON"),
-        ),
-        description=(
-            "Deprecated with DDTree (removed in 0.2.0rc6). DFlash tree "
-            "verifier: gdn fast build triton. The consumer locations and unset "
-            "defaults are listed below."
-        ),
-        category="deprecated",
-        declared_default="None",
-        effective_default=("None"),
-        automatic_conditions=(
-            (
-                "'1' at vllm/v1/attention/backends/gdn_attn.py:_dflash_ddtree_gdn_"
-                "fast_build_triton_enabled"
-            ),
-        ),
-        acceleration_paths=("DFlash2 verifier",),
-        user_visible=False,
-    ),
-    "VLLM_DFLASH_DDTREE_GDN_SHARED_COMMON": env_var(
-        deprecated_env(
-            "VLLM_DFLASH_DDTREE_GDN_SHARED_COMMON",
-            "0.3.0",
-            "DDTree (speculative method dflash_ddtree) is retired.",
-            lambda: os.getenv("VLLM_DFLASH_DDTREE_GDN_SHARED_COMMON"),
-        ),
-        description=(
-            "Deprecated with DDTree (removed in 0.2.0rc6). DFlash tree "
-            "verifier: gdn shared common. The consumer locations and unset "
-            "defaults are listed below."
-        ),
-        category="deprecated",
-        declared_default="None",
-        effective_default=("None"),
-        automatic_conditions=(
-            (
-                "'1' at vllm/v1/attention/backends/gdn_attn.py:_dflash_ddtree_gdn_"
-                "shared_common_enabled"
-            ),
-        ),
-        acceleration_paths=("DFlash2 verifier",),
-        user_visible=False,
-    ),
-    "VLLM_DFLASH_DDTREE_GPU_SAMPLER": env_var(
-        deprecated_env(
-            "VLLM_DFLASH_DDTREE_GPU_SAMPLER",
-            "0.3.0",
-            "DDTree (speculative method dflash_ddtree) is retired.",
-            lambda: os.getenv("VLLM_DFLASH_DDTREE_GPU_SAMPLER"),
-        ),
-        description=(
-            "Deprecated with DDTree (removed in 0.2.0rc6). DFlash tree "
-            "verifier: gpu sampler. The consumer locations and unset defaults "
-            "are listed below."
-        ),
-        category="deprecated",
-        declared_default="None",
-        effective_default=("None"),
-        automatic_conditions=(
-            ("'1' at vllm/v1/worker/gpu_model_runner.py:_warmup_sm70_aux_kernels"),
-            "'1' at vllm/v1/worker/gpu_model_runner.py:_sample",
-        ),
-        acceleration_paths=("DFlash2 verifier",),
-        user_visible=False,
-    ),
-    "VLLM_DFLASH_DDTREE_LINEAR_GDN": env_var(
-        deprecated_env(
-            "VLLM_DFLASH_DDTREE_LINEAR_GDN",
-            "0.3.0",
-            "DDTree (speculative method dflash_ddtree) is retired.",
-            lambda: os.getenv("VLLM_DFLASH_DDTREE_LINEAR_GDN"),
-        ),
-        description=(
-            "Deprecated with DDTree (removed in 0.2.0rc6). DFlash tree "
-            "verifier: linear gdn. The consumer locations and unset defaults "
-            "are listed below."
-        ),
-        category="deprecated",
-        declared_default="None",
-        effective_default=("None"),
-        automatic_conditions=(
-            (
-                "'0' at vllm/model_executor/layers/mamba/gdn/qwen_gdn_linear_attn."
-                "py:_dflash_ddtree_linear_gdn_enabled"
-            ),
-        ),
-        acceleration_paths=("DFlash2 verifier",),
-        user_visible=False,
-    ),
-    "VLLM_DFLASH_DDTREE_MAMBA_COMPACT_BATCH": env_var(
-        deprecated_env(
-            "VLLM_DFLASH_DDTREE_MAMBA_COMPACT_BATCH",
-            "0.3.0",
-            "DDTree (speculative method dflash_ddtree) is retired.",
-            lambda: os.getenv("VLLM_DFLASH_DDTREE_MAMBA_COMPACT_BATCH"),
-        ),
-        description=(
-            "Deprecated with DDTree (removed in 0.2.0rc6). DFlash tree "
-            "verifier: mamba compact batch. The consumer locations and unset "
-            "defaults are listed below."
-        ),
-        category="deprecated",
-        declared_default="None",
-        effective_default=("None"),
-        automatic_conditions=(
-            (
-                "'1' at vllm/v1/worker/gpu_model_runner.py:_compact_ddtree_accepte"
-                "d_mamba_state"
-            ),
-        ),
-        acceleration_paths=("DFlash2 verifier",),
-        user_visible=False,
-    ),
-    "VLLM_DFLASH_DDTREE_METADATA_PROFILE": env_var(
-        deprecated_env(
-            "VLLM_DFLASH_DDTREE_METADATA_PROFILE",
-            "0.3.0",
-            "DDTree (speculative method dflash_ddtree) is retired.",
-            lambda: os.getenv("VLLM_DFLASH_DDTREE_METADATA_PROFILE"),
-        ),
-        description=(
-            "Deprecated with DDTree (removed in 0.2.0rc6). DFlash tree "
-            "verifier: metadata profile. The consumer locations and unset "
-            "defaults are listed below."
-        ),
-        category="deprecated",
-        declared_default="None",
-        effective_default=("None"),
-        automatic_conditions=(
-            (
-                "'0' at vllm/v1/worker/gpu_model_runner.py:_dflash_ddtree_metadata"
-                "_profile_enabled"
-            ),
-            (
-                "'0' at vllm/v1/attention/backends/gdn_attn.py:_dflash_ddtree_meta"
-                "data_profile_enabled"
-            ),
-        ),
-        acceleration_paths=("DFlash2 verifier",),
-        user_visible=False,
-    ),
-    "VLLM_DFLASH_DDTREE_PATH_PROBE": env_var(
-        deprecated_env(
-            "VLLM_DFLASH_DDTREE_PATH_PROBE",
-            "0.3.0",
-            "DDTree (speculative method dflash_ddtree) is retired.",
-            lambda: os.getenv("VLLM_DFLASH_DDTREE_PATH_PROBE"),
-        ),
-        description=(
-            "Deprecated with DDTree (removed in 0.2.0rc6). DFlash tree "
-            "verifier: path probe. The consumer locations and unset defaults "
-            "are listed below."
-        ),
-        category="deprecated",
-        declared_default="None",
-        effective_default=("None"),
-        automatic_conditions=(
-            (
-                "'0' at vllm/model_executor/layers/mamba/gdn/qwen_gdn_linear_attn."
-                "py:_dflash_ddtree_path_probe_enabled"
-            ),
-        ),
-        acceleration_paths=("DFlash2 verifier",),
-        user_visible=False,
-    ),
-    "VLLM_DFLASH_DDTREE_PATH_PROBE_LAYER": env_var(
-        deprecated_env(
-            "VLLM_DFLASH_DDTREE_PATH_PROBE_LAYER",
-            "0.3.0",
-            "DDTree (speculative method dflash_ddtree) is retired.",
-            lambda: os.getenv("VLLM_DFLASH_DDTREE_PATH_PROBE_LAYER"),
-        ),
-        description=(
-            "Deprecated with DDTree (removed in 0.2.0rc6). DFlash tree "
-            "verifier: path probe layer. The consumer locations and unset "
-            "defaults are listed below."
-        ),
-        category="deprecated",
-        declared_default="None",
-        effective_default=("None"),
-        automatic_conditions=(
-            (
-                "'language_model.model.layers.0.linear_attn' at vllm/model_executo"
-                "r/layers/mamba/gdn/qwen_gdn_linear_attn.py:_dflash_ddtree_path_pr"
-                "obe_layer_matches"
-            ),
-        ),
-        acceleration_paths=("DFlash2 verifier",),
-        user_visible=False,
-    ),
-    "VLLM_DFLASH_DDTREE_PATH_PROBE_MAX_REPORTS": env_var(
-        deprecated_env(
-            "VLLM_DFLASH_DDTREE_PATH_PROBE_MAX_REPORTS",
-            "0.3.0",
-            "DDTree (speculative method dflash_ddtree) is retired.",
-            lambda: os.getenv("VLLM_DFLASH_DDTREE_PATH_PROBE_MAX_REPORTS"),
-        ),
-        description=(
-            "Deprecated with DDTree (removed in 0.2.0rc6). DFlash tree "
-            "verifier: path probe max reports. The consumer locations and unset "
-            "defaults are listed below."
-        ),
-        category="deprecated",
-        declared_default="None",
-        effective_default=("None"),
-        automatic_conditions=(
-            (
-                "'32' at vllm/model_executor/layers/mamba/gdn/qwen_gdn_linear_attn"
-                ".py:_dflash_ddtree_path_probe_max_reports"
-            ),
-        ),
-        acceleration_paths=("DFlash2 verifier",),
-        user_visible=False,
-    ),
-    "VLLM_DFLASH_DDTREE_PATH_PROBE_NODE_LIMIT": env_var(
-        deprecated_env(
-            "VLLM_DFLASH_DDTREE_PATH_PROBE_NODE_LIMIT",
-            "0.3.0",
-            "DDTree (speculative method dflash_ddtree) is retired.",
-            lambda: os.getenv("VLLM_DFLASH_DDTREE_PATH_PROBE_NODE_LIMIT"),
-        ),
-        description=(
-            "Deprecated with DDTree (removed in 0.2.0rc6). DFlash tree "
-            "verifier: path probe node limit. The consumer locations and unset "
-            "defaults are listed below."
-        ),
-        category="deprecated",
-        declared_default="None",
-        effective_default=("None"),
-        automatic_conditions=(
-            (
-                "'16' at vllm/model_executor/layers/mamba/gdn/qwen_gdn_linear_attn"
-                ".py:_dflash_ddtree_path_probe_node_limit"
-            ),
-        ),
-        acceleration_paths=("DFlash2 verifier",),
-        user_visible=False,
-    ),
-    "VLLM_DFLASH_DDTREE_PROFILE": env_var(
-        deprecated_env(
-            "VLLM_DFLASH_DDTREE_PROFILE",
-            "0.3.0",
-            "DDTree (speculative method dflash_ddtree) is retired.",
-            lambda: os.getenv("VLLM_DFLASH_DDTREE_PROFILE"),
-        ),
-        description=(
-            "Deprecated with DDTree (removed in 0.2.0rc6). DFlash tree "
-            "verifier: profile. The consumer locations and unset defaults are "
-            "listed below."
-        ),
-        category="deprecated",
-        declared_default="None",
-        effective_default=("None"),
-        automatic_conditions=(
-            (
-                "'0' at "
-                "vllm/v1/worker/gpu_model_runner.py:_dflash_ddtree_profile_enabled"
-            ),
-        ),
-        acceleration_paths=("DFlash2 verifier",),
-        user_visible=False,
-    ),
-    "VLLM_DFLASH_DDTREE_QLA_GDN": env_var(
-        deprecated_env(
-            "VLLM_DFLASH_DDTREE_QLA_GDN",
-            "0.3.0",
-            "DDTree (speculative method dflash_ddtree) is retired.",
-            lambda: os.getenv("VLLM_DFLASH_DDTREE_QLA_GDN"),
-        ),
-        description=(
-            "Deprecated with DDTree (removed in 0.2.0rc6). DFlash tree "
-            "verifier: qla gdn. The consumer locations and unset defaults are "
-            "listed below."
-        ),
-        category="deprecated",
-        declared_default="None",
-        effective_default=("None"),
-        automatic_conditions=(
-            (
-                "'0' at vllm/model_executor/layers/mamba/gdn/qwen_gdn_linear_attn."
-                "py:_dflash_ddtree_qla_gdn_enabled"
-            ),
-        ),
-        acceleration_paths=("DFlash2 verifier",),
-        user_visible=False,
-    ),
-    "VLLM_DFLASH_DDTREE_SERIAL_GDN": env_var(
-        deprecated_env(
-            "VLLM_DFLASH_DDTREE_SERIAL_GDN",
-            "0.3.0",
-            "DDTree (speculative method dflash_ddtree) is retired.",
-            lambda: os.getenv("VLLM_DFLASH_DDTREE_SERIAL_GDN"),
-        ),
-        description=(
-            "Deprecated with DDTree (removed in 0.2.0rc6). DFlash tree "
-            "verifier: serial gdn. The consumer locations and unset defaults "
-            "are listed below."
-        ),
-        category="deprecated",
-        declared_default="None",
-        effective_default=("None"),
-        automatic_conditions=(
-            (
-                "'0' at vllm/model_executor/layers/mamba/gdn/qwen_gdn_linear_attn."
-                "py:_dflash_ddtree_serial_gdn_enabled"
-            ),
-        ),
-        acceleration_paths=("DFlash2 verifier",),
-        user_visible=False,
-    ),
-    "VLLM_DFLASH_DDTREE_SKIP_MAMBA_COMPACT": env_var(
-        deprecated_env(
-            "VLLM_DFLASH_DDTREE_SKIP_MAMBA_COMPACT",
-            "0.3.0",
-            "DDTree (speculative method dflash_ddtree) is retired.",
-            lambda: os.getenv("VLLM_DFLASH_DDTREE_SKIP_MAMBA_COMPACT"),
-        ),
-        description=(
-            "Deprecated with DDTree (removed in 0.2.0rc6). DFlash tree "
-            "verifier: skip mamba compact. The consumer locations and unset "
-            "defaults are listed below."
-        ),
-        category="deprecated",
-        declared_default="None",
-        effective_default=("None"),
-        automatic_conditions=(
-            (
-                "'0' at vllm/v1/worker/gpu_model_runner.py:_compact_ddtree_accepte"
-                "d_mamba_state"
-            ),
-        ),
-        acceleration_paths=("DFlash2 verifier",),
-        user_visible=False,
-    ),
-    "VLLM_DFLASH_DDTREE_STOCHASTIC_TOPK_LOGITS": env_var(
-        deprecated_env(
-            "VLLM_DFLASH_DDTREE_STOCHASTIC_TOPK_LOGITS",
-            "0.3.0",
-            "DDTree (speculative method dflash_ddtree) is retired.",
-            lambda: os.getenv("VLLM_DFLASH_DDTREE_STOCHASTIC_TOPK_LOGITS"),
-        ),
-        description=(
-            "Deprecated with DDTree (removed in 0.2.0rc6). Select stochastic "
-            "top-k logits in the DFlash tree sampler."
-        ),
-        category="deprecated",
-        declared_default="None",
-        effective_default=("None"),
-        automatic_conditions=(
-            (
-                "'0' at vllm/v1/worker/gpu_model_runner.py:_can_use_ddtree_stochas"
-                "tic_topk_tokens"
-            ),
-        ),
-        acceleration_paths=("DFlash2 verifier",),
-        user_visible=False,
-    ),
-    "VLLM_DFLASH_DDTREE_TARGET_FORWARD_NVTX": env_var(
-        deprecated_env(
-            "VLLM_DFLASH_DDTREE_TARGET_FORWARD_NVTX",
-            "0.3.0",
-            "DDTree (speculative method dflash_ddtree) is retired.",
-            lambda: os.getenv("VLLM_DFLASH_DDTREE_TARGET_FORWARD_NVTX"),
-        ),
-        description=(
-            "Deprecated with DDTree (removed in 0.2.0rc6). DFlash tree "
-            "verifier: target forward nvtx. The consumer locations and unset "
-            "defaults are listed below."
-        ),
-        category="deprecated",
-        declared_default="None",
-        effective_default=("None"),
-        automatic_conditions=(
-            (
-                "'0' at vllm/v1/worker/gpu_model_runner.py:_dflash_ddtree_target_f"
-                "orward_nvtx_enabled"
-            ),
-        ),
-        acceleration_paths=("DFlash2 verifier",),
-        user_visible=False,
-    ),
-    "VLLM_DFLASH_DDTREE_TARGET_FORWARD_PROFILER_STEP": env_var(
-        deprecated_env(
-            "VLLM_DFLASH_DDTREE_TARGET_FORWARD_PROFILER_STEP",
-            "0.3.0",
-            "DDTree (speculative method dflash_ddtree) is retired.",
-            lambda: os.getenv("VLLM_DFLASH_DDTREE_TARGET_FORWARD_PROFILER_STEP"),
-        ),
-        description=(
-            "Deprecated with DDTree (removed in 0.2.0rc6). DFlash tree "
-            "verifier: target forward profiler step. The consumer locations and "
-            "unset defaults are listed below."
-        ),
-        category="deprecated",
-        declared_default="None",
-        effective_default=("None"),
-        automatic_conditions=(
-            (
-                "'0' at vllm/v1/worker/gpu_model_runner.py:_dflash_ddtree_target_f"
-                "orward_profiler_step"
-            ),
-        ),
-        acceleration_paths=("DFlash2 verifier",),
-        user_visible=False,
-    ),
-    "VLLM_DFLASH_DDTREE_TRACE_JSONL": env_var(
-        deprecated_env(
-            "VLLM_DFLASH_DDTREE_TRACE_JSONL",
-            "0.3.0",
-            "DDTree (speculative method dflash_ddtree) is retired.",
-            lambda: os.getenv("VLLM_DFLASH_DDTREE_TRACE_JSONL"),
-        ),
-        description=(
-            "Deprecated with DDTree (removed in 0.2.0rc6). DFlash tree "
-            "verifier: trace jsonl. The consumer locations and unset defaults "
-            "are listed below."
-        ),
-        category="deprecated",
-        declared_default="None",
-        effective_default=("None"),
-        automatic_conditions=(
-            "None at vllm/v1/spec_decode/ddtree_sampler.py:_ddtree_trace_path",
-            "None at vllm/v1/worker/mamba_utils.py:_ddtree_trace_path",
-            ("None at vllm/v1/worker/gpu_model_runner.py:_dflash_ddtree_trace_path"),
-            (
-                "None at "
-                "vllm/v1/attention/backends/flash_attn_v100.py:_ddtree_trace_event"
-            ),
-            (
-                "None at vllm/v1/attention/backends/flash_attn_v100.py:_ddtree_tra"
-                "ce_enabled"
-            ),
-            "None at vllm/v1/attention/backends/gdn_attn.py:_ddtree_trace_path",
-        ),
-        acceleration_paths=("DFlash2 verifier",),
-        user_visible=False,
-    ),
-    "VLLM_DFLASH_DDTREE_TRACE_KV_CACHE_DIFF": env_var(
-        deprecated_env(
-            "VLLM_DFLASH_DDTREE_TRACE_KV_CACHE_DIFF",
-            "0.3.0",
-            "DDTree (speculative method dflash_ddtree) is retired.",
-            lambda: os.getenv("VLLM_DFLASH_DDTREE_TRACE_KV_CACHE_DIFF"),
-        ),
-        description=(
-            "Deprecated with DDTree (removed in 0.2.0rc6). DFlash tree "
-            "verifier: trace kv cache diff. The consumer locations and unset "
-            "defaults are listed below."
-        ),
-        category="deprecated",
-        declared_default="None",
-        effective_default=("None"),
-        automatic_conditions=(
-            (
-                "'0' at vllm/v1/attention/backends/flash_attn_v100.py:_flash_v100_"
-                "ddtree_small_query_prefill_dense"
-            ),
-        ),
-        acceleration_paths=("DFlash2 verifier",),
-        user_visible=False,
-    ),
-    "VLLM_DFLASH_DDTREE_TRITON_SAMPLER": env_var(
-        deprecated_env(
-            "VLLM_DFLASH_DDTREE_TRITON_SAMPLER",
-            "0.3.0",
-            "DDTree (speculative method dflash_ddtree) is retired.",
-            lambda: os.getenv("VLLM_DFLASH_DDTREE_TRITON_SAMPLER"),
-        ),
-        description=(
-            "Deprecated with DDTree (removed in 0.2.0rc6). DFlash tree "
-            "verifier: triton sampler. The consumer locations and unset "
-            "defaults are listed below."
-        ),
-        category="deprecated",
-        declared_default="None",
-        effective_default=("None"),
-        automatic_conditions=(
-            (
-                "'1' at vllm/v1/spec_decode/ddtree_sampler.py:warmup_ddtree_single"
-                "_top_token_sampler"
-            ),
-            (
-                "'1' at vllm/v1/spec_decode/ddtree_sampler.py:greedy_sample_ddtree"
-                "_payloads_from_top_tokens_gpu"
-            ),
-        ),
-        acceleration_paths=("DFlash2 verifier",),
-        user_visible=False,
-    ),
-    "VLLM_DFLASH_DDTREE_VERIFY_ROW_TRACE": env_var(
-        deprecated_env(
-            "VLLM_DFLASH_DDTREE_VERIFY_ROW_TRACE",
-            "0.3.0",
-            "DDTree (speculative method dflash_ddtree) is retired.",
-            lambda: os.getenv("VLLM_DFLASH_DDTREE_VERIFY_ROW_TRACE"),
-        ),
-        description=(
-            "Deprecated with DDTree (removed in 0.2.0rc6). DFlash tree "
-            "verifier: verify row trace. The consumer locations and unset "
-            "defaults are listed below."
-        ),
-        category="deprecated",
-        declared_default="None",
-        effective_default=("None"),
-        automatic_conditions=(
-            (
-                "'0' at vllm/v1/spec_decode/ddtree_sampler.py:_ddtree_verify_row_t"
-                "race_enabled"
-            ),
-            (
-                "'0' at vllm/v1/worker/gpu_model_runner.py:_dflash_ddtree_verify_r"
-                "ow_trace_enabled"
-            ),
-        ),
-        acceleration_paths=("DFlash2 verifier",),
-        user_visible=False,
-    ),
-    "VLLM_DFLASH_DDTREE_VERIFY_ROW_TRACE_CONTEXT": env_var(
-        deprecated_env(
-            "VLLM_DFLASH_DDTREE_VERIFY_ROW_TRACE_CONTEXT",
-            "0.3.0",
-            "DDTree (speculative method dflash_ddtree) is retired.",
-            lambda: os.getenv("VLLM_DFLASH_DDTREE_VERIFY_ROW_TRACE_CONTEXT"),
-        ),
-        description=(
-            "Deprecated with DDTree (removed in 0.2.0rc6). DFlash tree "
-            "verifier: verify row trace context. The consumer locations and "
-            "unset defaults are listed below."
-        ),
-        category="deprecated",
-        declared_default="None",
-        effective_default=("None"),
-        automatic_conditions=(
-            (
-                "'128' at vllm/v1/worker/gpu_model_runner.py:_dflash_ddtree_verify"
-                "_row_trace_context_limit"
-            ),
-        ),
-        acceleration_paths=("DFlash2 verifier",),
-        user_visible=False,
-    ),
-    "VLLM_DFLASH_DDTREE_VERIFY_ROW_TRACE_TOPK": env_var(
-        deprecated_env(
-            "VLLM_DFLASH_DDTREE_VERIFY_ROW_TRACE_TOPK",
-            "0.3.0",
-            "DDTree (speculative method dflash_ddtree) is retired.",
-            lambda: os.getenv("VLLM_DFLASH_DDTREE_VERIFY_ROW_TRACE_TOPK"),
-        ),
-        description=(
-            "Deprecated with DDTree (removed in 0.2.0rc6). DFlash tree "
-            "verifier: verify row trace topk. The consumer locations and unset "
-            "defaults are listed below."
-        ),
-        category="deprecated",
-        declared_default="None",
-        effective_default=("None"),
-        automatic_conditions=(
-            (
-                "'8' at vllm/v1/spec_decode/ddtree_sampler.py:_ddtree_verify_row_t"
-                "race_topk"
-            ),
-        ),
-        acceleration_paths=("DFlash2 verifier",),
-        user_visible=False,
-    ),
-    "VLLM_DFLASH_DDTREE_WORKER_PROFILE": env_var(
-        deprecated_env(
-            "VLLM_DFLASH_DDTREE_WORKER_PROFILE",
-            "0.3.0",
-            "DDTree (speculative method dflash_ddtree) is retired.",
-            lambda: os.getenv("VLLM_DFLASH_DDTREE_WORKER_PROFILE"),
-        ),
-        description=(
-            "Deprecated with DDTree (removed in 0.2.0rc6). DFlash tree "
-            "verifier: worker profile. The consumer locations and unset "
-            "defaults are listed below."
-        ),
-        category="deprecated",
-        declared_default="None",
-        effective_default=("None"),
-        automatic_conditions=(
-            (
-                "'0' at vllm/model_executor/layers/logits_processor.py:_ddtree_wor"
-                "ker_profile_enabled"
-            ),
-            (
-                "'0' at vllm/v1/spec_decode/ddtree_sampler.py:_ddtree_worker_profi"
-                "le_enabled"
-            ),
-            ("'0' at vllm/v1/spec_decode/dflash.py:_ddtree_worker_profile_enabled"),
-            (
-                "'0' at vllm/v1/spec_decode/ddtree_payload.py:build_ddtree_payload"
-                "s_from_logits"
-            ),
-            (
-                "'0' at vllm/v1/spec_decode/ddtree_payload.py:build_ddtree_payload"
-                "s_from_topk"
-            ),
-            (
-                "'0' at vllm/v1/spec_decode/llm_base_proposer.py:_dflash_ddtree_wo"
-                "rker_profile_enabled"
-            ),
-            (
-                "'0' at vllm/v1/worker/gpu_model_runner.py:_dflash_ddtree_worker_p"
-                "rofile_enabled"
-            ),
-            (
-                "'0' at vllm/v1/attention/backends/flash_attn_v100.py:_dflash_ddtr"
-                "ee_worker_profile_enabled"
-            ),
-        ),
-        acceleration_paths=("DFlash2 verifier",),
-        user_visible=False,
-    ),
-    "VLLM_DFLASH_DEBUG_COORD_TRACE": env_var(
-        deprecated_env(
-            "VLLM_DFLASH_DEBUG_COORD_TRACE",
-            "0.3.0",
-            "glm5next is outside the supported models; the switch goes away with it.",
-            lambda: os.getenv("VLLM_DFLASH_DEBUG_COORD_TRACE"),
-        ),
-        description=(
-            "Deprecated (removed in 0.2.0rc6): coordinate trace of the glm5next "
-            "sparse indexer (kpool). "
-            "Only the glm5next model reads it, and glm5next is not a "
-            "supported model."
-        ),
-        category="deprecated",
-        declared_default="None",
-        effective_default=("None"),
-        automatic_conditions=(
-            (
-                "'0' at vllm/model_executor/layers/sparse_attn_indexer_kpool.py:sp"
-                "arse_attn_indexer_kpool"
-            ),
-            "'0' at vllm/models/glm5next/sm70/sparse.py:module",
-        ),
-        acceleration_paths=("DFlash2 verifier",),
-        user_visible=False,
-    ),
-    "VLLM_DFLASH_DEBUG_PP_AUX_DUMP_LIMIT": env_var(
-        deprecated_env(
-            "VLLM_DFLASH_DEBUG_PP_AUX_DUMP_LIMIT",
-            "0.3.0",
-            "glm5next is outside the supported models; the switch goes away with it.",
-            lambda: os.getenv("VLLM_DFLASH_DEBUG_PP_AUX_DUMP_LIMIT"),
-        ),
-        description=(
-            "Deprecated (removed in 0.2.0rc6): dump limit of the glm5next "
-            "pipeline-parallel auxiliary states. "
-            "Only the glm5next model reads it, and glm5next is not a "
-            "supported model."
-        ),
-        category="deprecated",
-        declared_default="None",
-        effective_default=("None"),
-        automatic_conditions=("'2' at vllm/models/glm5next/nvidia/model.py:__init__",),
-        acceleration_paths=("DFlash2 verifier",),
-        user_visible=False,
-    ),
     "VLLM_DFLASH_DEBUG_PROPOSAL_STAGES": env_var(
         lambda: os.getenv("VLLM_DFLASH_DEBUG_PROPOSAL_STAGES"),
         description=(
@@ -17941,16 +16777,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
         declared_default="None",
         effective_default=("None"),
         automatic_conditions=(
-            (
-                "'8' at vllm/model_executor/layers/sparse_attn_indexer_kpool.py:sp"
-                "arse_attn_indexer_kpool"
-            ),
             "'8' at vllm/models/glm5next/nvidia/model.py:module",
             (
                 "'8' at vllm/models/glm5next/nvidia/model.py:_debug_dump_pp_aux_hi"
                 "dden_states"
             ),
-            "'8' at vllm/models/glm5next/sm70/sparse.py:forward_mqa",
             "'8' at vllm/v1/worker/gpu/model_runner.py:sample",
         ),
         acceleration_paths=("DFlash2 verifier",),
@@ -19586,9 +18417,8 @@ environment_variables: dict[str, Callable[[], Any]] = {
         effective_default=("None"),
         automatic_conditions=(
             (
-                "os.getenv('VLLM_DFLASH_DDTREE_TARGET_FORWARD_PROFILER_STEP', '0')"
-                " at vllm/v1/worker/gpu_model_runner.py:_dflash_ddtree_target_forw"
-                "ard_profiler_step"
+                "'0' at vllm/v1/worker/gpu_model_runner.py:_dflash_ddtree_target_f"
+                "orward_profiler_step"
             ),
         ),
         acceleration_paths=("SM70 runtime/kernel policy",),
@@ -20648,64 +19478,7 @@ def is_set(name: str):
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
-# Deprecated switches that call sites read straight from os.environ.
-# validate_environ() logs one warning per set name each time it runs (once per
-# engine-config build; several API server processes each log their own). The
-# getters also raise a FutureWarning when read, so users may see both.
-_DDTREE_RETIRED = "DDTree (speculative method dflash_ddtree) is retired"
-_GLM5NEXT_RETIRED = "glm5next is outside the supported models"
-RETIRING_ENVS: dict[str, str] = {
-    "VLLM_DFLASH_DDTREE_ATTN_COMPACT_BATCH": _DDTREE_RETIRED,
-    "VLLM_DFLASH_DDTREE_COMPACT_DRAFTER_CONTEXT": _DDTREE_RETIRED,
-    "VLLM_DFLASH_DDTREE_CONV_KERNEL": _DDTREE_RETIRED,
-    "VLLM_DFLASH_DDTREE_DEBUG": _DDTREE_RETIRED,
-    "VLLM_DFLASH_DDTREE_DISABLE_GDN_FAST_BUILD": _DDTREE_RETIRED,
-    "VLLM_DFLASH_DDTREE_DISABLE_GDN_FAST_BUILD_CACHE": _DDTREE_RETIRED,
-    "VLLM_DFLASH_DDTREE_ENABLE_GDN_FAST_BUILD": _DDTREE_RETIRED,
-    "VLLM_DFLASH_DDTREE_ENABLE_GDN_FAST_BUILD_CACHE": _DDTREE_RETIRED,
-    "VLLM_DFLASH_DDTREE_ENABLE_HYBRID_TREE_STATE": _DDTREE_RETIRED,
-    "VLLM_DFLASH_DDTREE_ENGINE_PROFILE": _DDTREE_RETIRED,
-    "VLLM_DFLASH_DDTREE_FAST_BUILD_DEBUG": _DDTREE_RETIRED,
-    "VLLM_DFLASH_DDTREE_FORCE_MAMBA_COMPACT": _DDTREE_RETIRED,
-    "VLLM_DFLASH_DDTREE_FUSED_GDN": _DDTREE_RETIRED,
-    "VLLM_DFLASH_DDTREE_GDN_FAST_BUILD_TRITON": _DDTREE_RETIRED,
-    "VLLM_DFLASH_DDTREE_GDN_SHARED_COMMON": _DDTREE_RETIRED,
-    "VLLM_DFLASH_DDTREE_GPU_SAMPLER": _DDTREE_RETIRED,
-    "VLLM_DFLASH_DDTREE_LINEAR_GDN": _DDTREE_RETIRED,
-    "VLLM_DFLASH_DDTREE_MAMBA_COMPACT_BATCH": _DDTREE_RETIRED,
-    "VLLM_DFLASH_DDTREE_METADATA_PROFILE": _DDTREE_RETIRED,
-    "VLLM_DFLASH_DDTREE_PATH_PROBE": _DDTREE_RETIRED,
-    "VLLM_DFLASH_DDTREE_PATH_PROBE_LAYER": _DDTREE_RETIRED,
-    "VLLM_DFLASH_DDTREE_PATH_PROBE_MAX_REPORTS": _DDTREE_RETIRED,
-    "VLLM_DFLASH_DDTREE_PATH_PROBE_NODE_LIMIT": _DDTREE_RETIRED,
-    "VLLM_DFLASH_DDTREE_PROFILE": _DDTREE_RETIRED,
-    "VLLM_DFLASH_DDTREE_QLA_GDN": _DDTREE_RETIRED,
-    "VLLM_DFLASH_DDTREE_SERIAL_GDN": _DDTREE_RETIRED,
-    "VLLM_DFLASH_DDTREE_SKIP_MAMBA_COMPACT": _DDTREE_RETIRED,
-    "VLLM_DFLASH_DDTREE_STOCHASTIC_TOPK_LOGITS": _DDTREE_RETIRED,
-    "VLLM_DFLASH_DDTREE_TARGET_FORWARD_NVTX": _DDTREE_RETIRED,
-    "VLLM_DFLASH_DDTREE_TARGET_FORWARD_PROFILER_STEP": _DDTREE_RETIRED,
-    "VLLM_DFLASH_DDTREE_TRACE_JSONL": _DDTREE_RETIRED,
-    "VLLM_DFLASH_DDTREE_TRACE_KV_CACHE_DIFF": _DDTREE_RETIRED,
-    "VLLM_DFLASH_DDTREE_TRITON_BRANCH_ATTN": _DDTREE_RETIRED,
-    "VLLM_DFLASH_DDTREE_TRITON_BRANCH_ATTN_STRICT": _DDTREE_RETIRED,
-    "VLLM_DFLASH_DDTREE_TRITON_SAMPLER": _DDTREE_RETIRED,
-    "VLLM_DFLASH_DDTREE_VERIFY_ROW_TRACE": _DDTREE_RETIRED,
-    "VLLM_DFLASH_DDTREE_VERIFY_ROW_TRACE_CONTEXT": _DDTREE_RETIRED,
-    "VLLM_DFLASH_DDTREE_VERIFY_ROW_TRACE_TOPK": _DDTREE_RETIRED,
-    "VLLM_DFLASH_DDTREE_WORKER_PROFILE": _DDTREE_RETIRED,
-    "VLLM_DFLASH_DEBUG_COORD_TRACE": _GLM5NEXT_RETIRED,
-    "VLLM_DFLASH_DEBUG_PP_AUX_DUMP_LIMIT": _GLM5NEXT_RETIRED,
-}
-
-
 def validate_environ(hard_fail: bool) -> None:
-    for name in sorted(set(RETIRING_ENVS) & set(os.environ)):
-        logger.warning(
-            "%s is deprecated and will be removed in 0.3.0: %s.",
-            name,
-            RETIRING_ENVS[name],
-        )
     for env in os.environ:
         if env.startswith("VLLM_") and env not in environment_variables:
             if hard_fail:
@@ -20740,11 +19513,8 @@ def compile_factors(speculative_config: Any = None) -> dict[str, object]:
         "VLLM_SM70_HOST_KV_HOT_MODE",
         "VLLM_SM70_HOST_KV_SHARED_CHECK",
         "VLLM_SM70_QSA_LOCAL_INPUTS_FUSED",
-        "REVOLTA_RESEARCH_HOST_DECODE_FAST",
-        "REVOLTA_RESEARCH_QSA_LOCAL_INPUTS_FUSED",
         # Startup page-cache advice; no compiled code involved.
         "VLLM_SM70_CHECKPOINT_CACHE_DROP",
-        "REVOLTA_RESEARCH_CHECKPOINT_CACHE_DROP",
         "VLLM_RPC_BASE_PATH",
         "VLLM_USE_MODELSCOPE",
         "VLLM_RINGBUFFER_WARNING_INTERVAL",
@@ -20776,8 +19546,6 @@ def compile_factors(speculative_config: Any = None) -> dict[str, object]:
         "VLLM_SM70_GDN_CPU_SPEC_QSL",
         "VLLM_SM70_GDN_CPU_SPEC_QSL_CHECK_FILE",
         "VLLM_SM70_GDN_SKINNY_MPLAN",
-        "REVOLTA_QSA_GROUPED_LPT",
-        "REVOLTA_SKINNY_MPLAN",
         "VLLM_LOGGING_PREFIX",
         "VLLM_LOGGING_STREAM",
         "VLLM_LOGGING_CONFIG_PATH",

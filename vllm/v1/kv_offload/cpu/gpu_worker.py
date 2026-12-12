@@ -11,6 +11,7 @@ import torch
 
 from vllm import _custom_ops as ops
 from vllm.logger import init_logger
+from vllm.utils.host_memory import register_host_range
 from vllm.utils.math_utils import cdiv
 from vllm.utils.platform_utils import is_pin_memory_available
 from vllm.v1.kv_offload.base import (
@@ -104,18 +105,15 @@ def pin_mmap_region(region: SharedOffloadRegion, flags: int = 0) -> None:
     assert region.fd is not None
     fcntl.flock(region.fd, fcntl.LOCK_EX)
     try:
-        result = torch.cuda.cudart().cudaHostRegister(
-            base_ptr, region.total_size_bytes, flags
-        )
+        err = register_host_range(base_ptr, region.total_size_bytes, flags)
     finally:
         fcntl.flock(region.fd, fcntl.LOCK_UN)
-    if result.value != 0:
-        # The batch transfer path requires registered host memory. Continuing
-        # also leaves the CUDA error pending for an unrelated later kernel.
+    if err != 0:
+        # The batch transfer path requires registered host memory.
         raise RuntimeError(
             f"cudaHostRegister failed for rank={rank}, "
             f"region={region.mmap_path}, bytes={region.total_size_bytes} "
-            f"(code={result.value}); KV batch transfers require pinned memory"
+            f"(code={err}); KV batch transfers require pinned memory"
         )
     else:
         logger.debug(

@@ -178,8 +178,8 @@ def render() -> str:
         "Every variable below is read once per process (deployment scope). "
         "Columns: type and default as registered in `vllm/envs.py`; *Since* is "
         "the first release with the variable (1Cat = inherited from 1Cat-vLLM); "
-        "*Category* is configuration, tuning or experimental. Developer and "
-        "deprecated variables are listed by name at the end.",
+        "*Category* is configuration, tuning or experimental. Developer "
+        "variables are listed by name at the end.",
     ]
     for key, title in SECTIONS.items():
         names = [n for n, note in NOTES.items() if note["section"] == key]
@@ -200,10 +200,9 @@ def render() -> str:
             groups: dict[str, list[str]] = {}
             for name in sorted(names):
                 groups.setdefault(NOTES[name]["tradeoff"], []).append(name)
-            joiner = " → " if key == "retiring" else ": "
             for text, members in groups.items():
                 listed = ", ".join(f"`{m}`" for m in members)
-                lines.append(f"- {listed}{joiner}{cell(text)}")
+                lines.append(f"- {listed}: {cell(text)}")
             continue
         columns = ["Name", "Type", "Default", "Range", "Category", "Since"]
         if key == "profile":

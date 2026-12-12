@@ -5,6 +5,7 @@
 import threading
 import time
 import uuid
+import weakref
 from io import BytesIO
 
 import numpy as np
@@ -23,6 +24,7 @@ from vllm.multimodal.media import ImageMediaIO, MediaConnector, MediaWithBytes
 from vllm.multimodal.media.base import LazyMediaWithBytes
 from vllm.multimodal.parse import ImageProcessorItems, MultiModalDataItems
 from vllm.multimodal.processing import ProcessorInputs, TimingContext
+from vllm.multimodal.utils import fetch_image
 
 pytestmark = pytest.mark.cpu_test
 
@@ -142,6 +144,37 @@ def test_missing_images_are_decoded_in_parallel(processor, monkeypatch):
     assert all(image._loader is None for image in images)
 
 
+def test_split_images_release_each_raster_and_match_batch(processor, monkeypatch):
+    processor.cache.clear_cache()
+    datas = [
+        _png((7, 8, 9)),
+        _jpeg_with_exif(),
+        _png((7, 8, 10), (112, 84)),
+    ]
+    batched = _apply(processor, [ImageMediaIO().load_bytes(data) for data in datas])
+    processor.cache.clear_cache()
+    monkeypatch.setattr(processor, "supports_image_batch_splitting", True)
+
+    rasters: list[weakref.ReferenceType[Image.Image]] = []
+    original = ImageMediaIO._decode
+
+    def decode(self, image):
+        assert all(raster() is None for raster in rasters)
+        raster = original(self, image)
+        rasters.append(weakref.ref(raster))
+        return raster
+
+    monkeypatch.setattr(ImageMediaIO, "_decode", decode)
+    images = [ImageMediaIO().load_bytes(data) for data in datas]
+    split = _apply(processor, images)
+    _assert_same_output(batched, split)
+    assert len(rasters) == len(images)
+    assert all(raster() is None for raster in rasters)
+
+    _assert_same_output(split, _apply(processor, images))
+    assert len(rasters) == len(images)
+
+
 def test_decoded_budget_counts_only_missing_images(processor, monkeypatch):
     processor.cache.clear_cache()
     size = (56, 56)
@@ -173,6 +206,22 @@ def test_decoded_budget_counts_only_missing_images(processor, monkeypatch):
     images = [connector.fetch_image(_url(_png((c, 0, 0), size))) for c in (14, 15)]
     with pytest.raises(ValueError, match="VLLM_MAX_MEDIA_REQUEST_DECODE_BYTES"):
         _apply(processor, images)
+
+
+def test_reused_fetch_image_is_charged_once(processor, monkeypatch):
+    processor.cache.clear_cache()
+    monkeypatch.setattr(processor, "supports_image_batch_splitting", True)
+    size = (56, 56)
+    monkeypatch.setattr(
+        envs,
+        "VLLM_MAX_MEDIA_REQUEST_DECODE_BYTES",
+        size[0] * size[1] * 4,
+        raising=False,
+    )
+    image = fetch_image(_url(_png((16, 0, 0), size)))
+    first = _apply(processor, [image])
+    processor.cache.clear_cache()
+    _assert_same_output(first, _apply(processor, [image]))
 
 
 def test_exif_orientation_matches_eager_decode():
@@ -230,8 +279,12 @@ def test_keys_without_media_bytes_are_unchanged(processor, decodes):
     assert inputs.get_mm_hashes(MODEL_ID) == {"image": [pixel_key]}
 
 
-def test_same_object_twice_is_decoded_and_charged_once(processor, decodes, monkeypatch):
+@pytest.mark.parametrize("split_images", [False, True])
+def test_same_object_twice_is_decoded_and_charged_once(
+    processor, monkeypatch, split_images
+):
     processor.cache.clear_cache()
+    monkeypatch.setattr(processor, "supports_image_batch_splitting", split_images)
     size = (2048, 2048)
     monkeypatch.setattr(
         envs,

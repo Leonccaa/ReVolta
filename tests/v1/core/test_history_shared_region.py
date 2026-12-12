@@ -219,6 +219,7 @@ def _plan(k=K, floor=0):
         capacity=lambda d: 100,
         hot_floor_groups=lambda r: max(floor, r),
         hot_pool_groups=0,
+        hot_pool_unused=False,
     )
 
 
@@ -373,7 +374,7 @@ def test_scheduler_short_request_burst_uses_idle_gpu_for_hot_region():
         if all(r.is_finished() for r in requests):
             break
     assert all(r.is_finished() for r in requests)
-    outputs.append(s.schedule())  # the next step head donates the freed IDs
+    outputs.append(s.schedule())  # publish the roles after the burst
     # All 48 short requests run together: neither the GPU history pool nor
     # the floor of their tiny working sets limits concurrency.
     assert peak_running == 48
@@ -383,12 +384,19 @@ def test_scheduler_short_request_burst_uses_idle_gpu_for_hot_region():
     assert max(h.floor_slots for h in steps) <= 48 * 32
     claimed = {hid for h in steps for hid in h.claim}
     donated = {hid for h in steps for hid in h.donate}
-    assert claimed and claimed <= donated  # every claimed ID came back
-    # After the burst every idle ID is hot again; none is stuck as index.
+    cached = {
+        b.block_id
+        for b in pool.free_block_queue.get_all_free_blocks()
+        if b.block_hash is not None
+    }
+    assert cached  # The burst populated the prefix cache before reset.
+    assert claimed and claimed <= donated | cached
     assert pool.floor_slots == 0 and not pool.held
-    assert pool.hot_slots() == usable * pool.slots_per_block - (
-        pool.num_cached_free() * pool.slots_per_block
-    )
+    assert pool.hot_slots() == (usable - len(cached)) * pool.slots_per_block
+    assert s.reset_prefix_cache()
+    reset_donated = set(s.schedule().host_kv.donate)
+    assert cached <= reset_donated
+    assert pool.hot_slots() == usable * pool.slots_per_block
 
 
 def test_scheduler_new_zero_list_never_names_a_donated_page():
@@ -451,7 +459,7 @@ def test_static_auto_workers_share_pass_plan(monkeypatch):
     workers = get_kv_cache_configs(
         config,
         [production_specs(speculative_blocks=0)] * 2,
-        [int(3.6 * (1 << 30)), int(3.7 * (1 << 30))],
+        [int(3.8 * (1 << 30)), int(3.9 * (1 << 30))],
     )
     plans = []
     for worker in workers:

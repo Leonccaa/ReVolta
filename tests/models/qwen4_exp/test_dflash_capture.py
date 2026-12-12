@@ -17,7 +17,7 @@ import pytest
 import torch
 from torch import nn
 
-from vllm.config.kernel import KernelConfig
+from vllm.config import KernelConfig, OffloadConfig
 from vllm.model_executor.models.config import (
     Qwen3_5ForConditionalGenerationConfig,
     Qwen4ExpForConditionalGenerationConfig,
@@ -374,10 +374,11 @@ def _model(monkeypatch: pytest.MonkeyPatch, num_layers: int = 8) -> Qwen4ExpMode
             tensor_parallel_size=1,
         ),
         scheduler_config=SimpleNamespace(max_num_batched_tokens=16),
-        main_step_max_tokens=lambda: 16,
+        main_step_buffer_rows=lambda: 16,
         cache_config=SimpleNamespace(cache_dtype="auto"),
         compilation_config=SimpleNamespace(mode=0),
         kernel_config=KernelConfig(),
+        offload_config=OffloadConfig(),
         speculative_config=None,
         prefill_lane_config=SimpleNamespace(enabled=False),
     )

@@ -911,6 +911,7 @@ def _mtp_runner(sm70_sparse_target_sampling: bool | str, method: str = "mtp") ->
             kernel_config=SimpleNamespace(
                 sm70_greedy_verify=False,
                 sm70_sparse_target_sampling=sm70_sparse_target_sampling,
+                compact_window=64,
             ),
         ),
         model_state=SimpleNamespace(max_encoder_len=0),
@@ -922,15 +923,16 @@ def _mtp_runner(sm70_sparse_target_sampling: bool | str, method: str = "mtp") ->
     )
 
 
-@pytest.mark.parametrize("sampling", ["device_top64", True])
+@pytest.mark.parametrize(("sampling", "window"), [("device_top64", 64), (True, 16)])
 def test_warmup_compact_profile_passes_the_device_top64_gate(
-    monkeypatch: pytest.MonkeyPatch, sampling: bool | str
+    monkeypatch: pytest.MonkeyPatch, sampling: bool | str, window: int
 ) -> None:
     """With compact sampling on (both values select it), warmup runs one extra
     single-request prefill plus draft-carrying decode with the parameters the
     compact target route gates on, so its Top64 sort and greedy-draft rejection
     kernels compile at startup instead of on the first qualifying request."""
     runner = _mtp_runner(sampling)
+    runner.vllm_config.kernel_config.compact_window = window
     executions: list[Any] = []
     monkeypatch.setattr(torch.accelerator, "synchronize", lambda: None)
 
@@ -947,8 +949,9 @@ def test_warmup_compact_profile_passes_the_device_top64_gate(
     # A temperature other than 1 compiles the window temperature kernel.
     assert params.temperature == 0.9
     assert params.top_p == 0.95
-    # _supports_sparse_sampling_contract requires the verifier target top-k.
-    assert params.top_k == _TARGET_TOP_K
+    # The route takes a top-k within the window; a narrow window still
+    # compiles its kernels at startup.
+    assert params.top_k == min(_TARGET_TOP_K, window)
     assert params.min_p == 0.0
     assert params.logprobs is None
     assert params.prompt_logprobs is None

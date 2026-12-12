@@ -80,7 +80,7 @@ def _sm70_mtp_profile_env_enabled() -> bool:
 
 
 def _dflash_ddtree_worker_profile_enabled() -> bool:
-    return os.getenv("VLLM_DFLASH_DDTREE_WORKER_PROFILE", "0") == "1"
+    return False
 
 
 def _sm70_mtp_profile_interval() -> int:

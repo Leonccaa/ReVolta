@@ -1609,7 +1609,6 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
             decode_rows,
             vllm_config.compilation_config.max_cudagraph_capture_size or 0,
         )
-        self._qsa_compilation_config = vllm_config.compilation_config
         # The main path's largest step; a prefill lane's copy of the top-k
         # buffer has a row for each token of its largest chunk.
         max_tokens = vllm_config.main_step_buffer_rows()
@@ -1708,22 +1707,24 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
     def dcp_partial_lse_buffer(self, buf: torch.Tensor | None) -> None:
         self._dcp_partial_lse_buffer = buf
 
-    def reserve_main_step_workspaces(self, max_tokens: int, kv_on_host: bool) -> None:
+    def reserve_main_step_workspaces(
+        self, max_tokens: int, kv_on_host: bool, *, warmup_sizes: list[int]
+    ) -> None:
         """Create the main path's attention workspaces for steps of up to
         ``max_tokens`` (its step), on the current stream, before the KV
         cache: memory profiling skips attention, so the first real prefill
         would otherwise grow them after the KV cache took its memory.
         ``kv_on_host``: this layer's main K/V is in the host store
         (``KVCacheConfig.host_kv_layers``); otherwise it is read from the
-        GPU, whatever ``prefill_gather`` says."""
+        GPU, whatever ``prefill_gather`` says. ``warmup_sizes``: the sizes
+        the worker warms up after the KV cache besides the captured ones (up
+        to the step), as batches without the prefill flag."""
         _ = self.topk_indices_buffer
-        # After the KV cache the worker warms up the uncaptured compile sizes
-        # (up to the step) with batches without the prefill flag.
-        warmup = self._qsa_compilation_config.uncaptured_warmup_sizes()
+        warmup = (min(n, max_tokens) for n in warmup_sizes)
         self._reserve_reader_workspaces(
             max_tokens,
             self._qsa_host_passes and kv_on_host,
-            max([self._qsa_unflagged_rows, *(min(n, max_tokens) for n in warmup)]),
+            max([self._qsa_unflagged_rows, *warmup]),
         )
 
     def reserve_lane_buffers(self, max_tokens: int, kv_only: bool = False) -> None:

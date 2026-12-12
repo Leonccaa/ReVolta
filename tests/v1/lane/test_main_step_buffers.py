@@ -372,7 +372,6 @@ def _qsa_layer(name, dcp, host_passes):
     layer.sm70_qsa_prefill_page4 = False
     layer._qsa_host_passes = host_passes
     layer._qsa_unflagged_rows = 48
-    layer._qsa_compilation_config = SimpleNamespace(uncaptured_warmup_sizes=list)
     layer.kv_cache_dtype = "float16"
     layer.num_heads = 4
     layer.sm70_qsa_tuning = None
@@ -436,6 +435,7 @@ def test_profiling_reserves_the_main_attention_workspaces_for_its_step(
     assert step == (STEP if enabled else BATCHED)
     runner = object.__new__(GPUModelRunner)
     runner.vllm_config = config
+    runner._uncaptured_warmup_sizes = list  # nothing past the captured sizes
     runner.get_kv_cache_spec = lambda: {}
     runner.main_step_tokens = step
     runner.model = nn.Sequential(target)
@@ -494,10 +494,7 @@ def test_main_reserve_covers_the_compile_warmups_and_the_lane_does_not(
     )
     monkeypatch.setattr(dcp_alltoall, "reserve_dcp_a2a_workspace", lambda *a: None)
     layer = _qsa_layer("model.layers.3.self_attn", True, False)
-    layer._qsa_compilation_config = SimpleNamespace(
-        uncaptured_warmup_sizes=lambda: list(warmup)
-    )
-    layer.reserve_main_step_workspaces(STEP, False)
+    layer.reserve_main_step_workspaces(STEP, False, warmup_sizes=list(warmup))
     layer.reserve_lane_buffers(STEP)
     assert seen == [main_rows, 48]
 
@@ -526,3 +523,49 @@ def test_uncaptured_warmup_sizes_are_what_the_worker_warms_up():
     assert config.uncaptured_warmup_sizes() == [512, 48, 16384]
     config.mode = CompilationMode.NONE
     assert config.uncaptured_warmup_sizes() == []
+
+
+@pytest.mark.parametrize(
+    "widths, sizes, endpoints, expected",
+    [
+        # QFN: MTP5 (query width 6), captures of whole widths.
+        ((6, 6, 1), [6, 12, 18, 24, 30, 36, 42, 48], [8192], []),
+        # MTP5 with a largest size of 64: rounded to 66, past the largest, it
+        # is dropped at the KV cache's start, leaving (48, 8192] to warm up.
+        ((6, 6, 1), [6, 12, 18, 24, 30, 36, 42, 48, 64], [48, 8192], [8192]),
+        # DFlash's graph manager rounds to its query width (here 8).
+        ((1, 1, 8), [8, 16, 32, 64, 68], [64, 8192], [8192]),
+    ],
+)
+def test_profiling_sees_the_warmups_after_the_capture_sizes_are_rounded(
+    widths, sizes, endpoints, expected
+):
+    from vllm.config.compilation import (
+        CompilationConfig,
+        CompilationMode,
+        CUDAGraphMode,
+    )
+
+    uniform, decode, dflash = widths
+    config = CompilationConfig()
+    config.mode = CompilationMode.VLLM_COMPILE
+    config.cudagraph_mode = CUDAGraphMode.FULL_AND_PIECEWISE
+    config.cudagraph_capture_sizes = list(sizes)
+    config.max_cudagraph_capture_size = sizes[-1]
+    config.compile_ranges_endpoints = list(endpoints)
+    config.compile_sizes = []
+    runner = object.__new__(GPUModelRunner)
+    runner.vllm_config = SimpleNamespace(speculative_config=None)
+    runner.compilation_config = config
+    runner.parallel_config = SimpleNamespace(tensor_parallel_size=4)
+    runner.uniform_decode_query_len = uniform
+    runner.decode_query_len = decode
+    runner.speculator = SimpleNamespace(num_query_per_req=dflash)
+    # Profiling, before the KV cache: the config is left as it is.
+    assert runner._uncaptured_warmup_sizes() == expected
+    assert config.cudagraph_capture_sizes == sizes
+    # The KV cache's start rounds the shared config (resolve, then the graph
+    # managers); the worker then warms up what profiling counted.
+    for width in widths:
+        config.adjust_cudagraph_sizes_for_spec_decode(width, 4)
+    assert config.uncaptured_warmup_sizes() == expected

@@ -91,6 +91,11 @@ class PrefillLaneConfig:
     cache hit, for which a request takes the lane. None takes the model
     profile's value, else 4096."""
 
+    host_hot_wait_steps: int = Field(default=32, ge=0)
+    """Maximum times a request can be deferred for lack of hot slots while
+    the lane is idle and the main path is busy. At the next admission check
+    it takes the main path if slots are still short. Zero skips this wait."""
+
     host_hot_lane_share: float = Field(default=1.0, ge=0, le=1)
     """With Active Host KV in the shared hot-pool mode (``host_hot_mode``
     "shared"), the most of the shared hot region (the IDs donated to the main

@@ -3951,6 +3951,7 @@ class VllmConfig:
         # compile-cache key hashes (SchedulerConfig.main_step_buffer_tokens).
         # A speculative draft's config shares the target's scheduler config.
         if not self.is_speculative_draft:
+            self._drop_unsupported_default_lane()
             self.scheduler_config.main_step_buffer_tokens = self.main_step_max_tokens()
 
     def update_sizes_for_sequence_parallelism(self, possible_sizes: list) -> list:
@@ -4014,6 +4015,35 @@ class VllmConfig:
             num_tokens = step
         return num_tokens
 
+    def _drop_unsupported_default_lane(self) -> None:
+        """A prefill lane on by the model profile's default that this
+        configuration cannot run (lane_unsupported_reason, asked once every
+        input is resolved, the KV connector included) turns off here and
+        gives the main path its step back, before any buffer exists. Turned
+        on explicitly, the worker fails start-up with the reason instead."""
+        lane = self.prefill_lane_config
+        if not (lane.enabled and lane.enabled_by_default):
+            return
+        from vllm.v1.lane import lane_unsupported_reason
+
+        reason = lane_unsupported_reason(self)
+        if reason is not None:
+            logger.warning("Prefill lane disabled: %s", reason)
+            self.drop_prefill_lane_step()
+
+    def drop_prefill_lane_step(self) -> None:
+        """Turn the prefill lane off before the main path's buffers exist and
+        give the main path the step it has without the lane: one derived
+        from PrefillLaneConfig.main_step_tokens goes, a given
+        max_num_scheduled_tokens stays."""
+        lane = self.prefill_lane_config
+        lane.enabled = False
+        if lane._scheduled_tokens_from_lane:
+            lane._scheduled_tokens_from_lane = False
+            self.scheduler_config.max_num_scheduled_tokens = None
+            self._set_max_num_scheduled_tokens()
+        self.scheduler_config.main_step_buffer_tokens = self.main_step_max_tokens()
+
     def _set_max_num_scheduled_tokens(self):
         """
         In most cases, the scheduler may schedule a batch with as many tokens as the
@@ -4037,6 +4067,7 @@ class VllmConfig:
                     * self.scheduler_config.max_num_seqs
                 )
             self.scheduler_config.max_num_scheduled_tokens = step - delta
+            lane._scheduled_tokens_from_lane = True
         if self.speculative_config is not None:
             scheduled_token_delta = (
                 self.speculative_config.max_num_new_target_slots_for_drafting

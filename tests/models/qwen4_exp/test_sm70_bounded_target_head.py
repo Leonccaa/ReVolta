@@ -162,6 +162,9 @@ def _emulate_native(monkeypatch, dense_calls):
     monkeypatch.setattr(bth, "_gather_bounded_packet", lambda packet: packet)
 
 
+# The score kernel runs compiled on CUDA. The Triton 3.6 interpreter cannot run
+# its bitwise not on uint32 with NumPy 2, so there is no CPU variant.
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a CUDA device")
 @pytest.mark.parametrize("weak_bound", [False, True])
 def test_bounded_pair_matches_dense_argmax(sm70, monkeypatch, weak_bound):
     pytest.importorskip("triton")
@@ -172,12 +175,13 @@ def test_bounded_pair_matches_dense_argmax(sm70, monkeypatch, weak_bound):
     # A few clear winners keep the bound conclusive for the first rows.
     head.weight.data[17].mul_(8)
     head.weight.data[1500].mul_(8)
+    head.weight.data = head.weight.data.cuda()
     prepared = bth.prepare_mtp_bounded_target_head(head, _config())
     if weak_bound:
         prepared.coefficients = prepared.coefficients.clone()
         prepared.coefficients[:, 0] = 1e4
     torch.manual_seed(3)
-    x = torch.randn(3, width).half()
+    x = torch.randn(3, width).half().cuda()
     x[0] = head.weight[17].float().mul(400).half()
     x[1] = head.weight[1500].float().mul(400).half()
     pairs = prepared.maybe_get_sm70_lm_head_top1_pair(x)

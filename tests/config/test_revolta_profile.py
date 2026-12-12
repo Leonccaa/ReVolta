@@ -3351,8 +3351,7 @@ def test_lane_main_coresident_sms(profile_name, expected, tp, reserve, mode):
         tensor_parallel_size=tp,
     )
     lane = {
-        # Off by default on one GPU, where the KV cache has a few GiB.
-        "enabled": tp != 1,
+        "enabled": True,
         "main_coresident_sms": expected,
         "chunk_tokens": 8192,
         "multimodal": True,

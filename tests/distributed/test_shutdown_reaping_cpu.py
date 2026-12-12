@@ -758,11 +758,12 @@ def test_engine_terminal_flush_precedes_deferred_reaping(clock, monkeypatch, com
 
 
 @pytest.mark.parametrize("value", [None, 0, 10, 60])
-def test_cli_exposes_reap_budget_without_changing_shutdown_default(value):
+def test_cli_exposes_reap_budget_without_changing_shutdown_default(value, tmp_path):
     from vllm.engine.arg_utils import EngineArgs
     from vllm.utils.argparse_utils import FlexibleArgumentParser
 
     parser = EngineArgs.add_cli_args(FlexibleArgumentParser())
+    parser.set_defaults(model=str(tmp_path))  # Avoid resolving a Hub snapshot offline.
     argv = [] if value is None else ["--shutdown-reap-timeout", str(value)]
     args = EngineArgs.from_cli_args(parser.parse_args(argv))
     assert args.shutdown_timeout == 0

@@ -3,10 +3,14 @@
 """Tests for the peer-copy collectives: host transport on the CPU, and CUDA
 IPC transport when a GPU is present (every rank may share one GPU)."""
 
+import mmap
 import multiprocessing
+import os
+import tempfile
 import time
 from typing import Any
 
+import numpy as np
 import pytest
 import torch
 import torch.distributed as dist
@@ -55,7 +59,10 @@ def _entry(worker, rank: int, world_size: int, port: int, kwargs: dict) -> None:
         device = torch.device("cuda", rank % torch.accelerator.device_count())
         torch.accelerator.set_device_index(device.index)
         options["device"] = device
+    python_path = options.pop("python_path", False)
     comm = PeerCopyCommunicator(dist.group.WORLD, unique_name="test", **options)
+    if python_path:
+        comm.native = False
     worker(comm)
 
 
@@ -207,6 +214,36 @@ def test_collectives_on_cuda(one_step_bytes, pairwise_min_bytes, concurrent_min_
     )
 
 
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
+@pytest.mark.parametrize("world_size", [2, 4])
+@pytest.mark.parametrize("python_path", [False, True])
+@pytest.mark.parametrize(
+    ("one_step_bytes", "pairwise_min_bytes"), [(0, None), (1 << 30, None), (0, 0)]
+)
+def test_collectives_on_cuda_host_staging(
+    world_size, python_path, one_step_bytes, pairwise_min_bytes
+):
+    # Slots in registered host memory: no rank maps another GPU's memory.
+    _run(
+        _host_staging_worker,
+        world_size,
+        cuda=True,
+        staging="host",
+        python_path=python_path,
+        one_step_bytes=one_step_bytes,
+        pairwise_min_bytes=pairwise_min_bytes,
+        capacity_bytes=256,
+    )
+
+
+def _host_staging_worker(comm: PeerCopyCommunicator) -> None:
+    assert comm.host_staging and not comm._device_pointers
+    assert all(t.device == comm.device for t in comm._staging)
+    _collectives_worker(comm)
+    comm.destroy()
+    assert not comm._registered
+
+
 def _timeout_worker(comm: PeerCopyCommunicator) -> None:
     assert torch.equal(comm.all_reduce(torch.ones(4)), torch.full((4,), 2.0))
     if comm.rank == 0:
@@ -238,6 +275,73 @@ def _abort_worker(comm: PeerCopyCommunicator) -> None:
 
 def test_abort_releases_waiting_peers():
     _run(_abort_worker, 2, timeout_s=100.0)
+
+
+@pytest.mark.skipif(os.uname().machine != "x86_64", reason="mbind number is x86_64")
+def test_prefer_nodes_sets_the_file_placement() -> None:
+    # Set through a temporary mapping, the placement stays with the file. It
+    # covers the region's whole pages only.
+    from vllm.distributed.device_communicators.peer_copy import _prefer_nodes
+
+    page = mmap.PAGESIZE
+    fd, path = tempfile.mkstemp(dir="/dev/shm")
+    try:
+        os.ftruncate(fd, 3 * page)
+        _prefer_nodes(fd, 3 * page, [(page - 1, 2 * page + 1, 0)])
+        maps = [mmap.mmap(fd, page, offset=i * page) for i in range(3)]
+    finally:
+        os.close(fd)
+        os.unlink(path)
+    starts = [np.frombuffer(m, dtype=np.uint8).ctypes.data for m in maps]
+    with open("/proc/self/numa_maps") as numa_maps:
+        policy = {int(line.split()[0], 16): line.split()[1] for line in numa_maps}
+    for mapping in maps:
+        mapping.close()
+    assert [policy[start] for start in starts] == ["default", "prefer:0", "prefer:0"]
+
+
+def _setup_fault_entry(rank: int, world_size: int, port: int, fault: str) -> None:
+    """One rank cannot set up the shared file: every rank must fail at once
+    with the reason, not wait for that rank in a collective."""
+    import errno
+
+    dist.init_process_group(
+        backend="gloo",
+        init_method=f"tcp://127.0.0.1:{port}",
+        rank=rank,
+        world_size=world_size,
+    )
+
+    def fail(*args: Any, **kwargs: Any) -> Any:
+        raise OSError(errno.ENOSPC, "No space left on device")
+
+    if fault == "fallocate" and rank == 0:
+        os.posix_fallocate = fail
+    elif fault == "mkstemp" and rank == 0:
+        tempfile.mkstemp = fail
+    elif fault == "open" and rank == 1:
+        os.open = fail
+    expected = "could not be mapped" if fault == "open" else "--shm-size"
+    try:
+        PeerCopyCommunicator(dist.group.WORLD, capacity_bytes=1 << 20)
+    except RuntimeError as error:
+        assert expected in str(error) and "No space left" in str(error), error
+    else:
+        raise AssertionError(f"a failed {fault} went unnoticed")
+
+
+@pytest.mark.parametrize("fault", ["fallocate", "mkstemp", "open"])
+def test_setup_failure_fails_every_rank(fault):
+    port = get_open_port()
+    processes = [
+        mp.Process(target=_setup_fault_entry, args=(rank, 2, port, fault))
+        for rank in range(2)
+    ]
+    for process in processes:
+        process.start()
+    for process in processes:
+        process.join(60)
+    assert [process.exitcode for process in processes] == [0, 0]
 
 
 def _group_coordinator_worker(rank: int, world_size: int, port: int) -> None:

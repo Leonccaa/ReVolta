@@ -226,7 +226,8 @@ class PrefillLaneConfig:
     failure on one rank: NCCL ignores it, so in the ``nccl`` mode the other
     ranks may wait in a collective that rank never joins until the engine
     shuts them down.
-    ``peer_copy`` needs peer access between the TP GPUs. With the PLE CPU
+    ``peer_copy`` needs peer access between the TP GPUs, unless
+    ``peer_copy_staging`` is ``host`` (experimental). With the PLE CPU
     offload worker (``VLLM_PLE_CPU_OFFLOAD=1``, the table in the worker's
     memory or on disk, or the PLE disk cascade) the lane is experimental: it
     waits on the CPU for the worker's results before it queues each chunk, so
@@ -287,6 +288,14 @@ class PrefillLaneConfig:
     rank's whole input in one slot, an all-gather the rank's own part (half
     the group's parts when exchanging in pairs). None takes the model
     profile's value (32 for Qwen4-35B-A3B), else 64."""
+
+    peer_copy_staging: Literal["device", "host"] = "device"
+    """With ``comm_backend="peer_copy"``: where the staging slots live.
+    ``device``: in GPU memory, which needs peer access between the TP GPUs;
+    without it the lane turns itself off. ``host`` (experimental): in host
+    shared memory, which needs no peer access. It takes world x 2 slots of
+    /dev/shm (256 MiB at TP2 with 64 MiB slots); containers may need
+    ``--ipc=host`` or a larger ``--shm-size``."""
 
     post_kv_reserve_mib: int | None = Field(default=None, ge=0)
     """GPU memory set aside before the KV cache is sized, for what the lane

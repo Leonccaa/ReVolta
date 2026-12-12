@@ -1303,6 +1303,7 @@ def _fake_main(model, enabled=True, by_default=True):
             chunk_tokens_full=6144,
             comm_backend="nccl",
             peer_copy_staging_mib=64,
+            peer_copy_staging="device",
             peer_copy_one_step_kib=None,
             peer_copy_pairwise_min_kib=None,
             peer_copy_concurrent_min_kib=None,
@@ -1481,6 +1482,7 @@ def _stub_peer_copy_queries(
     from vllm.v1.lane import prefill
 
     monkeypatch.setattr(prefill, "_peer_access", lambda d, t: (reachable, None))
+    monkeypatch.setattr(prefill, "_raise_on_any_rank", lambda failure: None)
     monkeypatch.setattr(prefill, "_default_pairwise_min_kib", lambda nvlink: pairwise)
     monkeypatch.setattr(
         prefill, "_default_concurrent_min_kib", lambda nvlink: concurrent
@@ -1640,7 +1642,68 @@ def test_peer_copy_lane_groups_take_no_nccl_cap(monkeypatch):
     monkeypatch.setattr(parallel_state, "init_tp_lane_group", init_lane)
     with pytest.raises(Stop):
         PrefillLane.create(main, vllm_config)
-    assert calls == [(None, {"capacity_bytes": 64 << 20, "timeout_s": 20.0})]
+    assert calls == [
+        (None, {"capacity_bytes": 64 << 20, "timeout_s": 20.0, "staging": "device"})
+    ]
+
+
+@pytest.mark.parametrize(
+    "staging,reachable,expected",
+    [("host", False, "host"), ("host", True, "host"), ("device", True, "device")],
+)
+def test_peer_copy_lane_staging(monkeypatch, staging, reachable, expected):
+    # Host staging runs without peer access and never reads the peers at once.
+    from vllm.distributed import parallel_state
+
+    class Stop(Exception):
+        pass
+
+    calls: list[dict] = []
+
+    def init_lane(nccl_max_ctas=None, peer_copy=None):
+        calls.append(peer_copy)
+        raise Stop
+
+    _stub_partitions(monkeypatch, [])
+    main, vllm_config, _ = _declared_main(monkeypatch, lambda flag: flag)
+    _stub_peer_copy_queries(monkeypatch, reachable=reachable, concurrent=2048)
+    vllm_config.prefill_lane_config.comm_backend = "peer_copy"
+    vllm_config.prefill_lane_config.peer_copy_staging = staging
+    monkeypatch.setattr(parallel_state, "init_tp_lane_group", init_lane)
+    with pytest.raises(Stop):
+        PrefillLane.create(main, vllm_config)
+    assert calls[0]["staging"] == expected
+    assert ("concurrent_min_bytes" in calls[0]) == (expected == "device")
+
+
+@pytest.mark.parametrize("staging", ["host", "device"])
+def test_peer_copy_lane_setup_failure_reaches_every_rank(monkeypatch, staging):
+    # With host staging, a rank whose lane communicators fail reports before
+    # raising, so the other ranks (in other DCP groups too) raise with its
+    # reason. Device staging raises at once, as before: its ranks can fail
+    # apart, and one sitting in the report would leave the others waiting
+    # in the group's IPC exchange.
+    from vllm.distributed import parallel_state
+    from vllm.v1.lane import prefill
+
+    def init_lane(nccl_max_ctas=None, peer_copy=None):
+        raise RuntimeError("peer-copy host staging failed (rank 1: no memory)")
+
+    reported: list[str] = []
+    _stub_partitions(monkeypatch, [])
+    main, vllm_config, _ = _declared_main(monkeypatch, lambda flag: flag)
+    _stub_peer_copy_queries(monkeypatch)
+    monkeypatch.setattr(prefill, "_raise_on_any_rank", reported.append)
+    vllm_config.prefill_lane_config.comm_backend = "peer_copy"
+    vllm_config.prefill_lane_config.peer_copy_staging = staging
+    monkeypatch.setattr(parallel_state, "init_tp_lane_group", init_lane)
+    with pytest.raises(RuntimeError, match="rank 1: no memory"):
+        PrefillLane.create(main, vllm_config)
+    assert reported == (
+        ["peer-copy host staging failed (rank 1: no memory)"]
+        if staging == "host"
+        else []
+    )
 
 
 def test_lane_sets_switch_interval_and_one_step(monkeypatch):
@@ -1714,6 +1777,7 @@ def test_pcie_lane_pairs_without_custom_all_reduce(monkeypatch, nvlink, expected
     _stub_partitions(monkeypatch, [])
     main, vllm_config, _ = _declared_main(monkeypatch, lambda flag: flag)
     monkeypatch.setattr(prefill, "_peer_access", lambda d, t: (True, nvlink))
+    monkeypatch.setattr(prefill, "_raise_on_any_rank", lambda failure: None)
     tp = SimpleNamespace(device_communicator=SimpleNamespace(ca_comm=None))
     monkeypatch.setattr(parallel_state, "get_tp_group", lambda: tp)
     vllm_config.prefill_lane_config.comm_backend = "peer_copy"
@@ -1759,7 +1823,8 @@ def test_peer_copy_lane_off_without_peer_access(monkeypatch):
     reason = (
         "the GPUs have no peer-to-peer access between them (the tensor-parallel "
         "GPUs cannot all map each other's memory through CUDA IPC, which the "
-        "lane's collectives need)"
+        "lane's collectives need; the experimental "
+        '{"peer_copy_staging": "host"} works without it)'
     )
     assert warnings[-1] == f"Prefill lane disabled: {reason}"
     assert released == []

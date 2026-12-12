@@ -124,6 +124,22 @@ def _any_rank(flag: bool) -> bool:
     return _max_rank(int(flag)) > 0
 
 
+def _raise_on_any_rank(failure: str) -> None:
+    """Raise on every rank if ``failure`` is set on any: a DCP lane group's
+    setup failure otherwise reaches the engine only after rank 0, in another
+    group, times out in its first lane collective."""
+    from vllm.distributed.parallel_state import get_world_group
+
+    group = get_world_group()
+    failures: list[str] = [""] * group.world_size
+    torch.distributed.all_gather_object(failures, failure, group=group.cpu_group)
+    if any(failures):
+        reasons = "; ".join(
+            f"rank {rank}: {reason}" for rank, reason in enumerate(failures) if reason
+        )
+        raise RuntimeError(f"Prefill lane communicators failed ({reasons})")
+
+
 _LANE_OFF = "--prefill-lane-config '{\"enabled\": false}'"
 
 
@@ -194,7 +210,8 @@ def _peer_access(
 _NO_PEER_ACCESS = (
     "the GPUs have no peer-to-peer access between them (the tensor-parallel "
     "GPUs cannot all map each other's memory through CUDA IPC, which the "
-    "lane's collectives need)"
+    "lane's collectives need; the experimental "
+    '{"peer_copy_staging": "host"} works without it)'
 )
 
 
@@ -210,7 +227,8 @@ def check_lane_peer_access(
     access = _peer_access(
         device, vllm_config.parallel_config.cpu_distributed_timeout_seconds
     )
-    if not access[0]:
+    # Staging in host shared memory needs no peer access.
+    if not access[0] and config.peer_copy_staging == "device":
         _turn_off(config, _NO_PEER_ACCESS)
         vllm_config.drop_prefill_lane_step()
     return access
@@ -1359,13 +1377,15 @@ class PrefillLane:
             # Its grid barrier needs a CTA on (nearly) every SM at once; a
             # lane NCCL CTA holding one SM could keep it from ever starting.
             reason = "the SM70 HCX decode kernels need every SM at once"
+        staging = config.peer_copy_staging
         if config.comm_backend == "peer_copy":
             # Collective, so every rank runs it.
             reachable, nvlink = peer_access or _peer_access(
                 main.device,
                 vllm_config.parallel_config.cpu_distributed_timeout_seconds,
             )
-            if reason is None and not reachable:
+            # Staging in host shared memory needs no peer access.
+            if staging == "device" and reason is None and not reachable:
                 reason = _NO_PEER_ACCESS
         tiers: list[SmPartition] = []
         if reason is None:
@@ -1418,6 +1438,7 @@ class PrefillLane:
             peer_copy = {
                 "capacity_bytes": config.peer_copy_staging_mib << 20,
                 "timeout_s": min(60.0, hang_timeout_s / 2),
+                "staging": staging,
             }
             if config.peer_copy_one_step_kib is not None:
                 peer_copy["one_step_bytes"] = config.peer_copy_one_step_kib << 10
@@ -1430,14 +1451,32 @@ class PrefillLane:
             concurrent_kib = config.peer_copy_concurrent_min_kib
             if concurrent_kib is None:
                 concurrent_kib = _default_concurrent_min_kib(nvlink)
+            if staging == "host":
+                # Every pull crosses this GPU's one host link: no gain from
+                # reading the peers at the same time.
+                concurrent_kib = 0
             # 0 turns it off here; the backend's 0 would mean every size.
             if concurrent_kib:
                 peer_copy["concurrent_min_bytes"] = concurrent_kib << 10
-            tp_lane = init_tp_lane_group(peer_copy=peer_copy)
+            if staging == "host":
+                # Host staging's setup fails on every rank of a lane group
+                # alike; this passes a DCP group's failure on to global rank
+                # 0 too. Device staging keeps failing at once: a rank that
+                # fails before its group's IPC exchange would otherwise sit
+                # here while the others wait in that exchange.
+                try:
+                    tp_lane = init_tp_lane_group(peer_copy=peer_copy)
+                except Exception as error:
+                    _raise_on_any_rank(str(error) or type(error).__name__)
+                    raise
+                _raise_on_any_rank("")
+            else:
+                tp_lane = init_tp_lane_group(peer_copy=peer_copy)
             logger.info(
-                "Prefill lane communicator: %s (peer-copy, pairwise exchange %s, "
-                "concurrent pulls %s).",
+                "Prefill lane communicator: %s (peer-copy, %s staging, pairwise "
+                "exchange %s, concurrent pulls %s).",
                 tp_lane.unique_name,
+                staging,
                 f"from {pairwise_kib} KiB" if pairwise_kib else "off",
                 f"on the full tier from {concurrent_kib} KiB"
                 if concurrent_kib

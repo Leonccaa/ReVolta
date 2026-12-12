@@ -343,7 +343,14 @@ def test_lane_off_schedule_unchanged(mixed_prefill):
         for i, n in enumerate((10, LONG, 40, LONG)):
             (request,) = create_requests(1, num_tokens=n, req_ids=[f"r{i}"])
             scheduler.add_request(request)
-            out = _step(scheduler)
+            out = scheduler.schedule()
+            result = _output(out)
+            # Like the runner: no sampled token while a prefill is chunked.
+            result.sampled_token_ids = [
+                [] if scheduler.requests[req_id].is_prefill_chunk else tokens
+                for req_id, tokens in zip(result.req_ids, result.sampled_token_ids)
+            ]
+            scheduler.update_from_output(out, result)
             trace.append((dict(out.num_scheduled_tokens), out.lane_jobs))
         return trace
 

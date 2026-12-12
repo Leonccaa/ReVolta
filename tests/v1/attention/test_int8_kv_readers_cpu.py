@@ -317,10 +317,9 @@ def test_e4m3_forward_passes_planes_and_actual_rows(sharded, monkeypatch):
         calls.append("combine")
         return partial[:, :6]
 
-    def gate(output, output_gate, *, merged=None):
+    def gate(output, output_gate, *, merged):
         calls.append("gate")
-        if merged is not None:
-            output.copy_(merged)
+        output.copy_(merged)
 
     monkeypatch.setattr(qsa, "_qsa_output_gate", gate)
     impl = SimpleNamespace(

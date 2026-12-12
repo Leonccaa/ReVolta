@@ -392,11 +392,13 @@ class EngineCore:
                 max(0, without - memory)
                 for without, memory in zip(without_lane, available_gpu_memory)
             ]
-            # One line: a planning error may put its list of problems on the
-            # lines after a header that ends with a colon.
-            lines = [s.strip() for s in str(error).splitlines() if s.strip()]
-            items = "; ".join(s.removeprefix("- ") for s in lines[1:])
-            reason = " ".join(lines[:1] + [items]).strip()
+            # A planning error may list its problems below a header line.
+            head, *items = [
+                s.strip().removeprefix("- ").rstrip(".")
+                for s in str(error).splitlines()
+                if s.strip()
+            ]
+            reason = " ".join([head, "; ".join(items)]).strip()
             fixed = vllm_config.cache_config.kv_cache_memory_bytes
             if not lane.enabled_by_default:
                 off = "--prefill-lane-config '{\"enabled\": false}'"
@@ -407,15 +409,16 @@ class EngineCore:
                     raise ValueError(
                         "Prefill lane cannot run: the fixed KV cache size "
                         "would not hold a --max-model-len request with the lane "
-                        f"on ({reason}). Raise --kv-cache-memory-bytes, lower "
-                        f"--max-model-len, {smaller}, or turn the lane off with "
+                        f"on ({reason}). Raise --kv-cache-memory-bytes or lower "
+                        "--max-model-len. With Host KV the lane's view takes "
+                        f"room in it too: {smaller}, or turn the lane off with "
                         f"{off}."
                     ) from error
                 raise ValueError(
                     "Prefill lane cannot run: the KV cache would not hold a "
                     f"--max-model-len request with the lane ({reason}). Without "
-                    f"it the KV cache would have {format_gib(max(lane_bytes))} "
-                    "GiB more per rank (profiled again). Raise "
+                    "it, profiled again, a rank's KV cache would grow by up to "
+                    f"{format_gib(max(lane_bytes))} GiB. Raise "
                     f"--gpu-memory-utilization, lower --max-model-len, {smaller}, "
                     f"or turn the lane off with {off}."
                 ) from error
@@ -435,8 +438,8 @@ class EngineCore:
             else:
                 logger.warning(
                     "Prefill lane disabled: the KV cache would not hold a "
-                    "max_model_len request with it (%s). Without it the KV "
-                    "cache has %s GiB more per rank (profiled again); planning "
+                    "max_model_len request with it (%s). Without it, profiled "
+                    "again, a rank's KV cache grows by up to %s GiB; planning "
                     "it again without the lane.",
                     reason,
                     format_gib(max(lane_bytes)),

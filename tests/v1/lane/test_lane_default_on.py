@@ -134,15 +134,16 @@ def test_kv_cache_configs_drop_the_lane_when_short(
     [
         (
             None,
-            r"with the lane \(cannot hold: pool A short; pool B short\)\. Without "
-            r"it the KV cache would have 1\.0 GiB more per rank \(profiled "
-            r"again\)\. Raise --gpu-memory-utilization, lower --max-model-len, "
+            r"with the lane \(cannot hold: pool A short; pool B short\)\. "
+            r"Without it, profiled again, a rank's KV cache would grow by up to "
+            r"1\.0 GiB\. Raise --gpu-memory-utilization, lower --max-model-len, "
             "lower chunk_tokens and chunk_tokens_full",
         ),
         (
             1 << 30,
             r"on \(cannot hold: pool A short; pool B short\)\. Raise "
-            "--kv-cache-memory-bytes, lower --max-model-len, lower chunk_tokens",
+            r"--kv-cache-memory-bytes or lower --max-model-len\. With Host KV "
+            "the lane's view takes room in it too: lower chunk_tokens",
         ),
     ],
 )
@@ -157,9 +158,7 @@ def test_explicit_lane_fails_start_up_when_the_kv_cache_is_short(
 
     def get_kv_cache_configs(vllm_config, specs, available):
         tries.append(list(available))
-        # A planning error whose first line ends with a colon, the problems
-        # below it: the reason keeps them on one line.
-        raise ValueError("cannot hold:\n  - pool A short\n  - pool B short")
+        raise ValueError("cannot hold:\n  - pool A short.\n  - pool B short.")
 
     monkeypatch.setattr(core, "get_kv_cache_configs", get_kv_cache_configs)
     engine = object.__new__(core.EngineCore)

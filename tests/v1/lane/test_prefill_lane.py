@@ -1676,9 +1676,13 @@ def test_peer_copy_lane_staging(monkeypatch, staging, reachable, expected):
     assert ("concurrent_min_bytes" in calls[0]) == (expected == "device")
 
 
-def test_peer_copy_lane_setup_failure_reaches_every_rank(monkeypatch):
-    # A rank whose lane communicators fail reports before raising, so the
-    # other ranks (in other DCP groups too) raise with its reason.
+@pytest.mark.parametrize("staging", ["host", "device"])
+def test_peer_copy_lane_setup_failure_reaches_every_rank(monkeypatch, staging):
+    # With host staging, a rank whose lane communicators fail reports before
+    # raising, so the other ranks (in other DCP groups too) raise with its
+    # reason. Device staging raises at once, as before: its ranks can fail
+    # apart, and one sitting in the report would leave the others waiting
+    # in the group's IPC exchange.
     from vllm.distributed import parallel_state
     from vllm.v1.lane import prefill
 
@@ -1691,10 +1695,15 @@ def test_peer_copy_lane_setup_failure_reaches_every_rank(monkeypatch):
     _stub_peer_copy_queries(monkeypatch)
     monkeypatch.setattr(prefill, "_raise_on_any_rank", reported.append)
     vllm_config.prefill_lane_config.comm_backend = "peer_copy"
+    vllm_config.prefill_lane_config.peer_copy_staging = staging
     monkeypatch.setattr(parallel_state, "init_tp_lane_group", init_lane)
     with pytest.raises(RuntimeError, match="rank 1: no memory"):
         PrefillLane.create(main, vllm_config)
-    assert reported == ["peer-copy host staging failed (rank 1: no memory)"]
+    assert reported == (
+        ["peer-copy host staging failed (rank 1: no memory)"]
+        if staging == "host"
+        else []
+    )
 
 
 def test_lane_sets_switch_interval_and_one_step(monkeypatch):

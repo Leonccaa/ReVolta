@@ -1458,12 +1458,20 @@ class PrefillLane:
             # 0 turns it off here; the backend's 0 would mean every size.
             if concurrent_kib:
                 peer_copy["concurrent_min_bytes"] = concurrent_kib << 10
-            try:
+            if staging == "host":
+                # Host staging's setup fails on every rank of a lane group
+                # alike; this passes a DCP group's failure on to global rank
+                # 0 too. Device staging keeps failing at once: a rank that
+                # fails before its group's IPC exchange would otherwise sit
+                # here while the others wait in that exchange.
+                try:
+                    tp_lane = init_tp_lane_group(peer_copy=peer_copy)
+                except Exception as error:
+                    _raise_on_any_rank(str(error) or type(error).__name__)
+                    raise
+                _raise_on_any_rank("")
+            else:
                 tp_lane = init_tp_lane_group(peer_copy=peer_copy)
-            except Exception as error:
-                _raise_on_any_rank(str(error) or type(error).__name__)
-                raise
-            _raise_on_any_rank("")
             logger.info(
                 "Prefill lane communicator: %s (peer-copy, %s staging, pairwise "
                 "exchange %s, concurrent pulls %s).",

@@ -300,9 +300,9 @@ def test_prefer_nodes_sets_the_file_placement() -> None:
     assert [policy[start] for start in starts] == ["default", "prefer:0", "prefer:0"]
 
 
-def _short_shm_entry(rank: int, world_size: int, port: int) -> None:
-    """Rank 0 cannot take the shared file's pages: every rank must fail at
-    once with the reason, not wait for rank 0's path."""
+def _setup_fault_entry(rank: int, world_size: int, port: int, fault: str) -> None:
+    """One rank cannot set up the shared file: every rank must fail at once
+    with the reason, not wait for that rank in a collective."""
     import errno
 
     dist.init_process_group(
@@ -311,24 +311,31 @@ def _short_shm_entry(rank: int, world_size: int, port: int) -> None:
         rank=rank,
         world_size=world_size,
     )
-    if rank == 0:
 
-        def short(fd: int, offset: int, length: int) -> None:
-            raise OSError(errno.ENOSPC, "No space left on device")
+    def fail(*args: Any, **kwargs: Any) -> Any:
+        raise OSError(errno.ENOSPC, "No space left on device")
 
-        os.posix_fallocate = short
+    if fault == "fallocate" and rank == 0:
+        os.posix_fallocate = fail
+    elif fault == "mkstemp" and rank == 0:
+        tempfile.mkstemp = fail
+    elif fault == "open" and rank == 1:
+        os.open = fail
+    expected = "could not be mapped" if fault == "open" else "--shm-size"
     try:
         PeerCopyCommunicator(dist.group.WORLD, capacity_bytes=1 << 20)
     except RuntimeError as error:
-        assert "--shm-size" in str(error) and "No space left" in str(error)
+        assert expected in str(error) and "No space left" in str(error), error
     else:
-        raise AssertionError("a short /dev/shm went unnoticed")
+        raise AssertionError(f"a failed {fault} went unnoticed")
 
 
-def test_short_shm_fails_every_rank():
+@pytest.mark.parametrize("fault", ["fallocate", "mkstemp", "open"])
+def test_setup_failure_fails_every_rank(fault):
     port = get_open_port()
     processes = [
-        mp.Process(target=_short_shm_entry, args=(rank, 2, port)) for rank in range(2)
+        mp.Process(target=_setup_fault_entry, args=(rank, 2, port, fault))
+        for rank in range(2)
     ]
     for process in processes:
         process.start()

@@ -366,26 +366,29 @@ class PeerCopyCommunicator(DeviceCommunicatorBase):
                 nodes, _gpu_numa_node(self.device), group=self.cpu_group
             )
         if self.rank == 0:
-            fd, path[0] = tempfile.mkstemp(prefix="vllm-peer-copy-", dir="/dev/shm")
-            os.ftruncate(fd, nbytes)
-            if self.host_staging:
-                slot_bytes = 2 * self.capacity
-                _prefer_nodes(
-                    fd,
-                    nbytes,
-                    [
-                        (_HEADER_BYTES + rank * slot_bytes, slot_bytes, node)
-                        for rank, node in enumerate(nodes)
-                    ],
-                )
-            # tmpfs allocates lazily: a short /dev/shm would only show as a
-            # SIGBUS at the first write, so take the pages now.
             try:
+                fd, path[0] = tempfile.mkstemp(prefix="vllm-peer-copy-", dir="/dev/shm")
+                os.ftruncate(fd, nbytes)
+                if self.host_staging:
+                    slot_bytes = 2 * self.capacity
+                    _prefer_nodes(
+                        fd,
+                        nbytes,
+                        [
+                            (_HEADER_BYTES + rank * slot_bytes, slot_bytes, node)
+                            for rank, node in enumerate(nodes)
+                        ],
+                    )
+                # tmpfs allocates lazily: a short /dev/shm would only show as
+                # a SIGBUS at the first write, so take the pages now.
                 os.posix_fallocate(fd, 0, nbytes)
-            except OSError as failure:
-                os.close(fd)
-                os.unlink(path[0])
-                path[0], error = "", str(failure)
+            except OSError as create_failure:
+                if fd >= 0:
+                    os.close(fd)
+                    fd = -1
+                if path[0]:
+                    os.unlink(path[0])
+                path[0], error = "", str(create_failure)
         message = [path[0], error]
         dist.broadcast_object_list(message, src=self.ranks[0], group=self.cpu_group)
         path[0], error = message
@@ -395,15 +398,30 @@ class PeerCopyCommunicator(DeviceCommunicatorBase):
                 f"per group and could not get it ({error}). In a container, "
                 "run with --ipc=host or a larger --shm-size."
             )
-        if self.rank != 0:
-            fd = os.open(path[0], os.O_RDWR)
+        # Every rank maps the file, then every rank learns whether all did:
+        # one that could not would otherwise leave the others waiting.
+        shared, map_failure = None, ""
         try:
+            if self.rank != 0:
+                fd = os.open(path[0], os.O_RDWR)
             shared = mmap.mmap(fd, nbytes)
+        except OSError as mapping_failure:
+            map_failure = str(mapping_failure)
         finally:
-            os.close(fd)
-        dist.barrier(group=self.cpu_group)
+            if fd >= 0:
+                os.close(fd)
+        failures: list[str] = [""] * self.world_size
+        dist.all_gather_object(failures, map_failure, group=self.cpu_group)
         if self.rank == 0:
             os.unlink(path[0])
+        if any(failures):
+            reasons = "; ".join(
+                f"rank {rank}: {reason}"
+                for rank, reason in enumerate(failures)
+                if reason
+            )
+            raise RuntimeError(f"peer-copy shared file could not be mapped ({reasons})")
+        assert shared is not None
         return shared
 
     # ------------------------------------------------------------------

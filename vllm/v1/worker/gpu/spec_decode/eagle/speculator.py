@@ -895,6 +895,9 @@ class EagleSpeculator:
         # Reset indices to zeros to prevent stale values from prior
         # dummy runs to cause out-of-bounds indexing during capture.
         self.last_token_indices.zero_()
+        # Capture gives every row a query, so no row may keep the -1 that a
+        # prior dummy run left for its padded rows.
+        self.idx_mapping.copy_(self.arange[:-1])
 
         # Capture the prefill routine (model forward + compute_logits +
         # sample).

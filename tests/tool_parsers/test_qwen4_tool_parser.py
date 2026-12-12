@@ -743,3 +743,67 @@ def test_qwen4_stream_keeps_a_call_whose_argument_holds_the_end_token():
     assert [call.function.name for call in output.tool_calls] == ["f"]
     arguments = "".join(call.function.arguments or "" for call in output.tool_calls)
     assert json.loads(arguments) == {"x": "a</think>b"}
+
+
+@pytest.mark.parametrize("step", [1, 8, 10000])
+def test_qwen4_literal_example_does_not_take_the_next_argument(step):
+    """An example written with ordinary tokens stays in its own argument."""
+    tokenizer = _byte_tokenizer()
+    parser_cls = ParserManager.get_parser(
+        tool_parser_name="qwen4", reasoning_parser_name=None, enable_auto_tools=True
+    )
+    assert parser_cls is not None
+    properties = {"old_string": {"type": "string"}, "new_string": {"type": "string"}}
+    request = ChatCompletionRequest(
+        messages=[{"role": "user", "content": "hi"}],
+        tools=[
+            {
+                "type": "function",
+                "function": {
+                    "name": "Edit",
+                    "parameters": {"type": "object", "properties": properties},
+                },
+            }
+        ],
+    )
+    request = parser_cls(tokenizer, request.tools).adjust_request(request)
+    fence = "`" * 3
+    old = (
+        f"{fence}xml\n<tool_call>\n<function=Example>\n<parameter=body>\nv\n"
+        f"</parameter>\n</tool_call>\n{fence}\nDone."
+    )
+    ids = (
+        tokenizer.encode("<tool_call>")
+        + tokenizer.encode("\n<function=Edit>\n<parameter=old_string>\n")
+        + [i for char in old for i in tokenizer.encode(char)]
+        + tokenizer.encode(
+            "\n</parameter>\n<parameter=new_string>\nnext\n</parameter>\n</function>\n"
+        )
+        + tokenizer.encode("</tool_call>")
+    )
+    expected = {"old_string": old, "new_string": "next"}
+    text = tokenizer.decode(ids, clean_up_tokenization_spaces=False)
+
+    tool_parser = qwen4_tool_parser.Qwen4ToolParser(tokenizer, request.tools)
+    full = tool_parser.extract_tool_calls_with_token_ids(text, ids, request)
+    assert [json.loads(c.function.arguments) for c in full.tool_calls] == [expected]
+
+    parser = parser_cls(tokenizer, request.tools)
+    names, arguments = [], ""
+    for i in range(0, len(ids), step):
+        chunk = ids[i : i + step]
+        output = parser.parse_delta(
+            tokenizer.decode(chunk, clean_up_tokenization_spaces=False),
+            chunk,
+            request,
+            [],
+            finished=i + step >= len(ids),
+        )
+        if output is None:
+            continue
+        for call in output.tool_calls:
+            if call.function.name:
+                names.append(call.function.name)
+            arguments += call.function.arguments or ""
+    assert names == ["Edit"]
+    assert json.loads(arguments) == expected

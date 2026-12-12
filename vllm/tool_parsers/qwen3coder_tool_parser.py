@@ -556,13 +556,8 @@ class Qwen3CoderToolParser(ToolParser):
                 function=FunctionCall(name=function_name, arguments=bare_arguments),
             )
         param_dict = {}
-        # Find the tags in the masked body, as the stream does: tool call
-        # tags written in an argument value are argument text.
-        wrapper = self.tool_call_start_token + self.tool_call_prefix
-        masked = self._mask_protected(wrapper + function_call_str)
-        masked = masked[len(wrapper) + end_index + 1 :]
         param_starts = self._parameter_start_positions(
-            masked, param_config, function_name
+            parameters, param_config, function_name
         )
         for param_index, position in enumerate(param_starts):
             name_start = position + len(self.parameter_prefix)
@@ -584,7 +579,7 @@ class Qwen3CoderToolParser(ToolParser):
                 else None
             )
             value_end = self._find_structural_parameter_end(
-                masked,
+                parameters,
                 value_start=value_start,
                 next_parameter_start=next_start,
                 container_end=len(parameters),
@@ -1775,7 +1770,7 @@ class Qwen3CoderToolParser(ToolParser):
                 self.tools, self.current_function_name or ""
             )
             param_starts = self._parameter_start_positions(
-                tool_mask, param_config, self.current_function_name or ""
+                tool_text, param_config, self.current_function_name or ""
             )
 
             # Process ALL complete params in a loop (spec decode fix).

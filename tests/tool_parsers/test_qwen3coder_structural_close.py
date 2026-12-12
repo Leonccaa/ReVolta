@@ -211,6 +211,31 @@ def test_example_call_in_string_argument(chunk_size):
 
 
 @pytest.mark.parametrize("chunk_size", [1, 7, 1000])
+@pytest.mark.xfail(
+    strict=True,
+    reason="a complete example call in an argument ends it early, and the fence "
+    "after the example then hides the next call; main keeps that call only when "
+    "not streaming",
+)
+def test_call_after_a_complete_example_call(chunk_size):
+    # Known limitation: the second call should be sent.
+    request = _write_request()
+    example = (
+        "```\n<tool_call>\n<function=Write>\n<parameter=file_path>\nx\n"
+        "</parameter>\n</function>\n</tool_call>\n```\ndone"
+    )
+    text = (
+        "<tool_call>\n<function=Write>\n<parameter=file_path>\na\n</parameter>\n"
+        f"<parameter=content>\n{example}\n</parameter>\n</function>\n</tool_call>\n"
+        "<tool_call>\n<function=Write>\n<parameter=file_path>\nb\n</parameter>\n"
+        "<parameter=content>\nB\n</parameter>\n</function>\n</tool_call>"
+    )
+    parser = Qwen3CoderToolParser(_DummyTokenizer(), request.tools)
+    final, streamed, _ = _calls(parser, text, chunk_size, request)
+    assert final[1:] == streamed[1:] == [("Write", {"file_path": "b", "content": "B"})]
+
+
+@pytest.mark.parametrize("chunk_size", [1, 7, 1000])
 def test_json_call_with_tags_in_a_string(chunk_size):
     request = _write_request()
     arguments = {

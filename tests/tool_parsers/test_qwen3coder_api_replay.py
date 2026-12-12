@@ -201,6 +201,7 @@ INLINE_TAG_IN_EXAMPLE = (
     f"{FENCE}xml\n<tool_call>\n<function=Example>\nUse <parameter=x> here\n{FENCE}"
 )
 UNFENCED_EXAMPLE = "Example:\n<tool_call>\n<function=Example>\n<parameter=a>\nv"
+LITERAL_THEN_TAG = "<tool_call><parameter=new_string>"
 
 CASES: dict[str, tuple[str, list, list, list]] = {
     # P1-1: an example opener in a fence does not pair with the outer close.
@@ -335,6 +336,13 @@ CASES: dict[str, tuple[str, list, list, list]] = {
         "<parameter=new_string>\nnew\n</parameter>\n</function>\n</tool_call>",
         EDIT,
         [("Edit", {"old_string": OPEN_PARAMETER_EXAMPLE, "new_string": "new"})],
+        [],
+    ),
+    # A parameter tag right after a literal <tool_call> in a line is text.
+    "parameter_tag_after_literal_opener": (
+        _wrap(_block("Edit", old_string=LITERAL_THEN_TAG, new_string="next")),
+        EDIT,
+        [("Edit", {"old_string": LITERAL_THEN_TAG, "new_string": "next"})],
         [],
     ),
     # </tool_call> ends the text of an XML call missing </function>.

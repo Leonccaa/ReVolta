@@ -354,7 +354,9 @@ def _h4_route(monkeypatch, rows, uniform, **members):
     )
     query = torch.zeros(rows, 4, 256, dtype=torch.float16)
     kv_cache = torch.zeros(4, 2, 16, 1, 256, dtype=torch.float16)
-    metadata = NS(num_actual_tokens=rows, block_table=torch.zeros(1, 4))
+    metadata = NS(
+        num_actual_tokens=rows, max_query_len=rows, block_table=torch.zeros(1, 4)
+    )
     with configure(uniform=uniform):
         impl.forward_qsa(
             layer,
@@ -417,7 +419,9 @@ def test_h4_and_xqa_paged_fallback_attention(monkeypatch, heads):
     cache[0, 1, 0].fill_(2)
     cache[0, 1, 1].fill_(5)
     metadata = NS(
-        num_actual_tokens=rows, block_table=torch.zeros(1, 1, dtype=torch.int32)
+        num_actual_tokens=rows,
+        max_query_len=rows,
+        block_table=torch.zeros(1, 1, dtype=torch.int32),
     )
     history = Mock()
     page4 = Mock()

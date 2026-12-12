@@ -17,10 +17,12 @@ from vllm.config.parallel import ParallelConfig
 from vllm.config.vllm import (
     VllmConfig,
     _apply_qwen4exp_ple_cascade_defaults,
+    _qwen4exp_ple_cascade_requested,
+)
+from vllm.revolta_profiles.qwen_qsa import (
     _apply_sm70_qwen38_decode_defaults,
     _apply_sm70_qwen38_hybrid_ple_defaults,
     _is_sm70_qwen38_decode_compile_contract,
-    _qwen4exp_ple_cascade_requested,
 )
 from vllm.v1.ple_offload.protocol import MAIN_CHANNEL
 

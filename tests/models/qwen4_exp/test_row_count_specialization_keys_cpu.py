@@ -526,3 +526,15 @@ def test_conv1d_update_does_not_specialize_on_the_batch():
     kernel = causal_conv1d._causal_conv1d_update_kernel
     flags = {p.name: p.do_not_specialize for p in kernel.params}
     assert flags["batch"]
+
+
+def test_vision_position_embedding_key_is_independent_of_grid_size():
+    from vllm.model_executor.models.qwen3_vl import _bilinear_pos_embed_kernel
+
+    def build(n):
+        # Vary each dimension across the multiple-of-16 boundary while
+        # keeping both divisible by the spatial merge size.
+        h, w = 2 * n, 2 * (n + 1)
+        return (F16, F16, h, w, 47 / (h - 1), 47 / (w - 1), 48, 2, 1152, 2048), {}
+
+    assert len(keys(_bilinear_pos_embed_kernel, build)) == 1

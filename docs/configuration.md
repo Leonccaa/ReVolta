@@ -198,6 +198,7 @@ If the startup log shows `CUDA graphs took … more than the reserve the KV cach
 | Option | Type | Reference value | Default on V100 | Since | Status | Effect and trade-offs |
 | --- | --- | --- | --- | --- | --- | --- |
 | `--limit-mm-per-prompt` | JSON | `{"image": 128, "video": 1}` | 128 images, 1 video (Hy4-flash: 16 images) | upstream | stable | Media items per request, counted when the request arrives ([what bounds a request first](multimodal.md#item-counts-per-request)). A modality left out keeps its default. A lower image count leaves more host memory for bursts of large images. |
+| `--mm-max-new-images` | integer ≥ 0 | not set | off | 0.3.0 | stable | Limits each request to this many images the frontend process has not seen before; a request over the limit gets HTTP 400. It bounds the frontend memory one request can need, because new images are preprocessed in the API server process. The set of seen images is per frontend process and is lost on restart, so a long chat that resends its earlier images can be rejected: use it with a single API server process only. See [Memory use](multimodal.md#memory-use). |
 
 Image resizing, video frames and per-request media budgets are in [Multimodal input limits](multimodal.md).
 
@@ -220,6 +221,7 @@ Image resizing, video frames and per-request media budgets are in [Multimodal in
 
 - `qsa_index_int8` in `--kernel-config` (default `true`, since 0.2.1, [#414](https://github.com/Leonccaa/ReVolta/pull/414)) stores the compressed index keys as 132-byte INT8 rows, about 48% smaller than FP16. With Host KV the GPU history segment holds about 1.8 times as many blocks. Offline top-k recall was 0.994 on average. `false` keeps FP16 pages. The format is part of the SSD page identity, so the two are never mixed across restarts. See [Host KV](host-kv.md#int8-index-keys-021).
 - `sm70_mtp_draft_qpn8` (default on) stores the MTP draft projections as per-channel INT8 since 0.2.1, except `fc_hidden`, which stays FP8 ([#410](https://github.com/Leonccaa/ReVolta/pull/410)). The SSD identity of MTP draft pages records the scheme.
+- To try six-way split-K on the Qwen4 GDN and QSA input projections, set both `sm70_qwen4_qpn8_projections` and `sm70_qwen4_qpn8_split_k` to `true` in `--kernel-config`. Both default to `false`. Split-K applies to 33–40 decode rows on four fully NVLink-connected V100s (TP4), with input width 2048 and output width 3072 or 3200. Other batch sizes and PCIe systems keep the existing projection path.
 - With 49–64 target rows (16 requests with three drafts each), the native H12 paged reader and the GDN input projection now serve up to 64 rows instead of 48 ([#411](https://github.com/Leonccaa/ReVolta/pull/411), [#412](https://github.com/Leonccaa/ReVolta/pull/412)). `VLLM_SM70_NVFP4_RAW_GROUPED_M48_V154` is on by default and, for NVFP4 deployments that meet its admission conditions, applies from 41 to 64 rows ([#413](https://github.com/Leonccaa/ReVolta/pull/413)). AWQ is not affected by it.
 
 ### Shutdown and diagnostics

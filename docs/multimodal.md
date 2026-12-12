@@ -243,7 +243,7 @@ Flash-Next and Qwen4-35B-A3B keep the encoder outputs of images and video in a h
 
 ## libmtmd for CPU encoder-only instances
 
-Install `revolta-encoder` and `revolta-mtmd-libs` (see [Installing libmtmd](encoder-disaggregation.md#installing-libmtmd); neither is on PyPI before the 0.2.2 release) and use a local encoder checkpoint directory:
+Install `revolta-encoder` and `revolta-mtmd-libs` (see [Installing libmtmd](encoder-disaggregation.md#installing-libmtmd); both are on PyPI) and use a local encoder checkpoint directory:
 
 ```bash
 vllm serve ./encoder-checkpoint --mm-encoder-only --mm-encoder-backend mtmd \

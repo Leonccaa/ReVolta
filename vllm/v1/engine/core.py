@@ -397,13 +397,21 @@ class EngineCore:
                 s.strip().removeprefix("- ").rstrip(".")
                 for s in str(error).splitlines()
                 if s.strip()
-            ]
-            reason = " ".join([head, "; ".join(items)]).strip()
+            ] or [type(error).__name__]
+            reason = " ".join(
+                [head] + [f"({i}) {item}" for i, item in enumerate(items, 1)]
+            )
             fixed = vllm_config.cache_config.kv_cache_memory_bytes
             if not lane.enabled_by_default:
                 off = "--prefill-lane-config '{\"enabled\": false}'"
+                from vllm.v1.lane import prefill_lane_chunk_limits
+
+                chunk, full = prefill_lane_chunk_limits(vllm_config)
                 smaller = (
-                    "lower chunk_tokens and chunk_tokens_full in --prefill-lane-config"
+                    "lower chunk_tokens and chunk_tokens_full in "
+                    f"--prefill-lane-config (now {chunk} and {full}; smaller "
+                    "chunks leave more KV cache but slow down an idle long "
+                    "prompt)"
                 )
                 if fixed:
                     raise ValueError(
@@ -416,9 +424,9 @@ class EngineCore:
                     ) from error
                 raise ValueError(
                     "Prefill lane cannot run: the KV cache would not hold a "
-                    f"--max-model-len request with the lane ({reason}). Without "
-                    "it, profiled again, a rank's KV cache would grow by up to "
-                    f"{format_gib(max(lane_bytes))} GiB. Raise "
+                    f"--max-model-len request with the lane ({reason}). With the "
+                    "lane off, the KV cache profiled again would be up to "
+                    f"{format_gib(max(lane_bytes))} GiB larger on a rank. Raise "
                     f"--gpu-memory-utilization, lower --max-model-len, {smaller}, "
                     f"or turn the lane off with {off}."
                 ) from error
@@ -431,16 +439,16 @@ class EngineCore:
                 # lane, with the same size.
                 logger.warning(
                     "Prefill lane disabled: the fixed KV cache size would not "
-                    "hold a max_model_len request with it (%s); planning it "
+                    "hold a --max-model-len request with it (%s); planning it "
                     "again without the lane, with the same size.",
                     reason,
                 )
             else:
                 logger.warning(
                     "Prefill lane disabled: the KV cache would not hold a "
-                    "max_model_len request with it (%s). Without it, profiled "
-                    "again, a rank's KV cache grows by up to %s GiB; planning "
-                    "it again without the lane.",
+                    "--max-model-len request with it (%s). With the lane off, "
+                    "the KV cache profiled again is up to %s GiB larger on a "
+                    "rank; planning it again without the lane.",
                     reason,
                     format_gib(max(lane_bytes)),
                 )

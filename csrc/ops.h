@@ -905,7 +905,14 @@ void register_graph_buffers(fptr_t _fa,
 std::tuple<int64_t, torch::Tensor> allocate_shared_buffer_and_handle(
     int64_t size);
 int64_t open_mem_handle(torch::Tensor& mem_handle);
+void close_mem_handle(int64_t ptr);
 void free_shared_buffer(int64_t buffer);
+int64_t sm70_hmx8_ce_buffer_size();
+fptr_t init_sm70_hmx8_ce(const std::vector<int64_t>& fake_ipc_ptrs,
+                         int64_t rank, const std::vector<int64_t>& pix_order);
+void sm70_hmx8_ce_all_reduce(fptr_t handle, torch::Tensor& inp,
+                             torch::Tensor& out);
+void dispose_sm70_hmx8_ce(fptr_t handle);
 
 #ifdef USE_ROCM
 fptr_t init_custom_qr(int64_t rank, int64_t world_size,

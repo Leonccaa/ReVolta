@@ -589,6 +589,9 @@ class MultiprocExecutor(Executor):
                         w.worker_response_mq.shutdown()
                         w.worker_response_mq = None
 
+        # A lane disabled during capacity planning never gets a poller.
+        for reader in getattr(self, "lane_readers", ()):
+            reader.close()
         if rpc_broadcast_mq := getattr(self, "rpc_broadcast_mq", None):
             rpc_broadcast_mq.shutdown()
             self.rpc_broadcast_mq = None

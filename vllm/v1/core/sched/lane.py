@@ -779,7 +779,7 @@ class LaneReportAggregator:
 
     def __init__(self, world_size: int):
         self.world_size = world_size
-        self._ranks: dict[int, set[int]] = {}
+        self._remaining: dict[int, int] = {}
         self._ready = LaneReport()
         # At most the scheduler's in-flight jobs, moved into _ready upon
         # the last rank's report and consumed at scheduler settlement.
@@ -788,15 +788,15 @@ class LaneReportAggregator:
     def aggregate(
         self, outputs: list[ModelRunnerOutput | None], output_rank: int = 0
     ) -> ModelRunnerOutput | None:
-        for rank, output in enumerate(outputs):
+        for output in outputs:
             if output is not None and output.lane_report:
-                self.add(rank, output.lane_report)
+                self.add(output.lane_report)
         output = outputs[output_rank]
         if output is not None:
             output.lane_report = self.take_ready()
         return output
 
-    def add(self, rank: int, report: LaneReport) -> None:
+    def add(self, report: LaneReport) -> None:
         """Collect one rank without waiting for a main output."""
         if report.replica_write_hashes is not None:
             if self._hashes is None:
@@ -806,7 +806,7 @@ class LaneReportAggregator:
             self._ready.replica_write_dropped += report.replica_write_dropped
         self._ready.failed.update(report.failed)
         for job_id in report.finished:
-            self._finish(job_id, rank)
+            self._finish(job_id)
 
     def take_ready(self) -> LaneReport | None:
         if not self._ready:
@@ -814,12 +814,13 @@ class LaneReportAggregator:
         report, self._ready = self._ready, LaneReport()
         return report
 
-    def _finish(self, job_id: int, rank: int) -> None:
-        ranks = self._ranks.setdefault(job_id, set())
-        ranks.add(rank)
-        if len(ranks) < self.world_size:
+    def _finish(self, job_id: int) -> None:
+        # Each rank has a single consumer, either its pipe or the main output.
+        remaining = self._remaining.get(job_id, self.world_size) - 1
+        if remaining:
+            self._remaining[job_id] = remaining
             return
-        del self._ranks[job_id]
+        self._remaining.pop(job_id, None)
         if self._hashes is not None:
             if self._ready.replica_write_hashes is None:
                 self._ready.replica_write_hashes = {}

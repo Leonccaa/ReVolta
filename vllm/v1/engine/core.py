@@ -1893,8 +1893,9 @@ class EngineCoreProc(EngineCore):
         executor = self.model_executor
         readers: list[Connection] = []
         if isinstance(executor, MultiprocExecutor) and executor.lane_readers:
-            readers = executor.lane_readers
             executor.collective_rpc("enable_lane_reports")
+            # Transfer ownership to the input poller, which closes on EOF.
+            readers, executor.lane_readers = executor.lane_readers, []
         elif isinstance(executor, UniProcExecutor):
             executor.collective_rpc("enable_lane_reports", args=(self._wake_for_lane,))
         else:
@@ -1937,8 +1938,11 @@ class EngineCoreProc(EngineCore):
             # shutdown. It can still sleep here until a report or client input.
             waiting_for_lane = self.has_work()
             if waiting_for_lane:
-                can_wait = getattr(self, "_lane_can_wait", None)
-                if not (can_wait and not self.batch_queue and can_wait()):
+                if not (
+                    self._lane_can_wait
+                    and not self.batch_queue
+                    and self._lane_can_wait()
+                ):
                     break
             else:
                 self._notify_idle_state_callbacks()
@@ -2012,7 +2016,10 @@ class EngineCoreProc(EngineCore):
         if (
             not model_executed
             and self._has_scheduler_work()
-            and not (self._lane_can_wait and self._lane_can_wait())
+            # Shutdown drains without blocking on the input queue.
+            and not (
+                self._lane_can_wait and self.is_running() and self._lane_can_wait()
+            )
         ):
             time.sleep(0.001)
 
@@ -2253,10 +2260,7 @@ class EngineCoreProc(EngineCore):
 
             # A rank's pipe has one writer (its lane thread) and one reader
             # (this thread). Keep main RPC replies on their original FIFO.
-            readers = {
-                reader.fileno(): (rank, reader)
-                for rank, reader in enumerate(self._lane_readers)
-            }
+            readers = {reader.fileno(): reader for reader in self._lane_readers}
             for fd in readers:
                 poller.register(fd, zmq.POLLIN)
             reports = LaneReportAggregator(len(readers))
@@ -2265,7 +2269,7 @@ class EngineCoreProc(EngineCore):
             while True:
                 for input_socket, _ in poller.poll():
                     if isinstance(input_socket, int):
-                        rank, reader = readers[input_socket]
+                        reader = readers[input_socket]
                         try:
                             report = reader.recv()
                         except (EOFError, OSError):
@@ -2273,7 +2277,7 @@ class EngineCoreProc(EngineCore):
                             poller.unregister(input_socket)
                             reader.close()
                             continue
-                        reports.add(rank, report)
+                        reports.add(report)
                         if ready := reports.take_ready():
                             self._wake_for_lane(ready)
                         continue

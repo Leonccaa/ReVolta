@@ -13,10 +13,27 @@ from unittest.mock import Mock
 import pytest
 import zmq
 
-from tests.v1.lane.test_lane_host_kv import _admit, _donated, _lane_scheduler
+from tests.v1.core.test_long_context_admission import make_requests
+from tests.v1.lane.test_lane_host_kv import (
+    PROMPT,
+    _admit,
+    _donated,
+    _lane_scheduler,
+    _start,
+)
 from tests.v1.lane.test_lane_host_kv import _step as _host_step
-from tests.v1.lane.test_lane_scheduler import _long, _output, _scheduler, _step
+from tests.v1.lane.test_lane_scheduler import (
+    HOST_ROWS,
+    _encoding_to_host,
+    _images,
+    _long,
+    _output,
+    _ready,
+    _scheduler,
+    _step,
+)
 from tests.v1.lane.test_prefill_lane import _runtime, _whole, tp_groups  # noqa: F401
+from vllm.v1.core.encoder_cache_manager import EncoderCacheManager
 from vllm.v1.core.sched.lane import LaneReportAggregator
 from vllm.v1.engine import EngineCoreRequestType
 from vllm.v1.engine.core import EngineCoreProc, EngineShutdownState
@@ -87,13 +104,15 @@ def test_completion_wakes_main_without_polling(queued):
     assert request.request_id in scheduler.schedule().num_scheduled_tokens
 
 
-def test_pause_waits_for_lane_even_without_running_requests():
+@pytest.mark.parametrize("mode", ["wait", "keep"])
+def test_pause_waits_for_lane_with_queued_requests(mode):
     scheduler = _scheduler()
     scheduler.add_request(_long())
     (job,) = _step(scheduler).lane_jobs
     core = _engine(scheduler)
-    paused = core.pause_scheduler(mode="wait", clear_cache=False)
+    paused = core.sleep(0, mode)
     assert paused is not None and not paused.done()
+    scheduler.add_request(_long("queued"))
     assert core.has_work() and scheduler.can_wait_for_lane()
     core._wake_for_lane(LaneReport(finished={job.job_id}))
     # Stop at the first idle notification, before waiting for a new add.
@@ -104,6 +123,134 @@ def test_pause_waits_for_lane_even_without_running_requests():
     assert paused.done()
     core.resume_scheduler()
     assert core.has_work()
+
+
+@pytest.mark.parametrize("placement", ["gpu", "lend", "shared"])
+@pytest.mark.parametrize("mode", ["wait", "keep"])
+def test_sleep_reclaims_settled_lane_kv_and_recomputes(placement, mode):
+    if placement == "gpu":
+        scheduler = _scheduler()
+        request = _long()
+        scheduler.add_request(request)
+        (job,) = _step(scheduler).lane_jobs
+    else:
+        scheduler = _start(placement, 2000, by_default=False)
+        assert scheduler.host_history_pool.hot_mode == placement
+        (request,) = make_requests(1, PROMPT, 4)
+        scheduler.add_request(request)
+        (job,) = _host_step(scheduler).lane_jobs
+
+    core = _engine(scheduler)
+    core.mm_receiver_cache = None
+    core.model_executor = Mock()
+    paused = core.sleep(1, mode)
+    assert paused is not None and not paused.done()
+    core.model_executor.sleep.assert_not_called()
+    core._wake_for_lane(LaneReport(finished={job.job_id}))
+    core.process_input_queue_block = False
+    core._process_input_queue()
+    core._process_input_queue()
+    paused.result(timeout=1)
+    core.model_executor.sleep.assert_called_once_with(1)
+    assert not scheduler.lane.jobs and not request.num_computed_tokens
+    core.resume_scheduler()
+    out = scheduler.schedule()
+    assert request.request_id in out.preempted_req_ids
+    assert request.request_id in out.num_scheduled_tokens
+
+
+@pytest.mark.parametrize("pause_first", [True, False])
+def test_pause_releases_encode_only_pins_but_waits_for_save(monkeypatch, pause_first):
+    scheduler, _, host = _encoding_to_host(monkeypatch)
+    scheduler.ec_connector = host
+    host.is_consumer = True
+    scheduler.max_num_encoder_input_tokens = 1024
+    scheduler.encoder_cache_manager = EncoderCacheManager(cache_size=1024)
+    host._cache.alloc("A", 1, (HOST_ROWS, 32))
+    _ready(host, "A")
+    scheduler.add_request(_images("R", ["A", "B"]))
+    (job,) = _step(scheduler).lane_jobs
+    assert host._request_pins["R"] == {"A"}
+    core = _engine(scheduler)
+    report = LaneReport(finished={job.job_id})
+    if not pause_first:
+        core._handle_client_request(EngineCoreRequestType.WAKEUP, report)
+    paused = core.pause_scheduler("wait", clear_cache=False)
+    if pause_first:
+        core._handle_client_request(EngineCoreRequestType.WAKEUP, report)
+    assert not host._request_pins["R"]
+    assert paused is not None and not paused.done()
+    assert core.has_work() and not scheduler.can_wait_for_lane()
+    _ready(host, "B")
+    core.process_input_queue_block = False
+    core._process_input_queue()
+    assert paused.done()
+    core.resume_scheduler()
+    assert _step(scheduler).num_scheduled_tokens == {"R": 200}
+
+
+def test_pending_control_work_prevents_lane_wait():
+    scheduler = _start("shared", 2000, by_default=False)
+    (request,) = make_requests(1, PROMPT, 4)
+    scheduler.add_request(request)
+    _host_step(scheduler)
+    assert scheduler.can_wait_for_lane()
+    lane = scheduler.lane
+    lane.main_idle = False
+    assert not scheduler.can_wait_for_lane()
+    lane.main_idle = True
+    # Finish and preemption IDs, EC push/poll, KV receipts (including
+    # pre-reset loads), and role changes all still need the worker.
+    ec = scheduler.ec_connector = Mock()
+    ec.has_pending_push_work.return_value = True
+    ec.needs_idle_poll.return_value = False
+    assert not scheduler.can_wait_for_lane()
+    ec.has_pending_push_work.return_value = False
+    ec.needs_idle_poll.return_value = True
+    assert not scheduler.can_wait_for_lane()
+    scheduler.ec_connector = None
+    pool = scheduler.host_history_pool
+    offload = scheduler.connector.connector_scheduler
+    for pending in (
+        scheduler.finished_req_ids,
+        scheduler._pending_preempted_req_ids,
+        pool._dirty,
+        pool.binding_updates,
+        offload._jobs,
+        offload._stale_load_jobs,
+        offload._current_batch_jobs_to_flush,
+    ):
+        assert not pending
+        if isinstance(pending, set):
+            pending.add(1)
+        else:
+            pending[1] = 1
+        assert not scheduler.can_wait_for_lane()
+        pending.clear()
+    assert scheduler.can_wait_for_lane()
+
+
+def test_shutdown_yields_while_draining_lane(monkeypatch):
+    scheduler = _scheduler()
+    scheduler.add_request(_long())
+    _step(scheduler)
+    core = _engine(scheduler)
+    core.request_shutdown()
+    core.async_scheduling = core.use_spec_decode = False
+    core.step_fn = lambda: (None, False)
+    sleep = Mock()
+    monkeypatch.setattr("vllm.v1.engine.core.time.sleep", sleep)
+    core._process_engine_step()
+    sleep.assert_called_once_with(0.001)
+
+
+def test_shutdown_closes_unused_rank_pipes():
+    executor = object.__new__(MultiprocExecutor)
+    reader, writer = multiprocessing.Pipe(False)
+    with reader, writer:
+        executor.lane_readers = [reader]
+        executor.shutdown()
+        assert reader.closed
 
 
 def test_cancel_waits_for_last_rank_and_publishes_events(monkeypatch):
@@ -117,11 +264,11 @@ def test_cancel_waits_for_last_rank_and_publishes_events(monkeypatch):
     assert request.request_id in _host_step(scheduler).finished_req_ids
     assert scheduler.can_wait_for_lane()
     merged = LaneReportAggregator(4)
-    for rank in (2, 0, 0, 1):
-        merged.add(rank, LaneReport(finished={job.job_id}))
+    for _ in range(3):
+        merged.add(LaneReport(finished={job.job_id}))
         assert merged.take_ready() is None
         assert not set(job.host_hot_ids).intersection(_donated(pool))
-    merged.add(3, LaneReport(finished={job.job_id}))
+    merged.add(LaneReport(finished={job.job_id}))
     report = merged.take_ready()
     assert report is not None
     publish = Mock()

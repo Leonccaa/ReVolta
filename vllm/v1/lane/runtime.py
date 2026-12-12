@@ -146,7 +146,6 @@ class LaneRuntime:
             stop_jobs()
         self._queue.put(None)
         self._thread.join()
-        self.on_completion = None
 
     def _loop(self) -> None:
         stream = self.stream

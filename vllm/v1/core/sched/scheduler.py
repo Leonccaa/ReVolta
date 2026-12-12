@@ -3873,6 +3873,8 @@ class Scheduler(SchedulerInterface):
         assert self.lane is not None
         for request in self.lane.update(report):
             self._free_blocks(request)
+        if report:
+            self._unpin_paused_lane_inputs()
 
     def _free_blocks(self, request: Request):
         assert request.is_finished()
@@ -3886,21 +3888,34 @@ class Scheduler(SchedulerInterface):
 
     def set_pause_state(self, pause_state: PauseState) -> None:
         self._pause_state = pause_state
+        self._unpin_paused_lane_inputs()
+
+    def _unpin_paused_lane_inputs(self) -> None:
+        # Pause and completion can arrive in either order. An encode-only
+        # request checks the cache again on admission. Its pins would keep
+        # EC busy until resume, while a real transfer retains its own pin.
+        if (
+            self._pause_state != PauseState.UNPAUSED
+            and self.ec_connector is not None
+            and self.lane is not None
+        ):
+            for job in self.lane.jobs.values():
+                if job.settled and job.resume is not None:
+                    self.ec_connector.unpin_request(job.request, job.request.num_tokens)
 
     def get_num_unfinished_requests(self) -> int:
-        if self._pause_state == PauseState.PAUSED_ALL:
-            return 0
-        if self._pause_state == PauseState.PAUSED_NEW:
-            # A waiting lane job is still using the model. Once settled it
-            # cannot rejoin the main path until resume. Aborts are covered
-            # separately by has_finished_requests().
-            active = 0
+        if self._pause_state != PauseState.UNPAUSED:
+            # Both pauses must drain work already on the lane. Aborts
+            # remain visible through has_finished_requests().
+            count = (
+                len(self.running) if self._pause_state == PauseState.PAUSED_NEW else 0
+            )
             if self.lane is not None:
-                active = sum(
+                count += sum(
                     not job.settled and not job.aborted
                     for job in self.lane.jobs.values()
                 )
-            return len(self.running) + active
+            return count
         num_waiting = (
             len(self.waiting)
             + len(self.skipped_waiting)
@@ -3909,16 +3924,29 @@ class Scheduler(SchedulerInterface):
         return num_waiting + len(self.running)
 
     def can_wait_for_lane(self) -> bool:
-        """Only pending lane jobs remain and no worker needs a control step."""
+        """Wait only after publishing zero main load and all control work.
+
+        Worker receipts (EC and KV), request cleanup and Host KV role
+        changes still require steps. Only lane reports wake us independently.
+        """
         lane = self.lane
         if (
             lane is None
             or not lane.main_idle
             or not lane.jobs
-            or len(self.requests) != len(lane.jobs)
             or self.finished_req_ids
             or self._pending_preempted_req_ids
-            or any(job.settled for job in lane.jobs.values())
+        ):
+            return False
+        # Paused requests cannot be admitted until resume. Wait-mode
+        # continues to schedule running requests, keep-mode freezes them.
+        if self._pause_state == PauseState.UNPAUSED:
+            if len(self.requests) != len(lane.jobs) or any(
+                job.settled for job in lane.jobs.values()
+            ):
+                return False
+        elif (self._pause_state == PauseState.PAUSED_NEW and self.running) or all(
+            job.settled for job in lane.jobs.values()
         ):
             return False
         ec = self.ec_connector
@@ -3931,8 +3959,10 @@ class Scheduler(SchedulerInterface):
                 offloading_connector,
             )
 
-            assert isinstance(self.connector, offloading_connector.OffloadingConnector)
-            if self.connector.has_pending_transfers():
+            if (
+                not isinstance(self.connector, offloading_connector.OffloadingConnector)
+                or self.connector.has_pending_transfers()
+            ):
                 return False
         pool = self.host_history_pool
         return pool is None or not pool.has_pending_role_updates()
@@ -3978,6 +4008,16 @@ class Scheduler(SchedulerInterface):
                 # otherwise.
                 request.async_tokens_to_discard = request.num_output_placeholders
                 request.num_output_placeholders = 0
+
+            # Settled lane requests still own KV in the waiting queue.
+            # Release it through the usual recompute path, keeping their place.
+            if self.lane is not None:
+                for job in list(self.lane.jobs.values()):
+                    if job.settled:
+                        request = job.request
+                        self._try_promote_blocked_waiting_request(request)
+                        if request.num_computed_tokens:
+                            self._preempt_request(request, timestamp, enqueue=False)
 
             # Clear scheduled request ids cache. Since we are forcing preemption
             # + resumption in the same step, we must act as if these requests were

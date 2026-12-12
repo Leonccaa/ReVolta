@@ -203,11 +203,13 @@ def apply_serving_arguments(
 
     reason: str | None
     if engine_args.pipeline_parallel_size != 1:
-        reason = "dynamic MTP requires MRv2 and PP1"
+        reason = "dynamic MTP requires one pipeline stage"
     elif not engine_args.enable_prefix_caching or engine_args.mamba_cache_mode == "all":
         reason = "dynamic MTP requires prefix caching and aligned Mamba state"
     else:
-        reason = unavailable_reason(model_config, qwen4=qwen4)
+        reason = unavailable_reason(
+            model_config, engine_args.kv_cache_dtype, qwen4=qwen4
+        )
     if reason:
         logger.info("ReVolta: not enabling MTP automatically: %s", reason)
         return
@@ -215,6 +217,7 @@ def apply_serving_arguments(
     k = 3 if qwen4 else 4
     spec: dict[str, Any] = {
         "method": "mtp",
+        "revision": model_config.revision,
         "num_speculative_tokens": k,
         "draft_sample_method": "greedy",
         "attention_backend": "FLASH_ATTN_V100",

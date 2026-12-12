@@ -56,7 +56,7 @@ def _required_dtypes(expert_format: str, num_experts: int) -> dict[str, str]:
     return required
 
 
-def _check_index(model: Any, expert_format: str) -> str | None:
+def _check_index(model: Any, expert_format: str, kv_cache_dtype: str) -> str | None:
     from safetensors import safe_open
 
     from vllm.transformers_utils.repo_utils import try_get_local_file
@@ -68,6 +68,10 @@ def _check_index(model: Any, expert_format: str) -> str | None:
         return "no local safetensors index to verify the built-in draft"
     weight_map = json.loads(index.read_text())["weight_map"]
     required = _required_dtypes(expert_format, model.hf_text_config.num_experts)
+    if kv_cache_dtype in ("fp8", "fp8_e4m3"):
+        # Scalar E4M3 rejects a draft without calibrated K/V scales.
+        required["mtp.layers.0.self_attn.k_scale"] = "F32"
+        required["mtp.layers.0.self_attn.v_scale"] = "F32"
     # A view can reuse shards that contain other, unselected MTP tensors.
     by_shard: dict[str, list[str]] = defaultdict(list)
     for name in required:
@@ -82,7 +86,7 @@ def _check_index(model: Any, expert_format: str) -> str | None:
     return None
 
 
-def unavailable_reason(model: Any, *, qwen4: bool) -> str | None:
+def unavailable_reason(model: Any, kv_cache_dtype: str, *, qwen4: bool) -> str | None:
     from vllm.revolta_profile import has_nvfp4_weights
 
     if getattr(model.hf_text_config, "mtp_num_hidden_layers", 0) != 1:
@@ -104,7 +108,7 @@ def unavailable_reason(model: Any, *, qwen4: bool) -> str | None:
         ):
             return "specify the matching Flash-Next draft with --speculative-config"
     try:
-        return _check_index(model, expert_format)
+        return _check_index(model, expert_format, kv_cache_dtype)
     except Exception as exc:
         # Missing shards and unreadable headers must not prevent target-only serving.
         return f"could not verify indexed MTP weights ({exc})"

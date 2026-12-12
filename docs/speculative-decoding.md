@@ -14,7 +14,7 @@ On the [ReVolta Qwen serving profile](configuration.md#revolta-serving-defaults)
 | [Flash-Next](checkpoints.md#mtp-drafts) FP4-Local or NVFP4-QAD | MTP4 with the existing [interconnect schedules](dynamic-speculative-decoding.md#default-schedules) |
 | Flash-Next AWQ or standard NVFP4 | No automatic draft. Pass the matching separate draft in `--speculative-config` as in [Checkpoints](checkpoints.md#launch). |
 
-Automatic MTP uses greedy drafts and `FLASH_ATTN_V100`. It requires prefix caching, aligned Mamba state and one pipeline stage. The server checks the local or cached safetensors index and the referenced MTP tensor headers. If it cannot verify the weights, it leaves speculative decoding off. The startup log names the selected draft width or explains why the server skipped it.
+Automatic MTP uses greedy drafts and `FLASH_ATTN_V100`. It requires prefix caching, aligned Mamba state and one pipeline stage. The server checks the local or cached safetensors index and the referenced MTP tensor headers. For scalar E4M3 KV (`fp8` or `fp8_e4m3`), it also checks for [calibrated draft K/V scales](checkpoints.md#kv-scales-and-draft-selection). If it cannot verify the weights or required scales, it leaves speculative decoding off. The startup log names the selected draft width or explains why the server skipped it.
 
 ## The two methods
 

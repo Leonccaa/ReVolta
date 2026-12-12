@@ -21,7 +21,7 @@ EXPERTS = "mtp.layers.0.mlp.experts"
 def model(path, quant=None, **metadata):
     return SimpleNamespace(
         model=str(path),
-        revision=None,
+        revision="pinned",
         quantization=quant,
         hf_config=SimpleNamespace(quantization_config=metadata),
         hf_text_config=SimpleNamespace(mtp_num_hidden_layers=1, num_experts=2),
@@ -40,7 +40,7 @@ def serve(target, *flags, tp=4, qwen4=True):
     return args.speculative_config
 
 
-def write_draft(path, fmt):
+def write_draft(path, fmt, *, scales=()):
     types = {
         "BF16": torch.bfloat16,
         "U8": torch.uint8,
@@ -51,6 +51,8 @@ def write_draft(path, fmt):
         name: torch.zeros(1, dtype=types[dtype])
         for name, dtype in qwen_mtp._required_dtypes(fmt, 2).items()
     }
+    for kind in scales:
+        tensors[f"mtp.layers.0.self_attn.{kind}_scale"] = torch.ones(1)
     save_file(tensors, path / "draft.safetensors")
     weight_map = dict.fromkeys(tensors, "draft.safetensors")
     (path / "model.safetensors.index.json").write_text(
@@ -73,6 +75,7 @@ def test_qwen4_schedule(tmp_path, limit, expected):
     spec = serve(model(tmp_path, "modelopt_fp4"), "--max-num-seqs", str(limit), tp=2)
     assert spec["num_speculative_tokens_per_batch_size"] == expected
     assert spec["use_local_argmax_reduction"] is False
+    assert spec["revision"] == "pinned"
 
 
 def test_explicit_spec_skips_weight_check(tmp_path, monkeypatch):
@@ -117,3 +120,22 @@ def test_flash_next_requires_matching_experts_and_scales(tmp_path, fmt):
         json.dumps({"weight_map": weights})
     )
     assert serve(target, qwen4=False) is None
+
+
+@pytest.mark.parametrize("kv", ["fp8", "fp8_e4m3"])
+def test_flash_next_scalar_kv_needs_both_draft_scales(tmp_path, kv):
+    fmt = "W4A16_NVFP4"
+    target = model(
+        tmp_path, "modelopt_mixed", quantized_layers={EXPERTS: {"quant_algo": fmt}}
+    )
+    write_draft(tmp_path, fmt, scales=("k",))
+    assert serve(target, "--kv-cache-dtype", kv, qwen4=False) is None
+    assert (
+        serve(target, "--kv-cache-dtype", "int8", qwen4=False)["num_speculative_tokens"]
+        == 4
+    )
+    write_draft(tmp_path, fmt, scales=("k", "v"))
+    assert (
+        serve(target, "--kv-cache-dtype", kv, qwen4=False)["num_speculative_tokens"]
+        == 4
+    )

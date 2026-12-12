@@ -45,6 +45,7 @@ import torch.distributed as dist
 from torch.distributed import ProcessGroup
 
 from vllm.logger import init_logger
+from vllm.utils.host_memory import register_host_range, unregister_host_range
 
 from .base_device_communicator import DeviceCommunicatorBase
 
@@ -296,22 +297,24 @@ class PeerCopyCommunicator(DeviceCommunicatorBase):
         )
 
     def _register_host_staging(self) -> list[torch.Tensor]:
-        """``_map_host_staging()`` on every rank. Every rank fails if one
-        does: registering the same pages can fail on one rank only, and a
-        rank left out would only show as a timeout at the first collective."""
-        from cuda.bindings import runtime
-
+        """``_map_host_staging()`` on every rank, one rank at a time: ranks
+        that pin the same pages at once can fail where one after another
+        does not (the CPU KV offload file is registered the same way). Every
+        rank fails if one does: a rank left out would only show as a timeout
+        at the first collective, so a failing rank still takes its turns at
+        the barriers and reports below."""
         failure = ""
-        try:
-            staging = self._map_host_staging()
-        except Exception as error:  # reported by every rank below
-            staging, failure = [], str(error)
+        staging: list[torch.Tensor] = []
+        for turn in range(self.world_size):
+            if turn == self.rank:
+                try:
+                    staging = self._map_host_staging()
+                except Exception as error:  # reported by every rank below
+                    failure = str(error)
+            dist.barrier(group=self.cpu_group)
         failures: list[str] = [""] * self.world_size
         dist.all_gather_object(failures, failure, group=self.cpu_group)
         if any(failures):
-            if self._registered:
-                runtime.cudaHostUnregister(self._registered)
-                self._registered = 0
             reasons = "; ".join(
                 f"rank {rank}: {reason}"
                 for rank, reason in enumerate(failures)
@@ -329,12 +332,12 @@ class PeerCopyCommunicator(DeviceCommunicatorBase):
         host = np.frombuffer(self._shm, dtype=np.uint8).ctypes.data + _HEADER_BYTES
         slot_bytes = 2 * self.capacity
         with torch.accelerator.device_index(self.device.index):
-            (err,) = runtime.cudaHostRegister(
+            err = register_host_range(
                 host,
                 self.world_size * slot_bytes,
-                runtime.cudaHostRegisterPortable | runtime.cudaHostRegisterMapped,
+                int(runtime.cudaHostRegisterPortable | runtime.cudaHostRegisterMapped),
             )
-            if err != runtime.cudaError_t.cudaSuccess:
+            if err != 0:
                 raise RuntimeError(f"peer-copy host staging: cudaHostRegister: {err}")
             self._registered = host
             err, pointer = runtime.cudaHostGetDevicePointer(host, 0)
@@ -983,7 +986,7 @@ class PeerCopyCommunicator(DeviceCommunicatorBase):
         self._copy_streams = self._side_streams = []
         self._side_stream_handles = []
         if self._registered:
-            runtime.cudaHostUnregister(self._registered)
+            unregister_host_range(self._registered)
             self._registered = 0
         if self._device_pointers:
             from vllm import _custom_ops as ops

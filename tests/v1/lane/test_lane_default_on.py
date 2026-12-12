@@ -440,6 +440,25 @@ def test_lane_peer_access_is_asked_before_the_buffers(monkeypatch, reachable):
     assert drops == ([] if reachable else [True])
 
 
+def test_host_staging_keeps_the_lane_without_peer_access(monkeypatch):
+    # Host staging needs no peer access: the early check leaves the lane on.
+    from vllm.v1.lane import prefill
+
+    monkeypatch.setattr(prefill, "_peer_access", lambda device, timeout: (False, None))
+    drops: list[bool] = []
+    lane = PrefillLaneConfig(
+        enabled=True, comm_backend="peer_copy", peer_copy_staging="host"
+    )
+    lane.enabled_by_default = True
+    config = SimpleNamespace(
+        prefill_lane_config=lane,
+        parallel_config=SimpleNamespace(cpu_distributed_timeout_seconds=None),
+        drop_prefill_lane_step=lambda: drops.append(True),
+    )
+    assert prefill.check_lane_peer_access(config, torch.device("cpu")) == (False, None)
+    assert lane.enabled and drops == []
+
+
 def test_one_gpu_always_has_peer_access(monkeypatch):
     # TP1 has no peer edge to probe: the real _peer_access answers reachable
     # without starting the probe process, so a one-GPU lane never turns off.

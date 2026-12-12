@@ -131,8 +131,8 @@ class Qwen3CoderToolParser(ToolParser):
 
         # An example call written inside an argument value.
         self._nested_call_re = re.compile(r"\s*" + re.escape(self.tool_call_prefix))
-        # A line of backticks only, such as the close of a code fence.
-        self._fence_close_re = re.compile(r"^[ \t]*`{3,}[ \t]*$", re.MULTILINE)
+        # A line that starts with backticks: a code fence opens or closes.
+        self._fence_line_re = re.compile(r"^[ \t]*(`{3,})(.*)$", re.MULTILINE)
         # A sibling function right after a closed one in the same block.
         self._sibling_function_re = re.compile(
             re.escape(self.function_end_token)
@@ -304,6 +304,26 @@ class Qwen3CoderToolParser(ToolParser):
             return -1
         return position
 
+    def _example_fence_close(self, text: str, body_start: int, start: int) -> int:
+        """Where the code fence holding an example call at start closes, or -1.
+
+        The fence is the one still open at start in the argument value from
+        body_start; without one, the next fence line closes the example. A
+        fence closes on a line of at least as many backticks and nothing else,
+        as outside calls.
+        """
+        ticks = ""
+        for line in self._fence_line_re.finditer(text, body_start, start):
+            if not ticks:
+                if "`" not in line.group(2):
+                    ticks = line.group(1)
+            elif len(line.group(1)) >= len(ticks) and not line.group(2).strip():
+                ticks = ""
+        for line in self._fence_line_re.finditer(text, start):
+            if len(line.group(1)) >= len(ticks) and not line.group(2).strip():
+                return line.start()
+        return -1
+
     def _protected_ranges(
         self, text: str, *, complete: bool = True
     ) -> list[tuple[int, int]]:
@@ -351,12 +371,14 @@ class Qwen3CoderToolParser(ToolParser):
                 # The example cannot close past the fence it is written in.
                 end = match.end()
                 if self._nested_call_re.match(text, end):
-                    fence = self._fence_close_re.search(text, end)
-                    limit = len(text) if fence is None else fence.start()
+                    fence = self._example_fence_close(
+                        text, wrapped_body_start, match.start()
+                    )
+                    limit = len(text) if fence == -1 else fence
                     close = text.find(self.tool_call_end_token, end, limit)
                     if close != -1:
                         end = close + len(self.tool_call_end_token)
-                    elif not complete and fence is None:
+                    elif not complete and fence == -1:
                         end = len(text)
                 ranges.append((match.start(), end))
                 skip_until = end
@@ -834,7 +856,7 @@ class Qwen3CoderToolParser(ToolParser):
         self.json_closed = True
 
         func_start = tool_text.find(self.tool_call_prefix) + len(self.tool_call_prefix)
-        func_content_end = self._function_close(tool_mask, func_start)
+        func_content_end = self._function_end(tool_mask, func_start)
         if func_content_end != -1:
             func_content = tool_text[func_start:func_content_end]
             try:
@@ -898,15 +920,16 @@ class Qwen3CoderToolParser(ToolParser):
             if match.start() > cursor:
                 break
             consumed = match_index + 1
-            parsed = self._parse_json_function_call(
-                current_text[match.start(1) : match.end(1)]
-            )
+            body = current_text[match.start(1) : match.end(1)]
+            parsed = self._parse_json_function_call(body)
             if parsed is None:
-                body = masked_text[match.start(1) : match.end(1)]
+                # The mask blanks a JSON object, so read emptiness from the
+                # text and look for an XML header in the mask.
                 if (
                     match.start() == cursor
                     and body.strip()
-                    and self.tool_call_prefix not in body
+                    and self.tool_call_prefix
+                    not in masked_text[match.start(1) : match.end(1)]
                 ):
                     # A JSON block that is not a call: move the cursor on. An
                     # empty block is left to _skip_empty_tool_block.
@@ -1924,7 +1947,7 @@ class Qwen3CoderToolParser(ToolParser):
                 # the final parameter and close the function in one parser
                 # call. Returning only the parameter fragment loses the final
                 # JSON brace because the next delta may be EOS/empty.
-                if not self.json_closed and self._function_close(tool_mask, 0) != -1:
+                if not self.json_closed and self._function_end(tool_mask, 0) != -1:
                     self._finish_streaming_function(tool_text, tool_mask)
                     combined += "}"
 
@@ -1943,7 +1966,7 @@ class Qwen3CoderToolParser(ToolParser):
             # </function>. If the close check ran first it would emit
             # "}" and set in_function=False before the parameter loop
             # ever ran, causing the parameter to be silently dropped.
-            if not self.json_closed and self._function_close(tool_mask, 0) != -1:
+            if not self.json_closed and self._function_end(tool_mask, 0) != -1:
                 self._finish_streaming_function(tool_text, tool_mask)
 
                 result = DeltaMessage(

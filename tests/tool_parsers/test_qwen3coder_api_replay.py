@@ -183,6 +183,13 @@ SIBLINGS = "I will update the files.\n" + _wrap(
     )
 )
 DYNAMIC_KEY = "folder\\notes"
+LONG_FENCE = "`" * 4
+FENCED_EXAMPLE = (
+    f"Example:\n{LONG_FENCE}md\n"
+    + _wrap(_block("Example", body=f"{FENCE}\ncode\n{FENCE}"))
+    + f"\n{LONG_FENCE}\nDone."
+)
+CRLF_OPENER = EXAMPLE_OPENER.replace("\n", "\r\n")
 
 CASES: dict[str, tuple[str, list, list, list]] = {
     # P1-1: an example opener in a fence does not pair with the outer close.
@@ -228,6 +235,46 @@ CASES: dict[str, tuple[str, list, list, list]] = {
         [_tool("Edit", ("a",)), _tool("Write", ("b",))],
         [("Edit", {"a": "1"}), ("Write", {"b": "2"})],
         [("at", [("<function=X>", 11), ("<function=Write>", 9)])],
+    ),
+    # A four-backtick fence holds a whole example call with a ``` line.
+    "fenced_example": (
+        _wrap(_block("Write", file_path="doc.md", content=FENCED_EXAMPLE)),
+        WRITE,
+        [("Write", {"file_path": "doc.md", "content": FENCED_EXAMPLE})],
+        [],
+    ),
+    # An example opener in a fence, with CRLF line ends.
+    "crlf_example_opener": (
+        _wrap(_block("Write", file_path="doc.md", content=CRLF_OPENER)),
+        WRITE,
+        [("Write", {"file_path": "doc.md", "content": CRLF_OPENER})],
+        [],
+    ),
+    # A rejected JSON call does not hold back the next valid one.
+    "json_rejected_between": (
+        _json_call("Write", {"file_path": "a", "content": "1"})
+        + "\n"
+        + _json_call("X", {"value": "2"})
+        + "\n"
+        + _json_call("Write", {"file_path": "b", "content": "3"}),
+        WRITE,
+        [
+            ("Write", {"file_path": "a", "content": "1"}),
+            ("Write", {"file_path": "b", "content": "3"}),
+        ],
+        [],
+    ),
+    # </tool_call> closes an XML call missing </function>; a JSON call follows.
+    "xml_wrapper_close_then_json": (
+        "<tool_call>\n<function=Write>\n<parameter=file_path>\na\n</parameter>\n"
+        "<parameter=content>\nXML\n</parameter>\n</tool_call>\n"
+        + _json_call("Write", {"file_path": "b", "content": "JSON"}),
+        WRITE,
+        [
+            ("Write", {"file_path": "a", "content": "XML"}),
+            ("Write", {"file_path": "b", "content": "JSON"}),
+        ],
+        [],
     ),
     # P1-5: a dynamic key takes the additionalProperties type.
     "additional_integer": (

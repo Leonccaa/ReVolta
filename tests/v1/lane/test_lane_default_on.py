@@ -139,8 +139,11 @@ def test_kv_cache_configs_drop_the_lane_when_short(
         (True, True, None, 1, "restart"),
         # A given max_num_scheduled_tokens: the step stays, no restart.
         (True, False, None, 1, "in_place"),
-        # A fixed KV cache size stays the same without the lane: no restart.
+        # A fixed GPU KV cache size stays the same without the lane: no
+        # restart.
         (True, True, 1 << 30, 1, "in_place"),
+        # In a fixed host KV size the lane's view took room: restart.
+        (True, True, (1 << 30, "host"), 1, "restart"),
         # Other data-parallel ranks would not restart with this engine.
         (True, True, None, 2, "in_place"),
         # Turned on explicitly: start-up fails, nothing restarts.
@@ -175,6 +178,9 @@ def test_default_lane_short_restarts_multiproc_workers(
             self.calls.append("determine_available_memory")
             return [600, 600]
 
+    placement = "gpu"
+    if isinstance(fixed, tuple):
+        fixed, placement = fixed
     monkeypatch.setattr(core, "get_kv_cache_configs", get_kv_cache_configs)
     engine = object.__new__(core.EngineCore)
     engine.model_executor = old = Workers([fixed or 500] * 2)
@@ -193,6 +199,11 @@ def test_default_lane_short_restarts_multiproc_workers(
             max_num_batched_tokens=8192, max_num_scheduled_tokens=1760
         ),
         parallel_config=SimpleNamespace(data_parallel_size=dp, nnodes=1),
+        kernel_config=SimpleNamespace(
+            long_context_kv=SimpleNamespace(
+                enabled=placement == "host", main_kv_placement=placement
+            )
+        ),
     )
 
     def drop_prefill_lane_step():
@@ -227,6 +238,7 @@ def test_default_lane_short_restarts_multiproc_workers(
     else:
         assert old.calls == ["prefill_lane_running", "drop_prefill_lane"]
         assert made == []
+        assert tries == [[200, 200], [fixed or 500] * 2]
         assert config.scheduler_config.max_num_scheduled_tokens == 1760
 
 

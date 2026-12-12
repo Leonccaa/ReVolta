@@ -115,6 +115,12 @@ HANDSHAKE_TIMEOUT_MINS = 5
 _R = TypeVar("_R")  # Return type for collective_rpc
 
 
+def _host_kv(vllm_config: VllmConfig) -> bool:
+    """The main KV cache lives in host memory (long_context_kv)."""
+    settings = vllm_config.kernel_config.long_context_kv
+    return settings.enabled and settings.main_kv_placement == "host"
+
+
 class EngineCore:
     """Inner loop of vLLM's Engine."""
 
@@ -471,14 +477,18 @@ class EngineCore:
             # Restart only workers this engine owns in full, in their own
             # processes: an in-process executor cannot initialize again here,
             # and other data-parallel ranks or nodes would not restart with
-            # it. A fixed KV cache size stays the same without the lane.
+            # it. A fixed GPU KV cache size stays the same without the lane;
+            # in a fixed host KV size the lane's view took room.
             if (
                 lane.enabled_by_default
                 and lane._scheduled_tokens_from_lane
-                and not vllm_config.cache_config.kv_cache_memory_bytes
                 and isinstance(self.model_executor, MultiprocExecutor)
                 and vllm_config.parallel_config.data_parallel_size == 1
                 and vllm_config.parallel_config.nnodes == 1
+                and (
+                    not vllm_config.cache_config.kv_cache_memory_bytes
+                    or _host_kv(vllm_config)
+                )
             ):
                 return self._kv_cache_configs_after_restart_without_lane(
                     vllm_config, reason, available_gpu_memory

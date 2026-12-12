@@ -235,15 +235,18 @@ def frontend_interconnect_mode(
         return "nvlink"
     if requested == "auto" and device_ids:
         try:
-            if not _cuda_ids_name_nvml_devices(device_ids):
-                return "pex_p2p"
             decision = _select_sm70_interconnect(device_ids, disable_custom_all_reduce)
         except Exception as error:
-            # Workers repeat the query and resolve the path; keep the old default.
             logger.warning_once(
-                "SM70 frontend topology query failed (%s); keeping PCIe defaults.",
+                "SM70 frontend topology query failed (%s: %s). Keeping PCIe "
+                "defaults. Set CUDA_DEVICE_ORDER=PCI_BUS_ID and check "
+                "CUDA_VISIBLE_DEVICES.",
                 type(error).__name__,
+                str(error),
             )
+            # A failed NVLink probe cannot override an explicit PCIe opt-out.
+            if envs.VLLM_SM70_PCIE_SWITCH_CUSTOM_AR == "0":
+                return "no_p2p"
             return "pex_p2p"
         if decision.mode == "nvlink":
             return "nvlink"
@@ -280,36 +283,17 @@ def local_tp4_device_ids(parallel: "ParallelConfig") -> tuple[int, ...]:
     return ()
 
 
-def _cuda_ids_name_nvml_devices(device_ids: tuple[int, ...]) -> bool:
-    """Whether numeric CUDA ordinals map to the same NVML devices.
-
-    CUDA enumerates FASTEST_FIRST by default, so a numeric ordinal names an
-    NVML index only in PCI bus order. UUID masks name devices exactly, and a
-    selection of every GPU is the same set in any order.
-    """
-    from vllm.platforms import current_platform
-
-    visible = os.environ.get("CUDA_VISIBLE_DEVICES", "")
-    if os.environ.get("CUDA_DEVICE_ORDER") == "PCI_BUS_ID" or (
-        visible and all(v.strip().startswith("GPU-") for v in visible.split(","))
-    ):
-        return True
-    physical_ids = sorted(
-        current_platform.device_id_to_physical_device_id(i) for i in device_ids
-    )
-    return physical_ids == sorted(current_platform.get_all_gpu_pci_bus_ids())
-
-
 def _select_sm70_interconnect(
     device_ids: tuple[int, ...], disable_custom_all_reduce: bool
 ) -> "_InterconnectDecision":
     from vllm.platforms import current_platform
     from vllm.platforms.interface import DeviceCapability
-    from vllm.platforms.sm70_interconnect import _select_interconnect
+    from vllm.platforms.sm70_interconnect import _select_interconnect, _tp4_nvml_ids
 
     physical_ids = [
         current_platform.device_id_to_physical_device_id(i) for i in device_ids
     ]
+    physical_ids = _tp4_nvml_ids(physical_ids)
     return _select_interconnect(
         len(physical_ids),
         DeviceCapability(7, 0),

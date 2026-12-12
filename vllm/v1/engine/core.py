@@ -83,6 +83,7 @@ from vllm.v1.engine.utils import (
 )
 from vllm.v1.executor import Executor
 from vllm.v1.kv_cache_interface import KVCacheConfig, get_kv_cache_spec_kind
+from vllm.v1.lane import prefill_lane_chunk_limits
 from vllm.v1.metrics.stats import SchedulerStats
 from vllm.v1.outputs import ModelRunnerOutput
 from vllm.v1.request import Request, RequestStatus
@@ -205,9 +206,12 @@ class EngineCore:
                 block_size=scheduler_block_size,
                 hash_block_size=hash_block_size,
             )
-            if getattr(self.scheduler, "lane", None) is not None and not all(
+            lane_states: list[tuple[bool, int | None]] = (
                 self.collective_rpc("prefill_lane_running")
-            ):
+                if getattr(self.scheduler, "lane", None) is not None
+                else []
+            )
+            if lane_states and not all(running for running, _ in lane_states):
                 # A worker found the lane unsupported or over its memory budget.
                 cast(Any, self.scheduler).lane = None
             elif (
@@ -357,6 +361,28 @@ class EngineCore:
         # environment variable overrides after this point)
         enable_envs_cache()
 
+    @staticmethod
+    def _schedule_main_step_without_lane(
+        vllm_config: VllmConfig, step: int | None
+    ) -> None:
+        """The prefill lane is off; ``step`` is the workers' main step. Where
+        they turned the lane off before sizing the main path's buffers (GPUs
+        without peer access), they gave the main path its full step back:
+        schedule that. Elsewhere the main path keeps the lane's step, which
+        its buffers and graphs were built for."""
+        scheduler = vllm_config.scheduler_config
+        old = scheduler.max_num_scheduled_tokens
+        scheduler.max_num_scheduled_tokens = step
+        lane = vllm_config.prefill_lane_config
+        if step == old and lane._scheduled_tokens_from_lane:
+            logger.warning(
+                "The main path keeps the prefill lane's step of %s tokens "
+                "(max_num_scheduled_tokens; its buffers were sized before the "
+                "lane turned off). For its full step, start with "
+                "--prefill-lane-config '{\"enabled\": false}'.",
+                step,
+            )
+
     def _kv_cache_configs_without_lane_if_needed(
         self,
         vllm_config: VllmConfig,
@@ -371,13 +397,16 @@ class EngineCore:
         it. A fixed KV cache size is planned again with the same size. Turned
         on explicitly, the lane makes start-up fail there instead."""
         lane = vllm_config.prefill_lane_config
-        if lane.enabled and not all(
-            self.model_executor.collective_rpc("prefill_lane_running")
-        ):
-            # A worker found the lane unsupported: plan the KV cache (host
-            # KV's lane view included) without it.
-            self.model_executor.collective_rpc("drop_prefill_lane")
-            lane.enabled = False
+        if lane.enabled:
+            running, steps = zip(
+                *self.model_executor.collective_rpc("prefill_lane_running")
+            )
+            if not all(running):
+                # A worker found the lane unsupported: plan the KV cache (host
+                # KV's lane view included) without it.
+                self.model_executor.collective_rpc("drop_prefill_lane")
+                lane.enabled = False
+                self._schedule_main_step_without_lane(vllm_config, steps[0])
         max_model_len = vllm_config.model_config.max_model_len
         try:
             return get_kv_cache_configs(
@@ -392,24 +421,41 @@ class EngineCore:
                 max(0, without - memory)
                 for without, memory in zip(without_lane, available_gpu_memory)
             ]
-            reason = str(error).splitlines()[0]
+            # A planning error may list its problems below a header line.
+            head, *items = [
+                s.strip().removeprefix("- ").rstrip(".")
+                for s in str(error).splitlines()
+                if s.strip()
+            ] or [type(error).__name__]
+            reason = " ".join(
+                [head] + [f"({i}) {item}" for i, item in enumerate(items, 1)]
+            )
             fixed = vllm_config.cache_config.kv_cache_memory_bytes
             if not lane.enabled_by_default:
                 off = "--prefill-lane-config '{\"enabled\": false}'"
+                chunk, full = prefill_lane_chunk_limits(vllm_config)
+                smaller = (
+                    "lower chunk_tokens and chunk_tokens_full in "
+                    f"--prefill-lane-config (now {chunk} and {full}; smaller "
+                    "chunks leave more KV cache but slow down an idle long "
+                    "prompt)"
+                )
                 if fixed:
                     raise ValueError(
                         "Prefill lane cannot run: the fixed KV cache size "
-                        "would not hold a max_model_len request with the lane "
-                        f"on ({reason}). Raise "
-                        "kv_cache_memory_bytes or lower max_model_len, or turn "
-                        f"the lane off with {off}."
+                        "would not hold a --max-model-len request with the lane "
+                        f"on ({reason}). Raise --kv-cache-memory-bytes or lower "
+                        "--max-model-len. With Host KV the lane's view takes "
+                        f"room in it too: {smaller}, or turn the lane off with "
+                        f"{off}."
                     ) from error
                 raise ValueError(
                     "Prefill lane cannot run: the KV cache would not hold a "
-                    "max_model_len request with the lane, which takes "
-                    f"{format_gib(max(lane_bytes))} GiB per rank ({reason}). Raise "
-                    "gpu_memory_utilization or lower max_model_len, or turn "
-                    f"the lane off with {off}."
+                    f"--max-model-len request with the lane ({reason}). With the "
+                    "lane off, the KV cache profiled again would be up to "
+                    f"{format_gib(max(lane_bytes))} GiB larger on a rank. Raise "
+                    f"--gpu-memory-utilization, lower --max-model-len, {smaller}, "
+                    f"or turn the lane off with {off}."
                 ) from error
             # An auto-fit context length from the failed plan does not carry
             # over.
@@ -420,21 +466,24 @@ class EngineCore:
                 # lane, with the same size.
                 logger.warning(
                     "Prefill lane disabled: the fixed KV cache size would not "
-                    "hold a max_model_len request with it (%s); planning it "
+                    "hold a --max-model-len request with it (%s); planning it "
                     "again without the lane, with the same size.",
                     reason,
                 )
             else:
                 logger.warning(
                     "Prefill lane disabled: the KV cache would not hold a "
-                    "max_model_len request with it (%s). Without it the KV "
-                    "cache has %s GiB more per rank (profiled again); planning "
-                    "it again without the lane.",
+                    "--max-model-len request with it (%s). With the lane off, "
+                    "the KV cache profiled again is up to %s GiB larger on a "
+                    "rank; planning it again without the lane.",
                     reason,
                     format_gib(max(lane_bytes)),
                 )
             available_gpu_memory = without_lane
             self.available_gpu_memory_for_kv_cache = available_gpu_memory[0]
+            self._schedule_main_step_without_lane(
+                vllm_config, vllm_config.scheduler_config.max_num_scheduled_tokens
+            )
             return get_kv_cache_configs(
                 vllm_config, kv_cache_specs, available_gpu_memory
             )

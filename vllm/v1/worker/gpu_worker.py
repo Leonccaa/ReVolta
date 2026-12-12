@@ -66,6 +66,7 @@ from vllm.utils.gc_utils import freeze_gc_heap, maybe_attach_gc_debug_callback
 from vllm.utils.mem_constants import GiB_bytes
 from vllm.utils.mem_utils import MemorySnapshot, format_gib, memory_profiling
 from vllm.utils.torch_utils import (
+    current_stream,
     set_high_precision_cuda_matmul_defaults,
     set_random_seed,
 )
@@ -133,6 +134,8 @@ class Worker(WorkerBase):
     _prefill_lane: Any | None = None
     _lane_rejected: frozenset[int] = frozenset()
     _lane_held_bytes = 0
+    # check_lane_peer_access's answer, asked in init_device (None: not asked).
+    _lane_peer_access: tuple[bool, bool | None] | None = None
 
     def __init__(
         self,
@@ -456,6 +459,8 @@ class Worker(WorkerBase):
 
             self.device = torch.device(f"cuda:{self.local_rank}")
             torch.accelerator.set_device_index(self.device)
+            # Select the dedicated stream before the runner caches its main stream.
+            current_stream()
 
             current_platform.check_if_supports_dtype(self.model_config.dtype)
 
@@ -473,6 +478,14 @@ class Worker(WorkerBase):
 
             if self.use_v2_model_runner:
                 logger.info_once("Using V2 Model Runner")
+                if self.vllm_config.prefill_lane_config.enabled:
+                    # Before the runner sizes the main path's buffers: GPUs
+                    # without peer access give the main path its full step.
+                    from vllm.v1.lane.prefill import check_lane_peer_access
+
+                    self._lane_peer_access = check_lane_peer_access(
+                        self.vllm_config, self.device
+                    )
 
             # Set random seed.
             set_random_seed(self.model_config.seed)
@@ -623,7 +636,9 @@ class Worker(WorkerBase):
 
             lane_before = torch.accelerator.memory_allocated(self.device)
             self._prefill_lane = PrefillLane.create(
-                cast(Any, self.model_runner), self.vllm_config
+                cast(Any, self.model_runner),
+                self.vllm_config,
+                self._lane_peer_access,
             )
             cast(Any, self.model_runner).profile_encoder_in_lane = (
                 self._prefill_lane is not None
@@ -1576,9 +1591,12 @@ class Worker(WorkerBase):
         if self._prefill_lane is not None:
             self._main_path_encodes(self._prefill_lane)
 
-    def prefill_lane_running(self) -> bool:
-        """Whether this worker's prefill lane started (engine start-up RPC)."""
-        return self._prefill_lane is not None
+    def prefill_lane_running(self) -> tuple[bool, int | None]:
+        """Whether this worker's prefill lane started, and the main path's
+        step (max_num_scheduled_tokens), which a lane turned off before the
+        buffers were sized gave back (engine start-up RPC)."""
+        step = self.vllm_config.scheduler_config.max_num_scheduled_tokens
+        return self._prefill_lane is not None, step
 
     def prefill_lane_reads_end_input(self) -> bool:
         """Whether a lane job also reads the image or video at its end: the

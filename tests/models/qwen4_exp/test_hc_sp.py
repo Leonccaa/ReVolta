@@ -398,7 +398,7 @@ def test_gdn_opaque_output_contract(monkeypatch):
         x * (2 if defer_tp_reduce else TP * 2)
     )
     x = torch.arange(
-        12, dtype=torch.float32, device=current_platform.device_type
+        12, dtype=torch.float32, device=current_platform.dispatch_key.lower()
     ).reshape(3, 4)
     out = torch.empty_like(x)
     cache = x.new_empty(0)

@@ -30,10 +30,15 @@ from vllm.platforms.interface import DeviceCapability
 
 _UUIDS = ["GPU-0", "GPU-1", "GPU-2", "GPU-3"]
 _MESH = set(combinations(range(4), 2))
+_HC_DEVICE = current_platform.dispatch_key.lower()
+_no_interpreter = os.environ.get("TRITON_INTERPRET") != "1"
 
-
+requires_hc_kernels = pytest.mark.skipif(
+    _HC_DEVICE == "cpu" and _no_interpreter,
+    reason="CPU HC kernels require TRITON_INTERPRET=1",
+)
 requires_cpu_hc = pytest.mark.skipif(
-    not current_platform.is_cpu() or os.environ.get("TRITON_INTERPRET") != "1",
+    _HC_DEVICE != "cpu" or _no_interpreter,
     reason="CPU HC reference tensors require CPU custom ops and TRITON_INTERPRET=1",
 )
 
@@ -296,12 +301,9 @@ def test_lossless_tp4_packs_keep_checkpoint_weights():
 
 
 @pytest.mark.parametrize("rows,use_ll", [(5, True), (8, True), (40, True), (65, False)])
-@pytest.mark.skipif(
-    current_platform.is_cpu() and os.environ.get("TRITON_INTERPRET") != "1",
-    reason="CPU combine and norm require TRITON_INTERPRET=1",
-)
+@requires_hc_kernels
 def test_partial_is_reduced_once_with_legacy_fallback(monkeypatch, rows, use_ll):
-    with torch.device(current_platform.device_type):
+    with torch.device(_HC_DEVICE):
         residual = torch.randn((rows, 10240), dtype=torch.float16)
         partial = torch.randn((rows, 2560), dtype=torch.float16)
         injection = torch.zeros((rows, 4), dtype=torch.float16)
@@ -375,7 +377,7 @@ def test_mrv2_capture_rows_reach_partial_hc(monkeypatch, method, widths, expecte
         prefill_len=SimpleNamespace(np=np.full(8, 800)),
     )
     # Route CPU tensors to the same implementation on CUDA-only dispatch builds.
-    if not current_platform.is_cpu():
+    if _HC_DEVICE != "cpu":
         monkeypatch.setattr(
             torch.ops.vllm, "qwen4exp_sm70_hc_ll_combine_norm", hc._hc_ll_combine_norm
         )
@@ -431,14 +433,15 @@ def test_mrv2_capture_rows_reach_partial_hc(monkeypatch, method, widths, expecte
         assert use_ll.call_args.args[0].shape == (rows, 2560)
 
 
-@requires_cpu_hc
+@requires_hc_kernels
 def test_ll_projection_uses_tp_pack_with_legacy_route_intact(monkeypatch):
-    x = torch.zeros((8, 10240), dtype=torch.float16)
-    down = torch.zeros((336, 10240), dtype=torch.float16)
-    up = torch.zeros((10240, 320), dtype=torch.float16)
+    with torch.device(_HC_DEVICE):
+        x = torch.zeros((8, 10240), dtype=torch.float16)
+        down = torch.zeros((336, 10240), dtype=torch.float16)
+        up = torch.zeros((10240, 320), dtype=torch.float16)
+        output = (torch.ones((8, 2560)), torch.ones((8, 4)))
     down_pack = sm70_fp16_hc._pack_hc_batch_weight(down, "down", 0)
     up_pack = sm70_fp16_hc._pack_hc_batch_weight(up, "up", 0)
-    output = (torch.ones((8, 2560)), torch.ones((8, 4)))
     project = Mock(return_value=output)
     get_ll = Mock(return_value=SimpleNamespace(device=x.device, project=project))
     monkeypatch.setattr(sm70_fp16_hc, "get_tp_hc_ll", get_ll)
@@ -543,7 +546,7 @@ def _generic_final_mix(x, down_weight, up_weight):
     ],
 )
 def test_final_mixer_uses_ll_projection(monkeypatch, rows, hc_sp, use_ll):
-    if use_ll and not current_platform.is_cpu():
+    if use_ll and _HC_DEVICE != "cpu":
         monkeypatch.setattr(
             torch.ops.vllm,
             "qwen38_sm70_fp16_fused_hc_no_combine",

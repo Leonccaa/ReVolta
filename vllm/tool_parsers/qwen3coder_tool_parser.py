@@ -129,13 +129,6 @@ class Qwen3CoderToolParser(ToolParser):
             re.MULTILINE,
         )
 
-        # An example call written inside an argument value.
-        self._nested_call_re = re.compile(r"\s*" + re.escape(self.tool_call_prefix))
-        # A line that starts with backticks: a code fence opens or closes.
-        self._fence_line_re = re.compile(r"^[ \t]*(`{3,})(.*)$", re.MULTILINE)
-        self._parameter_tag_re = re.compile(
-            re.escape(self.parameter_prefix) + "|" + re.escape(self.parameter_end_token)
-        )
         # A sibling function right after a closed one in the same block.
         self._sibling_function_re = re.compile(
             re.escape(self.function_end_token)
@@ -307,69 +300,6 @@ class Qwen3CoderToolParser(ToolParser):
             return -1
         return position
 
-    def _example_fence_close(
-        self,
-        text: str,
-        body_start: int,
-        start: int,
-        ranges: list[tuple[int, int]],
-    ) -> int:
-        """Where the code fence holding an example call at start closes, or -1.
-
-        The fence is the one still open at start in the argument value that
-        holds the example, which starts after the last parameter tag from
-        body_start that starts a parameter, outside the protected ranges.
-        Without one, the next fence line closes the example. A fence closes on
-        a line of at least as many backticks and nothing else, as outside
-        calls.
-        """
-        header_end = text.find(">", body_start, start)
-        tag = start
-        while True:
-            tag = text.rfind(self.parameter_prefix, body_start, tag)
-            if tag == -1:
-                break
-            if any(a <= tag < b for a, b in ranges):
-                continue
-            # A parameter tag starts a line, follows a close, or follows the
-            # function header; one inside a line of text is argument text.
-            line_start = text.rfind("\n", 0, tag) + 1
-            if (
-                not text[line_start:tag].strip()
-                or text[:tag].rstrip().endswith(self.parameter_end_token)
-                or not text[header_end + 1 : tag].strip()
-            ):
-                break
-        if tag != -1:
-            header_end = text.find(">", tag, start)
-            body_start = tag if header_end == -1 else header_end + 1
-        ticks = ""
-        # The value starts a line: slice it so that ^ matches there.
-        for line in self._fence_line_re.finditer(text[body_start:start]):
-            if not ticks:
-                if "`" not in line.group(2):
-                    ticks = line.group(1)
-            elif len(line.group(1)) >= len(ticks) and not line.group(2).strip():
-                ticks = ""
-        for line in self._fence_line_re.finditer(text, start):
-            if len(line.group(1)) >= len(ticks) and not line.group(2).strip():
-                return line.start()
-        return -1
-
-    def _unopened_parameter_close(self, text: str, start: int, end: int) -> int:
-        """The first </parameter> in text[start:end] that no parameter tag there
-        opened, or -1. It closes the argument value an example is written in.
-        """
-        depth = 0
-        for tag in self._parameter_tag_re.finditer(text, start, end):
-            if tag.group() == self.parameter_prefix:
-                depth += 1
-            elif depth:
-                depth -= 1
-            else:
-                return tag.start()
-        return -1
-
     def _protected_ranges(
         self, text: str, *, complete: bool = True
     ) -> list[tuple[int, int]]:
@@ -412,36 +342,8 @@ class Qwen3CoderToolParser(ToolParser):
                 if depth == 0 and not in_function and "`" not in rest:
                     opened = (match.start(), ticks)
             elif in_wrapped_function and token == self.tool_call_start_token:
-                # A call cannot open inside an argument value. A whole example
-                # call written there is argument text up to its own close.
-                # The example cannot close past the fence it is written in.
-                end = match.end()
-                if self._nested_call_re.match(text, end):
-                    fence = self._example_fence_close(
-                        text, wrapped_body_start, match.start(), ranges
-                    )
-                    limit = len(text) if fence == -1 else fence
-                    # Nor past the argument value it is written in.
-                    value_end = self._unopened_parameter_close(text, end, limit)
-                    if value_end != -1:
-                        limit = value_end
-                    close = text.find(self.tool_call_end_token, end, limit)
-                    if close != -1:
-                        end = close + len(self.tool_call_end_token)
-                    elif not complete and limit == len(text):
-                        # Until then it runs to the end, short of a
-                        # </parameter> that has not fully arrived.
-                        tail = self.parameter_end_token
-                        end = len(text) - next(
-                            (
-                                n
-                                for n in range(len(tail) - 1, 0, -1)
-                                if text.endswith(tail[:n])
-                            ),
-                            0,
-                        )
-                ranges.append((match.start(), end))
-                skip_until = end
+                # A call cannot open inside an argument value.
+                ranges.append(match.span())
             elif in_wrapped_function and token == self.tool_call_end_token:
                 # For a function whose </function> is missing, the wrapper
                 # closes the call after a complete argument, or when no
@@ -654,8 +556,8 @@ class Qwen3CoderToolParser(ToolParser):
                 function=FunctionCall(name=function_name, arguments=bare_arguments),
             )
         param_dict = {}
-        # Find the tags in the masked body, as the stream does: tags in an
-        # example call written in an argument value are argument text.
+        # Find the tags in the masked body, as the stream does: tool call
+        # tags written in an argument value are argument text.
         wrapper = self.tool_call_start_token + self.tool_call_prefix
         masked = self._mask_protected(wrapper + function_call_str)
         masked = masked[len(wrapper) + end_index + 1 :]

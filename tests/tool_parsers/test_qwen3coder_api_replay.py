@@ -184,25 +184,23 @@ SIBLINGS = "I will update the files.\n" + _wrap(
 )
 DYNAMIC_KEY = "folder\\notes"
 LONG_FENCE = "`" * 4
-FENCED_EXAMPLE = (
-    f"Example:\n{LONG_FENCE}md\n"
-    + _wrap(_block("Example", body=f"{FENCE}\ncode\n{FENCE}"))
-    + f"\n{LONG_FENCE}\nDone."
-)
 CRLF_OPENER = EXAMPLE_OPENER.replace("\n", "\r\n")
-INLINE_TAG_EXAMPLE = FENCED_EXAMPLE.replace("md\n", "md\nSyntax: <parameter=x>\n", 1)
 EDIT = [_tool("Edit", ("old_string", "new_string"))]
 UNCLOSED_FENCE = f"{LONG_FENCE}md\nunclosed"
-VALUE_FENCE = (
-    f"{LONG_FENCE}md\n"
-    + _wrap(_block("Example", body=f"{FENCE}\ncode\n{FENCE}"))
-    + f"\n{LONG_FENCE}\nmore"
-)
 TAIL_OPENER = (
     f"{LONG_FENCE}md\n{FENCE}xml\n<tool_call>\n<function=Example>\n"
     f"{FENCE}\n{LONG_FENCE}"
 )
 INLINE_TAIL_OPENER = TAIL_OPENER.replace("md\n", "md\nSyntax: <parameter=x>\n", 1)
+# Example calls left unfinished in a value that </parameter> ends.
+OPEN_PARAMETER_EXAMPLE = (
+    f"{LONG_FENCE}md\n{FENCE}xml\n<tool_call>\n<function=Example>\n"
+    f"<parameter=body>\n{FENCE}\n{LONG_FENCE}"
+)
+INLINE_TAG_IN_EXAMPLE = (
+    f"{FENCE}xml\n<tool_call>\n<function=Example>\nUse <parameter=x> here\n{FENCE}"
+)
+UNFENCED_EXAMPLE = "Example:\n<tool_call>\n<function=Example>\n<parameter=a>\nv"
 
 CASES: dict[str, tuple[str, list, list, list]] = {
     # P1-1: an example opener in a fence does not pair with the outer close.
@@ -249,20 +247,6 @@ CASES: dict[str, tuple[str, list, list, list]] = {
         [("Edit", {"a": "1"}), ("Write", {"b": "2"})],
         [("at", [("<function=X>", 11), ("<function=Write>", 9)])],
     ),
-    # A four-backtick fence holds a whole example call with a ``` line.
-    "fenced_example": (
-        _wrap(_block("Write", file_path="doc.md", content=FENCED_EXAMPLE)),
-        WRITE,
-        [("Write", {"file_path": "doc.md", "content": FENCED_EXAMPLE})],
-        [],
-    ),
-    # A parameter tag inside a line of text does not start a new value.
-    "inline_parameter_tag": (
-        _wrap(_block("Write", file_path="doc.md", content=INLINE_TAG_EXAMPLE)),
-        WRITE,
-        [("Write", {"file_path": "doc.md", "content": INLINE_TAG_EXAMPLE})],
-        [],
-    ),
     # An example opener in a fence, with CRLF line ends.
     "crlf_example_opener": (
         _wrap(_block("Write", file_path="doc.md", content=CRLF_OPENER)),
@@ -303,14 +287,6 @@ CASES: dict[str, tuple[str, list, list, list]] = {
         [("Edit", {"old_string": UNCLOSED_FENCE, "new_string": EXAMPLE_OPENER})],
         [],
     ),
-    # A fence right after the parameter tag holds a whole example call.
-    "fence_at_value_start": (
-        "<tool_call>\n<function=Write>\n<parameter=file_path>\na\n</parameter>\n"
-        f"<parameter=content>{VALUE_FENCE}\n</parameter>\n</function>\n</tool_call>",
-        WRITE,
-        [("Write", {"file_path": "a", "content": VALUE_FENCE})],
-        [],
-    ),
     # An example opener whose fence closes right before </parameter>.
     "opener_before_parameter_close": (
         "<tool_call>\n<function=Write>\n<parameter=file_path>\na\n</parameter>\n"
@@ -326,6 +302,39 @@ CASES: dict[str, tuple[str, list, list, list]] = {
         "</tool_call>",
         WRITE,
         [("Write", {"file_path": "a", "content": INLINE_TAIL_OPENER})],
+        [],
+    ),
+    # An unfinished example with a parameter tag of its own, or one in a line
+    # of text, or with no fence, ends with the value that holds it.
+    "open_parameter_in_example": (
+        "<tool_call>\n<function=Write>\n<parameter=file_path>\na\n</parameter>\n"
+        f"<parameter=content>\n{OPEN_PARAMETER_EXAMPLE}</parameter>\n</function>\n"
+        "</tool_call>",
+        WRITE,
+        [("Write", {"file_path": "a", "content": OPEN_PARAMETER_EXAMPLE})],
+        [],
+    ),
+    "inline_tag_in_example": (
+        "<tool_call>\n<function=Write>\n<parameter=file_path>\na\n</parameter>\n"
+        f"<parameter=content>\n{INLINE_TAG_IN_EXAMPLE}</parameter>\n</function>\n"
+        "</tool_call>",
+        WRITE,
+        [("Write", {"file_path": "a", "content": INLINE_TAG_IN_EXAMPLE})],
+        [],
+    ),
+    "unfenced_example": (
+        _wrap(_block("Write", file_path="a", content=UNFENCED_EXAMPLE)),
+        WRITE,
+        [("Write", {"file_path": "a", "content": UNFENCED_EXAMPLE})],
+        [],
+    ),
+    # The same in Edit.old_string does not take the new_string after it.
+    "example_in_old_string": (
+        "<tool_call>\n<function=Edit>\n"
+        f"<parameter=old_string>\n{OPEN_PARAMETER_EXAMPLE}</parameter>\n"
+        "<parameter=new_string>\nnew\n</parameter>\n</function>\n</tool_call>",
+        EDIT,
+        [("Edit", {"old_string": OPEN_PARAMETER_EXAMPLE, "new_string": "new"})],
         [],
     ),
     # </tool_call> ends the text of an XML call missing </function>.

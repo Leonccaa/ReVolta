@@ -528,6 +528,7 @@ class Qwen4ExpQSAFlashAttentionImpl(FlashAttentionImpl):
             kv_cache_dtype=self.kv_cache_dtype,
             k_scale=layer._k_scale_float,
             v_scale=layer._v_scale_float,
+            single_row_requests=attn_metadata.max_query_len == 1,
             **qsa_metadata,
             **view.scale_kwargs,
         )
@@ -1038,6 +1039,7 @@ class Qwen4ExpQSAFlashAttentionImpl(FlashAttentionImpl):
                 v_scale=layer._v_scale_float,
                 lse=partial_lse[grouped_rows:],
                 compacted_indices=True,
+                single_row_requests=False,
                 **scale_kwargs,
             )
         if dcp2 is not None:

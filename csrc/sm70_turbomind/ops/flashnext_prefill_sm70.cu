@@ -1588,14 +1588,15 @@ void hc_split_silu_h256_out(torch::Tensor lora,
 // Computes CTA_M=64 rows x CTA_C=32 cols across ALL 4 STREAMS in ONE K=256 pass
 // (loads lora ONCE instead of 4x!), stages exact FP16 gate into 16B-aligned
 // s_gate[64][4][40], reads x via 100% coalesced uint4!
-template <bool TO_IPC, bool INLINE_SIGNAL, bool OFFSET_BY_RANK>
+template <bool TO_IPC, bool OFFSET_BY_RANK>
 __global__ __launch_bounds__(256, 2) void hc_up_all4_gate_mix_h2048_kernel(
-    half* __restrict__ out_or_ag, PeerPtrs4 sync_ptrs,
-    unsigned* __restrict__ ep_ptr, int64_t bank_elems,
-    const half* __restrict__ x, const half* __restrict__ lora,
-    const half* __restrict__ full_up, int my_rank, int local_rows) {
-  const int c_blk = blockIdx.x;  // 0..63 -> 32 cols each = 2048 cols
-  const int m_start = blockIdx.y * 64;
+    half* __restrict__ out_or_ag, unsigned* __restrict__ ep_ptr,
+    int64_t bank_elems, const half* __restrict__ x,
+    const half* __restrict__ lora, const half* __restrict__ full_up,
+    int my_rank, int local_rows) {
+  // Reuse the same full_up tile across consecutive row blocks (1CatAI #1751).
+  const int m_start = blockIdx.x * 64;
+  const int c_blk = blockIdx.y;
   const int m_count = max(0, min(64, local_rows - m_start));
   const int slot = TO_IPC ? static_cast<int>(*ep_ptr & 1u) : 0;
 
@@ -1763,22 +1764,19 @@ __global__ __launch_bounds__(256, 2) void hc_up_all4_gate_mix_h2048_kernel(
           dst + static_cast<int64_t>(m_start + orow) * kHd + col_glb) = out_u4;
     }
   }
-  if constexpr (INLINE_SIGNAL) {
-    hc_p2p_signal_last_cta(sync_ptrs, ep_ptr, my_rank);
-  }
 }
 
 static void ensure_hc_up_all4_h2048_configured(int cur_dev) {
   static bool configured_h2048_all4[16] = {};
   if (cur_dev >= 0 && cur_dev < 16 && !configured_h2048_all4[cur_dev]) {
     C10_CUDA_CHECK(cudaFuncSetAttribute(
-        hc_up_all4_gate_mix_h2048_kernel<false, false, false>,
+        hc_up_all4_gate_mix_h2048_kernel<false, false>,
         cudaFuncAttributePreferredSharedMemoryCarveout, 100));
     C10_CUDA_CHECK(cudaFuncSetAttribute(
-        hc_up_all4_gate_mix_h2048_kernel<true, false, false>,
+        hc_up_all4_gate_mix_h2048_kernel<true, false>,
         cudaFuncAttributePreferredSharedMemoryCarveout, 100));
     C10_CUDA_CHECK(cudaFuncSetAttribute(
-        hc_up_all4_gate_mix_h2048_kernel<true, true, true>,
+        hc_up_all4_gate_mix_h2048_kernel<true, true>,
         cudaFuncAttributePreferredSharedMemoryCarveout, 100));
     configured_h2048_all4[cur_dev] = true;
   }
@@ -1791,10 +1789,9 @@ void hc_up_gate_mix_h2048_out(torch::Tensor block_out, torch::Tensor x,
   if (rows == 0) return;
   ensure_hc_up_all4_h2048_configured(x.device().index());
   auto stream = at::cuda::getCurrentCUDAStream();
-  PeerPtrs4 dummy_sync{{0, 0, 0, 0}};
-  hc_up_all4_gate_mix_h2048_kernel<false, false, false>
-      <<<dim3(64, (rows + 63) / 64), 256, 0, stream>>>(
-          reinterpret_cast<half*>(block_out.data_ptr()), dummy_sync, nullptr, 0,
+  hc_up_all4_gate_mix_h2048_kernel<false, false>
+      <<<dim3((rows + 63) / 64, 64), 256, 0, stream>>>(
+          reinterpret_cast<half*>(block_out.data_ptr()), nullptr, 0,
           reinterpret_cast<const half*>(x.data_ptr()),
           reinterpret_cast<const half*>(lora.data_ptr()),
           reinterpret_cast<const half*>(full_up.data_ptr()), 0, rows);
@@ -1819,9 +1816,9 @@ void hc_p2p_up_gate_mix_h2048_allgather_out(
                        static_cast<uintptr_t>(s2), static_cast<uintptr_t>(s3)}};
   unsigned* ep_ptr = reinterpret_cast<unsigned*>(ep_state.data_ptr<int32_t>());
   const int rk = static_cast<int>(my_rank);
-  hc_up_all4_gate_mix_h2048_kernel<true, false, false>
-      <<<dim3(64, (local_rows + 63) / 64), 256, 0, stream>>>(
-          reinterpret_cast<half*>(ag_ptrs.p[rk]), sync_ptrs, ep_ptr, bank_elems,
+  hc_up_all4_gate_mix_h2048_kernel<true, false>
+      <<<dim3((local_rows + 63) / 64, 64), 256, 0, stream>>>(
+          reinterpret_cast<half*>(ag_ptrs.p[rk]), ep_ptr, bank_elems,
           reinterpret_cast<const half*>(x.data_ptr()),
           reinterpret_cast<const half*>(lora.data_ptr()),
           reinterpret_cast<const half*>(full_up.data_ptr()), rk, local_rows);
@@ -1849,12 +1846,14 @@ void hc_p2p_up_gate_mix_h2048_local_only_out(
                        static_cast<uintptr_t>(s2), static_cast<uintptr_t>(s3)}};
   unsigned* ep_ptr = reinterpret_cast<unsigned*>(ep_state.data_ptr<int32_t>());
   const int rk = static_cast<int>(my_rank);
-  hc_up_all4_gate_mix_h2048_kernel<true, true, true>
-      <<<dim3(64, (local_rows + 63) / 64), 256, 0, stream>>>(
-          reinterpret_cast<half*>(ag_ptrs.p[rk]), sync_ptrs, ep_ptr, bank_elems,
+  hc_up_all4_gate_mix_h2048_kernel<true, true>
+      <<<dim3((local_rows + 63) / 64, 64), 256, 0, stream>>>(
+          reinterpret_cast<half*>(ag_ptrs.p[rk]), ep_ptr, bank_elems,
           reinterpret_cast<const half*>(x.data_ptr()),
           reinterpret_cast<const half*>(lora.data_ptr()),
           reinterpret_cast<const half*>(full_up.data_ptr()), rk, local_rows);
+  // Publish once after the entire grid finishes on this stream.
+  hc_p2p_signal_only_kernel<<<1, 32, 0, stream>>>(sync_ptrs, ep_ptr, rk);
   C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
@@ -1875,12 +1874,13 @@ void hc_p2p_up_gate_mix_h2048_peers_pull_out(
                        static_cast<uintptr_t>(s2), static_cast<uintptr_t>(s3)}};
   unsigned* ep_ptr = reinterpret_cast<unsigned*>(ep_state.data_ptr<int32_t>());
   const int rk = static_cast<int>(my_rank);
-  hc_up_all4_gate_mix_h2048_kernel<true, true, true>
-      <<<dim3(64, (local_rows + 63) / 64), 256, 0, stream>>>(
-          reinterpret_cast<half*>(ag_ptrs.p[rk]), sync_ptrs, ep_ptr, bank_elems,
+  hc_up_all4_gate_mix_h2048_kernel<true, true>
+      <<<dim3((local_rows + 63) / 64, 64), 256, 0, stream>>>(
+          reinterpret_cast<half*>(ag_ptrs.p[rk]), ep_ptr, bank_elems,
           reinterpret_cast<const half*>(x.data_ptr()),
           reinterpret_cast<const half*>(lora.data_ptr()),
           reinterpret_cast<const half*>(full_up.data_ptr()), rk, local_rows);
+  hc_p2p_signal_only_kernel<<<1, 32, 0, stream>>>(sync_ptrs, ep_ptr, rk);
   hc_p2p_gather_peers_only_kernel<2048>
       <<<240, 256, 0, stream>>>(ag_ptrs, sync_ptrs.p[rk], ep_ptr, bank_elems,
                                 rk, local_rows, static_cast<int>(out_rows));

@@ -338,7 +338,7 @@ def test_e4m3_forward_passes_planes_and_actual_rows(sharded, monkeypatch):
     out = torch.empty_like(q)
     metadata = SimpleNamespace(
         num_actual_tokens=5,
-        max_query_len=1,
+        max_query_len=5,
         block_table=torch.zeros(1, 153, dtype=torch.int32),
     )
     Impl.forward_qsa(

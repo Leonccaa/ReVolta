@@ -201,22 +201,15 @@ _NO_PEER_ACCESS = (
 def check_lane_peer_access(
     vllm_config: VllmConfig, device: torch.device
 ) -> tuple[bool, bool | None] | None:
-    """Whether the GPUs can run the peer-copy lane, asked before the main
-    path's buffers exist (Worker.init_device, after the distributed groups;
-    collective). Where they cannot, a lane on by the model profile's
-    default turns off here and the main path gets its full step back
-    (VllmConfig.drop_prefill_lane_step); turned on explicitly, start-up
-    fails. Returns _peer_access's answer for PrefillLane.create, or None
-    where it was not asked (lane off, another backend, one GPU)."""
+    """_peer_access, asked before the main path's buffers exist (collective).
+    Without peer access the lane turns off and the main path gets its full
+    step back. None where not asked (another backend)."""
     config = vllm_config.prefill_lane_config
-    parallel = vllm_config.parallel_config
-    if (
-        not config.enabled
-        or config.comm_backend != "peer_copy"
-        or parallel.tensor_parallel_size == 1
-    ):
+    if config.comm_backend != "peer_copy":
         return None
-    access = _peer_access(device, parallel.cpu_distributed_timeout_seconds)
+    access = _peer_access(
+        device, vllm_config.parallel_config.cpu_distributed_timeout_seconds
+    )
     if not access[0]:
         _turn_off(config, _NO_PEER_ACCESS)
         vllm_config.drop_prefill_lane_step()

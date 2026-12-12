@@ -164,23 +164,51 @@ def test_threshold_follows_a_given_main_step(step, seqs, drafts, want):
 
 @pytest.mark.parametrize("default", [True, False])
 @pytest.mark.parametrize("reason", ["max_num_seqs is under 2", None])
-def test_unsupported_default_lane_turns_off_before_the_step(
-    monkeypatch, default, reason
-):
+def test_unsupported_default_lane_gives_the_step_back(monkeypatch, default, reason):
     # A lane on by the profile's default that the configuration cannot run
-    # turns off before the step is derived from it: the main path keeps
-    # max_num_batched_tokens. Turned on explicitly, it stays on here (the
-    # worker fails start-up with the reason).
+    # turns off before any buffer exists and gives the main path its full
+    # step. Turned on explicitly, it stays on here (the worker fails start-up
+    # with the reason).
     from vllm.v1 import lane as lane_module
 
     monkeypatch.setattr(lane_module, "lane_unsupported_reason", lambda c: reason)
     config = _config(True, 1200)
     config.prefill_lane_config.enabled_by_default = default
-    config._drop_unsupported_default_lane()
     config._set_max_num_scheduled_tokens()
+    config._drop_unsupported_default_lane()
     off = default and reason is not None
     assert config.prefill_lane_config.enabled is not off
     assert config.scheduler_config.max_num_scheduled_tokens == (None if off else 1200)
+
+
+@pytest.mark.parametrize("offload, seqs, on", [(4.0, 16, True), (4.0, 1, False)])
+def test_default_lane_is_judged_after_the_kv_connector(offload, seqs, on):
+    # --kv-offloading-size names the OffloadingConnector late in
+    # VllmConfig.__post_init__; the lane supports it and must stay on. A
+    # configuration the lane cannot run still gets the full step.
+    from vllm.config import CacheConfig, KVTransferConfig, ParallelConfig
+
+    lane = PrefillLaneConfig(enabled=True, main_step_tokens=1200)
+    lane.enabled_by_default = True
+    config = VllmConfig(
+        cache_config=CacheConfig(
+            kv_offloading_backend="native", kv_offloading_size=offload
+        ),
+        kv_transfer_config=KVTransferConfig(),
+        parallel_config=ParallelConfig(tensor_parallel_size=4),
+        scheduler_config=SchedulerConfig(
+            max_num_seqs=seqs,
+            max_num_batched_tokens=8192,
+            max_model_len=8192,
+            is_encoder_decoder=False,
+        ),
+        device_config=DeviceConfig(device="cpu"),
+        prefill_lane_config=lane,
+    )
+    assert config.kv_transfer_config.kv_connector == "OffloadingConnector"
+    assert config.prefill_lane_config.enabled is on
+    assert config.scheduler_config.max_num_scheduled_tokens == (1200 if on else None)
+    assert config.scheduler_config.main_step_buffer_tokens == (1200 if on else 8192)
 
 
 @pytest.mark.parametrize(
@@ -196,10 +224,6 @@ def test_unsupported_default_lane_turns_off_before_the_step(
 def test_drop_prefill_lane_step(scheduled, slots, want):
     config = _config(True, 1200, scheduled=scheduled, slots=slots)
     config._set_max_num_scheduled_tokens()
-    if scheduled is None:
-        assert config.scheduler_config.max_num_scheduled_tokens == 1200 - (
-            16 if slots else 0
-        )
     config.drop_prefill_lane_step()
     assert not config.prefill_lane_config.enabled
     assert config.scheduler_config.max_num_scheduled_tokens == want

@@ -3512,8 +3512,6 @@ class VllmConfig:
                 self.speculative_config is None
             )
 
-        if not self.is_speculative_draft:
-            self._drop_unsupported_default_lane()
         self._set_max_num_scheduled_tokens()
 
         if current_platform.support_static_graph_mode():
@@ -3953,6 +3951,7 @@ class VllmConfig:
         # compile-cache key hashes (SchedulerConfig.main_step_buffer_tokens).
         # A speculative draft's config shares the target's scheduler config.
         if not self.is_speculative_draft:
+            self._drop_unsupported_default_lane()
             self.scheduler_config.main_step_buffer_tokens = self.main_step_max_tokens()
 
     def update_sizes_for_sequence_parallelism(self, possible_sizes: list) -> list:
@@ -4018,9 +4017,10 @@ class VllmConfig:
 
     def _drop_unsupported_default_lane(self) -> None:
         """A prefill lane on by the model profile's default that this
-        configuration cannot run (lane_unsupported_reason) turns off here,
-        before the main path's step is derived from it. Turned on
-        explicitly, the worker fails start-up with the reason instead."""
+        configuration cannot run (lane_unsupported_reason, asked once every
+        input is resolved, the KV connector included) turns off here and
+        gives the main path its step back, before any buffer exists. Turned
+        on explicitly, the worker fails start-up with the reason instead."""
         lane = self.prefill_lane_config
         if not (lane.enabled and lane.enabled_by_default):
             return
@@ -4029,7 +4029,7 @@ class VllmConfig:
         reason = lane_unsupported_reason(self)
         if reason is not None:
             logger.warning("Prefill lane disabled: %s", reason)
-            lane.enabled = False
+            self.drop_prefill_lane_step()
 
     def drop_prefill_lane_step(self) -> None:
         """Turn the prefill lane off before the main path's buffers exist and

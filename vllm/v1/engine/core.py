@@ -370,11 +370,10 @@ class EngineCore:
         schedule that. Elsewhere the main path keeps the lane's step, which
         its buffers and graphs were built for."""
         scheduler = vllm_config.scheduler_config
+        old = scheduler.max_num_scheduled_tokens
+        scheduler.max_num_scheduled_tokens = step
         lane = vllm_config.prefill_lane_config
-        if step != scheduler.max_num_scheduled_tokens:
-            scheduler.max_num_scheduled_tokens = step
-            lane._scheduled_tokens_from_lane = False
-        elif lane._scheduled_tokens_from_lane:
+        if step == old and lane._scheduled_tokens_from_lane:
             logger.warning(
                 "The main path keeps the prefill lane's step of %s tokens "
                 "(max_num_scheduled_tokens; its buffers were sized before the "

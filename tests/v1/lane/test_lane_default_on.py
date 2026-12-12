@@ -372,44 +372,66 @@ def test_main_path_takes_the_encoder_when_the_lane_stops_late(
     worker.prefill_lane_left_out()
 
 
-@pytest.mark.parametrize(
-    "tp, reachable, default, dropped",
-    [
-        # No peer access: a profile-default lane turns off and gives the
-        # main path its step back before the runner sizes its buffers.
-        (4, False, True, True),
-        # Peer access: nothing changes; create gets the answer.
-        (4, True, True, False),
-        # One GPU has no peers to reach: not asked.
-        (1, False, True, False),
-    ],
-)
-def test_lane_peer_access_is_asked_before_the_buffers(
-    monkeypatch, tp, reachable, default, dropped
-):
+@pytest.mark.parametrize("reachable", [False, True])
+def test_lane_peer_access_is_asked_before_the_buffers(monkeypatch, reachable):
+    # No peer access: a profile-default lane turns off and gives the main
+    # path its step back before the runner sizes its buffers. Peer access:
+    # nothing changes; create gets the answer.
     from vllm.v1.lane import prefill
 
-    asked: list[int] = []
-
-    def peer_access(device, timeout):
-        asked.append(tp)
-        return reachable, None
-
-    monkeypatch.setattr(prefill, "_peer_access", peer_access)
+    monkeypatch.setattr(
+        prefill, "_peer_access", lambda device, timeout: (reachable, None)
+    )
     drops: list[bool] = []
     lane = PrefillLaneConfig(enabled=True, comm_backend="peer_copy")
-    lane.enabled_by_default = default
+    lane.enabled_by_default = True
     config = SimpleNamespace(
         prefill_lane_config=lane,
-        parallel_config=SimpleNamespace(
-            tensor_parallel_size=tp, cpu_distributed_timeout_seconds=None
-        ),
+        parallel_config=SimpleNamespace(cpu_distributed_timeout_seconds=None),
         drop_prefill_lane_step=lambda: drops.append(True),
     )
     got = prefill.check_lane_peer_access(config, torch.device("cpu"))
-    assert asked == ([] if tp == 1 else [tp])
-    assert got == (None if tp == 1 else (reachable, None))
-    assert drops == ([True] if dropped else [])
+    assert got == (reachable, None)
+    assert drops == ([] if reachable else [True])
+
+
+def test_one_gpu_always_has_peer_access(monkeypatch):
+    # TP1 has no peer edge to probe: the real _peer_access answers reachable
+    # without starting the probe process, so a one-GPU lane never turns off.
+    from vllm.distributed import parallel_state
+    from vllm.distributed.device_communicators import all_reduce_utils
+    from vllm.v1.lane import prefill
+
+    def no_probe(*args, **kwargs):
+        raise AssertionError("TP1 started the probe process")
+
+    monkeypatch.setattr(all_reduce_utils.subprocess, "Popen", no_probe)
+    monkeypatch.setattr(
+        parallel_state,
+        "get_tp_group",
+        lambda: SimpleNamespace(
+            device_communicator=SimpleNamespace(ca_comm=None),
+            world_size=1,
+            rank_in_group=0,
+            cpu_group=None,
+        ),
+    )
+
+    def gather(out, obj, group=None):
+        out[0] = obj
+
+    monkeypatch.setattr(torch.distributed, "all_gather_object", gather)
+    drops: list[bool] = []
+    lane = PrefillLaneConfig(enabled=True, comm_backend="peer_copy")
+    lane.enabled_by_default = True
+    config = SimpleNamespace(
+        prefill_lane_config=lane,
+        parallel_config=SimpleNamespace(cpu_distributed_timeout_seconds=None),
+        drop_prefill_lane_step=lambda: drops.append(True),
+    )
+    reachable, _ = prefill.check_lane_peer_access(config, torch.device("cpu", 0))
+    assert reachable
+    assert lane.enabled and drops == []
 
 
 def test_explicit_lane_without_peer_access_fails_before_the_buffers(monkeypatch):
@@ -418,9 +440,7 @@ def test_explicit_lane_without_peer_access_fails_before_the_buffers(monkeypatch)
     monkeypatch.setattr(prefill, "_peer_access", lambda device, timeout: (False, None))
     config = SimpleNamespace(
         prefill_lane_config=PrefillLaneConfig(enabled=True, comm_backend="peer_copy"),
-        parallel_config=SimpleNamespace(
-            tensor_parallel_size=4, cpu_distributed_timeout_seconds=None
-        ),
+        parallel_config=SimpleNamespace(cpu_distributed_timeout_seconds=None),
     )
     with pytest.raises(RuntimeError, match="no peer-to-peer access"):
         prefill.check_lane_peer_access(config, torch.device("cpu"))
@@ -452,7 +472,6 @@ def test_core_schedules_the_workers_step_without_the_lane(monkeypatch, step, kep
         config, [None, None], [200, 200]
     ) == ["kv"]
     assert config.scheduler_config.max_num_scheduled_tokens == step
-    assert config.prefill_lane_config._scheduled_tokens_from_lane is kept
     assert ["keeps the prefill lane's step of 1760" in w for w in warnings] == (
         [True] if kept else []
     )

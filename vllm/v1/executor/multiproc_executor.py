@@ -16,6 +16,7 @@ from contextlib import suppress
 from dataclasses import dataclass
 from enum import Enum, auto
 from functools import cached_property, partial
+from multiprocessing import util as mp_util
 from multiprocessing.connection import Connection
 from multiprocessing.process import BaseProcess
 from multiprocessing.synchronize import Lock as LockType
@@ -115,6 +116,7 @@ class FutureWrapper(Future):
 class MultiprocExecutor(Executor):
     supports_pp: bool = True
     _defer_worker_reap: bool = False
+    _finalizer: Callable[[], object]
 
     def __init__(self, vllm_config: VllmConfig, monitor_workers: bool = True):
         self._shutdown_lock = threading.Lock()
@@ -122,9 +124,11 @@ class MultiprocExecutor(Executor):
         super().__init__(vllm_config)
 
     def _init_executor(self) -> None:
-        # Call self.shutdown at exit to clean up
-        # and ensure workers will be terminated.
-        self._finalizer = weakref.finalize(self, self.shutdown)
+        # Shut the workers down when this process exits. In a multiprocessing
+        # child such as the engine core, atexit does not run, and the exit
+        # joins the workers, which ignore SIGTERM once ready and leave only on
+        # the death pipe: a Finalize with an exit priority runs before that join.
+        self._finalizer = mp_util.Finalize(self, self.shutdown, exitpriority=0)
         self.is_failed = False
         self.failure_callback: FailureCallback | None = None
 

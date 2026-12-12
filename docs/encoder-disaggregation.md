@@ -64,18 +64,27 @@ vllm serve-epd /data/revolta/views/target-512k --encoder-device cpu --dtype half
 
    Add `--video-pruning` if a Flash-Next encoder will run with `--video-pruning-rate` above 0; only the PyTorch backend supports that. Copy the directory to the encoder host and **serve it under the same path string** that the inference server uses as `--model` (here `/data/revolta/views/target-512k`), for example by mounting it at that path in a container.
 
-2. **Install on the encoder host.** On a host without an NVIDIA GPU, install `revolta-encoder`, the pure-Python package of the same release, preferably at the same version as `revolta` on the inference server (another release works if it has the same EC protocol version). `revolta-encoder` is not on PyPI yet: until the 0.2.2 release publishes it there, build it from a checkout of the release tag. The source build below works on Linux only; for macOS, see the end of this step. On Linux, install the CPU build of PyTorch first so that pip does not fetch the CUDA build, then the build tools, so that the build uses that PyTorch:
+2. **Install on the encoder host.** On a host without an NVIDIA GPU, install `revolta-encoder`, the pure-Python package of the same release, preferably at the same version as `revolta` on the inference server (another release works if it has the same EC protocol version). On Linux, install the CPU build of PyTorch first so that pip does not fetch the CUDA build, then the package from PyPI:
 
    ```bash
-   version=0.2.2rc2   # the release tag of the inference server, without the leading v
+   version=0.3.0   # the version of the inference server
    pip install torch==2.10.0 torchvision==0.25.0 --index-url https://download.pytorch.org/whl/cpu
+   pip install revolta-encoder==$version
+   ```
+
+   Install it in its own environment, not the one that has `revolta`: both provide the `vllm` package.
+
+   To build the package from a checkout instead (for a release candidate or a commit that is not on PyPI), install the build tools and build it from the release tag. The source build works on Linux only:
+
+   ```bash
+   version=0.3.0   # the release tag of the inference server, without the leading v
    pip install "setuptools>=77.0.3,<81" "setuptools-scm>=8.0" "setuptools-rust>=1.9.0" "packaging>=24.2" wheel jinja2 "cmake>=3.26.1" ninja "patchelf>=0.19.1.0"
    git clone --depth 1 --branch "v$version" https://github.com/Leonccaa/ReVolta.git
    cd ReVolta
    VLLM_TARGET_DEVICE=empty SETUPTOOLS_SCM_PRETEND_VERSION=$version pip install . --no-build-isolation
    ```
 
-   `VLLM_TARGET_DEVICE=empty` makes the build produce the `revolta-encoder` package instead of `revolta`; it compiles nothing and needs no CUDA Toolkit. **Do not run this on macOS:** `setup.py` replaces `empty` with `cpu` there and then fails on a requirements file that the release does not contain. Build the wheel on a Linux machine instead, with the same commands but `VLLM_TARGET_DEVICE=empty SETUPTOOLS_SCM_PRETEND_VERSION=$version pip wheel . --no-build-isolation --no-deps -w dist` as the last one, copy the `revolta_encoder-<version>-py3-none-any.whl` file from `dist` (the package is pure Python) to the Mac, and install it there with `pip install revolta_encoder-<version>-py3-none-any.whl`. The pip installation from PyPI (`pip install revolta-encoder==0.2.2`) will be available with the 0.2.2 release.
+   `VLLM_TARGET_DEVICE=empty` makes the build produce the `revolta-encoder` package instead of `revolta`; it compiles nothing and needs no CUDA Toolkit. **Do not run this on macOS:** `setup.py` replaces `empty` with `cpu` there and then fails on a requirements file that the release does not contain. To install a source build on a Mac, build the wheel on a Linux machine instead, with the same commands but `VLLM_TARGET_DEVICE=empty SETUPTOOLS_SCM_PRETEND_VERSION=$version pip wheel . --no-build-isolation --no-deps -w dist` as the last one, copy the `revolta_encoder-<version>-py3-none-any.whl` file from `dist` (the package is pure Python) to the Mac, and install it there with `pip install revolta_encoder-<version>-py3-none-any.whl`.
 
    `revolta-encoder` selects the CPU platform when no accelerator is present. To run a CPU encoder on a host that has NVIDIA GPUs and the full `revolta` package, start it with `VLLM_TARGET_DEVICE=cpu`.
 
@@ -145,7 +154,7 @@ The two backends produce embeddings that differ by a few percent, a difference o
 
 ### Installing libmtmd
 
-`revolta-mtmd-libs` is not on PyPI yet either; until the 0.2.2 release publishes it, build the wheel from the official llama.cpp archive with the script in the source checkout (the `ReVolta` directory of [Separate hosts](#separate-hosts); on a host with `revolta`, clone the same tag). The script checks the archive's SHA-256 against the pinned value. It works in an environment with `revolta-encoder` or with `revolta`:
+`revolta-mtmd-libs` is on PyPI: `pip install revolta-mtmd-libs==0.12931.0` (the version follows the llama.cpp build, b12931). To build the wheel yourself from the official llama.cpp archive, use the script in the source checkout (the `ReVolta` directory of [Separate hosts](#separate-hosts); on a host with `revolta`, clone the same tag). The script checks the archive's SHA-256 against the pinned value. It works in an environment with `revolta-encoder` or with `revolta`:
 
 ```bash
 mkdir llama-archive

@@ -153,6 +153,7 @@ class CudaCommunicator(DeviceCommunicatorBase):
         self.sm70_dcp2 = None
         self.sm70_dcp2_pex = None
         self.ca_peer_banks: CustomAllreduce | None = None
+        self.sm70_hmx8_ce = None
         self.qr_comm: QuickAllReduce | None = None
         self.symm_mem_comm: SymmMemCommunicator | None = None
         self.fi_ar_comm: FlashInferAllReduce | None = None
@@ -196,6 +197,18 @@ class CudaCommunicator(DeviceCommunicatorBase):
                 disable_custom_all_reduce=not use_custom_allreduce,
             )
             self.ca_peer_banks = self.ca_comm.peer_bank_owner()
+            if unique_name.split(":")[0] == "tp":
+                from vllm.distributed.device_communicators.sm70_hmx8_ce import (
+                    Sm70Hmx8CeCommunicator,
+                )
+
+                self.sm70_hmx8_ce = Sm70Hmx8CeCommunicator.maybe_create(
+                    group=self.cpu_group,
+                    device=self.device,
+                    rank=self.rank_in_group,
+                    world_size=self.world_size,
+                    ca_comm=self.ca_comm,
+                )
 
             if current_platform.is_rocm():
                 # Initialize a custom quick all-reduce implementation for AMD.
@@ -353,6 +366,7 @@ class CudaCommunicator(DeviceCommunicatorBase):
             "QUICK_REDUCE",
             "FLASHINFER",
             "CUSTOM",
+            "SM70_HMX8_CE",
             "SYMM_MEM",
             "PYNCCL",
         ]
@@ -391,6 +405,8 @@ class CudaCommunicator(DeviceCommunicatorBase):
             and not self.ca_comm.disabled
         ):
             enabled_ar_backends.append("CUSTOM")
+        if self.sm70_hmx8_ce is not None and not self.sm70_hmx8_ce.disabled:
+            enabled_ar_backends.append("SM70_HMX8_CE")
         if self.symm_mem_comm is not None and not self.symm_mem_comm.disabled:
             enabled_ar_backends.append("SYMM_MEM")
         if self.pynccl_comm is not None and not self.pynccl_comm.disabled:
@@ -447,6 +463,12 @@ class CudaCommunicator(DeviceCommunicatorBase):
             out = ca_comm.custom_all_reduce(input_)
             assert out is not None
             _trace_all_reduce_path(self, "custom", input_)
+            return out
+        # Stand-in communicators in tests carry only the fields they exercise.
+        sm70_hmx8_ce = getattr(self, "sm70_hmx8_ce", None)
+        if sm70_hmx8_ce is not None and sm70_hmx8_ce.should_use(input_):
+            out = sm70_hmx8_ce.all_reduce(input_)
+            _trace_all_reduce_path(self, "sm70_hmx8_ce", input_)
             return out
         symm_mem_comm = self.symm_mem_comm
         if symm_mem_comm is not None and symm_mem_comm.should_use_symm_mem(input_):
@@ -628,10 +650,24 @@ class CudaCommunicator(DeviceCommunicatorBase):
             return gathered.movedim(0, dim).reshape(
                 size[:dim] + (self.world_size * size[dim],) + size[dim + 1 :]
             )
+        # Stand-in communicators in tests carry only the fields they exercise.
+        sm70_hmx8_ce = getattr(self, "sm70_hmx8_ce", None)
+        if sm70_hmx8_ce is not None and sm70_hmx8_ce.should_use_all_gather(input_, dim):
+            # Eager sequence-parallel prefill: large FP16 hidden states.
+            out = sm70_hmx8_ce.all_gather(input_)
+            _trace_all_reduce_path(self, "sm70_hmx8_ce_all_gather", input_)
+            return out
         return super().all_gather(input_, dim)
 
     def reduce_scatter(self, input_: torch.Tensor, dim: int = -1):
         world_size = self.world_size
+        sm70_hmx8_ce = getattr(self, "sm70_hmx8_ce", None)
+        if sm70_hmx8_ce is not None and sm70_hmx8_ce.should_use_reduce_scatter(
+            input_, dim
+        ):
+            out = sm70_hmx8_ce.reduce_scatter(input_)
+            _trace_all_reduce_path(self, "sm70_hmx8_ce_reduce_scatter", input_)
+            return out
         pynccl_comm = self.pynccl_comm
         assert pynccl_comm is not None
         if dim < 0:
@@ -790,6 +826,7 @@ class CudaCommunicator(DeviceCommunicatorBase):
                 "sm70_hc_ll",
                 "sm70_dcp2",
                 "ca_peer_banks",
+                "sm70_hmx8_ce",
             )
             if (owner := getattr(self, name, None)) is not None
         ]

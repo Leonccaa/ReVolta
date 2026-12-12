@@ -19,6 +19,14 @@ if TYPE_CHECKING:
     VLLM_PROMPT_LOGPROBS_MAX_OUTPUT_BYTES: int = 64 * 1024 * 1024
     VLLM_SM70_DEBUG: set[str] = set()
     VLLM_SM70_E4M3_LONG_ATTENTION: str | None = None
+    VLLM_SM70_HMX8_CE_ALLREDUCE: bool = False
+    VLLM_SM70_HMX8_CE_ALLOW_NVLINK: bool = False
+    VLLM_SM70_HMX8_CE_BITS: int = 8
+    VLLM_SM70_HMX8_CE_LANE: bool = True
+    VLLM_SM70_HMX8_CE_MIN_BYTES: int | None = None
+    VLLM_SM70_HMX8_CE_PIX_ORDER: str | None = None
+    VLLM_SM70_HMX8_CE_SCATTER: bool = True
+    VLLM_SM70_HMX8_CE_STREAM_MEM_OPS: bool = True
     VLLM_CPU_CI_ENV: str | None = None
     VLLM_CPU_SIM_MULTI_NUMA: str | None = None
     VLLM_CUTLASS_SRC_DIR: str | None = None
@@ -7768,6 +7776,128 @@ environment_variables: dict[str, Callable[[], Any]] = {
         automatic_conditions=(),
         acceleration_paths=("SM70 collectives",),
         user_visible=False,
+    ),
+    "VLLM_SM70_HMX8_CE_ALLREDUCE": env_var(
+        lambda: bool(int(os.getenv("VLLM_SM70_HMX8_CE_ALLREDUCE", "0"))),
+        description=(
+            "Enable the opt-in SM70 H-MX8-CE Copy-Engine compressed FP16 "
+            "prefill all-reduce for PCIe V100 TP2/TP4."
+        ),
+        category="configuration",
+        declared_default="False",
+        effective_default="False",
+        automatic_conditions=("Never enabled automatically; opt-in only.",),
+        acceleration_paths=("SM70 collectives",),
+        user_visible=True,
+    ),
+    "VLLM_SM70_HMX8_CE_ALLOW_NVLINK": env_var(
+        lambda: bool(int(os.getenv("VLLM_SM70_HMX8_CE_ALLOW_NVLINK", "0"))),
+        description=(
+            "Allow SM70 H-MX8-CE all-reduce on NVLink systems (otherwise "
+            "skipped when NVLink is detected)."
+        ),
+        category="configuration",
+        declared_default="False",
+        effective_default="False",
+        automatic_conditions=("Never enabled automatically; opt-in only.",),
+        acceleration_paths=("SM70 collectives",),
+        user_visible=True,
+    ),
+    "VLLM_SM70_HMX8_CE_BITS": env_var(
+        lambda: 6 if os.getenv("VLLM_SM70_HMX8_CE_BITS", "8").strip() == "6" else 8,
+        description=(
+            "Bits per element of the SM70 H-MX8-CE packets: 8, or 6 (H-MX6: "
+            "2.56x instead of 1.94x fewer bytes on the link, about 12 dB "
+            "more quantization noise). Read by the native code as well."
+        ),
+        category="configuration",
+        declared_default="8",
+        effective_default="8",
+        automatic_conditions=(
+            "Active when SM70 H-MX8-CE is enabled (VLLM_SM70_HMX8_CE_ALLREDUCE=1).",
+        ),
+        acceleration_paths=("SM70 collectives",),
+        user_visible=True,
+    ),
+    "VLLM_SM70_HMX8_CE_LANE": env_var(
+        lambda: bool(int(os.getenv("VLLM_SM70_HMX8_CE_LANE", "1"))),
+        description=(
+            "Send the prefill lane's large FP16 peer-copy collectives as SM70 "
+            "H-MX8-CE packets as well (set 0 to keep the lane's collectives "
+            "exact)."
+        ),
+        category="configuration",
+        declared_default="True",
+        effective_default="True",
+        automatic_conditions=(
+            "Active when SM70 H-MX8-CE is enabled (VLLM_SM70_HMX8_CE_ALLREDUCE=1) "
+            "and the lane's peer-copy collectives pair ranks up (PCIe).",
+        ),
+        acceleration_paths=("SM70 collectives",),
+        user_visible=True,
+    ),
+    "VLLM_SM70_HMX8_CE_MIN_BYTES": env_var(
+        lambda: (
+            int(v)
+            if (v := os.getenv("VLLM_SM70_HMX8_CE_MIN_BYTES", "").strip())
+            else None
+        ),
+        description=(
+            "Minimum FP16 payload size in bytes routed to SM70 H-MX8-CE "
+            "all-reduce (defaults to 2 MiB on PCIe x8 or 4 MiB on x16)."
+        ),
+        category="configuration",
+        declared_default="None",
+        effective_default="None",
+        automatic_conditions=("Never enabled automatically; opt-in only.",),
+        acceleration_paths=("SM70 collectives",),
+        user_visible=True,
+    ),
+    "VLLM_SM70_HMX8_CE_PIX_ORDER": env_var(
+        lambda: os.getenv("VLLM_SM70_HMX8_CE_PIX_ORDER", "").strip() or None,
+        description=(
+            "Comma-separated TP rank permutation overriding NVML PIX-pair "
+            "topology detection for SM70 H-MX8-CE all-reduce."
+        ),
+        category="configuration",
+        declared_default="None",
+        effective_default="None",
+        automatic_conditions=("Never enabled automatically; opt-in only.",),
+        acceleration_paths=("SM70 collectives",),
+        user_visible=True,
+    ),
+    "VLLM_SM70_HMX8_CE_SCATTER": env_var(
+        lambda: bool(int(os.getenv("VLLM_SM70_HMX8_CE_SCATTER", "1"))),
+        description=(
+            "Route eager FP16 sequence-parallel reduce-scatter and all-gather "
+            "of the TP group through SM70 H-MX8-CE as well (set 0 to keep "
+            "them on NCCL and compress all-reduce only)."
+        ),
+        category="configuration",
+        declared_default="True",
+        effective_default="True",
+        automatic_conditions=(
+            "Active when SM70 H-MX8-CE is enabled (VLLM_SM70_HMX8_CE_ALLREDUCE=1).",
+        ),
+        acceleration_paths=("SM70 collectives",),
+        user_visible=True,
+    ),
+    "VLLM_SM70_HMX8_CE_STREAM_MEM_OPS": env_var(
+        lambda: bool(int(os.getenv("VLLM_SM70_HMX8_CE_STREAM_MEM_OPS", "1"))),
+        description=(
+            "Use zero-SM CUDA stream memory operations (cuStreamWriteValue32 / "
+            "cuStreamWaitValue32) for inter-stage barriers in SM70 H-MX8-CE "
+            "all-reduce when supported by the driver (set 0 to force spin-wait)."
+        ),
+        category="configuration",
+        declared_default="True",
+        effective_default="True",
+        automatic_conditions=(
+            "Active when SM70 H-MX8-CE is enabled and the device reports "
+            "CU_DEVICE_ATTRIBUTE_CAN_USE_STREAM_MEM_OPS.",
+        ),
+        acceleration_paths=("SM70 collectives",),
+        user_visible=True,
     ),
     "VLLM_SM70_NVLINK_HC": env_var(
         lambda: bool(int(os.getenv("VLLM_SM70_NVLINK_HC", "0"))),
@@ -19518,6 +19648,14 @@ def compile_factors(speculative_config: Any = None) -> dict[str, object]:
         "VLLM_SM70_IDLE_CLOCK_SECONDS",
         # Only the resolved physical mesh changes the traced HC graph.
         "VLLM_SM70_NVLINK_HC",
+        "VLLM_SM70_HMX8_CE_ALLREDUCE",
+        "VLLM_SM70_HMX8_CE_ALLOW_NVLINK",
+        "VLLM_SM70_HMX8_CE_BITS",
+        "VLLM_SM70_HMX8_CE_LANE",
+        "VLLM_SM70_HMX8_CE_MIN_BYTES",
+        "VLLM_SM70_HMX8_CE_PIX_ORDER",
+        "VLLM_SM70_HMX8_CE_SCATTER",
+        "VLLM_SM70_HMX8_CE_STREAM_MEM_OPS",
         # Scheduler/KV planning only; never changes compiled code.
         "VLLM_SM70_HOST_KV_STATIC_HOT_POOL",
         # Runtime branches inside opaque QSA ops; no traced graph change.

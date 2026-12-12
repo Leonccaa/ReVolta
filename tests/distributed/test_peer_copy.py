@@ -4,6 +4,7 @@
 IPC transport when a GPU is present (every rank may share one GPU)."""
 
 import multiprocessing
+import os
 import time
 from typing import Any
 
@@ -205,6 +206,145 @@ def test_collectives_on_cuda(one_step_bytes, pairwise_min_bytes, concurrent_min_
         concurrent_min_bytes=concurrent_min_bytes,
         capacity_bytes=256,
     )
+
+
+def _snr_db(got: torch.Tensor, exact: torch.Tensor) -> float:
+    exact = exact.double()
+    noise = (got.double() - exact).pow(2).sum().clamp_min(1e-30)
+    return float(10 * torch.log10(exact.pow(2).sum() / noise))
+
+
+def _same_on_every_rank(comm: PeerCopyCommunicator, tensor: torch.Tensor) -> bool:
+    """Whether every rank holds the bits of ``tensor`` (float16)."""
+    bits = tensor.cpu().contiguous().view(-1).view(torch.int16).to(torch.int64)
+    weights = torch.arange(bits.numel(), dtype=torch.int64) % 8191 + 1
+    digest = int((bits * weights).sum())
+    return comm.agree_max(digest) == digest == -comm.agree_max(-digest)
+
+
+def _hmx8_worker(comm: PeerCopyCommunicator) -> None:
+    """float16 parts of whole 64-element blocks cross the link as H-MX8
+    packets: close to the exact result, not equal to it, and the gathered
+    and reduced tensors are the same bits on every rank."""
+    world, rank, device = comm.world_size, comm.rank, comm.device
+    assert comm.native and comm.hmx8_min_bytes == 0
+    # 6 bits an element (H-MX6) is about 12 dB noisier than 8.
+    six = os.environ.get("VLLM_SM70_HMX8_CE_BITS") == "6"
+    close, reduced_close = (23, 20) if six else (35, 30)
+    # With the small capacity the second shape takes several rounds a row.
+    for rows, width in ((4, 256), (52, 320)):
+        shape = (world * rows, width)
+        inputs = [_payload(r, shape, torch.float16) for r in range(world)]
+        exact = sum(x.double() for x in inputs)
+        x = inputs[rank].to(device)
+
+        share = exact.chunk(world, dim=0)[rank]
+        got = comm.reduce_scatter(x, dim=0)
+        assert got.shape == share.shape and got.dtype == torch.float16
+        assert not torch.equal(got.cpu().double(), share)
+        assert _snr_db(got.cpu(), share) > close
+        out = torch.empty_like(got)
+        comm.reduce_scatter_out(x, out, 0)
+        assert torch.equal(out, got)
+        # Along another dim: the same parts, moved.
+        moved = comm.reduce_scatter(x.t().contiguous(), dim=1)
+        assert torch.equal(moved, got.t())
+
+        gathered = comm.all_gather(x, dim=0)
+        every = torch.cat(inputs, dim=0)
+        assert gathered.shape == every.shape
+        assert not torch.equal(gathered.cpu(), every)
+        assert _snr_db(gathered.cpu(), every) > close
+        assert _same_on_every_rank(comm, gathered)
+        out = torch.empty_like(gathered)
+        comm.all_gather_out(x, out, 0)
+        assert torch.equal(out, gathered)
+
+        reduced = comm.all_reduce(x)
+        assert reduced.shape == x.shape
+        assert not torch.equal(reduced.cpu().double(), exact)
+        assert _snr_db(reduced.cpu(), exact) > reduced_close
+        assert _same_on_every_rank(comm, reduced)
+        out = torch.empty_like(reduced)
+        comm.all_reduce_out(x, out)
+        assert torch.equal(out, reduced)
+
+    # Everything else stays exact: other dtypes, and parts that are not
+    # whole blocks.
+    for dtype, shape in (
+        (torch.float32, (world * 4, 256)),
+        (torch.int32, (world * 4, 256)),
+        (torch.float16, (world * 4, 33)),
+    ):
+        inputs = [_payload(r, shape, dtype) for r in range(world)]
+        total = _expected_sum(comm, inputs)
+        x = inputs[rank].to(device)
+        assert torch.equal(comm.all_reduce(x.clone()).cpu(), total)
+        got = comm.reduce_scatter(x, dim=0).cpu()
+        assert torch.equal(got, total.chunk(world, dim=0)[rank])
+        assert torch.equal(comm.all_gather(x, dim=0).cpu(), torch.cat(inputs, dim=0))
+    comm.destroy()
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
+@pytest.mark.parametrize("world_size", [2, 4])
+@pytest.mark.parametrize("capacity_bytes", [8192, 1 << 20])
+@pytest.mark.parametrize("bits", ["8", "6"])
+def test_hmx8_packets_on_cuda(monkeypatch, world_size, capacity_bytes, bits):
+    # The ranks' processes read it when they first pack.
+    monkeypatch.setenv("VLLM_SM70_HMX8_CE_BITS", bits)
+    _run(
+        _hmx8_worker,
+        world_size,
+        cuda=True,
+        one_step_bytes=0,
+        pairwise_min_bytes=0,
+        hmx8_min_bytes=0,
+        capacity_bytes=capacity_bytes,
+    )
+
+
+def _hmx8_threshold_worker(comm: PeerCopyCommunicator) -> None:
+    """Below ``hmx8_min_bytes`` (the whole tensor) the result is exact."""
+    world, rank, device = comm.world_size, comm.rank, comm.device
+    for rows, packed in ((world * 32, False), (world * 64, True)):
+        # 2 KiB a row: 256 KiB and 512 KiB with four ranks.
+        inputs = [_payload(r, (rows, 1024), torch.float16) for r in range(world)]
+        total = _expected_sum(comm, inputs)
+        x = inputs[rank].to(device)
+        got = comm.reduce_scatter(x, dim=0).cpu()
+        assert torch.equal(got, total.chunk(world, dim=0)[rank]) != packed
+        part = x[: rows // world]
+        gathered = comm.all_gather(part, dim=0).cpu()
+        exact = torch.cat([i[: rows // world] for i in inputs], dim=0)
+        assert torch.equal(gathered, exact) != packed
+        assert torch.equal(comm.all_reduce(x.clone()).cpu(), total) != packed
+    comm.destroy()
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
+def test_hmx8_packets_start_at_the_threshold():
+    _run(
+        _hmx8_threshold_worker,
+        4,
+        cuda=True,
+        one_step_bytes=0,
+        pairwise_min_bytes=0,
+        hmx8_min_bytes=512 << 10,
+    )
+
+
+def _hmx8_host_worker(comm: PeerCopyCommunicator) -> None:
+    assert comm.hmx8_min_bytes == -1
+    world = comm.world_size
+    inputs = [_payload(r, (world * 4, 256), torch.float16) for r in range(world)]
+    got = comm.all_reduce(inputs[comm.rank].clone())
+    assert torch.equal(got, _expected_sum(comm, inputs))
+
+
+def test_hmx8_packets_need_cuda():
+    # Host transport has no packets: the option is dropped, results are exact.
+    _run(_hmx8_host_worker, 2, hmx8_min_bytes=0)
 
 
 def _timeout_worker(comm: PeerCopyCommunicator) -> None:

@@ -3424,8 +3424,60 @@ def open_mem_handle(mem_handle: torch.Tensor):
     return _custom_ar_op("open_mem_handle")(mem_handle)
 
 
+def close_mem_handle(ptr: int) -> None:
+    _custom_ar_owner_namespace().close_mem_handle(ptr)
+
+
 def free_shared_buffer(ptr: int) -> None:
     _custom_ar_op("free_shared_buffer")(ptr)
+
+
+def supports_sm70_hmx8_ce() -> bool:
+    owner = _custom_ar_owner_namespace()
+    return all(
+        hasattr(owner, name)
+        for name in (
+            "sm70_hmx8_ce_buffer_size",
+            "init_sm70_hmx8_ce",
+            "sm70_hmx8_ce_all_reduce",
+            "dispose_sm70_hmx8_ce",
+            "close_mem_handle",
+        )
+    )
+
+
+def sm70_hmx8_ce_buffer_size() -> int:
+    return _custom_ar_owner_namespace().sm70_hmx8_ce_buffer_size()
+
+
+def init_sm70_hmx8_ce(ipc_ptrs: list[int], rank: int, pix_order: list[int]) -> int:
+    return _custom_ar_owner_namespace().init_sm70_hmx8_ce(ipc_ptrs, rank, pix_order)
+
+
+def sm70_hmx8_ce_all_reduce(handle: int, inp: torch.Tensor, out: torch.Tensor) -> None:
+    _custom_ar_owner_namespace().sm70_hmx8_ce_all_reduce(handle, inp, out)
+
+
+def supports_sm70_hmx8_ce_scatter() -> bool:
+    owner = _custom_ar_owner_namespace()
+    return all(
+        hasattr(owner, name)
+        for name in ("sm70_hmx8_ce_reduce_scatter", "sm70_hmx8_ce_all_gather")
+    )
+
+
+def sm70_hmx8_ce_reduce_scatter(
+    handle: int, inp: torch.Tensor, out: torch.Tensor
+) -> None:
+    _custom_ar_owner_namespace().sm70_hmx8_ce_reduce_scatter(handle, inp, out)
+
+
+def sm70_hmx8_ce_all_gather(handle: int, inp: torch.Tensor, out: torch.Tensor) -> None:
+    _custom_ar_owner_namespace().sm70_hmx8_ce_all_gather(handle, inp, out)
+
+
+def dispose_sm70_hmx8_ce(handle: int) -> None:
+    _custom_ar_owner_namespace().dispose_sm70_hmx8_ce(handle)
 
 
 # quick all reduce

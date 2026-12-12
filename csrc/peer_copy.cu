@@ -20,7 +20,11 @@
 #include <utility>
 #include <vector>
 
+#include "sm70_hmx8_ce_allreduce.cuh"
+
 namespace {
+namespace hmx8 = vllm::sm70_hmx8_ce;
+
 constexpr int64_t kEventsAt = 1024;
 constexpr int64_t kStatsAt = 1280;
 constexpr int64_t kStatsBytes = 40;
@@ -58,6 +62,10 @@ struct Group {
   // Bytes per peer from which the peers are read at the same time, one copy
   // stream each. Negative: never.
   int64_t concurrent_min_bytes;
+  // Bytes from which float16 payloads of 2 or 4 ranks cross the link as
+  // H-MX8 packets: 8 bits per element of the block-64 Walsh-Hadamard
+  // transform and one float16 scale per block. Negative: never.
+  int64_t hmx8_min_bytes;
   const std::vector<torch::Tensor>& staging;
   // world - 2 copy streams of this rank (cudaStream_t), for reading the
   // peers at the same time, or none. They only ever wait for the caller's
@@ -186,32 +194,53 @@ torch::Tensor slot(const Group& g, int64_t rank, int64_t offset, int64_t numel,
       .view(like.scalar_type());
 }
 
-// Publish `payload` (at most one slot) and return the slot offset. On return
-// every rank's payload of this round is readable at that offset.
-int64_t exchange(const Group& g, const torch::Tensor& payload) {
-  const int64_t round = load(g.seq() + g.rank) + 1;
-  const int64_t offset = (round % 2) * g.capacity;
+struct Round {
+  int64_t number;
+  // Where this rank's slot of the round starts in its staging buffer.
+  int64_t offset;
+  Clock::time_point start;
+};
+
+// Open this rank's next round: work queued on the current stream may write
+// the round's slot from now on.
+Round begin_round(const Group& g) {
+  Round round;
+  round.number = load(g.seq() + g.rank) + 1;
+  round.offset = (round.number % 2) * g.capacity;
+  round.start = Clock::now();
   // The event is about to move to the current stream: the pulls of the
   // previous round, if queued on another one, have to finish first.
-  const auto start = Clock::now();
   if (g.cuda() && *g.event() != nullptr &&
       *g.event_stream() !=
           at::cuda::getCurrentCUDAStream(g.staging[0].get_device()).stream()) {
     wait_local(g);
   }
-  slot(g, g.rank, offset, payload.numel(), payload)
-      .view(payload.sizes())
-      .copy_(payload);
+  return round;
+}
+
+// Publish what was queued into the round's slot. On return every rank's
+// payload of this round is readable at the round's offset.
+void finish_round(const Group& g, const Round& round) {
   mark(g);
   wait_local(g);
-  g.stats()->local_ns += ns_since(start);
+  g.stats()->local_ns += ns_since(round.start);
   {
     // Counted also when the round times out or is aborted.
     const AddElapsed peer{g.stats()->peer_ns};
-    confirm(g, round);
+    confirm(g, round.number);
   }
   g.stats()->rounds += 1;
-  return offset;
+}
+
+// Publish `payload` (at most one slot) and return the slot offset. On return
+// every rank's payload of this round is readable at that offset.
+int64_t exchange(const Group& g, const torch::Tensor& payload) {
+  const Round round = begin_round(g);
+  slot(g, g.rank, round.offset, payload.numel(), payload)
+      .view(payload.sizes())
+      .copy_(payload);
+  finish_round(g, round);
+  return round.offset;
 }
 
 struct CallTimer {
@@ -400,6 +429,236 @@ void check_out(const torch::Tensor& input, const torch::Tensor& out,
               numel, " elements");
 }
 
+// ---------------------------------------------------------------------
+// H-MX8 packets (csrc/sm70_hmx8_ce_allreduce.cuh) through the staging slots.
+//
+// The rounds are those of the pairwise collectives, and so is the rule that
+// no kernel waits for a peer: a rank packs into its own slot, the ranks meet
+// on the CPU, and each then copies its peer's packet to local memory before a
+// kernel unpacks it. A packet is 66 bytes per 128 bytes of float16, or 50
+// with 6 bits per element (hmx8::packet_bits()).
+//
+// A reduce-scatter result is written from float32 partial sums, so it is
+// rounded once. An all-gather writes this rank's own rows from the packet it
+// sends, so every rank holds the same bits.
+
+using Half = __half;
+
+constexpr int64_t kBlock = hmx8::kBlockElems;
+
+// Bytes of one block's elements in a packet; its scale adds two.
+int64_t block_q_bytes() {
+  return static_cast<int64_t>(hmx8::packet_q_bytes(hmx8::packet_bits()));
+}
+
+int64_t packet_bytes(int64_t blocks) {
+  return static_cast<int64_t>(
+      hmx8::packet_bytes(static_cast<size_t>(blocks), hmx8::packet_bits()));
+}
+
+// Blocks of one row that a round carries when it carries `rows` rows.
+int64_t hmx8_piece_blocks(const Group& g, int64_t rows) {
+  return (g.capacity / rows - 256) / (block_q_bytes() + 2);
+}
+
+// Whether `rows` (the per-rank rows, `row_numel` elements each, read from
+// `first`) cross the link packed.
+bool use_hmx8(const Group& g, const torch::Tensor& first, int64_t row_numel) {
+  const int64_t world = g.world();
+  if (g.hmx8_min_bytes < 0 || !g.cuda() || (world != 2 && world != 4)) {
+    return false;
+  }
+  if (first.scalar_type() != at::kHalf || row_numel <= 0 ||
+      row_numel % kBlock != 0) {
+    return false;
+  }
+  // The kernels read and write pairs of elements.
+  if (reinterpret_cast<uintptr_t>(first.data_ptr()) % 4 != 0) return false;
+  return world * row_numel * 2 >= g.hmx8_min_bytes &&
+         hmx8_piece_blocks(g, world / 2) >= 1;
+}
+
+int hmx8_grid(int64_t blocks) {
+  const int64_t needed = (blocks + hmx8::kWarpsPerCta - 1) / hmx8::kWarpsPerCta;
+  return static_cast<int>(
+      std::max<int64_t>(1, std::min<int64_t>(needed, hmx8::kMaxGridBlocks)));
+}
+
+struct Packet {
+  int8_t* q;
+  Half* s;
+};
+
+Packet packet_at(char* base, int64_t blocks) {
+  return {reinterpret_cast<int8_t*>(base),
+          reinterpret_cast<Half*>(base + blocks * block_q_bytes())};
+}
+
+char* staging_at(const Group& g, int64_t rank, int64_t offset) {
+  return static_cast<char*>(g.staging[rank].data_ptr()) + offset;
+}
+
+void copy_bytes(cudaStream_t stream, char* dst, const char* src,
+                int64_t nbytes) {
+  C10_CUDA_CHECK(cudaMemcpyAsync(dst, src, static_cast<size_t>(nbytes),
+                                 cudaMemcpyDeviceToDevice, stream));
+}
+
+void hmx8_decode(cudaStream_t stream, char* packet, Half* dst, int64_t blocks) {
+  const Packet p = packet_at(packet, blocks);
+  hmx8::hmx8_decode_kernel<<<hmx8_grid(blocks), hmx8::kThreadsPerCta, 0,
+                             stream>>>(p.q, p.s, dst, static_cast<int>(blocks),
+                                       hmx8::packet_bits());
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
+
+// Row p of `parts` (contiguous float16, `world` rows) is meant for rank p;
+// `out` (contiguous, one row long) gets the sum over ranks of this rank's
+// row. Recursive halving: with four ranks, rank r first trades the rows of
+// r ^ 1 and r ^ 3 with r ^ 1, then the half-reduced row of r ^ 2 with r ^ 2.
+void reduce_scatter_hmx8(const Group& g, const torch::Tensor& parts,
+                         torch::Tensor out) {
+  const int64_t world = g.world();
+  const int64_t row_numel = parts.size(1);
+  const int64_t row_blocks = row_numel / kBlock;
+  const int64_t step = std::min(row_blocks, hmx8_piece_blocks(g, world / 2));
+  const c10::DeviceIndex device = parts.get_device();
+  const at::cuda::CUDAGuard guard(device);
+  const cudaStream_t stream = at::cuda::getCurrentCUDAStream(device).stream();
+  const auto* src = reinterpret_cast<const Half*>(parts.data_ptr());
+  auto* dst = reinterpret_cast<Half*>(out.data_ptr());
+  auto row = [&](int64_t rank, int64_t block) {
+    return src + rank * row_numel + block * kBlock;
+  };
+  const auto bytes = parts.options().dtype(at::kByte);
+  torch::Tensor received = at::empty({packet_bytes(step * world / 2)}, bytes);
+  char* recv = static_cast<char*>(received.data_ptr());
+  torch::Tensor partial;
+  if (world == 4) {
+    partial = at::empty({step * kBlock}, parts.options().dtype(at::kFloat));
+  }
+  for (int64_t block = 0; block < row_blocks; block += step) {
+    const int64_t n = std::min(step, row_blocks - block);
+    const int grid = hmx8_grid(n);
+    const int blocks = static_cast<int>(n);
+    if (world == 2) {
+      const int64_t peer = g.rank ^ 1;
+      const Round round = begin_round(g);
+      const Packet send = packet_at(staging_at(g, g.rank, round.offset), n);
+      hmx8::hmx8_encode_kernel<<<grid, hmx8::kThreadsPerCta, 0, stream>>>(
+          row(peer, block), send.q, send.s, blocks, hmx8::packet_bits());
+      C10_CUDA_KERNEL_LAUNCH_CHECK();
+      finish_round(g, round);
+      copy_bytes(stream, recv, staging_at(g, peer, round.offset),
+                 packet_bytes(n));
+      const Packet theirs = packet_at(recv, n);
+      hmx8::hmx8_scatter_tp2_kernel<<<grid, hmx8::kThreadsPerCta, 0, stream>>>(
+          row(g.rank, block), theirs.q, theirs.s, dst + block * kBlock, blocks,
+          hmx8::packet_bits());
+      C10_CUDA_KERNEL_LAUNCH_CHECK();
+      continue;
+    }
+    const int64_t near = g.rank ^ 1, far = g.rank ^ 2, diagonal = g.rank ^ 3;
+    // Round 1: [the row of `near` | the row of `diagonal`] to `near`.
+    const Round first = begin_round(g);
+    Packet send = packet_at(staging_at(g, g.rank, first.offset), 2 * n);
+    hmx8::hmx8_encode_kernel<<<grid, hmx8::kThreadsPerCta, 0, stream>>>(
+        row(near, block), send.q, send.s, blocks, hmx8::packet_bits());
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+    hmx8::hmx8_encode_kernel<<<grid, hmx8::kThreadsPerCta, 0, stream>>>(
+        row(diagonal, block), send.q + n * block_q_bytes(), send.s + n, blocks,
+        hmx8::packet_bits());
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+    finish_round(g, first);
+    copy_bytes(stream, recv, staging_at(g, near, first.offset),
+               packet_bytes(2 * n));
+    // Round 2: the row of `far`, summed over this rank and `near`, to `far`.
+    // This rank's own row stays here in float32.
+    const Round second = begin_round(g);
+    Packet theirs = packet_at(recv, 2 * n);
+    send = packet_at(staging_at(g, g.rank, second.offset), n);
+    hmx8::hmx8_scatter_pix_tp4_kernel<<<hmx8_grid(2 * n), hmx8::kThreadsPerCta,
+                                        0, stream>>>(
+        row(g.rank, block), row(far, block), theirs.q, theirs.s,
+        partial.data_ptr<float>(), send.q, send.s, blocks, hmx8::packet_bits());
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+    finish_round(g, second);
+    copy_bytes(stream, recv, staging_at(g, far, second.offset),
+               packet_bytes(n));
+    theirs = packet_at(recv, n);
+    hmx8::hmx8_scatter_final_tp4_kernel<<<grid, hmx8::kThreadsPerCta, 0,
+                                          stream>>>(
+        partial.data_ptr<float>(), theirs.q, theirs.s, dst + block * kBlock,
+        blocks, hmx8::packet_bits());
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+  }
+}
+
+// Row r of `out` (contiguous, `world` rows as long as `input`) gets the
+// input of rank r (contiguous float16), as unpacked from its packet.
+// Recursive doubling: with four ranks, rank r first trades its packet with
+// r ^ 2, then both packets it holds with r ^ 1, so the round that carries
+// two rows is the one between neighbours.
+void gather_hmx8(const Group& g, const torch::Tensor& input,
+                 torch::Tensor out) {
+  const int64_t world = g.world();
+  const int64_t row_numel = input.numel();
+  const int64_t row_blocks = row_numel / kBlock;
+  const int64_t step = std::min(row_blocks, hmx8_piece_blocks(g, world / 2));
+  const c10::DeviceIndex device = input.get_device();
+  const at::cuda::CUDAGuard guard(device);
+  const cudaStream_t stream = at::cuda::getCurrentCUDAStream(device).stream();
+  const auto* src = reinterpret_cast<const Half*>(input.data_ptr());
+  auto* dst = reinterpret_cast<Half*>(out.data_ptr());
+  auto row = [&](int64_t rank, int64_t block) {
+    return dst + rank * row_numel + block * kBlock;
+  };
+  torch::Tensor received = at::empty({world / 2 * packet_bytes(step)},
+                                     input.options().dtype(at::kByte));
+  char* recv = static_cast<char*>(received.data_ptr());
+  for (int64_t block = 0; block < row_blocks; block += step) {
+    const int64_t n = std::min(step, row_blocks - block);
+    const int64_t nbytes = packet_bytes(n);
+    const Round first = begin_round(g);
+    char* mine = staging_at(g, g.rank, first.offset);
+    const Packet send = packet_at(mine, n);
+    hmx8::hmx8_encode_local_kernel<<<hmx8_grid(n), hmx8::kThreadsPerCta, 0,
+                                     stream>>>(
+        src + block * kBlock, send.q, send.s, row(g.rank, block),
+        static_cast<int>(n), hmx8::packet_bits());
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+    finish_round(g, first);
+    if (world == 2) {
+      copy_bytes(stream, recv, staging_at(g, g.rank ^ 1, first.offset), nbytes);
+      hmx8_decode(stream, recv, row(g.rank ^ 1, block), n);
+      continue;
+    }
+    const int64_t near = g.rank ^ 1, far = g.rank ^ 2;
+    // Round 2: the packets of this rank and of `far`, the lower rank first.
+    const Round second = begin_round(g);
+    char* both = staging_at(g, g.rank, second.offset);
+    char* from_far = both + (far > g.rank ? nbytes : 0);
+    copy_bytes(stream, both + (far > g.rank ? 0 : nbytes), mine, nbytes);
+    copy_bytes(stream, from_far, staging_at(g, far, first.offset), nbytes);
+    hmx8_decode(stream, from_far, row(far, block), n);
+    finish_round(g, second);
+    copy_bytes(stream, recv, staging_at(g, near, second.offset), 2 * nbytes);
+    hmx8_decode(stream, recv, row(near & 1, block), n);
+    hmx8_decode(stream, recv + nbytes, row(near | 2, block), n);
+  }
+}
+
+// `flat` and `out` are contiguous float16 of one length, a multiple of
+// `world` rows of whole blocks: the sum of the ranks' inputs, the same bits
+// on every rank. A reduce-scatter, then an all-gather of the shares.
+void all_reduce_hmx8(const Group& g, const torch::Tensor& flat,
+                     torch::Tensor out) {
+  const int64_t world = g.world();
+  torch::Tensor share = at::empty({flat.numel() / world}, flat.options());
+  reduce_scatter_hmx8(g, flat.view({world, -1}), share);
+  gather_hmx8(g, share, out.view({world, -1}));
+}
+
 // The *_out ops: `out` must not share memory with `input`.
 
 // `out` is contiguous, of the dtype and length of `input`.
@@ -407,6 +666,13 @@ void all_reduce_into(const Group& g, const torch::Tensor& input,
                      torch::Tensor out) {
   torch::Tensor flat = input.reshape({-1});
   out = out.view({-1});
+  if (flat.numel() % g.world() == 0 &&
+      use_hmx8(g, flat, flat.numel() / g.world()) &&
+      reinterpret_cast<uintptr_t>(out.data_ptr()) % 4 == 0) {
+    all_reduce_hmx8(g, flat, out);
+    mark(g);
+    return;
+  }
   for_pieces(g, flat.numel(), static_cast<int64_t>(flat.element_size()),
              [&](int64_t lo, int64_t hi) {
                reduce(g, flat.narrow(0, lo, hi - lo),
@@ -418,7 +684,7 @@ void all_reduce_into(const Group& g, const torch::Tensor& input,
 torch::Tensor all_reduce(int64_t header, int64_t rank, double timeout_s,
                          int64_t capacity, int64_t one_step_bytes,
                          int64_t pairwise_min_bytes,
-                         int64_t concurrent_min_bytes,
+                         int64_t concurrent_min_bytes, int64_t hmx8_min_bytes,
                          std::vector<torch::Tensor> staging,
                          std::vector<int64_t> side_streams,
                          torch::Tensor input) {
@@ -429,6 +695,7 @@ torch::Tensor all_reduce(int64_t header, int64_t rank, double timeout_s,
                 one_step_bytes,
                 pairwise_min_bytes,
                 concurrent_min_bytes,
+                hmx8_min_bytes,
                 staging,
                 side_streams};
   const CallTimer timer{g.stats()};
@@ -440,7 +707,7 @@ torch::Tensor all_reduce(int64_t header, int64_t rank, double timeout_s,
 void all_reduce_out(int64_t header, int64_t rank, double timeout_s,
                     int64_t capacity, int64_t one_step_bytes,
                     int64_t pairwise_min_bytes, int64_t concurrent_min_bytes,
-                    std::vector<torch::Tensor> staging,
+                    int64_t hmx8_min_bytes, std::vector<torch::Tensor> staging,
                     std::vector<int64_t> side_streams, torch::Tensor input,
                     torch::Tensor out) {
   check_out(input, out, input.numel());
@@ -451,6 +718,7 @@ void all_reduce_out(int64_t header, int64_t rank, double timeout_s,
                 one_step_bytes,
                 pairwise_min_bytes,
                 concurrent_min_bytes,
+                hmx8_min_bytes,
                 staging,
                 side_streams};
   const CallTimer timer{g.stats()};
@@ -465,7 +733,10 @@ void gather_rows(const Group& g, const torch::Tensor& input,
   torch::Tensor flat = input.reshape({-1});
   out = out.view({world, flat.numel()});
   const int64_t itemsize = static_cast<int64_t>(flat.element_size());
-  if (g.pairwise(out.numel() * itemsize)) {
+  if (use_hmx8(g, flat, flat.numel()) &&
+      reinterpret_cast<uintptr_t>(out.data_ptr()) % 4 == 0) {
+    gather_hmx8(g, flat, out);
+  } else if (g.pairwise(out.numel() * itemsize)) {
     // Recursive doubling: in round d rank r trades the d rows it has with
     // rank r ^ d. A round carries up to world / 2 rows of a piece.
     out.select(0, g.rank).copy_(flat);
@@ -506,7 +777,7 @@ void gather_rows(const Group& g, const torch::Tensor& input,
 // The ranks' inputs concatenated along `dim` (not negative).
 torch::Tensor all_gather(int64_t header, int64_t rank, double timeout_s,
                          int64_t capacity, int64_t pairwise_min_bytes,
-                         int64_t concurrent_min_bytes,
+                         int64_t concurrent_min_bytes, int64_t hmx8_min_bytes,
                          std::vector<torch::Tensor> staging,
                          std::vector<int64_t> side_streams, torch::Tensor input,
                          int64_t dim) {
@@ -517,6 +788,7 @@ torch::Tensor all_gather(int64_t header, int64_t rank, double timeout_s,
                 0,
                 pairwise_min_bytes,
                 concurrent_min_bytes,
+                hmx8_min_bytes,
                 staging,
                 side_streams};
   const CallTimer timer{g.stats()};
@@ -534,7 +806,7 @@ torch::Tensor all_gather(int64_t header, int64_t rank, double timeout_s,
 // it, so that `out` (contiguous) holds them one after another in rank order.
 void all_gather_out(int64_t header, int64_t rank, double timeout_s,
                     int64_t capacity, int64_t pairwise_min_bytes,
-                    int64_t concurrent_min_bytes,
+                    int64_t concurrent_min_bytes, int64_t hmx8_min_bytes,
                     std::vector<torch::Tensor> staging,
                     std::vector<int64_t> side_streams, torch::Tensor input,
                     torch::Tensor out) {
@@ -545,6 +817,7 @@ void all_gather_out(int64_t header, int64_t rank, double timeout_s,
                 0,
                 pairwise_min_bytes,
                 concurrent_min_bytes,
+                hmx8_min_bytes,
                 staging,
                 side_streams};
   const CallTimer timer{g.stats()};
@@ -566,6 +839,7 @@ void all_to_all(int64_t header, int64_t rank, double timeout_s,
                 0,
                 -1,
                 concurrent_min_bytes,
+                -1,
                 staging,
                 side_streams};
   const CallTimer timer{g.stats()};
@@ -632,7 +906,11 @@ void reduce_scatter_pairwise(const Group& g, const torch::Tensor& parts,
 void reduce_scatter_rows(const Group& g, const torch::Tensor& parts,
                          torch::Tensor out) {
   out = out.view({-1});
-  if (g.pairwise(parts.numel() * static_cast<int64_t>(parts.element_size()))) {
+  if (use_hmx8(g, parts, parts.size(1)) &&
+      reinterpret_cast<uintptr_t>(out.data_ptr()) % 4 == 0) {
+    reduce_scatter_hmx8(g, parts, out);
+  } else if (g.pairwise(parts.numel() *
+                        static_cast<int64_t>(parts.element_size()))) {
     reduce_scatter_pairwise(g, parts, out);
   } else {
     exchange_parts(
@@ -649,6 +927,7 @@ void reduce_scatter_rows(const Group& g, const torch::Tensor& parts,
 torch::Tensor reduce_scatter(int64_t header, int64_t rank, double timeout_s,
                              int64_t capacity, int64_t pairwise_min_bytes,
                              int64_t concurrent_min_bytes,
+                             int64_t hmx8_min_bytes,
                              std::vector<torch::Tensor> staging,
                              std::vector<int64_t> side_streams,
                              torch::Tensor input, int64_t dim) {
@@ -659,6 +938,7 @@ torch::Tensor reduce_scatter(int64_t header, int64_t rank, double timeout_s,
                 0,
                 pairwise_min_bytes,
                 concurrent_min_bytes,
+                hmx8_min_bytes,
                 staging,
                 side_streams};
   const CallTimer timer{g.stats()};
@@ -675,7 +955,7 @@ torch::Tensor reduce_scatter(int64_t header, int64_t rank, double timeout_s,
 // sizes 1 before it; `out` (contiguous) gets the sum of this rank's part.
 void reduce_scatter_out(int64_t header, int64_t rank, double timeout_s,
                         int64_t capacity, int64_t pairwise_min_bytes,
-                        int64_t concurrent_min_bytes,
+                        int64_t concurrent_min_bytes, int64_t hmx8_min_bytes,
                         std::vector<torch::Tensor> staging,
                         std::vector<int64_t> side_streams, torch::Tensor input,
                         torch::Tensor out) {
@@ -686,6 +966,7 @@ void reduce_scatter_out(int64_t header, int64_t rank, double timeout_s,
                 0,
                 pairwise_min_bytes,
                 concurrent_min_bytes,
+                hmx8_min_bytes,
                 staging,
                 side_streams};
   const CallTimer timer{g.stats()};
@@ -710,25 +991,25 @@ TORCH_LIBRARY_FRAGMENT(_C, m) {
   m.def(
       "peer_copy_all_reduce(int header, int rank, float timeout_s, "
       "int capacity, int one_step_bytes, int pairwise_min_bytes, "
-      "int concurrent_min_bytes, Tensor[] staging, int[] side_streams, Tensor "
-      "input) -> Tensor",
+      "int concurrent_min_bytes, int hmx8_min_bytes, Tensor[] staging, "
+      "int[] side_streams, Tensor input) -> Tensor",
       &all_reduce);
   m.def(
       "peer_copy_all_reduce_out(int header, int rank, float timeout_s, "
       "int capacity, int one_step_bytes, int pairwise_min_bytes, "
-      "int concurrent_min_bytes, Tensor[] staging, int[] side_streams, Tensor "
-      "input, Tensor(a!) out) -> ()",
+      "int concurrent_min_bytes, int hmx8_min_bytes, Tensor[] staging, "
+      "int[] side_streams, Tensor input, Tensor(a!) out) -> ()",
       &all_reduce_out);
   m.def(
       "peer_copy_all_gather(int header, int rank, float timeout_s, "
       "int capacity, int pairwise_min_bytes, int concurrent_min_bytes, "
-      "Tensor[] staging, int[] side_streams, Tensor input, "
+      "int hmx8_min_bytes, Tensor[] staging, int[] side_streams, Tensor input, "
       "int dim) -> Tensor",
       &all_gather);
   m.def(
       "peer_copy_all_gather_out(int header, int rank, float timeout_s, "
       "int capacity, int pairwise_min_bytes, int concurrent_min_bytes, "
-      "Tensor[] staging, int[] side_streams, Tensor input, "
+      "int hmx8_min_bytes, Tensor[] staging, int[] side_streams, Tensor input, "
       "Tensor(a!) out) -> ()",
       &all_gather_out);
   m.def(
@@ -739,13 +1020,13 @@ TORCH_LIBRARY_FRAGMENT(_C, m) {
   m.def(
       "peer_copy_reduce_scatter(int header, int rank, float timeout_s, "
       "int capacity, int pairwise_min_bytes, int concurrent_min_bytes, "
-      "Tensor[] staging, int[] side_streams, Tensor input, "
+      "int hmx8_min_bytes, Tensor[] staging, int[] side_streams, Tensor input, "
       "int dim) -> Tensor",
       &reduce_scatter);
   m.def(
       "peer_copy_reduce_scatter_out(int header, int rank, float timeout_s, "
       "int capacity, int pairwise_min_bytes, int concurrent_min_bytes, "
-      "Tensor[] staging, int[] side_streams, Tensor input, "
+      "int hmx8_min_bytes, Tensor[] staging, int[] side_streams, Tensor input, "
       "Tensor(a!) out) -> ()",
       &reduce_scatter_out);
   m.def("peer_copy_close(int header, int rank) -> ()", &close_group);

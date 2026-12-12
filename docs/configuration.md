@@ -451,6 +451,14 @@ The ReVolta profiles (`vllm/revolta_profiles/`) set these on SM70 + TP4 + FP16 +
 
 | Name | Type | Default | Range | Category | Since | Effect and trade-off |
 |---|---|---|---|---|---|---|
+| `VLLM_SM70_HMX8_CE_ALLOW_NVLINK` | bool | `False` | 0, 1 | configuration | unreleased | Allows SM70 H-MX8-CE all-reduce to activate even when NVLink is detected; leave at 0 on NVLink systems where uncompressed collectives are faster. |
+| `VLLM_SM70_HMX8_CE_ALLREDUCE` | bool | `False` | 0, 1 | configuration | unreleased | Enables opt-in SM70 H-MX8-CE Copy-Engine compressed FP16 prefill all-reduce for PCIe V100 TP2/TP4. Compresses payloads to 8-bit block-scaled packets (~1.94x wire reduction) with minor FP16 quantization noise. |
+| `VLLM_SM70_HMX8_CE_BITS` | int | `8` | 6, 8 | configuration | unreleased | Bits per element of the SM70 H-MX8-CE packets. 6 (H-MX6) sends 2.56x fewer bytes than FP16 instead of 1.94x, with about 12 dB more quantization noise; check output quality before using it. |
+| `VLLM_SM70_HMX8_CE_LANE` | bool | `True` | 0, 1 | configuration | unreleased | With SM70 H-MX8-CE enabled on PCIe, the prefill lane's peer-copy all-reduce, reduce-scatter and all-gather also send large FP16 payloads compressed; set to 0 to keep the lane's collectives exact. |
+| `VLLM_SM70_HMX8_CE_MIN_BYTES` | int \| None | `None` | integer bytes (unset = 2 MiB on PCIe x8, 4 MiB on x16) | configuration | unreleased | Overrides the minimum FP16 payload size routed to SM70 H-MX8-CE; smaller payloads stay on custom push all-reduce or NCCL. |
+| `VLLM_SM70_HMX8_CE_PIX_ORDER` | str \| None | `None` | comma-separated TP rank permutation (e.g. 0,1,2,3) | configuration | unreleased | Overrides NVML PIX-pair topology auto-detection for SM70 H-MX8-CE when explicit intra-switch pair ordering is needed. |
+| `VLLM_SM70_HMX8_CE_SCATTER` | bool | `True` | 0, 1 | configuration | unreleased | With SM70 H-MX8-CE enabled, also compresses the eager FP16 reduce-scatter and all-gather that sequence-parallel prefill uses in place of all-reduce; set to 0 to leave them on NCCL. |
+| `VLLM_SM70_HMX8_CE_STREAM_MEM_OPS` | bool | `True` | 0, 1 | configuration | unreleased | Uses zero-SM CUDA stream memory operations for SM70 H-MX8-CE barriers when supported by the driver; set to 0 to fall back to the Phase 1 spin-wait kernel. |
 | `VLLM_SM70_MTP_DRAFT_SINGLE_GRAPH` | bool | `False` | 0, 1 | experimental | 0.2.2 | Replays all MTP draft decode steps of a full-width round (three or more drafts) as one CUDA graph. Adds one graph per draft decode size to the pool. |
 | `VLLM_SM70_NVFP4_RAW_GROUPED_NARROW_V154` | bool | `False` | 0, 1 | experimental | 0.2.0 | Opt-in NVFP4 MoE decode kernel for 3–5 rows. Needs raw grouped decode, Model Runner V2 and equal gate/up global scales. |
 

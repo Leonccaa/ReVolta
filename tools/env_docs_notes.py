@@ -45,6 +45,94 @@ PROFILE_NOTE = (
 )
 
 NOTES: dict[str, dict[str, str]] = {
+    "VLLM_SM70_HMX8_CE_STREAM_MEM_OPS": {
+        "section": "research",
+        "since": "unreleased",
+        "range": "0, 1",
+        "tradeoff": (
+            "Uses zero-SM CUDA stream memory operations for SM70 H-MX8-CE "
+            "barriers when supported by the driver; set to 0 to fall back to "
+            "the Phase 1 spin-wait kernel."
+        ),
+        "metrics": "",
+    },
+    "VLLM_SM70_HMX8_CE_BITS": {
+        "section": "research",
+        "since": "unreleased",
+        "range": "6, 8",
+        "tradeoff": (
+            "Bits per element of the SM70 H-MX8-CE packets. 6 (H-MX6) sends "
+            "2.56x fewer bytes than FP16 instead of 1.94x, with about 12 dB "
+            "more quantization noise; check output quality before using it."
+        ),
+        "metrics": "",
+    },
+    "VLLM_SM70_HMX8_CE_LANE": {
+        "section": "research",
+        "since": "unreleased",
+        "range": "0, 1",
+        "tradeoff": (
+            "With SM70 H-MX8-CE enabled on PCIe, the prefill lane's peer-copy "
+            "all-reduce, reduce-scatter and all-gather also send large FP16 "
+            "payloads compressed; set to 0 to keep the lane's collectives "
+            "exact."
+        ),
+        "metrics": "",
+    },
+    "VLLM_SM70_HMX8_CE_SCATTER": {
+        "section": "research",
+        "since": "unreleased",
+        "range": "0, 1",
+        "tradeoff": (
+            "With SM70 H-MX8-CE enabled, also compresses the eager FP16 "
+            "reduce-scatter and all-gather that sequence-parallel prefill "
+            "uses in place of all-reduce; set to 0 to leave them on NCCL."
+        ),
+        "metrics": "",
+    },
+    "VLLM_SM70_HMX8_CE_ALLREDUCE": {
+        "section": "research",
+        "since": "unreleased",
+        "range": "0, 1",
+        "tradeoff": (
+            "Enables opt-in SM70 H-MX8-CE Copy-Engine compressed FP16 prefill "
+            "all-reduce for PCIe V100 TP2/TP4. Compresses payloads to 8-bit "
+            "block-scaled packets (~1.94x wire reduction) with minor FP16 "
+            "quantization noise."
+        ),
+        "metrics": "",
+    },
+    "VLLM_SM70_HMX8_CE_ALLOW_NVLINK": {
+        "section": "research",
+        "since": "unreleased",
+        "range": "0, 1",
+        "tradeoff": (
+            "Allows SM70 H-MX8-CE all-reduce to activate even when NVLink is "
+            "detected; leave at 0 on NVLink systems where uncompressed "
+            "collectives are faster."
+        ),
+        "metrics": "",
+    },
+    "VLLM_SM70_HMX8_CE_MIN_BYTES": {
+        "section": "research",
+        "since": "unreleased",
+        "range": "integer bytes (unset = 2 MiB on PCIe x8, 4 MiB on x16)",
+        "tradeoff": (
+            "Overrides the minimum FP16 payload size routed to SM70 H-MX8-CE; "
+            "smaller payloads stay on custom push all-reduce or NCCL."
+        ),
+        "metrics": "",
+    },
+    "VLLM_SM70_HMX8_CE_PIX_ORDER": {
+        "section": "research",
+        "since": "unreleased",
+        "range": "comma-separated TP rank permutation (e.g. 0,1,2,3)",
+        "tradeoff": (
+            "Overrides NVML PIX-pair topology auto-detection for SM70 H-MX8-CE "
+            "when explicit intra-switch pair ordering is needed."
+        ),
+        "metrics": "",
+    },
     "VLLM_DFLASH_COMPACT_AUX_HIDDEN": dict(
         section="promoted",
         since="1Cat",

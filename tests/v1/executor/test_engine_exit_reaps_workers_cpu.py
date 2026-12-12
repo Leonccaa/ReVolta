@@ -1,14 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""An engine core process that fails after its executor started still exits.
-
-A ready worker ignores SIGTERM and leaves only when the death pipe closes. When
-the engine core's startup raises after the executor is built (for example the
-KV cache plan does not fit), the multiprocessing child exits through
-``util._exit_function``, which joins its children without a timeout and does
-not run atexit. Without a shutdown there, the engine and its workers wait on
-each other and the API server waits on the engine forever.
-"""
+"""An engine core child that fails to start after its executor started must still
+exit and reap its ready workers."""
 
 import multiprocessing
 import os
@@ -23,8 +16,9 @@ import pytest
 from vllm.v1.executor import multiproc_executor as mp
 
 
-def _ready_worker(death_reader, ready):
+def _ready_worker(death_reader, death_writer, ready):
     # What a ready WorkerProc does: ignore SIGTERM, leave on death-pipe EOF.
+    death_writer.close()
     signal.signal(signal.SIGTERM, signal.SIG_IGN)
     ready.send("ready")
     with suppress(EOFError):
@@ -36,7 +30,9 @@ def _engine_core_that_fails_to_start(report):
     death_reader, death_writer = context.Pipe(duplex=False)
     ready_reader, ready_writer = context.Pipe(duplex=False)
     worker = context.Process(
-        target=_ready_worker, args=(death_reader, ready_writer), daemon=True
+        target=_ready_worker,
+        args=(death_reader, death_writer, ready_writer),
+        daemon=True,
     )
     worker.start()
     death_reader.close()
@@ -87,7 +83,6 @@ def test_failed_engine_core_startup_exits_and_reaps_ready_workers():
         else:
             raise AssertionError("ready worker outlived the engine core")
     finally:
-        # Only this test's own processes are eligible for cleanup.
         if engine.is_alive():
             engine.kill()
             engine.join(5)

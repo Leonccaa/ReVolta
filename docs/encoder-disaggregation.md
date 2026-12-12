@@ -74,6 +74,8 @@ vllm serve-epd /data/revolta/views/target-512k --encoder-device cpu --dtype half
 
    Install it in its own environment, not the one that has `revolta`: both provide the `vllm` package.
 
+   When you install 0.3.0, keep both pins in the first command: that `revolta-encoder` asks for `torchvision` without a version, so without `torchvision==0.25.0` pip fetches the newest torchvision and upgrades `torch` with it, to a version that was not tested with ReVolta. From 0.3.1 the package requires `torchvision==0.25.0` itself; the first command still installs the CPU builds.
+
    To build the package from a checkout instead (for a release candidate or a commit that is not on PyPI), install the build tools and build it from the release tag. The source build works on Linux only:
 
    ```bash

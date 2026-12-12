@@ -968,11 +968,7 @@ def test_qwen4_context_projection_tp4(monkeypatch):
     plain = projection()
     assert type(plain) is ColumnParallelLinear and plain.gather_output
     policy.qwen4_context_push = True
-    assert policy.graph_options() == {
-        **original,
-        "qwen4_sharded_context_fc": True,
-        "qwen4_context_push": True,
-    }
+    assert policy.graph_options() == {**original, "qwen4_sharded_context_fc": True}
     policy.sharded_context_fc = False
     cfg.kernel_config.sm70_nvlink_hc_active = False
     assert type(projection()) is ReplicatedLinear

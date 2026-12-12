@@ -213,10 +213,9 @@ class Sm70DFlash2Config:
         # Listed only when on, so turning it off keeps the earlier compile keys.
         if self.sharded_selector_codebook:
             options["sharded_selector_codebook"] = True
+        # The push option affects only eager collection before graph replay.
         if self.qwen4_sharded_context_fc:
             options["qwen4_sharded_context_fc"] = True
-            if self.qwen4_context_push:
-                options["qwen4_context_push"] = True
         return options
 
 

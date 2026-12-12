@@ -672,10 +672,13 @@ class ModelConfig:
             elif arch == "MoonshotKimiaForCausalLM":
                 self.tokenizer_mode = "kimi_audio"
             elif arch == "Qwen4MoeForConditionalGeneration":
-                # Compatibility tokenizers carry a Jinja template instead.
-                reason = _no_native_chat_encoding(
-                    self.tokenizer, self.tokenizer_revision, self.trust_remote_code
-                )
+                # Only a tokenizer that encodes chat itself can use the qwen4
+                # renderer; without a tokenizer there is nothing to check.
+                reason = None
+                if not self.skip_tokenizer_init:
+                    reason = _no_native_chat_encoding(
+                        self.tokenizer, self.tokenizer_revision, self.trust_remote_code
+                    )
                 if reason is None:
                     self.tokenizer_mode = "qwen4"
                 else:
@@ -1974,8 +1977,8 @@ def _no_native_chat_encoding(
 ) -> str | None:
     """Why the tokenizer class has no native chat encoding, or None if it has.
 
-    Resolves the class the way AutoTokenizer does, without loading the
-    vocabulary. The qwen4 renderer needs the class to define its own
+    Resolves the class from tokenizer_config.json as AutoTokenizer does,
+    without loading the vocabulary. The qwen4 renderer needs the class to define its own
     apply_chat_template.
     """
     from transformers import PreTrainedTokenizerBase
@@ -1987,9 +1990,13 @@ def _no_native_chat_encoding(
 
     try:
         tokenizer_config = get_tokenizer_config(tokenizer, revision=revision)
-        class_ref = tokenizer_config.get("auto_map", {}).get("AutoTokenizer")
-        if isinstance(class_ref, (list, tuple)):
-            class_ref = class_ref[0] or class_ref[1]
+        auto_map = tokenizer_config.get("auto_map", {})
+        class_ref = (
+            auto_map if isinstance(auto_map, list) else auto_map.get("AutoTokenizer")
+        )
+        if class_ref:
+            # Like AutoTokenizer, prefer the fast class.
+            class_ref = class_ref[1] or class_ref[0]
         if class_ref and trust_remote_code:
             tokenizer_cls = get_class_from_dynamic_module(
                 class_ref, tokenizer, revision=revision

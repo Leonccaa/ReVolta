@@ -180,19 +180,21 @@ def _write_qwen4_checkpoint(path, tokenizer: str) -> None:
 
 
 @pytest.mark.parametrize(
-    ("tokenizer", "trust_remote_code", "tokenizer_mode", "expected", "loaded"),
+    ("tokenizer", "trust_remote_code", "tokenizer_mode", "skip", "expected", "loaded"),
     [
-        ("native", True, "auto", "qwen4", "qwen4"),
-        ("native", False, "auto", "auto", "hf"),
-        ("compat", True, "auto", "auto", "hf"),
-        ("compat", False, "qwen4", "qwen4", "qwen4"),
+        ("native", True, "auto", False, "qwen4", "qwen4"),
+        ("native", False, "auto", False, "auto", "hf"),
+        ("compat", True, "auto", False, "auto", "hf"),
+        ("compat", False, "qwen4", False, "qwen4", "qwen4"),
+        ("compat", True, "auto", True, "qwen4", "qwen4"),
     ],
 )
 def test_qwen4_tokenizer_mode_follows_native_chat_encoding(
-    tmp_path, tokenizer, trust_remote_code, tokenizer_mode, expected, loaded
+    tmp_path, tokenizer, trust_remote_code, tokenizer_mode, skip, expected, loaded
 ) -> None:
     """Qwen4 defaults to the qwen4 tokenizer mode only when the tokenizer
-    class encodes chat natively; otherwise auto stays and loads as hf."""
+    class encodes chat natively; otherwise auto stays and loads as hf. Without
+    tokenizer init there is no tokenizer to check."""
     checkpoint = tmp_path / tokenizer
     checkpoint.mkdir()
     _write_qwen4_checkpoint(checkpoint, tokenizer)
@@ -201,7 +203,7 @@ def test_qwen4_tokenizer_mode_follows_native_chat_encoding(
         str(checkpoint),
         tokenizer_mode=tokenizer_mode,
         trust_remote_code=trust_remote_code,
-        skip_tokenizer_init=True,
+        skip_tokenizer_init=skip,
     )
 
     assert model_config.tokenizer_mode == expected

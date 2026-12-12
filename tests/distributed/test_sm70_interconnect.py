@@ -3,6 +3,7 @@
 """CPU-only topology, fresh IPC, and group-consensus regression tests."""
 
 import os
+import subprocess
 from dataclasses import replace
 from datetime import timedelta
 from types import SimpleNamespace
@@ -16,6 +17,7 @@ import torch.multiprocessing as mp
 import vllm.platforms.cuda as cuda_platform
 from vllm.distributed.device_communicators import all_reduce_utils as aru
 from vllm.distributed.device_communicators import custom_all_reduce as car
+from vllm.platforms import cuda_pci
 from vllm.platforms.interface import DeviceCapability
 from vllm.platforms.sm70_interconnect import _select_interconnect
 from vllm.revolta_profile import (
@@ -137,23 +139,81 @@ def test_frontend_uses_selected_physical_devices(topology, monkeypatch, caplog):
     )
 
 
-def test_frontend_numeric_subset_needs_pci_bus_order(topology, monkeypatch):
-    # Eight GPUs: FASTEST_FIRST ordinals 0-3 need not be NVML indices 0-3.
+@pytest.fixture
+def numeric_subset(topology, monkeypatch):
     monkeypatch.delenv("CUDA_DEVICE_ORDER", raising=False)
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "4,5,6,7")
     monkeypatch.setattr(
         car.current_platform,
         "get_all_gpu_pci_bus_ids",
-        lambda: dict.fromkeys(range(8), ""),
-        raising=False,
+        lambda: {i: f"00000000:{i + 10:02X}:00.0" for i in range(8)},
     )
-    get_p2p = Mock(side_effect=topology.nvml.nvmlDeviceGetP2PStatus)
-    monkeypatch.setattr(topology.nvml, "nvmlDeviceGetP2PStatus", get_p2p)
     topology.nvml.nvlink = True
+    query = Mock(side_effect=topology.nvml.nvmlDeviceGetP2PStatus)
+    monkeypatch.setattr(topology.nvml, "nvmlDeviceGetP2PStatus", query)
+    return query
+
+
+def test_numeric_subset_uses_cuda_bus_ids(numeric_subset, topology, monkeypatch):
+    from vllm.revolta_profiles.qwen4_35b_a3b import Qwen4_35BA3BProfile
+
+    # CUDA's first four visible devices are a different NVML island.
+    indices = [2, 0, 3, 1]
+    buses = [f"0000:{i + 10:02x}:00.0" for i in indices]
+    child = Mock(return_value=subprocess.CompletedProcess([], 0, " ".join(buses)))
+    monkeypatch.setattr(subprocess, "run", child)
+    direct = Mock(side_effect=lambda ids: [buses[i] for i in ids])
+    monkeypatch.setattr(cuda_pci, "cuda_pci_bus_ids", direct)
+    mode = frontend_interconnect_mode(tensor_parallel_size=4, device_ids=(0, 1, 2, 3))
+    assert mode == "nvlink"
+    ctx = SimpleNamespace(tensor_parallel_size=4, interconnect_mode=mode)
+    assert Qwen4_35BA3BProfile.prefill_lane_defaults(ctx)["cuda_graphs"]
+    direct.assert_not_called()
+    assert child.call_args.kwargs["timeout"] > 0
+    assert [call.args[:2] for call in numeric_subset.call_args_list] == [
+        (a, b) for i, a in enumerate(indices) for b in indices[i + 1 :]
+    ]
+
+    numeric_subset.reset_mock()
+    assert resolve(physical=[7, 5, 6, 4], visible=[4, 5, 6, 7]).mode == "nvlink"
+    child.assert_called_once()
+    direct.assert_called_once_with([3, 1, 2, 0])
+    assert numeric_subset.call_args_list[0].args[:2] == (1, 0)
+    assert topology.driver.call_args_list == [((3, 1),), ((3, 2),), ((3, 0),)]
+
+
+@pytest.mark.parametrize("timeout", [False, True])
+def test_numeric_subset_probe_failure(numeric_subset, monkeypatch, caplog, timeout):
+    from vllm.revolta_profile import logger
+
+    monkeypatch.setattr(logger, "warning_once", logger.warning)
+    child = Mock(
+        return_value=subprocess.CompletedProcess([], 1, stderr="cuInit failed")
+    )
+    if timeout:
+        child.side_effect = subprocess.TimeoutExpired("probe", 10)
+    monkeypatch.setattr(subprocess, "run", child)
     assert (
         frontend_interconnect_mode(tensor_parallel_size=4, device_ids=(0, 1, 2, 3))
         == "pex_p2p"
     )
-    get_p2p.assert_not_called()
+    numeric_subset.assert_not_called()
+    assert ("TimeoutExpired" if timeout else "cuInit failed") in caplog.text
+    assert "CUDA_DEVICE_ORDER=PCI_BUS_ID" in caplog.text
+
+
+def test_numeric_subset_worker_cannot_resolve_pci(
+    numeric_subset, topology, monkeypatch
+):
+    monkeypatch.setattr(cuda_pci, "cuda_pci_bus_ids", lambda _: ["0000:ff:00.0"] * 4)
+    assert resolve(physical=[4, 5, 6, 7], visible=[4, 5, 6, 7]).mode == "no_p2p"
+    numeric_subset.assert_not_called()
+    topology.driver.assert_not_called()
+
+
+def test_frontend_known_devices_skip_probe(numeric_subset, topology, monkeypatch):
+    probe = Mock()
+    monkeypatch.setattr(cuda_pci, "probe_cuda_pci_bus_ids", probe)
     uuids = ("GPU-a", "GPU-b", "GPU-c", "GPU-d")
     monkeypatch.setattr(
         topology.nvml, "nvmlDeviceGetHandleByUUID", uuids.index, raising=False
@@ -164,12 +224,24 @@ def test_frontend_numeric_subset_needs_pci_bus_order(topology, monkeypatch):
         frontend_interconnect_mode(tensor_parallel_size=4, device_ids=(0, 1, 2, 3))
         == "nvlink"
     )
-    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "")
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "4,5,6,7")
     monkeypatch.setenv("CUDA_DEVICE_ORDER", "PCI_BUS_ID")
     assert (
         frontend_interconnect_mode(tensor_parallel_size=4, device_ids=(0, 1, 2, 3))
         == "nvlink"
     )
+    monkeypatch.delenv("CUDA_DEVICE_ORDER")
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "2,3,0,1")
+    monkeypatch.setattr(
+        car.current_platform,
+        "get_all_gpu_pci_bus_ids",
+        lambda: dict.fromkeys(range(4), ""),
+    )
+    assert (
+        frontend_interconnect_mode(tensor_parallel_size=4, device_ids=(0, 1, 2, 3))
+        == "nvlink"
+    )
+    probe.assert_not_called()
 
 
 def test_nvlink_candidate_drops_hc_ll_after_failed_p2p(topology, monkeypatch):

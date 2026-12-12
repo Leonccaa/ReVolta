@@ -281,7 +281,6 @@ def set_platform(patch):
     delattr(backends, "fa_utils")
     patch.setattr(torch.accelerator, "current_device_index", lambda: 0)
     patch.setattr("vllm.config.vllm.HAS_TRITON", True)
-    patch.setattr(revolta_profile, "_cuda_ids_name_nvml_devices", lambda _: True)
 
 
 def speculative_args(root, architecture, family, quant, method, width):
@@ -348,7 +347,7 @@ def evaluate(root, patch, case, *, env=None, **overrides):
     patch.setattr(
         revolta_profile,
         "_select_sm70_interconnect",
-        lambda *_args: _InterconnectDecision(mode=link),
+        lambda *_args, **_kwargs: _InterconnectDecision(mode=link),
     )
     initial_env = dict(os.environ)
     kernel.update(overrides.pop("kernel_config", {}))

@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """SM70 interconnect policy shared by the frontend and workers."""
 
+import os
 from dataclasses import dataclass
 
 from vllm import envs
@@ -11,6 +12,38 @@ from vllm.platforms import current_platform
 from vllm.platforms.interface import DeviceCapability
 
 logger = init_logger(__name__)
+
+
+def _tp4_nvml_ids(
+    physical_ids: list[int], *, visible_ids: list[int] | None = None
+) -> list[int]:
+    """Resolve numeric subsets by PCI. Only workers have a visible ID table."""
+    visible = os.environ.get("CUDA_VISIBLE_DEVICES", "").split(",")
+    order = os.environ.get("CUDA_DEVICE_ORDER")
+    if order == "PCI_BUS_ID" or all(v.strip().startswith("GPU-") for v in visible):
+        return physical_ids
+    numeric = not order and all(v.strip().isdigit() for v in visible)
+    if visible_ids is not None and not numeric:
+        return physical_ids
+    pci_by_id = current_platform.get_all_gpu_pci_bus_ids()
+    if sorted(physical_ids) == sorted(pci_by_id):
+        return physical_ids
+    if not numeric:
+        raise RuntimeError("cannot match unordered CUDA ordinals to NVML")
+
+    from vllm.platforms.cuda_pci import cuda_pci_bus_ids, probe_cuda_pci_bus_ids
+    from vllm.v1.executor.vllm_net_devices import normalize_pci
+
+    if visible_ids is None:
+        # The frontend knows placement only for local single-replica TP4.
+        buses = probe_cuda_pci_bus_ids(list(range(len(physical_ids))))
+    else:
+        buses = cuda_pci_bus_ids([visible_ids.index(i) for i in physical_ids])
+    nvml = {normalize_pci(bus): i for i, bus in pci_by_id.items()}
+    indices = [nvml[normalize_pci(bus)] for bus in buses]
+    if len(indices) != len(physical_ids) or len(set(indices)) != len(physical_ids):
+        raise RuntimeError("CUDA ordinals did not map to distinct NVML devices")
+    return indices
 
 
 def _sm70_pcie_switch_tp4_mode(

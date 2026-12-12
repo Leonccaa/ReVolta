@@ -2083,11 +2083,10 @@ def test_engineargs_cross_root_withdraws_custom_ar_defaults(
     from vllm.platforms import current_platform
 
     monkeypatch.setattr(revolta_profile, "local_tp4_device_ids", lambda _: (0, 1, 2, 3))
-    monkeypatch.setattr(revolta_profile, "_cuda_ids_name_nvml_devices", lambda _: True)
     monkeypatch.setattr(
         revolta_profile,
         "_select_sm70_interconnect",
-        lambda *_: SimpleNamespace(mode="no_p2p"),
+        lambda *args, **kwargs: SimpleNamespace(mode="no_p2p"),
     )
     monkeypatch.setattr(current_platform, "device_count", lambda: 4)
     # Without a GPU the platform turns the custom all-reduce off, which

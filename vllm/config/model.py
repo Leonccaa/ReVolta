@@ -672,7 +672,18 @@ class ModelConfig:
             elif arch == "MoonshotKimiaForCausalLM":
                 self.tokenizer_mode = "kimi_audio"
             elif arch == "Qwen4MoeForConditionalGeneration":
-                self.tokenizer_mode = "qwen4"
+                # Compatibility tokenizers carry a Jinja template instead.
+                reason = _no_native_chat_encoding(
+                    self.tokenizer, self.tokenizer_revision, self.trust_remote_code
+                )
+                if reason is None:
+                    self.tokenizer_mode = "qwen4"
+                else:
+                    logger.info(
+                        "Not defaulting to tokenizer_mode='qwen4' for %s: %s.",
+                        arch,
+                        reason,
+                    )
             elif arch == "QwenVLForConditionalGeneration":
                 self.tokenizer_mode = "qwen_vl"
             elif arch == "DeepseekV32ForCausalLM":
@@ -1956,6 +1967,44 @@ class ModelConfig:
             and quant_config is not None
             and "nvfp4" in quant_config.get("format", "").lower()
         )
+
+
+def _no_native_chat_encoding(
+    tokenizer: str, revision: str | None, trust_remote_code: bool
+) -> str | None:
+    """Why the tokenizer class has no native chat encoding, or None if it has.
+
+    Resolves the class the way AutoTokenizer does, without loading the
+    vocabulary. The qwen4 renderer needs the class to define its own
+    apply_chat_template.
+    """
+    from transformers import PreTrainedTokenizerBase
+    from transformers.dynamic_module_utils import get_class_from_dynamic_module
+    from transformers.models.auto.tokenization_auto import (
+        get_tokenizer_config,
+        tokenizer_class_from_name,
+    )
+
+    try:
+        tokenizer_config = get_tokenizer_config(tokenizer, revision=revision)
+        class_ref = tokenizer_config.get("auto_map", {}).get("AutoTokenizer")
+        if isinstance(class_ref, (list, tuple)):
+            class_ref = class_ref[0] or class_ref[1]
+        if class_ref and trust_remote_code:
+            tokenizer_cls = get_class_from_dynamic_module(
+                class_ref, tokenizer, revision=revision
+            )
+        else:
+            class_name = tokenizer_config.get("tokenizer_class") or ""
+            tokenizer_cls = tokenizer_class_from_name(class_name)
+    except Exception as e:
+        return f"the tokenizer class could not be resolved ({e})"
+    if tokenizer_cls is None:
+        needs = " without trust_remote_code" if class_ref else ""
+        return f"tokenizer class {class_name!r} is not available{needs}"
+    if tokenizer_cls.apply_chat_template is PreTrainedTokenizerBase.apply_chat_template:
+        return f"{tokenizer_cls.__name__} has no native chat encoding"
+    return None
 
 
 def get_served_model_name(model: str, served_model_name: str | list[str] | None):

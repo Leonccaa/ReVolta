@@ -17,6 +17,7 @@ from vllm.model_executor.models.config import (
 )
 from vllm.models.qwen4_exp.config import Qwen4ExpTextConfig
 from vllm.models.qwen4_exp.nvidia.model_state import Qwen4ExpModelState
+from vllm.tokenizers.registry import resolve_tokenizer_args
 from vllm.v1.attention.backends.short_conv_attn import (
     PleShortConvAttentionMetadataBuilder,
 )
@@ -142,6 +143,73 @@ def test_qwen4_moe_checkpoint_config_loads(tmp_path) -> None:
     assert arch == "Qwen4MoeForConditionalGeneration"
     qwen4_exp = import_module("vllm.models.qwen4_exp")
     assert model_cls is qwen4_exp.Qwen4ExpForConditionalGeneration
+
+
+_NATIVE_TOKENIZER = """
+from transformers import PreTrainedTokenizer
+
+
+class NativeTokenizer(PreTrainedTokenizer):
+    def apply_chat_template(self, conversation, **kwargs):
+        return []
+"""
+
+
+def _write_qwen4_checkpoint(path, tokenizer: str) -> None:
+    text_config = Qwen4ExpTextConfig(
+        num_hidden_layers=2, layer_types=["linear_attention", "full_attention"]
+    ).to_dict()
+    config = {
+        "model_type": "qwen4_moe",
+        "architectures": ["Qwen4MoeForConditionalGeneration"],
+        "text_config": {**text_config, "model_type": "qwen4_moe_text"},
+        "vision_config": {"model_type": "qwen4_moe_vision"},
+    }
+    (path / "config.json").write_text(json.dumps(config))
+    if tokenizer == "native":
+        (path / "tokenization_native.py").write_text(_NATIVE_TOKENIZER)
+        tokenizer_config = {
+            "tokenizer_class": "NativeTokenizer",
+            "auto_map": {
+                "AutoTokenizer": ["tokenization_native.NativeTokenizer", None]
+            },
+        }
+    else:
+        tokenizer_config = {"tokenizer_class": "TokenizersBackend"}
+    (path / "tokenizer_config.json").write_text(json.dumps(tokenizer_config))
+
+
+@pytest.mark.parametrize(
+    ("tokenizer", "trust_remote_code", "tokenizer_mode", "expected", "loaded"),
+    [
+        ("native", True, "auto", "qwen4", "qwen4"),
+        ("native", False, "auto", "auto", "hf"),
+        ("compat", True, "auto", "auto", "hf"),
+        ("compat", False, "qwen4", "qwen4", "qwen4"),
+    ],
+)
+def test_qwen4_tokenizer_mode_follows_native_chat_encoding(
+    tmp_path, tokenizer, trust_remote_code, tokenizer_mode, expected, loaded
+) -> None:
+    """Qwen4 defaults to the qwen4 tokenizer mode only when the tokenizer
+    class encodes chat natively; otherwise auto stays and loads as hf."""
+    checkpoint = tmp_path / tokenizer
+    checkpoint.mkdir()
+    _write_qwen4_checkpoint(checkpoint, tokenizer)
+
+    model_config = ModelConfig(
+        str(checkpoint),
+        tokenizer_mode=tokenizer_mode,
+        trust_remote_code=trust_remote_code,
+        skip_tokenizer_init=True,
+    )
+
+    assert model_config.tokenizer_mode == expected
+    # The tokenizer and the renderer load for the resolved mode.
+    resolved_mode, *_ = resolve_tokenizer_args(
+        str(checkpoint), tokenizer_mode=model_config.tokenizer_mode
+    )
+    assert resolved_mode == loaded
 
 
 def test_qwen4_exp_rejects_explicit_v1_override(

@@ -380,6 +380,8 @@ def _async_retry(
                     backoff,
                     base_timeout,
                 )
+                if deadline is not None:
+                    backoff = min(backoff, _remaining_media_timeout(deadline))
                 await asyncio.sleep(backoff)
 
         raise AssertionError("unreachable")

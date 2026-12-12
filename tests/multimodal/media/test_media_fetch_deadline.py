@@ -18,7 +18,7 @@ pytestmark = pytest.mark.skip_global_cleanup
     [
         (5, True, [5, 4], [1]),
         (30, True, [30, 29], [1]),
-        (1, True, [1, 1], [1, 1]),
+        (1, True, [1, 1], [1, 0.75]),
         (None, True, [None] * 3, [1, 4]),
         (5, False, [5, 20, 80], [1, 4]),
     ],
@@ -27,8 +27,14 @@ async def test_async_media_retry_budget(
     monkeypatch, fetch_timeout, media, attempts, sleeps
 ):
     now = 100.0
-    timeouts = []
+    timeouts: list[float | None] = []
     backoffs = []
+
+    def log_retry(*args):
+        nonlocal now
+        # The last retry warning can consume part of the remaining budget.
+        if len(timeouts) == 2:
+            now += 0.25
 
     async def sleep(delay):
         nonlocal now
@@ -37,7 +43,8 @@ async def test_async_media_retry_budget(
 
     async def fail(url, *, timeout, **kwargs):
         nonlocal now
-        if isinstance(timeout, aiohttp.ClientTimeout):
+        if media and fetch_timeout is not None:
+            assert isinstance(timeout, aiohttp.ClientTimeout)
             assert timeout.ceil_threshold > timeout.total
             timeout = timeout.total
         timeouts.append(timeout)
@@ -47,6 +54,7 @@ async def test_async_media_retry_budget(
         raise TimeoutError("attempt timed out")
 
     clock = SimpleNamespace(monotonic=lambda: now)
+    monkeypatch.setattr(connections, "_log_retry", log_retry)
     monkeypatch.setattr(connections, "time", clock)
     monkeypatch.setattr(connector, "time", clock)
     monkeypatch.setattr(connections.asyncio, "sleep", sleep)

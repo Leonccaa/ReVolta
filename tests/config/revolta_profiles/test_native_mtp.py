@@ -32,7 +32,11 @@ def model(path, quant=None, **metadata):
 
 def serve(target, *flags, tp=4, qwen4=True):
     parser = EngineArgs.add_cli_args(FlexibleArgumentParser())
-    args = EngineArgs.from_cli_args(parser.parse_args(list(flags)))
+    # Point --model at the local draft directory: with HF_HUB_OFFLINE=1 the
+    # default model id would be looked up in the Hugging Face cache.
+    args = EngineArgs.from_cli_args(
+        parser.parse_args(["--model", target.model, *flags])
+    )
     ctx = RevoltaProfileContext(True, True, "pex_p2p", True, tp)
     qwen_qsa.apply_serving_arguments(args, target, ctx, qwen4=qwen4)
     if args.speculative_config == {}:

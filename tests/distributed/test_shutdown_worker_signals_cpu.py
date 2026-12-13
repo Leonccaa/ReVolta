@@ -71,7 +71,9 @@ def test_worker_waits_for_death_pipe_after_group_sigterm():
     retirement_writer.close()
     retirement = ProcessRetirement(retirement_reader)
     try:
-        assert ready.poll(20)
+        # The spawned child imports vLLM before it reports READY; on a slow
+        # host with a GPU visible that alone can take 20 to 30 s.
+        assert ready.poll(120)
         assert ready.recv()["status"] == "READY"
         pid = proc.pid
         assert pid is not None

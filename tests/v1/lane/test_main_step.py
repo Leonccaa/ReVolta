@@ -9,6 +9,7 @@ import pytest
 from vllm.config import DeviceConfig, SchedulerConfig
 from vllm.config.lane import PrefillLaneConfig
 from vllm.config.vllm import VllmConfig
+from vllm.platforms import current_platform
 
 
 def _config(enabled, step, batched=8192, scheduled=None, slots=None):
@@ -181,6 +182,10 @@ def test_unsupported_default_lane_gives_the_step_back(monkeypatch, default, reas
     assert config.scheduler_config.max_num_scheduled_tokens == (None if off else 1200)
 
 
+@pytest.mark.skipif(
+    current_platform.is_cuda() and current_platform.device_count() < 4,
+    reason="tensor_parallel_size=4 is checked against the visible GPUs",
+)
 @pytest.mark.parametrize("offload, seqs, on", [(4.0, 16, True), (4.0, 1, False)])
 def test_default_lane_is_judged_after_the_kv_connector(offload, seqs, on):
     # --kv-offloading-size names the OffloadingConnector late in

@@ -546,6 +546,24 @@ pack_fp32x8_to_e2m1_rne_sm70(const float (&vals)[8], float inv_scale) {
 }
 
 
+// SAW-INT4 block-diagonal Hadamard (8-pt unnormalized WHT, self-inverse up to 1/8).
+// Rotate the 8-value sub-block before amax/pack so a single outlier cannot dominate
+// the 16-element group scale. Inverse applied on the decode side (1/8 folded into gs).
+__device__ __forceinline__ void hadamard8_float(float* x) {
+#pragma unroll
+  for (int len = 1; len < 8; len <<= 1) {
+#pragma unroll
+    for (int i = 0; i < 8; i += len << 1) {
+#pragma unroll
+      for (int j = i; j < i + len; ++j) {
+        const float u = x[j], v = x[j + len];
+        x[j] = u + v;
+        x[j + len] = u - v;
+      }
+    }
+  }
+}
+
 __global__
 __launch_bounds__(128, 4) void quantize_cache_planar_nvfp4_sm70_kernel(
     const half* __restrict__ key, const half* __restrict__ value,
@@ -586,10 +604,14 @@ __launch_bounds__(128, 4) void quantize_cache_planar_nvfp4_sm70_kernel(
     const uint4 raw = __ldg(reinterpret_cast<const uint4*>(src));
     const half* xh = reinterpret_cast<const half*>(&raw);
     float xf[8];
-    float amax = 0.f;
 #pragma unroll
     for (int j = 0; j < 8; ++j) {
       xf[j] = __half2float(xh[j]);
+    }
+    hadamard8_float(xf);  // SAW-INT4: rotate before amax so an outlier cannot dominate the group scale
+    float amax = 0.f;
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
       amax = fmaxf(amax, fabsf(xf[j]));
     }
     amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 1));

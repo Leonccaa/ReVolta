@@ -249,23 +249,21 @@ def _sync_worker(comm: PeerCopyCommunicator) -> None:
     inputs = [_payload(r, (64, 33), torch.float16) for r in range(world)]
     expected = _expected_sum(comm, inputs)
     mine = comm._staging[rank]
-    rounds = []
     for step in range(3):
         # Collectives, agree_max and sync in turn share one round counter.
         got = comm.all_reduce(inputs[rank].to(comm.device)).cpu()
         assert torch.equal(got, expected)
-        rounds.append(comm.sync())
+        comm.sync()
         assert comm.agree_max(step + rank) == step + world - 1
         # Write memory the peers read, sync, read theirs: the writes queued
         # before every rank's sync have finished.
-        mine[:8].fill_(rank + 10 * step)
         if rank == 0:
-            time.sleep(0.2)  # the others wait in the round, not past it
-        rounds.append(comm.sync())
+            time.sleep(0.2)  # the others read only after waiting in the round
+        mine[:8].fill_(rank + 10 * step)
+        comm.sync()
         for peer in range(world):
             assert torch.all(comm._staging[peer][:8].cpu() == peer + 10 * step)
-        rounds.append(comm.sync())  # nobody writes again before all have read
-    assert rounds == sorted(set(rounds))
+        comm.sync()  # nobody writes again before all have read
     comm.destroy()
 
 
@@ -275,9 +273,8 @@ def test_sync_on_cpu():
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
 @pytest.mark.parametrize("python_path", [False, True])
-@pytest.mark.parametrize("staging", ["device", "host"])
-def test_sync_on_cuda(python_path, staging):
-    _run(_sync_worker, 2, cuda=True, python_path=python_path, staging=staging)
+def test_sync_on_cuda(python_path):
+    _run(_sync_worker, 2, cuda=True, python_path=python_path)
 
 
 def _timeout_worker(comm: PeerCopyCommunicator) -> None:

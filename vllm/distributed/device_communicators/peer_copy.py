@@ -520,24 +520,18 @@ class PeerCopyCommunicator(DeviceCommunicatorBase):
         self._confirm()
         return int(self._seq[mine : mine + world].max())
 
-    def sync(self) -> int:
+    def sync(self) -> None:
         """A round with no payload. On return, the work every rank queued on
-        its current stream before the call has finished; returns the round.
+        its current stream before the call has finished.
 
         For a caller that peers read from memory of its own: write, then
         ``sync``, then read the peers. Not for use in a CUDA graph.
         """
         _not_capturing()
         if self.native:
-            return self._call_native(torch.ops._C.peer_copy_sync, self._staging)
-        self._round = int(self._seq[self.rank]) + 1
-        self._mark(self._staging[self.rank])
-        for event in self._pending:
-            if not event.query():
-                event.synchronize()
-        self._pending.clear()
-        self._confirm()
-        return self._round
+            self._call_native(torch.ops._C.peer_copy_sync, self._staging)
+        else:
+            self._exchange(self._staging[self.rank][:0])
 
     # ------------------------------------------------------------------
     # Collectives.

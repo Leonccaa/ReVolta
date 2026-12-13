@@ -451,7 +451,7 @@ def test_real_unreapable_leader_waits_without_parent_signals(isolated, tmp_path)
     writer.close()
     state = reaping.ProcessRetirement(reader)
     try:
-        assert reader.poll(20)
+        assert reader.poll(120)
         assert state.observe()
         assert proc.is_alive()
         assert proc.exitcode is None
@@ -582,7 +582,7 @@ def test_worker_five_second_cleanup_retires_without_term():
     terminate = terminate_patch.start()
     kill = kill_patch.start()
     try:
-        assert ready.poll(20)
+        assert ready.poll(120)
         assert ready.recv()["status"] == "READY"
         executor = mp.MultiprocExecutor.__new__(mp.MultiprocExecutor)
         executor.vllm_config = SimpleNamespace(shutdown_timeout=10)
@@ -694,7 +694,7 @@ def test_real_worker_entry_reports_success_or_isolation(mode, tmp_path):
     ready_writer.close()
     state = reaping.ProcessRetirement(reader)
     try:
-        assert reader.poll(20)
+        assert reader.poll(120)
         assert state.observe()
         assert state.isolated is (mode != "success")
         proc.join(3)

@@ -3144,15 +3144,21 @@ class Qwen4ExpPLELayer(nn.Module, MambaBase):
         )
 
     def _scaled_gate_dot(self, key: torch.Tensor, query: torch.Tensor) -> torch.Tensor:
-        def dot(k: torch.Tensor, q: torch.Tensor) -> torch.Tensor:
-            total = (k.float() * q.float()).sum(dim=-1, keepdim=True)
-            return (total / math.sqrt(self.hidden_size)).to(k.dtype)
-
-        # Inductor fuses the casts into the reduction. Splitting a dynamic
-        # graph would specialize it on the chunk count. Bound eager temporaries.
-        if torch.compiler.is_compiling() or key.shape[0] <= 128:
-            return dot(key, query)
-        return torch.cat([dot(k, q) for k, q in zip(key.split(128), query.split(128))])
+        # Inductor fuses the reduction with normalization. In CUDA eager mode
+        # bmm avoids materializing the full FP32 inputs and product.
+        if (
+            not torch.compiler.is_compiling()
+            and key.is_cuda
+            and key.dtype == torch.float16
+        ):
+            total = torch.bmm(
+                key.reshape(-1, 1, self.hidden_size),
+                query.reshape(-1, self.hidden_size, 1),
+                out_dtype=torch.float32,
+            ).view(key.shape[0], self.hc_count, 1)
+        else:
+            total = (key.float() * query.float()).sum(dim=-1, keepdim=True)
+        return (total / math.sqrt(self.hidden_size)).to(key.dtype)
 
     def _gate_norm(
         self, hidden_states: torch.Tensor, key: torch.Tensor, value: torch.Tensor

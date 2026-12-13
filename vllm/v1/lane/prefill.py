@@ -28,6 +28,7 @@ same tier.
 
 from __future__ import annotations
 
+import copy
 import faulthandler
 import functools
 import os
@@ -533,17 +534,20 @@ class PrefillLaneRunner(GPUModelRunner):
         return HC_SP_MIN_TOKENS
 
     def _prepare_forward_context(self, forward_context: ForwardContext) -> None:
-        """Full-tier forwards with graphs: the batch descriptor stays the
-        chunk size and the runner's dispatch stays eager (NONE); only here
-        does a captured size turn PIECEWISE, so the view's graph wrappers
-        capture or replay it. The eager warm-ups and the captures of dummy
-        chunks take prefill semantics, as the real chunks do, so the graphs
-        hold the prefill kernels (fixed-order HC down projection)."""
+        """Every lane forward is a prefill: the warm-ups, whose dummy batches
+        have no prefill rows, take prefill semantics as the real chunks do,
+        so they run (and size) the kernels the chunks run.
+
+        Full-tier forwards with graphs: the batch descriptor stays the chunk
+        size and the runner's dispatch stays eager (NONE); only here does a
+        captured size turn PIECEWISE, so the view's graph wrappers capture or
+        replay it. Their captures record the prefill kernels (fixed-order HC
+        down projection)."""
+        kwargs = forward_context.additional_kwargs
+        kwargs["qsa_has_prefill"] = True
         mode = self.full_tier_mode
         if mode is None:
             return
-        kwargs = forward_context.additional_kwargs
-        kwargs["qsa_has_prefill"] = True
         kwargs["prefill_capture"] = True
         descriptor = forward_context.batch_descriptor
         assert descriptor is not None
@@ -612,8 +616,13 @@ class PrefillLaneRunner(GPUModelRunner):
             self.kv_cache_config, self.vllm_config, self.device
         )
         self.block_tables = BlockTables(device=self.device, **main.block_table_kwargs)
+        # Graph managers round the capture sizes of the config they are given
+        # to their query width: give them a copy, so that the main path's
+        # sizes, which its warm-ups and their reserve were sized from, stay.
+        graph_config = copy.copy(self.vllm_config)
+        graph_config.compilation_config = copy.copy(graph_config.compilation_config)
         self.cudagraph_manager = ModelCudaGraphManager(
-            self.vllm_config,
+            graph_config,
             self.device,
             CUDAGraphMode.NONE,
             decode_query_len=self.decode_query_len,
@@ -633,13 +642,13 @@ class PrefillLaneRunner(GPUModelRunner):
             assert isinstance(spec, EagleSpeculator)
             # EagleSpeculator.init_cudagraph_manager reads the global mode.
             spec.prefill_cudagraph_manager = PrefillEagleCudaGraphManager(
-                self.vllm_config,
+                graph_config,
                 self.device,
                 CUDAGraphMode.NONE,
                 self.num_speculative_steps + 1,
             )
             spec.decode_cudagraph_manager = DecodeEagleCudaGraphManager(
-                self.vllm_config, self.device, CUDAGraphMode.NONE, decode_query_len=1
+                graph_config, self.device, CUDAGraphMode.NONE, decode_query_len=1
             )
             spec.set_attn(self.model_state, self.kv_cache_config, self.block_tables)
         self.kv_caches = main.kv_caches

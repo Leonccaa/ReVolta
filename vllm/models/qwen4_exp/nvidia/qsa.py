@@ -1600,6 +1600,15 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
         )
         spec = vllm_config.speculative_config
         query_width = 1 if spec is None else spec.num_speculative_state_tokens() + 1
+        decode_rows = vllm_config.scheduler_config.max_num_seqs * query_width
+        # The largest batch the readers see without the prefill flag or inside
+        # a capture: a decode step, or a CUDA graph's captured size. The main
+        # path also warms up its uncaptured compile sizes (see
+        # reserve_main_step_workspaces).
+        self._qsa_unflagged_rows = max(
+            decode_rows,
+            vllm_config.compilation_config.max_cudagraph_capture_size or 0,
+        )
         # The main path's largest step; a prefill lane's copy of the top-k
         # buffer has a row for each token of its largest chunk.
         max_tokens = vllm_config.main_step_buffer_rows()
@@ -1608,7 +1617,7 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
             QSA_GPU_HISTORY_MAX_ROWS,
             max(
                 self.sm70_qsa_tuning.device_history_nonuniform_max_rows,
-                vllm_config.scheduler_config.max_num_seqs * query_width,
+                decode_rows,
             ),
         )
         self._set_topk_indices_buffer(
@@ -1698,17 +1707,24 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
     def dcp_partial_lse_buffer(self, buf: torch.Tensor | None) -> None:
         self._dcp_partial_lse_buffer = buf
 
-    def reserve_main_step_workspaces(self, max_tokens: int, kv_on_host: bool) -> None:
+    def reserve_main_step_workspaces(
+        self, max_tokens: int, kv_on_host: bool, *, warmup_sizes: list[int]
+    ) -> None:
         """Create the main path's attention workspaces for steps of up to
         ``max_tokens`` (its step), on the current stream, before the KV
         cache: memory profiling skips attention, so the first real prefill
         would otherwise grow them after the KV cache took its memory.
         ``kv_on_host``: this layer's main K/V is in the host store
         (``KVCacheConfig.host_kv_layers``); otherwise it is read from the
-        GPU, whatever ``prefill_gather`` says."""
+        GPU, whatever ``prefill_gather`` says. ``warmup_sizes``: the sizes
+        the worker warms up after the KV cache besides the captured ones (up
+        to the step), as batches without the prefill flag."""
         _ = self.topk_indices_buffer
+        warmup = (min(n, max_tokens) for n in warmup_sizes)
         self._reserve_reader_workspaces(
-            max_tokens, self._qsa_host_passes and kv_on_host
+            max_tokens,
+            self._qsa_host_passes and kv_on_host,
+            max([self._qsa_unflagged_rows, *warmup]),
         )
 
     def reserve_lane_buffers(self, max_tokens: int, kv_only: bool = False) -> None:
@@ -1723,11 +1739,16 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
         _ = self.topk_indices_buffer
         if kv_only:
             return
-        self._reserve_reader_workspaces(max_tokens, self._qsa_host_passes)
+        self._reserve_reader_workspaces(
+            max_tokens, self._qsa_host_passes, self._qsa_unflagged_rows
+        )
 
-    def _reserve_reader_workspaces(self, max_tokens: int, host_passes: bool) -> None:
+    def _reserve_reader_workspaces(
+        self, max_tokens: int, host_passes: bool, unflagged_rows: int
+    ) -> None:
         """The readers' workspaces for chunks of up to ``max_tokens``;
-        ``host_passes``: the layer's prefill reads its host K/V in passes."""
+        ``host_passes``: the layer's prefill reads its host K/V in passes;
+        ``unflagged_rows``: the largest batch without the prefill flag."""
         partial = self.dcp_partial_output_buffer
         local = self.dcp_local_indices_buffer
         _ = self.dcp_partial_lse_buffer
@@ -1758,6 +1779,7 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
                     width,
                 ),
                 width=width,
+                unflagged_rows=unflagged_rows,
             )
             _reserve_dcp_a2a_workspace(self, max_tokens)
         elif not host_passes:
@@ -1770,6 +1792,7 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
                 self.topk_indices_buffer.device,
                 dcp=False,
                 tuning=self.sm70_qsa_tuning,
+                unflagged_rows=unflagged_rows,
             )
 
     def _warmup_sm70_qsa_folded8(self, vllm_config: VllmConfig) -> bool:

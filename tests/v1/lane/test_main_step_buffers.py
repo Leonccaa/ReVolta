@@ -574,7 +574,7 @@ def test_profiling_sees_the_warmups_after_the_capture_sizes_are_rounded(
 def test_the_lane_graph_managers_leave_the_main_capture_sizes(monkeypatch):
     # A graph manager rounds the capture sizes of the config it is given to
     # its query width (adjust_cudagraph_sizes_for_spec_decode). The lane's,
-    # at a width of its own (here 12 against the main path's 8), must not
+    # at a width of its own (here 8 against the main path's 12), must not
     # round the main path's: its warm-ups after the KV cache, and the reserve
     # profiling made for them, read those.
     from vllm.config.compilation import (

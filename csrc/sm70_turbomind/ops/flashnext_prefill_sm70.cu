@@ -902,6 +902,7 @@ __device__ __forceinline__ uint4 decode_e2m1x8_u4(unsigned packed,
                     *reinterpret_cast<const unsigned*>(&h3));
 }
 
+template <int G>
 struct SmemQsaPage4Bn64 {
   using MaskT = std::conditional_t<G == 4, uint64_t, uint32_t>;
   alignas(16) half Q[64][264];   // 33,792 B

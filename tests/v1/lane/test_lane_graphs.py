@@ -298,9 +298,12 @@ def test_jobs_select_only_captured_tiers_and_sizes(monkeypatch, shared):
         ]
 
 
-@pytest.mark.parametrize("replay_peak_mib, ready", [(1000, True), (1100, False)])
+@pytest.mark.parametrize(
+    "replay_peak_mib, overlap_mib, ready",
+    [(1000, 0, True), (1100, 0, False), (1000, 13, False)],
+)
 def test_startup_warms_up_then_captures_into_its_own_pool(
-    monkeypatch, replay_peak_mib, ready
+    monkeypatch, replay_peak_mib, overlap_mib, ready
 ):
     # Eager warm-ups of every size to capture (prefill semantics, the SP
     # view), the restricted tier's, then freeze, then the captures, largest
@@ -340,6 +343,7 @@ def test_startup_warms_up_then_captures_into_its_own_pool(
     lane.prebuilt_bytes = 0
     lane.tiers_ran_before_kv = False
     lane.activation_peak = 800 * MiB
+    lane._encoder_overlap = overlap_mib * MiB
     lane.main_headroom = 0
     lane.hang_timeout_s = 0
     lane.comm_timing = False
@@ -365,11 +369,11 @@ def test_startup_warms_up_then_captures_into_its_own_pool(
 
     runner.warmup = warmup
 
-    def sp_warmup(num_tokens, profile):
-        events.append(("sp", num_tokens, runner.full_tier_mode))
+    def chunk(num_tokens, profile):
+        events.append(("chunk", num_tokens, runner.full_tier_mode))
         return 900 * MiB
 
-    runner._warmup_chunk = sp_warmup
+    runner._warmup_chunk = chunk
     graph_runs: set[int] = set()
 
     def run_graphs(num_tokens):
@@ -383,15 +387,16 @@ def test_startup_warms_up_then_captures_into_its_own_pool(
     lane.runtime = SimpleNamespace(call=lambda fn: fn(), serve=lambda: None)
     shut = []
     lane.shutdown = lambda: shut.append(True)
-    # 300 MiB kept + (replay peak - 800 MiB profiled peak) against 512 MiB.
+    # 300 kept + (replay peak + held outputs - 800 profiled) against 512 MiB.
     assert lane.finish_setup() is ready
     assert shut == ([] if ready else [True])
-    restricted = [("eager", n, None) for n in [8192, *(1072 * k for k in range(1, 8))]]
+    restricted = [("chunk", 1072 * k, None) for k in range(1, 8)]
     assert events == [
         ("eager", 8192, NONE),
-        ("sp", 1072, NONE),
-        ("sp", 2144, NONE),
-        ("sp", 3216, NONE),
+        ("chunk", 1072, NONE),
+        ("chunk", 2144, NONE),
+        ("chunk", 3216, NONE),
+        ("eager", 8192, None),
         *restricted,
         "freeze",
         "lock",

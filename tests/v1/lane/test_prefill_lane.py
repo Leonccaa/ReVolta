@@ -696,6 +696,7 @@ def test_restricted_tiers_warm_up_every_planned_chunk_size(monkeypatch, full_sms
         graph_sizes=frozenset(),
         init_kv_cache_from_main=lambda n: None,
         warmup=warmup,
+        _warmup_chunk=warmup,
     )
     lane.runtime = SimpleNamespace(call=lambda fn: fn(), serve=lambda: None)
     assert lane.finish_setup()
@@ -832,10 +833,11 @@ def test_lane_instance_encoder_peak_holds_no_handover(monkeypatch, jobs):
     monkeypatch.setattr(prefill, "lane_takes_multimodal", lambda config: True)
     monkeypatch.setattr(torch, "empty", lambda *a, **k: "held")
     monkeypatch.setattr(torch.accelerator, "memory_allocated", lambda d: 0)
+    monkeypatch.setattr(torch.cuda, "stream", lambda s: contextlib.nullcontext())
     held_rows = 6000
     runner = SimpleNamespace(
         reserve_buffers=lambda n: None,
-        warmup=lambda num_tokens, profile: 800 * MiB,
+        warmup=lambda n, profile: (800 if n == 8192 else 810) * MiB,
         state_block_size=1072,
         # A 605 MiB encoder run of which 137 MiB are its outputs.
         encoder_peak=lambda: (605 * MiB, 137 * MiB),
@@ -859,7 +861,7 @@ def test_lane_instance_encoder_peak_holds_no_handover(monkeypatch, jobs):
             prefill_lane_config=SimpleNamespace(
                 hang_timeout_s=0,
                 comm_timing=False,
-                post_kv_reserve_mib=None,
+                post_kv_reserve_mib=64,
                 cuda_graphs=False,
                 multimodal=True,
                 multimodal_max_jobs=jobs,
@@ -868,12 +870,17 @@ def test_lane_instance_encoder_peak_holds_no_handover(monkeypatch, jobs):
             is_ec_consumer_only=False,
         ),
     )
-    tiers = [SimpleNamespace(sms=80, stream=_FakeStream(), release=lambda: None)]
+    tiers = [
+        SimpleNamespace(sms=sms, stream=_FakeStream(), release=lambda: None)
+        for sms in (80, 48)
+    ]
 
     lane = PrefillLane(main, tiers, (4096, 8192))
 
     assert lane.encoder_peak_bytes == 605 * MiB
-    assert lane.activation_peak == 800 * MiB + jobs * held_rows * embeds * 2
+    # The outputs coexist with either tier, including the larger peak.
+    assert lane._encoder_overlap == jobs * held_rows * embeds * 2
+    assert lane.activation_peak == 810 * MiB + lane._encoder_overlap
 
 
 def test_kv_only_draft_reserves_only_its_top_k_buffers(monkeypatch):
@@ -2163,30 +2170,35 @@ def test_lane_runner_takes_its_own_sp_view(monkeypatch, main_sp, has_hook, expec
     assert calls == (["lane view"] if expected else [])
 
 
+@pytest.mark.parametrize("profile", [True, False])
 @pytest.mark.parametrize(
-    "sp, tokens, chunks",
+    "sp, graphs, tokens, chunks",
     [
-        (True, 7504, [(7504, True), (7504, False)]),  # SP view, then plain
-        (True, 3216, [(3216, True)]),  # under 4096: the plain model only
-        (False, 7504, [(7504, False)]),
+        (True, False, 8192, [(8192, True), (4095, False)]),
+        (True, False, 4096, [(4096, True), (4095, False)]),
+        (True, False, 3264, [(3264, False)]),
+        (True, True, 8192, [(8192, True)]),
+        (False, False, 8192, [(8192, False)]),
     ],
 )
-def test_lane_warmup_covers_both_forward_paths(sp, tokens, chunks):
+def test_lane_warmup_covers_both_forward_paths(profile, sp, graphs, tokens, chunks):
+    from vllm.config.compilation import CUDAGraphMode
+
     runner = object.__new__(PrefillLaneRunner)
     runner._hc_sp_enabled = sp
-    seen: list[tuple[int, bool]] = []
-    # The SP view's profile peak is lower than the plain model's.
-    peaks = {(7504, True): 100, (3216, True): 50}
-    peaks[(7504, False)] = 300 if sp else 100
+    runner.full_tier_mode = CUDAGraphMode.NONE if graphs else None
+    seen = []
 
-    def chunk(num_tokens, profile):
-        seen.append((num_tokens, runner._hc_sp_enabled))
-        return peaks[(num_tokens, runner._hc_sp_enabled)]
+    def chunk(n, is_profile):
+        assert is_profile is profile
+        threshold = runner.hc_sp_min_tokens
+        sharded = threshold is not None and n >= threshold
+        seen.append((n, sharded))
+        return n if sharded else 2 * n
 
     runner._warmup_chunk = chunk
-    assert runner.warmup(tokens, True) == max(peaks[c] for c in chunks)
+    assert runner.warmup(tokens, profile) == max(n if sh else 2 * n for n, sh in chunks)
     assert seen == chunks
-    assert runner._hc_sp_enabled is sp
 
 
 @pytest.mark.parametrize("profile", [True, False])
@@ -2229,6 +2241,37 @@ def test_lane_warmup_chunks_select_sp_before_and_after_the_kv_cache(
         skip_compiled=False,
         profile_hc_sp=kwargs["profile_hc_sp"] and kwargs["dummy_run"],
     )
+
+
+def test_mtp_projection_counts_toward_activations_but_not_graph_pool(monkeypatch):
+    from vllm.v1.lane import prefill
+
+    runner = object.__new__(PrefillLaneRunner)
+    runner.device = torch.device("cpu")
+    runner.speculator = object.__new__(prefill.EagleSpeculator)
+    calls = []
+
+    def execute(out, **kwargs):
+        runner.execute_model_state = SimpleNamespace(
+            attn_metadata=None if kwargs["skip_attn_for_dummy_run"] else {},
+            slot_mappings_by_layer=None,
+        )
+
+    def draft(n, metadata, slots, dp):
+        calls.append((n, metadata))
+
+    runner.execute_model = execute
+    runner.speculator.run_kv_only_prefill = draft
+    monkeypatch.setattr(torch.cuda, "current_stream", _FakeStream)
+    monkeypatch.setattr(torch.accelerator, "reset_peak_memory_stats", lambda d: None)
+    monkeypatch.setattr(torch.accelerator, "memory_allocated", lambda d: 50)
+    monkeypatch.setattr(torch.accelerator, "max_memory_allocated", lambda d: 100)
+    assert runner._warmup_chunk(8192, True) == 50
+    assert calls == [(8192, None)]
+    runner.graph_view_peak(8160)
+    assert calls == [(8192, None)]
+    runner.run_graphs(8160)
+    assert calls == [(8192, None), (8160, {})]
 
 
 @pytest.mark.parametrize("capture", [512, 8192])

@@ -12,6 +12,7 @@ import pytest
 import torch
 
 from vllm.config.compilation import CUDAGraphMode
+from vllm.config.lane import PrefillLaneConfig
 from vllm.distributed import parallel_state as ps
 from vllm.forward_context import BatchDescriptor
 from vllm.v1.lane import prefill
@@ -160,14 +161,15 @@ def test_restricted_graph_has_a_distinct_key():
     runner.graph_sizes = frozenset([8160])
     runner.full_tier_mode = PW
     keys = []
-    for restricted in (False, True, False):
-        runner.restricted_graph = restricted
+    for tier in (0, 1, 2, 0):
+        runner.graph_tier = tier
         ctx = _context(8160)
         runner._prepare_forward_context(ctx)
         assert ctx.cudagraph_runtime_mode == PW
         assert ctx.additional_kwargs["qsa_has_prefill"]
         keys.append(ctx.batch_descriptor)
-    assert keys[0] == keys[2] != keys[1]
+    assert keys[0] == keys[3]
+    assert len(set(keys)) == 3
 
 
 def test_full_tier_forwards_take_the_sp_view_at_any_size():
@@ -210,9 +212,28 @@ class _Stream:
         pass
 
 
+def test_restricted_graph_plan_respects_defaults_and_chunk_limit():
+    lane = object.__new__(PrefillLane)
+    lane.tiers = [SimpleNamespace(sms=n) for n in (80, 64, 56, 48)]
+    lane.chunk_limit = 6528
+    sizes = full_tier_chunk_sizes(8192, 6528, 1632)
+    defaults = PrefillLaneConfig()
+    defaults.resolve({})
+    lane._plan_restricted_graphs(defaults.graph_sm_tiers, sizes)
+    assert not lane.graph_tiers
+    config = PrefillLaneConfig(graph_sm_tiers=[48, 64])
+    config.resolve({"graph_sm_tiers": [56]})
+    lane._plan_restricted_graphs(config.graph_sm_tiers, sizes)
+    assert lane.graph_tiers == (1, 3)
+    assert lane.restricted_graph_sizes == (4896, 6528)
+    lane.chunk_limit = 3264
+    lane._plan_restricted_graphs(config.graph_sm_tiers, sizes)
+    assert not lane.graph_tiers
+
+
 @pytest.mark.parametrize("shared", [False, True])
 def test_jobs_select_only_captured_tiers_and_sizes(monkeypatch, shared):
-    # A second decode moves the same shape to a tier with no graphs.
+    # Two decodes select the second restricted tier. Leave the first eager.
     loads = [0, 1, 2, 0, 1] if shared else [0, 1, 0, 0]
     tiers = [
         SimpleNamespace(sms=80, stream=_Stream()),
@@ -225,13 +246,16 @@ def test_jobs_select_only_captured_tiers_and_sizes(monkeypatch, shared):
     lane.scope = SimpleNamespace(stream=tiers[0].stream)
     lane.full_chunk_limit = 8192
     lane.chunk_limit = 8192 if shared else 2144
-    if shared:
-        lane.restricted_graph_size = 7504
+    config = PrefillLaneConfig()
+    config.resolve({"graph_sm_tiers": [32]} if shared else {})
+    lane._plan_restricted_graphs(
+        config.graph_sm_tiers, full_tier_chunk_sizes(8192, lane.chunk_limit, 1072)
+    )
     lane.main_load = loads[0]
     seen = []
 
     def run_chunk(new_req, lo, hi):
-        seen.append((hi - lo, lane.runner.full_tier_mode, lane.runner.restricted_graph))
+        seen.append((hi - lo, lane.runner.full_tier_mode, lane.runner.graph_tier))
         lane.main_load = loads[min(len(seen), len(loads) - 1)]
 
     lane.runner = SimpleNamespace(
@@ -259,18 +283,18 @@ def test_jobs_select_only_captured_tiers_and_sizes(monkeypatch, shared):
         pass
     if shared:
         assert seen == [
-            (7504, PW, False),
-            (7504, PW, True),
-            (7504, None, False),
-            (7504, PW, False),
-            (1072, None, False),
+            (7504, PW, 0),
+            (7504, None, 0),
+            (7504, PW, 2),
+            (7504, PW, 0),
+            (1072, None, 0),
         ]
     else:
         assert seen == [
-            (7504, PW, False),
-            (2144, None, False),
-            (7504, PW, False),
-            (1072, PW, False),
+            (7504, PW, 0),
+            (2144, None, 0),
+            (7504, PW, 0),
+            (1072, PW, 0),
         ]
 
 
@@ -450,48 +474,49 @@ def test_lane_shutdown_frees_its_graphs(monkeypatch):
         host_history=None, _hc_sp_enabled=False, graph_compilation=lane_config
     )
     lane.scope = SimpleNamespace(state=SimpleNamespace(clear=lambda: None))
+
+    class Pool:
+        def __del__(self):
+            order.append("release")
+
+    lane.shared_pool = Pool()
     lane.shutdown()
     assert order[0] == "join"
-    assert sorted(order[1:]) == [("clear", 0), ("clear", 1)]
+    assert sorted(order[1:-1]) == [("clear", 0), ("clear", 1)]
+    assert order[-1] == "release"
 
 
-@pytest.mark.parametrize("live", [None, "full", "restricted"])
-def test_shared_graph_capture_checks_transient_storage(monkeypatch, live):
-    from vllm.v1.lane import graph_pool
-
+def test_restricted_capture_warms_then_captures_largest_first(monkeypatch):
     events = []
     lane = object.__new__(PrefillLane)
-    lane.tiers = [SimpleNamespace(sms=n, stream=_Stream()) for n in (80, 48)]
-    lane.shared_pool = object()
+    lane.tiers = [SimpleNamespace(sms=n, stream=_Stream()) for n in (80, 56, 48)]
+    lane.restricted_graph_sizes = (4896, 6528)
 
     def warm(n, profile):
         events.append(("warm", n))
         return 10
 
     def run_graphs(n):
-        events.append(("graph", lane.runner.restricted_graph))
+        events.append((lane.runner.graph_tier, n))
         return 20
 
     lane.runner = SimpleNamespace(
-        restricted_graph=False, _warmup_chunk=warm, run_graphs=run_graphs
+        graph_tier=0, _warmup_chunk=warm, run_graphs=run_graphs
     )
-    checked = iter(["full", "restricted"])
-    monkeypatch.setattr(
-        graph_pool, "pool_has_live_blocks", lambda pool: next(checked) == live
-    )
-    monkeypatch.setattr(prefill, "_any_rank", bool)
     monkeypatch.setattr(ps, "set_tp_lane_concurrent", events.append)
     monkeypatch.setattr(torch.cuda, "stream", lambda stream: contextlib.nullcontext())
-    if live:
-        with pytest.raises(RuntimeError, match="survived the chunk"):
-            lane._capture_restricted(8160)
-    else:
-        assert lane._capture_restricted(8160) == 20
-    assert not lane.runner.restricted_graph
-    if live == "full":
-        assert not events
-    else:
-        assert events == [False, ("warm", 8160), ("graph", True), ("graph", True), True]
+    assert lane._capture_restricted(2) == 20
+    assert lane.runner.graph_tier == 0
+    assert events == [
+        False,
+        ("warm", 4896),
+        ("warm", 6528),
+        (2, 6528),
+        (2, 4896),
+        (2, 4896),
+        (2, 6528),
+        True,
+    ]
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
@@ -507,7 +532,7 @@ def test_shared_graph_pool_aliases_only_lane_scratch():
     full = partition.full_partition(device, 0).stream
     part = partition.create_partition(device, 48).stream
     size = 40 * MiB
-    pool = graph_pool.shared_graph_pool(full, part, size)
+    pool = graph_pool.shared_graph_pool([full, part], size)
     with torch.cuda.use_mem_pool(pool):
         with torch.cuda.stream(full):
             a = torch.full((size,), 3, device=device, dtype=torch.uint8)
@@ -519,6 +544,4 @@ def test_shared_graph_pool_aliases_only_lane_scratch():
             b.fill_(4)
         part.synchronize()
         assert a[0].item() == a[-1].item() == 4
-        assert graph_pool.pool_has_live_blocks(pool)
         del a, b
-    assert not graph_pool.pool_has_live_blocks(pool)

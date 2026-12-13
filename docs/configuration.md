@@ -195,7 +195,7 @@ If the startup log shows `CUDA graphs took … more than the reserve the KV cach
 
 ### Prefill lane graph storage
 
-`--prefill-lane-config` accepts the experimental boolean `enable_shared_graph_pool` (default `false`, unreleased). With `cuda_graphs` enabled, the [prefill lane](prefill-lane.md) can also capture its largest full-tier shape on the first restricted tier if the shape fits that tier and uses sequence parallelism. The two streams run one chunk at a time and share physical pages for scratch space. Graph instances and allocations beyond the shared block still consume device memory. Compare the startup log's graph reserve, retained memory and available KV capacity before enabling this option. It requires a build with the CUDA allocator extension and the native PyTorch CUDA allocator.
+`--prefill-lane-config` accepts the experimental `graph_sm_tiers` list (default `[]`, unreleased). With `cuda_graphs` enabled, set `"graph_sm_tiers": [56, 48]` to capture eligible shapes on existing 56 and 48 SM tiers. Counts refer to the actual [prefill lane](prefill-lane.md) partitions after rounding. Each selected tier records the full tier's sequence-parallel sizes that fit the restricted chunk limit. Serial streams share physical scratch pages. Graph instances and allocations beyond the shared block still consume device memory. Compare the startup log's graph reserve, retained memory and available KV capacity. Rebuild the CUDA allocator extension and use the native PyTorch CUDA allocator.
 
 ### Multimodal input
 

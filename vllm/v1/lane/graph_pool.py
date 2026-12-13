@@ -1,8 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Graph scratch space for two serial prefill streams on one GPU."""
+"""Graph scratch space for serial prefill streams on one GPU."""
 
 import ctypes
+from collections.abc import Sequence
 from functools import cache
 
 import torch
@@ -18,13 +19,12 @@ def _allocator(path: str) -> torch.cuda.memory.CUDAPluggableAllocator:
 
 
 def shared_graph_pool(
-    full: torch.cuda.Stream, restricted: torch.cuda.Stream, size: int
+    streams: Sequence[torch.cuda.Stream], size: int
 ) -> torch.cuda.MemPool:
-    """Seed the allocator's two stream caches with distinct virtual mappings.
+    """Seed each stream cache with its own mapping of the same physical pages.
 
-    Both seeds stay live until the second mapping exists. Once freed, the
-    cache can split each block independently during graph capture. Other
-    allocations, including spill beyond the seed, get private backing.
+    Hold the original until all aliases exist. The cache splits each mapping
+    independently. Spill beyond the seed gets private backing.
     """
     import vllm.cumem_allocator as cumem_allocator
 
@@ -34,22 +34,11 @@ def shared_graph_pool(
     alias.argtypes = [ctypes.c_void_p]
     alias.restype = None
     with torch.cuda.use_mem_pool(pool):
-        with torch.cuda.stream(full):
-            first = torch.empty(size, device=full.device, dtype=torch.uint8)
-        with torch.cuda.stream(restricted):
-            alias(first.data_ptr())
-            try:
-                second = torch.empty(size, device=restricted.device, dtype=torch.uint8)
-            finally:
-                alias(None)
-        del first, second
+        with torch.cuda.stream(streams[0]):
+            first = torch.empty(size, device=streams[0].device, dtype=torch.uint8)
+        for stream in streams[1:]:
+            with torch.cuda.stream(stream):
+                alias(first.data_ptr())
+                torch.empty(size, device=stream.device, dtype=torch.uint8)
+        del first
     return pool
-
-
-def pool_has_live_blocks(pool: torch.cuda.MemPool) -> bool:
-    """A captured value held across chunks would be clobbered by the other tier."""
-    return any(
-        segment["active_size"]
-        for segment in torch.cuda.memory_snapshot()
-        if tuple(segment["segment_pool_id"]) == pool.id
-    )

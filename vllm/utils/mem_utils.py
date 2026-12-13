@@ -2,18 +2,63 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import contextlib
 import gc
+import os
 import time
 from collections.abc import Generator
 from dataclasses import dataclass, field
 from functools import cache
 
 import psutil
+import regex as re
 import torch
 import torch.types
 
 from vllm.platforms import current_platform
 
 from .mem_constants import GiB_bytes, KiB_bytes, MiB_bytes
+
+
+@contextlib.contextmanager
+def scoped_allocator_max_split(
+    max_split_size_mb: int | None,
+) -> Generator[None, None, None]:
+    """Override the native allocator split limit during startup, then restore it.
+
+    None removes an explicit limit so graph capture can split a preseeded block.
+    """
+    if not current_platform.is_cuda():
+        yield
+        return
+
+    set_allocator_settings = getattr(
+        torch._C, "_accelerator_setAllocatorSettings", None
+    )
+    if set_allocator_settings is None:
+        yield
+        return
+
+    # Runtime allocator settings reset omitted options such as rounding and
+    # garbage collection. Preserve the complete config, including the newer
+    # alias; PyTorch gives the legacy variable precedence even when empty.
+    conf = os.environ.get(
+        "PYTORCH_CUDA_ALLOC_CONF", os.environ.get("PYTORCH_ALLOC_CONF", "")
+    )
+    pattern = r"(^|,)\s*max_split_size_mb\s*:\s*\d+\s*(?=,|$)"
+    if max_split_size_mb is None:
+        scoped_conf = re.sub(pattern, "", conf).lstrip(",")
+        if scoped_conf == conf:
+            yield
+            return
+    else:
+        option = f"max_split_size_mb:{max_split_size_mb}"
+        scoped_conf, count = re.subn(pattern, lambda m: m.group(1) + option, conf)
+        if not count:
+            scoped_conf = f"{conf},{option}" if conf else option
+    set_allocator_settings(scoped_conf)
+    try:
+        yield
+    finally:
+        set_allocator_settings(conf)
 
 
 def format_kib(b: int) -> str:

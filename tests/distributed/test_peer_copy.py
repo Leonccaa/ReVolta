@@ -383,6 +383,10 @@ def _group_coordinator_worker(rank: int, world_size: int, port: int) -> None:
     group.destroy()
 
 
+@pytest.mark.skipif(
+    torch.accelerator.device_count() == 1,
+    reason="rank 1 needs a second GPU when CUDA is visible",
+)
 def test_group_coordinator_uses_peer_copy_only():
     port = get_open_port()
     processes = [

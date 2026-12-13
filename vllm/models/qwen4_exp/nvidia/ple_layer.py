@@ -3168,10 +3168,7 @@ class Qwen4ExpPLELayer(nn.Module, MambaBase):
         query = hidden_states.reshape(token_count, self.hc_count, self.hidden_size)
         key = self._apply_norm(self.norm_key, key)
         query = self._apply_norm(self.norm_query, query)
-        if (self.hc_count, self.hidden_size) == (4, 2048):
-            gate = self._scaled_gate_dot(key, query)
-        else:
-            gate = (key * query).sum(dim=-1, keepdim=True) / math.sqrt(self.hidden_size)
+        gate = self._scaled_gate_dot(key, query)
         gate = torch.sigmoid(gate.sign() * gate.abs().clamp_min(1e-6).sqrt())
         gated_value = gate * value.unsqueeze(-2)
         normalized = self._apply_norm(self.norm_conv, gated_value).flatten(-2)

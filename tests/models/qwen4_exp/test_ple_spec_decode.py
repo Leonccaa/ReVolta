@@ -236,29 +236,58 @@ def gate_inputs(step):
     )
 
 
-@torch.inference_mode()
-@pytest.mark.parametrize("rows", [1, 129])
-def test_35b_gate_dot_rounds_only_after_scaling(rows):
-    layer = Qwen4ExpPLELayer.__new__(Qwen4ExpPLELayer)
-    nn.Module.__init__(layer)
-    layer.hidden_size, layer.hc_count = 2048, 4
-    layer.norm_key = layer.norm_query = layer.norm_conv = nn.Identity()
-
-    key = torch.ones(rows, 4, 2048, dtype=torch.float16)
+def gate_rounding_case(rows, hidden, device):
+    key = torch.ones(rows, 4, hidden, dtype=torch.float16, device=device)
     query = torch.ones_like(key)
     # In stream 0, rounding each product to half loses the residual.
     eps = 2**-10
     key[:, 0, ::2] = query[:, 0, ::2] = 1 + eps
     key[:, 0, 1::2] = -(1 + 2 * eps)
-    # In stream 1, the exact sum cannot be represented in half before scaling.
+    # In stream 1, rounding the sum before scaling changes the final sigmoid.
     key[:, 1] = 0
     key[:, 1, 0] = 2
-    key[:, 1, 1] = 49 * eps
-    value = torch.ones(rows, 2048, dtype=torch.float16)
+    key[:, 1, 1] = (49 if hidden == 2048 else 43) * eps
+    value = torch.ones(rows, hidden, dtype=torch.float16, device=device)
+    dot = (key[:, :2].double() * query[:, :2].double()).sum(-1)
+    expected = torch.sigmoid((dot / hidden**0.5).half().sqrt())
+    return key, query, value, expected
+
+
+@torch.inference_mode()
+@pytest.mark.parametrize("rows", [1, 129])
+@pytest.mark.parametrize("hidden", [2048, 2560])
+def test_gate_dot_rounds_only_after_scaling(rows, hidden):
+    layer = Qwen4ExpPLELayer.__new__(Qwen4ExpPLELayer)
+    nn.Module.__init__(layer)
+    layer.hidden_size, layer.hc_count = hidden, 4
+    layer.norm_key = layer.norm_query = layer.norm_conv = nn.Identity()
+
+    key, query, value, expected = gate_rounding_case(rows, hidden, "cpu")
     gated, _ = layer._gate_norm(query, key, value)
-    scaled = (torch.tensor([1024 * eps**2, 2 + 49 * eps]) / 2048**0.5).half()
-    expected = torch.sigmoid(scaled.sqrt())
-    assert torch.equal(gated[:, :2, 0], expected.expand(rows, -1))
+    assert torch.equal(gated[:, :2, 0], expected)
+
+
+@torch.inference_mode()
+def test_sm70_gate_dot_rounds_only_after_scaling():
+    require_sm70()
+    key, query, value, expected = gate_rounding_case(1, 2560, "cuda")
+    # Unit inputs and (weight + 1) RMSNorm reproduce the normalized pair.
+    ones = torch.ones_like(key.flatten(1))
+    gated = torch.empty_like(ones)
+    torch.ops._C.qwen38_ple_gate_norm_sm70_out(
+        gated,
+        torch.empty_like(ones),
+        ones,
+        ones,
+        value,
+        0,
+        ones,
+        key.flatten() - 1,
+        query.flatten() - 1,
+        torch.zeros_like(key.flatten()),
+        1e-6,
+    )
+    assert torch.equal(gated.view(1, 4, 2560)[:, :2, 0], expected)
 
 
 @torch.inference_mode()

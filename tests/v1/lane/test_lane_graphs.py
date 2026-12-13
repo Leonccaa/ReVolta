@@ -234,7 +234,7 @@ def test_restricted_graph_plan_respects_defaults_and_chunk_limit():
 @pytest.mark.parametrize("shared", [False, True])
 def test_jobs_select_only_captured_tiers_and_sizes(monkeypatch, shared):
     # Two decodes select the second restricted tier. Leave the first eager.
-    loads = [0, 1, 2, 0, 1] if shared else [0, 1, 0, 0]
+    loads = [0, 1, 2, 0, 2] if shared else [0, 1, 0, 0]
     tiers = [
         SimpleNamespace(sms=80, stream=_Stream()),
         SimpleNamespace(sms=48, stream=_Stream()),
@@ -487,10 +487,23 @@ def test_lane_shutdown_frees_its_graphs(monkeypatch):
 
 
 def test_restricted_capture_warms_then_captures_largest_first(monkeypatch):
-    events = []
+    from vllm.utils import mem_utils
+    from vllm.v1.lane import graph_pool
+
+    events: list[object] = []
     lane = object.__new__(PrefillLane)
     lane.tiers = [SimpleNamespace(sms=n, stream=_Stream()) for n in (80, 56, 48)]
     lane.restricted_graph_sizes = (4896, 6528)
+    lane.graph_tiers = (2,)
+    lane.graph_seed_bytes = 40 * MiB
+    limit = "max_split_size_mb:512"
+    monkeypatch.setenv("PYTORCH_CUDA_ALLOC_CONF", limit)
+    monkeypatch.setattr(mem_utils.current_platform, "is_cuda", lambda: True)
+    monkeypatch.setattr(torch._C, "_accelerator_setAllocatorSettings", events.append)
+
+    def seed(streams, size):
+        events.append("seed")
+        return SimpleNamespace(id=(1, 2))
 
     def warm(n, profile):
         events.append(("warm", n))
@@ -501,22 +514,46 @@ def test_restricted_capture_warms_then_captures_largest_first(monkeypatch):
         return 20
 
     lane.runner = SimpleNamespace(
-        graph_tier=0, _warmup_chunk=warm, run_graphs=run_graphs
+        graph_tier=0,
+        graph_compilation=object(),
+        graph_sizes=frozenset(lane.restricted_graph_sizes),
+        _warmup_chunk=warm,
+        run_graphs=run_graphs,
     )
+    monkeypatch.setattr(graph_pool, "shared_graph_pool", seed)
+    monkeypatch.setattr(prefill, "_use_own_graph_pool", lambda config, pool: 3)
     monkeypatch.setattr(ps, "set_tp_lane_concurrent", events.append)
     monkeypatch.setattr(torch.cuda, "stream", lambda stream: contextlib.nullcontext())
-    assert lane._capture_restricted(2) == 20
+    assert lane._capture_graphs() == 20
     assert lane.runner.graph_tier == 0
     assert events == [
+        "",
+        "seed",
+        (0, 6528),
+        (0, 4896),
+        limit,
+        (0, 4896),
+        (0, 6528),
         False,
         ("warm", 4896),
         ("warm", 6528),
+        "",
         (2, 6528),
         (2, 4896),
+        limit,
         (2, 4896),
         (2, 6528),
         True,
     ]
+
+    def fail_capture(n):
+        raise RuntimeError("capture failed")
+
+    lane.runner.run_graphs = fail_capture
+    with pytest.raises(RuntimeError, match="capture failed"):
+        lane._capture_restricted(2)
+    assert events[-3:] == ["", limit, True]
+    assert lane.runner.graph_tier == 0
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")

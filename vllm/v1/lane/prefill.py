@@ -1729,13 +1729,7 @@ class PrefillLane:
             self.scope.freeze()
             self.workspace.lock()
             if runner.graph_sizes:
-                # Only the shared pool relies on splitting a large seed.
-                with (
-                    scoped_allocator_max_split(None)
-                    if self.graph_tiers
-                    else nullcontext()
-                ):
-                    peak = max(peak, self._capture_graphs())
+                peak = max(peak, self._capture_graphs())
             return used(device) - before, peak
 
         kept, peak = self.runtime.call(setup)
@@ -2046,20 +2040,23 @@ class PrefillLane:
         # graphs reuse the pool the larger ones left.
         assert runner.graph_compilation is not None
         start = time.perf_counter()
-        if self.graph_tiers:
-            from vllm.v1.lane.graph_pool import shared_graph_pool
+        # Split the shared seed only during capture. Measure eager work
+        # and first replays with the same allocator settings as serving.
+        with scoped_allocator_max_split(None) if self.graph_tiers else nullcontext():
+            if self.graph_tiers:
+                from vllm.v1.lane.graph_pool import shared_graph_pool
 
-            self.shared_pool = shared_graph_pool(
-                [self.tiers[i].stream for i in (0, *self.graph_tiers)],
-                self.graph_seed_bytes,
-            )
-            wrappers = _use_own_graph_pool(
-                runner.graph_compilation, self.shared_pool.id
-            )
-        else:
-            wrappers = _use_own_graph_pool(runner.graph_compilation)
-        for size in sorted(runner.graph_sizes, reverse=True):
-            runner.run_graphs(size)
+                self.shared_pool = shared_graph_pool(
+                    [self.tiers[i].stream for i in (0, *self.graph_tiers)],
+                    self.graph_seed_bytes,
+                )
+                wrappers = _use_own_graph_pool(
+                    runner.graph_compilation, self.shared_pool.id
+                )
+            else:
+                wrappers = _use_own_graph_pool(runner.graph_compilation)
+            for size in sorted(runner.graph_sizes, reverse=True):
+                runner.run_graphs(size)
         logger.info(
             "Prefill lane: captured %d chunk sizes in %d graph pieces each in %.1f s.",
             len(runner.graph_sizes),
@@ -2091,8 +2088,9 @@ class PrefillLane:
                 for size in self.restricted_graph_sizes:
                     peak = max(peak, runner._warmup_chunk(size, False))
                 runner.graph_tier = tier
-                for size in reversed(self.restricted_graph_sizes):
-                    runner.run_graphs(size)
+                with scoped_allocator_max_split(None):
+                    for size in reversed(self.restricted_graph_sizes):
+                        runner.run_graphs(size)
                 for size in self.restricted_graph_sizes:
                     peak = max(peak, runner.run_graphs(size))
         finally:

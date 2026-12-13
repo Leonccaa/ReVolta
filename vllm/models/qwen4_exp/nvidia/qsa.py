@@ -332,10 +332,11 @@ class Qwen4ExpQSAFlashAttentionImpl(FlashAttentionImpl):
             "fp8",
             "fp8_e4m3",
             "int8",
+            "nvfp4",
             FP8_E4M3_PER_TOKEN_HEAD.name,
         ):
             raise NotImplementedError(
-                "Qwen4Exp QSA requires FP16/BF16 or E4M3 main KV cache"
+                "Qwen4Exp QSA requires FP16/BF16, E4M3, INT8 or NVFP4 main KV cache"
             )
         if self.kv_cache_dtype in ("int8", FP8_E4M3_PER_TOKEN_HEAD.name):
             from .ops.qsa_int8 import require_row_scaled_page4_abi
@@ -378,14 +379,41 @@ class Qwen4ExpQSAFlashAttentionImpl(FlashAttentionImpl):
         token_to_req = token_to_req[:num_tokens]
         # This tree's FlashAttention cache ABI keeps K/V on dimension 1:
         # [num_blocks, 2, block_size, num_kv_heads, head_size].
-        codec = resolve_kv_codec(self.kv_cache_dtype)
-        if self.kv_cache_dtype == "auto" and kv_cache.dtype == torch.bfloat16:
-            codec = resolve_kv_codec("bfloat16")
-        assert codec is not None
-        view = KVCacheView.bind(kv_cache, codec, self.head_size)
-        key_cache, value_cache = view.key, view.value
-        key_cache = canonicalize_singleton_dim_strides(key_cache)
-        value_cache = canonicalize_singleton_dim_strides(value_cache)
+        if self.kv_cache_dtype == "nvfp4":
+            # NVFP4 planar carrier: packed E2M1 payload + per-16-group E4M3
+            # scales. KVCacheView.bind cannot represent that scale geometry, so
+            # split the planar views directly (same helper the write path uses).
+            from vllm.v1.attention.kv_codecs import split_planar_nvfp4_kv_cache
+
+            key_cache, value_cache, k_scale_cache, v_scale_cache = (
+                split_planar_nvfp4_kv_cache(kv_cache, self.head_size)
+            )
+            key_cache = canonicalize_singleton_dim_strides(key_cache)
+            value_cache = canonicalize_singleton_dim_strides(value_cache)
+            k_scale_cache = canonicalize_singleton_dim_strides(k_scale_cache)
+            v_scale_cache = canonicalize_singleton_dim_strides(v_scale_cache)
+
+            class _Nvfp4ScaleView:
+                key = key_cache
+                value = value_cache
+
+                @property
+                def scale_kwargs(self):
+                    return {
+                        "k_scale_cache": k_scale_cache,
+                        "v_scale_cache": v_scale_cache,
+                    }
+
+            view = _Nvfp4ScaleView()
+        else:
+            codec = resolve_kv_codec(self.kv_cache_dtype)
+            if self.kv_cache_dtype == "auto" and kv_cache.dtype == torch.bfloat16:
+                codec = resolve_kv_codec("bfloat16")
+            assert codec is not None
+            view = KVCacheView.bind(kv_cache, codec, self.head_size)
+            key_cache, value_cache = view.key, view.value
+            key_cache = canonicalize_singleton_dim_strides(key_cache)
+            value_cache = canonicalize_singleton_dim_strides(value_cache)
         if query.dtype not in (torch.float16, torch.bfloat16):
             raise NotImplementedError("Qwen4Exp QSA requires FP16/BF16 queries")
         if codec.element_dtype == torch.float8_e4m3fn:
@@ -1356,10 +1384,11 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
             "fp8",
             "fp8_e4m3",
             "int8",
+            "nvfp4",
             FP8_E4M3_PER_TOKEN_HEAD.name,
         ):
             raise NotImplementedError(
-                "Qwen4Exp QSA requires FP16/BF16 or E4M3 main KV cache"
+                "Qwen4Exp QSA requires FP16/BF16, E4M3, INT8 or NVFP4 main KV cache"
             )
         _verify_e4m3_kv_requirements(vllm_config, model_config, cache_config)
         if getattr(quant_config, "kv_cache_scheme", None) is not None:
@@ -1573,6 +1602,7 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
             "fp8",
             "fp8_e4m3",
             "int8",
+            "nvfp4",
             FP8_E4M3_PER_TOKEN_HEAD.name,
         ) and (self.kv_cache_torch_dtype != model_config.dtype):
             raise NotImplementedError(

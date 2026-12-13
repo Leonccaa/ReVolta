@@ -907,8 +907,8 @@ __device__ __forceinline__ uint4 hadamard8_half2(uint4 r) {
   // stage 3: (t0,t2) -> sum/diff ; (t1,t3) -> sum/diff
   const half2 u0 = __hadd2(t0, t2), u1 = __hsub2(t0, t2);
   const half2 u2 = __hadd2(t1, t3), u3 = __hsub2(t1, t3);
-  return make_uint4(*reinterpret_cast<const unsigned*>(&u0), *reinterpret_cast<const unsigned*>(&u1),
-                    *reinterpret_cast<const unsigned*>(&u2), *reinterpret_cast<const unsigned*>(&u3));
+  return make_uint4(*reinterpret_cast<const unsigned*>(&u0), *reinterpret_cast<const unsigned*>(&u2),
+                    *reinterpret_cast<const unsigned*>(&u1), *reinterpret_cast<const unsigned*>(&u3));
 }
 
 __device__ __forceinline__ uint4 decode_e2m1x8_u4(unsigned packed,

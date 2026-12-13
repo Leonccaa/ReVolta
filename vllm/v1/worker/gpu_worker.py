@@ -8,14 +8,13 @@ import copy
 import gc
 import os
 from collections.abc import Callable
-from contextlib import AbstractContextManager, contextmanager, nullcontext
+from contextlib import AbstractContextManager, nullcontext
 from copy import deepcopy
 from datetime import timedelta
 from types import NoneType
 from typing import TYPE_CHECKING, Any, cast
 
 import numpy as np
-import regex as re
 import torch
 import torch.nn as nn
 
@@ -63,7 +62,12 @@ from vllm.utils.checkpoint_cache import (
 )
 from vllm.utils.gc_utils import freeze_gc_heap, maybe_attach_gc_debug_callback
 from vllm.utils.mem_constants import GiB_bytes
-from vllm.utils.mem_utils import MemorySnapshot, format_gib, memory_profiling
+from vllm.utils.mem_utils import (
+    MemorySnapshot,
+    format_gib,
+    memory_profiling,
+    scoped_allocator_max_split,
+)
 from vllm.utils.torch_utils import (
     current_stream,
     set_high_precision_cuda_matmul_defaults,
@@ -385,42 +389,6 @@ class Worker(WorkerBase):
             )
         return allocator.use_memory_pool(tag=tag)
 
-    @contextmanager
-    def _scoped_allocator_max_split(self, max_split_size_mb: int):
-        """Temporarily set max_split_size_mb to reduce allocator fragmentation at the
-        cost of more cudaMalloc calls (negligible in practice). Restores the original
-        value on exit."""
-        if not current_platform.is_cuda():
-            yield
-            return
-
-        set_allocator_settings = getattr(
-            torch._C, "_accelerator_setAllocatorSettings", None
-        )
-        if set_allocator_settings is None:
-            yield
-            return
-
-        # Runtime allocator settings reset omitted options such as rounding and
-        # garbage collection. Preserve the complete config, including the newer
-        # alias; PyTorch gives the legacy variable precedence even when empty.
-        conf = os.environ.get(
-            "PYTORCH_CUDA_ALLOC_CONF", os.environ.get("PYTORCH_ALLOC_CONF", "")
-        )
-        scoped_conf, count = re.subn(
-            r"(^|,)\s*max_split_size_mb\s*:\s*\d+",
-            lambda match: f"{match.group(1)}max_split_size_mb:{max_split_size_mb}",
-            conf,
-        )
-        if not count:
-            scoped_conf = f"{conf}," if conf else ""
-            scoped_conf += f"max_split_size_mb:{max_split_size_mb}"
-        set_allocator_settings(scoped_conf)
-        try:
-            yield
-        finally:
-            set_allocator_settings(conf)
-
     @instrument(span_name="Init device")
     def init_device(self):
         if self.device_config.device_type == "cuda":
@@ -539,7 +507,7 @@ class Worker(WorkerBase):
             self._maybe_get_memory_pool_context(tag="weights"),
             set_current_vllm_config(self.vllm_config),
             # 20 MiB is the minimum PyTorch allows for max_split_size_mb.
-            self._scoped_allocator_max_split(max_split_size_mb=20),
+            scoped_allocator_max_split(max_split_size_mb=20),
         ):
             self.model_runner.load_model(load_dummy_weights=load_dummy_weights)
 
@@ -622,7 +590,7 @@ class Worker(WorkerBase):
         # pinning large split segments behind small persistent allocations on
         # SM70, then restore the serving allocator before measuring its peak.
         warmup_allocator = (
-            self._scoped_allocator_max_split(20)
+            scoped_allocator_max_split(20)
             if current_platform.is_cuda() and current_platform.is_device_capability(70)
             else nullcontext()
         )

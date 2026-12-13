@@ -51,15 +51,41 @@ def test_load_model_preserves_allocator_config(
     monkeypatch.setattr(
         gpu_worker.torch._C, "_accelerator_setAllocatorSettings", settings.append
     )
-    worker = gpu_worker.Worker.__new__(gpu_worker.Worker)
     try:
-        with worker._scoped_allocator_max_split(20):
+        with gpu_worker.scoped_allocator_max_split(20):
             assert settings == [scoped]
             if fail:
                 raise RuntimeError("loading failed")
     except RuntimeError as error:
         assert fail and str(error) == "loading failed"
     assert settings == [scoped, restored]
+
+
+@pytest.mark.parametrize(
+    "conf, expected",
+    [
+        ("max_split_size_mb:512", ""),
+        ("max_split_size_mb:512,expandable_segments:True", "expandable_segments:True"),
+        (
+            "roundup_power2_divisions:[256:1,512:2,>:4], max_split_size_mb : 512",
+            "roundup_power2_divisions:[256:1,512:2,>:4]",
+        ),
+    ],
+)
+def test_graph_capture_restores_split_limit(monkeypatch, conf, expected):
+    monkeypatch.setenv("PYTORCH_CUDA_ALLOC_CONF", conf)
+    monkeypatch.setattr(gpu_worker.current_platform, "is_cuda", lambda: True)
+    settings: list[str] = []
+    monkeypatch.setattr(
+        gpu_worker.torch._C, "_accelerator_setAllocatorSettings", settings.append
+    )
+    with (
+        pytest.raises(RuntimeError, match="capture"),
+        gpu_worker.scoped_allocator_max_split(None),
+    ):
+        assert settings == [expected]
+        raise RuntimeError("capture")
+    assert settings == [expected, conf]
 
 
 def test_reload_weights_sets_current_config():

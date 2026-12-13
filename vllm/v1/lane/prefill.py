@@ -36,6 +36,8 @@ import sys
 import threading
 import time
 from collections.abc import Generator, Iterable, Sequence
+from contextlib import nullcontext
+from dataclasses import replace
 from typing import TYPE_CHECKING, Any, cast
 
 import torch
@@ -45,7 +47,7 @@ from vllm.logger import init_logger
 from vllm.model_executor.offloader import get_offloader, set_offloader
 from vllm.multimodal import MULTIMODAL_REGISTRY
 from vllm.multimodal.encoder_budget import MultiModalBudget
-from vllm.utils.mem_utils import format_gib
+from vllm.utils.mem_utils import format_gib, scoped_allocator_max_split
 from vllm.v1.core.sched.output import (
     CachedRequestData,
     NewRequestData,
@@ -102,6 +104,9 @@ IDLE_WAIT_S = 0.005
 # memory per node (measured on V100).
 GRAPH_NODES_PER_LAYER = 75
 GRAPH_NODE_BYTES = 4900
+# With the shared allocator, V100 TP4 retained 156 MiB outside the
+# scratch segments for five 48-layer graphs and 30 MiB for one more.
+SHARED_GRAPH_NODE_BYTES = 9 * 1024
 # On top of the graph pool estimate (the view's eager peak): what capture
 # allocates beyond it (pieces' outputs kept across graphs) and the node
 # estimate's error.
@@ -325,14 +330,17 @@ def _graph_wrappers(compilation_config: CompilationConfig) -> list:
     ]
 
 
-def _use_own_graph_pool(compilation_config: CompilationConfig) -> int:
+def _use_own_graph_pool(
+    compilation_config: CompilationConfig, pool: tuple[int, int] | None = None
+) -> int:
     """Give the graphs of the compiled view with this configuration a memory
     pool of their own, before any is captured: the lane replays them while
     the main path replays its graphs from the global pool. Returns how many
     graph wrappers the view has."""
     from vllm.platforms import current_platform
 
-    pool = current_platform.graph_pool_handle()
+    if pool is None:
+        pool = current_platform.graph_pool_handle()
     wrappers = _graph_wrappers(compilation_config)
     for wrapper in wrappers:
         wrapper.graph_pool = pool
@@ -424,9 +432,10 @@ class PrefillLaneRunner(GPUModelRunner):
     graph_sizes: frozenset[int] = frozenset()
     # The lane view's compile configuration, with graphs.
     graph_compilation: CompilationConfig | None = None
-    # Set around full-tier forwards when graph_sizes are set: NONE for their
-    # eager warm-ups, PIECEWISE to capture and replay.
+    # The full-tier graph path can also be captured on a restricted
+    # stream. NONE warms the path, PIECEWISE captures or replays it.
     full_tier_mode: CUDAGraphMode | None = None
+    graph_tier: int = 0
 
     def __init__(self, main: GPUModelRunner, graph_sizes: Sequence[int] = ()):
         self.main = main
@@ -538,7 +547,7 @@ class PrefillLaneRunner(GPUModelRunner):
         have no prefill rows, take prefill semantics as the real chunks do,
         so they run (and size) the kernels the chunks run.
 
-        Full-tier forwards with graphs: the batch descriptor stays the chunk
+        Forwards with graphs: the batch descriptor stays the chunk
         size and the runner's dispatch stays eager (NONE); only here does a
         captured size turn PIECEWISE, so the view's graph wrappers capture or
         replay it. Their captures record the prefill kernels (fixed-order HC
@@ -555,6 +564,12 @@ class PrefillLaneRunner(GPUModelRunner):
             mode == CUDAGraphMode.PIECEWISE
             and descriptor.num_tokens in self.graph_sizes
         ):
+            if self.graph_tier:
+                # A graph launched on a different stream still targets the SM
+                # partition it captured. Keep distinct graphs in the lane pool.
+                forward_context.batch_descriptor = replace(
+                    descriptor, graph_variant=self.graph_tier
+                )
             forward_context.cudagraph_runtime_mode = mode
 
     def load_model(self, *args, **kwargs) -> None:
@@ -1180,6 +1195,9 @@ class PrefillLane:
     graphs_mib = 0
     graph_pool_mib = 0
     graph_nodes_mib = 0
+    graph_tiers: tuple[int, ...] = ()
+    restricted_graph_sizes: tuple[int, ...] = ()
+    shared_pool: torch.cuda.MemPool | None = None
 
     def __init__(
         self,
@@ -1325,14 +1343,27 @@ class PrefillLane:
             # profiling skips are not covered here: graphs need TP4, where
             # the memory outside gpu_memory_utilization covers them.
             config = main.vllm_config
+            self._plan_restricted_graphs(
+                config.prefill_lane_config.graph_sm_tiers, graph_sizes
+            )
+            shapes = len(graph_sizes) + len(self.graph_tiers) * len(
+                self.restricted_graph_sizes
+            )
             nodes = (
-                len(graph_sizes)
+                shapes
                 * config.model_config.get_num_layers(config.parallel_config)
                 * GRAPH_NODES_PER_LAYER
             )
-            view_peak = self.runtime.call(self.runner.graph_view_peak, max(graph_sizes))
-            self.graph_pool_mib = -(-int(view_peak * GRAPH_POOL_MARGIN) >> 20)
-            self.graph_nodes_mib = nodes * GRAPH_NODE_BYTES >> 20
+            node_bytes = (
+                SHARED_GRAPH_NODE_BYTES if self.graph_tiers else GRAPH_NODE_BYTES
+            )
+            self.graph_seed_bytes = self.runtime.call(
+                self.runner.graph_view_peak, max(graph_sizes)
+            )
+            self.graph_pool_mib = -(
+                -int(self.graph_seed_bytes * GRAPH_POOL_MARGIN) >> 20
+            )
+            self.graph_nodes_mib = nodes * node_bytes >> 20
             self.graphs_mib = self.graph_pool_mib + self.graph_nodes_mib
             post_kv_reserve += self.graphs_mib
         self.post_kv_reserve: int = post_kv_reserve
@@ -1698,24 +1729,7 @@ class PrefillLane:
             self.scope.freeze()
             self.workspace.lock()
             if runner.graph_sizes:
-                # On the full tier's stream, largest first, so the smaller
-                # graphs reuse the pool the larger ones left.
-                assert runner.graph_compilation is not None
-                start = time.perf_counter()
-                wrappers = _use_own_graph_pool(runner.graph_compilation)
-                for size in sorted(runner.graph_sizes, reverse=True):
-                    runner.run_graphs(size)
-                logger.info(
-                    "Prefill lane: captured %d chunk sizes in %d graph pieces "
-                    "each in %.1f s.",
-                    len(runner.graph_sizes),
-                    wrappers,
-                    time.perf_counter() - start,
-                )
-                # The first replays: the eager pieces between the graphs
-                # count towards the peak too.
-                for size in sorted(runner.graph_sizes):
-                    peak = max(peak, runner.run_graphs(size))
+                peak = max(peak, self._capture_graphs())
             return used(device) - before, peak
 
         kept, peak = self.runtime.call(setup)
@@ -1825,12 +1839,18 @@ class PrefillLane:
                 # largest down: n requests on the main path take the n-th.
                 tier = min(self._agree_max(self.main_load), len(self.tiers) - 1)
                 limit = self.full_chunk_limit if tier == 0 else self.chunk_limit
+                j = next_chunk_end(chunks, i, limit)
+                runner.graph_tier = (
+                    tier
+                    if tier in self.graph_tiers
+                    and chunks[j - 1][1] - chunks[i][0] in self.restricted_graph_sizes
+                    else 0
+                )
                 runner.full_tier_mode = (
                     CUDAGraphMode.PIECEWISE
-                    if tier == 0 and runner.graph_sizes
+                    if (tier == 0 and runner.graph_sizes) or runner.graph_tier
                     else None
                 )
-                j = next_chunk_end(chunks, i, limit)
                 where = (
                     (f"chunk {j}" if j == i + 1 else f"chunks {i + 1}-{j}")
                     + f" of {len(chunks)} (tokens "
@@ -2000,6 +2020,90 @@ class PrefillLane:
             faulthandler.dump_traceback(file=sys.stderr, all_threads=True)
             os._exit(70)
 
+    def _plan_restricted_graphs(
+        self, selected: list[int] | None, sizes: Sequence[int]
+    ) -> None:
+        # Match the eager view. Small restricted chunks use the plain model.
+        self.restricted_graph_sizes = tuple(
+            sorted(n for n in sizes if HC_SP_MIN_TOKENS <= n <= self.chunk_limit)
+        )
+        self.graph_tiers = tuple(
+            i
+            for i, part in enumerate(self.tiers[1:], 1)
+            if self.restricted_graph_sizes and part.sms in (selected or ())
+        )
+
+    def _capture_graphs(self) -> int:
+        runner = self.runner
+        peak = 0
+        # On the full tier's stream, largest first, so the smaller
+        # graphs reuse the pool the larger ones left.
+        assert runner.graph_compilation is not None
+        start = time.perf_counter()
+        # Split the shared seed only during capture. Measure eager work
+        # and first replays with the same allocator settings as serving.
+        with scoped_allocator_max_split(None) if self.graph_tiers else nullcontext():
+            if self.graph_tiers:
+                from vllm.v1.lane.graph_pool import shared_graph_pool
+
+                self.shared_pool = shared_graph_pool(
+                    [self.tiers[i].stream for i in (0, *self.graph_tiers)],
+                    self.graph_seed_bytes,
+                )
+                wrappers = _use_own_graph_pool(
+                    runner.graph_compilation, self.shared_pool.id
+                )
+            else:
+                wrappers = _use_own_graph_pool(runner.graph_compilation)
+            for size in sorted(runner.graph_sizes, reverse=True):
+                runner.run_graphs(size)
+        logger.info(
+            "Prefill lane: captured %d chunk sizes in %d graph pieces each in %.1f s.",
+            len(runner.graph_sizes),
+            wrappers,
+            time.perf_counter() - start,
+        )
+        # The first replays: the eager pieces between the graphs
+        # count towards the peak too.
+        for size in sorted(runner.graph_sizes):
+            peak = max(peak, runner.run_graphs(size))
+        for tier in self.graph_tiers:
+            peak = max(peak, self._capture_restricted(tier))
+        return peak
+
+    def _capture_restricted(self, tier: int) -> int:
+        """Each warmup synchronizes its own stream before returning. Serving
+        consumes the outputs and synchronizes in _run_job before another
+        chunk or job may reuse these pages.
+        """
+        from vllm.distributed.parallel_state import set_tp_lane_concurrent
+
+        runner = self.runner
+        part = self.tiers[tier]
+        peak = 0
+        set_tp_lane_concurrent(False)
+        try:
+            with torch.cuda.stream(part.stream):
+                runner.full_tier_mode = CUDAGraphMode.NONE
+                for size in self.restricted_graph_sizes:
+                    peak = max(peak, runner._warmup_chunk(size, False))
+                runner.graph_tier = tier
+                with scoped_allocator_max_split(None):
+                    for size in reversed(self.restricted_graph_sizes):
+                        runner.run_graphs(size)
+                for size in self.restricted_graph_sizes:
+                    peak = max(peak, runner.run_graphs(size))
+        finally:
+            runner.full_tier_mode = None
+            runner.graph_tier = 0
+            set_tp_lane_concurrent(True)
+        logger.info(
+            "Prefill lane: captured %s tokens on %d SMs.",
+            self.restricted_graph_sizes,
+            part.sms,
+        )
+        return peak
+
     def _warm_restricted_tiers(self, profile: bool) -> int:
         """Run each restricted tier on its stream; returns the largest peak.
 
@@ -2063,3 +2167,4 @@ class PrefillLane:
             # graphs and their pool.
             for wrapper in _graph_wrappers(self.runner.graph_compilation):
                 wrapper.clear_graphs()
+        self.shared_pool = None

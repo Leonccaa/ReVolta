@@ -35,6 +35,7 @@ _BUILTIN_DEFAULTS = {
     "multimodal": False,
     "multimodal_max_jobs": 1,
     "cuda_graphs": False,
+    "graph_sm_tiers": [],
     "peer_copy_staging_mib": 64,
 }
 
@@ -189,6 +190,14 @@ class PrefillLaneConfig:
     64K prompt's first token came 0.63-0.77 s (8.5-9.5%) sooner, with mixed load
     the same; on four PCIe V100s, where the lane waits on the GPU rather than on
     kernel launches, 0.09 s (1%)."""
+
+    graph_sm_tiers: list[int] | None = None
+    """Restricted SM counts to capture when cuda_graphs is enabled. Matches
+    the actual SM counts after partition rounding. Each selected tier captures
+    the full tier's sequence-parallel sizes that fit its chunk limit. Serial
+    tiers share physical scratch pages. None takes the model profile's value,
+    else an empty list (full tier only). Experimental, requires the native
+    PyTorch CUDA allocator and CUDA virtual memory."""
 
     max_jobs: int | None = Field(default=None, ge=1)
     """Lane jobs in flight at the same time; the lane takes turns between

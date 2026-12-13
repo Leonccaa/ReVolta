@@ -237,6 +237,31 @@ def gate_inputs(step):
 
 
 @torch.inference_mode()
+@pytest.mark.parametrize("rows", [1, 129])
+def test_35b_gate_dot_rounds_only_after_scaling(rows):
+    layer = Qwen4ExpPLELayer.__new__(Qwen4ExpPLELayer)
+    nn.Module.__init__(layer)
+    layer.hidden_size, layer.hc_count = 2048, 4
+    layer.norm_key = layer.norm_query = layer.norm_conv = nn.Identity()
+
+    key = torch.ones(rows, 4, 2048, dtype=torch.float16)
+    query = torch.ones_like(key)
+    # In stream 0, rounding each product to half loses the residual.
+    eps = 2**-10
+    key[:, 0, ::2] = query[:, 0, ::2] = 1 + eps
+    key[:, 0, 1::2] = -(1 + 2 * eps)
+    # In stream 1, the exact sum cannot be represented in half before scaling.
+    key[:, 1] = 0
+    key[:, 1, 0] = 2
+    key[:, 1, 1] = 49 * eps
+    value = torch.ones(rows, 2048, dtype=torch.float16)
+    gated, _ = layer._gate_norm(query, key, value)
+    scaled = (torch.tensor([1024 * eps**2, 2 + 49 * eps]) / 2048**0.5).half()
+    expected = torch.sigmoid(scaled.sqrt())
+    assert torch.equal(gated[:, :2, 0], expected.expand(rows, -1))
+
+
+@torch.inference_mode()
 @pytest.mark.parametrize("enabled,decode", [(False, True), (True, True), (True, False)])
 def test_gate_norm_compilation_selection(enabled, decode, monkeypatch):
     step = PleStep(7, 1, 4, "cpu")

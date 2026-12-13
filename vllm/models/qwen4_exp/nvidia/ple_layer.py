@@ -3143,6 +3143,23 @@ class Qwen4ExpPLELayer(nn.Module, MambaBase):
             conv_weights.to(dtype=inputs.dtype),
         )
 
+    def _scaled_gate_dot(self, key: torch.Tensor, query: torch.Tensor) -> torch.Tensor:
+        # Inductor fuses the reduction with normalization. In CUDA eager mode
+        # bmm avoids materializing the full FP32 inputs and product.
+        if (
+            not torch.compiler.is_compiling()
+            and key.is_cuda
+            and key.dtype == torch.float16
+        ):
+            total = torch.bmm(
+                key.reshape(-1, 1, self.hidden_size),
+                query.reshape(-1, self.hidden_size, 1),
+                out_dtype=torch.float32,
+            ).view(key.shape[0], self.hc_count, 1)
+        else:
+            total = (key.float() * query.float()).sum(dim=-1, keepdim=True)
+        return (total / math.sqrt(self.hidden_size)).to(key.dtype)
+
     def _gate_norm(
         self, hidden_states: torch.Tensor, key: torch.Tensor, value: torch.Tensor
     ) -> tuple[torch.Tensor, torch.Tensor]:
@@ -3151,7 +3168,10 @@ class Qwen4ExpPLELayer(nn.Module, MambaBase):
         query = hidden_states.reshape(token_count, self.hc_count, self.hidden_size)
         key = self._apply_norm(self.norm_key, key)
         query = self._apply_norm(self.norm_query, query)
-        gate = (key * query).sum(dim=-1, keepdim=True) / math.sqrt(self.hidden_size)
+        if (self.hc_count, self.hidden_size) == (4, 2048):
+            gate = self._scaled_gate_dot(key, query)
+        else:
+            gate = (key * query).sum(dim=-1, keepdim=True) / math.sqrt(self.hidden_size)
         gate = torch.sigmoid(gate.sign() * gate.abs().clamp_min(1e-6).sqrt())
         gated_value = gate * value.unsqueeze(-2)
         normalized = self._apply_norm(self.norm_conv, gated_value).flatten(-2)

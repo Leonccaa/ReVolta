@@ -108,6 +108,9 @@ def test_qwen4_fused_pre_fc_norms(rows, width):
     torch.manual_seed(15)
     e = torch.randn(rows, width, dtype=torch.float16)
     h = torch.randn(rows, 4 * width, dtype=torch.float16)
+    # Make the difference between the two epsilons visible in FP16.
+    e[0] *= 0.01
+    h[0] *= 0.01
     ew = torch.randn(width, dtype=torch.float16)
     hw = torch.randn(4 * width, dtype=torch.float16)
     eps_e, eps_h = 1e-6, 1e-5
@@ -126,12 +129,13 @@ def test_qwen4_fused_pre_fc_norms(rows, width):
     )
 
 
-def test_kv_only_prefill_norms(monkeypatch):
+@pytest.mark.parametrize("width", [2048, 2560])
+def test_kv_only_prefill_norms(monkeypatch, width):
     from vllm.models.qwen4_exp.nvidia import mtp
 
     rows = 96
-    e = torch.zeros(rows, 2560, dtype=torch.float16)
-    h = torch.zeros(rows, 10240, dtype=torch.float16)
+    e = torch.zeros(rows, width, dtype=torch.float16)
+    h = torch.zeros(rows, 4 * width, dtype=torch.float16)
     fused = Mock(return_value=(e, h))
     monkeypatch.setattr(torch.ops.vllm, "qwen4_mtp_pre_fc_norms", fused)
     monkeypatch.setattr(mtp, "tensor_model_parallel_all_gather", lambda x: x)
@@ -139,7 +143,7 @@ def test_kv_only_prefill_norms(monkeypatch):
     predictor = mtp.Qwen4ExpMultiTokenPredictor.__new__(mtp.Qwen4ExpMultiTokenPredictor)
     nn.Module.__init__(predictor)
     predictor.hc_count = 4
-    predictor.hidden_size = 2560
+    predictor.hidden_size = width
     predictor._sm70_mtp_pre_fc_norms = False
     predictor._sm70_prefill_norms = True
     predictor._sm70_nvlink_mtp_fc_peer = False
@@ -153,5 +157,8 @@ def test_kv_only_prefill_norms(monkeypatch):
     predictor._project_inputs(e, h)
     fused.assert_not_called()
     ids = torch.arange(rows)
+    predictor.forward_kv_only(ids, ids, h)
+    fused.assert_called_once()
+    predictor._sm70_prefill_norms = False
     predictor.forward_kv_only(ids, ids, h)
     fused.assert_called_once()

@@ -157,7 +157,7 @@ def _qwen4_mtp_pre_fc_norms(
         hidden_eps,
         E=embedding.shape[1],
         H=hidden.shape[1],
-        num_warps=triton.next_power_of_2(hidden.shape[1]) // 1024,
+        num_warps=max(4, min(32, triton.next_power_of_2(hidden.shape[1]) // 1024)),
     )
     logger.info_once("SM70 Qwen4 fused MTP pre-FC norms enabled.")
     return e, h
@@ -495,22 +495,17 @@ class Qwen4ExpMultiTokenPredictor(nn.Module):
             and (self.hc_count, self.hidden_size) == (4, 2560)
             and get_tp_hc_ll() is not None
         )
-        sm70_norms = (
+        # Both inputs are replicated before projection, independent of TP.
+        self._sm70_prefill_norms = (
             not envs.VLLM_BATCH_INVARIANT
-            # The fused norms are replicated per rank: TP2 and TP4 match.
-            and vllm_config.parallel_config.tensor_parallel_size in (2, 4)
             and model_config.dtype == torch.float16
             and current_platform.is_device_capability(70)
         )
-
         self._sm70_mtp_pre_fc_norms = (
-            sm70_norms
+            self._sm70_prefill_norms
             and envs.VLLM_SM70_MTP_DRAFT_SINGLE_GRAPH
             and (self.hc_count, self.hidden_size) == (4, 2048)
-        )
-        self._sm70_prefill_norms = sm70_norms and (self.hc_count, self.hidden_size) == (
-            4,
-            2560,
+            and vllm_config.parallel_config.tensor_parallel_size in (2, 4)
         )
 
         self.embed_tokens = VocabParallelEmbedding(self.vocab_size, self.hidden_size)

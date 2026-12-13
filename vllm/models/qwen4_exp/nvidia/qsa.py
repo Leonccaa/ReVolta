@@ -333,6 +333,7 @@ class Qwen4ExpQSAFlashAttentionImpl(FlashAttentionImpl):
         sequence_lengths: torch.Tensor | None = None,
         output_scale: torch.Tensor | None = None,
         output_block_scale: torch.Tensor | None = None,
+        page4_metadata: QSAForwardMetadata | None = None,
     ) -> torch.Tensor:
         del key, value
         if output_scale is not None or output_block_scale is not None:
@@ -493,7 +494,17 @@ class Qwen4ExpQSAFlashAttentionImpl(FlashAttentionImpl):
             and get_forward_context().additional_kwargs.get("qsa_has_prefill")
             and query_positions is not None
             and sequence_lengths is not None
+            and sequence_lengths.numel() == 1
+            and not in_lane()
+            and (page4_metadata is None or not page4_metadata.is_dummy_batch)
         ):
+            # The raw side cache has a CPU upper bound including cached
+            # prefixes. Tighten only the planner, never the visible lengths.
+            max_seq_len = attn_metadata.max_seq_len
+            if page4_metadata is not None:
+                bound = page4_metadata.max_seq_len
+                if bound is not None and 0 < bound < max_seq_len:
+                    max_seq_len = bound
             prefill_rows = qsa_sparse_prefill_sm70_page4(
                 query[:num_tokens],
                 key_cache,
@@ -505,7 +516,7 @@ class Qwen4ExpQSAFlashAttentionImpl(FlashAttentionImpl):
                 sequence_lengths,
                 output[:num_tokens],
                 output_gate,
-                attn_metadata.max_seq_len,
+                max_seq_len,
             )
             if prefill_rows == num_tokens:
                 return output
@@ -1451,7 +1462,7 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
             and vllm_config.use_v2_model_runner
             and vllm_config.scheduler_config.max_num_batched_tokens >= 16
             and not vllm_config.is_speculative_draft
-            and not self.qsa_dcp_sharded
+            and parallel_config.decode_context_parallel_size == 1
             and not host_kv.enabled
             and tp_size == 4
             and self.hidden_size == 2048
@@ -2136,6 +2147,7 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
                 output_gate=output_gate,
                 query_positions=logical_positions,
                 sequence_lengths=side_metadata.seq_lens,
+                page4_metadata=side_metadata,
             )
         _sm70_dump_qwen_layer_tensor(
             "qsa_core_out",

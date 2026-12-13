@@ -619,7 +619,11 @@ def test_qwen4_35b_spec_kernel_defaults_keep_explicit_values():
             config.kernel_config, Qwen4_35BA3BProfile.kernel_config_defaults(config)
         )
 
+    assert not apply(config("mtp", sm70_qsa_prefill_page4=False))[
+        "sm70_qsa_prefill_page4"
+    ]["value"]
     assert Qwen4_35BA3BProfile.kernel_config_defaults(config(None)) == {
+        "sm70_qsa_prefill_page4": True,
         "sm70_gdn_tuning": Sm70GdnTuningConfig(),
         "sm70_ple_tuning": Sm70PleTuningConfig(),
         **qwen_qsa.sm70_qsa_tuning_defaults(),
@@ -645,6 +649,7 @@ PROFILE_KERNEL_FIELDS = (
     "sm70_hc_down_fixed_order",
     "sm70_hc_single_copy",
     "sm70_qsa_paged_h6_dcp1",
+    "sm70_qsa_prefill_page4",
 )
 
 

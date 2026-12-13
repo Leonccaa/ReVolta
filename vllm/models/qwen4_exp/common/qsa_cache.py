@@ -661,6 +661,7 @@ class QSAForwardMetadata(AttentionMetadata):
     index_dcp_rank: int = 0
     # Contiguous runs of real prefill rows, in query row order.
     prefill_ranges: tuple[tuple[int, int], ...] = ()
+    is_dummy_batch: bool = False
 
 
 class QSAMetadataBuilder(AttentionMetadataBuilder[QSAForwardMetadata]):
@@ -903,6 +904,7 @@ class QSAMetadataBuilder(AttentionMetadataBuilder[QSAForwardMetadata]):
             index_dcp_world_size=self.index_dcp_world_size,
             index_dcp_rank=self.index_dcp_rank,
             prefill_ranges=tuple(prefill_ranges),
+            is_dummy_batch=common_attn_metadata.is_dummy_batch,
         )
 
 

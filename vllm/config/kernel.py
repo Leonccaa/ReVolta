@@ -988,8 +988,10 @@ class KernelConfig:
     None (the default) leaves it to the ReVolta profile; a field no profile sets
     resolves to False."""
 
-    sm70_qsa_prefill_page4: bool = False
-    """Use the SM70 Qwen4 TP4 FP16 KV prefill page4 planner and HMMA reader."""
+    sm70_qsa_prefill_page4: bool | None = None
+    """Use the SM70 Qwen4 TP4 FP16 KV prefill page4 planner and HMMA reader.
+    None lets the Qwen4 35B profile enable single-request target prefill.
+    Set False to keep the grouped reader."""
 
     sm70_mtp_draft_qpn8: bool = True
     """Requantize the Qwen4Exp native MTP drafter's decoder projections to

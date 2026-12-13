@@ -189,9 +189,57 @@ __launch_bounds__(256, HASH_CAP <= 4096 ? 2 : 1) void qsa_sparse_page4_plan_fast
   }
   __syncthreads();
 
-  auto hash_insert = [&](int phys_mb, uint32_t mlo, uint32_t mhi) {
-    if (phys_mb < 0) return;
-    const uint32_t key = static_cast<uint32_t>(phys_mb);
+  // A single sequence can index masks by logical page. Prefix blocks
+  // shared across requests are fine, but two logical blocks in this
+  // sequence must not alias. Reuse the hash scratch for this check.
+  bool ordered = false;
+  if constexpr (Q_GROUP == 16) {
+    if (num_requests == 1 && page_size == 32 && output_width <= HASH_CAP) {
+      const int length = __ldg(sequence_lengths);
+      const int blocks = (length + 31) / 32;
+      bool invalid = length <= 0 || length > output_width * 4 ||
+                     blocks > block_table_width;
+      if (!invalid) {
+        for (int i = tid; i < blocks; i += 256) {
+          const int block = __ldg(request_block_table + i);
+          if (block < 0 || block >= num_cache_blocks) {
+            invalid = true;
+            break;
+          }
+          unsigned slot = static_cast<unsigned>(block) & (HASH_CAP - 1);
+          while (true) {
+            auto prev = atomicCAS(s_keys + slot, 0xffffffffu, block);
+            if (prev == 0xffffffffu) break;
+            if (prev == static_cast<unsigned>(block)) {
+              invalid = true;
+              break;
+            }
+            slot = (slot + 1) & (HASH_CAP - 1);
+          }
+        }
+      }
+      ordered = !__syncthreads_or(invalid);
+      if (!ordered) {
+        for (int slot = tid; slot < HASH_CAP; slot += 256)
+          s_keys[slot] = 0xffffffffu;
+        __syncthreads();
+      }
+    }
+  }
+  auto page_id = [&](int token, int req) {
+    if (ordered) return token >> 2;
+    return qsa_fast_phys_mb(token, req, request_block_table,
+                            request_block_table_stride, block_table_width,
+                            page_size, pages_per_blk, num_cache_blocks);
+  };
+  auto insert_mask = [&](int page, uint32_t mlo, uint32_t mhi) {
+    if (page < 0) return;
+    if (ordered) {
+      if (mlo) atomicOr(s_mlo + page, mlo);
+      if (mhi) atomicOr(s_mhi + page, mhi);
+      return;
+    }
+    const uint32_t key = static_cast<uint32_t>(page);
     uint32_t slot = (key * 2654435761u) & (HASH_CAP - 1);
     for (int p = 0; p < HASH_CAP; ++p) {
       uint32_t prev = atomicCAS(&s_keys[slot], 0xffffffffu, key);
@@ -230,16 +278,14 @@ __launch_bounds__(256, HASH_CAP <= 4096 ? 2 : 1) void qsa_sparse_page4_plan_fast
           ((t0 & 3) == 0) && (t0 + 3 < seq_len) && (__ldg(sel + 1) == t0 + 1) &&
           (__ldg(sel + 2) == t0 + 2) && (__ldg(sel + 3) == t0 + 3);
       if (full_p4) {
-        const int mb = qsa_fast_phys_mb(
-            t0, req_idx, request_block_table, request_block_table_stride,
-            block_table_width, page_size, pages_per_blk, num_cache_blocks);
+        const int mb = page_id(t0, req_idx);
         if constexpr (Q_GROUP == 8) {
-          hash_insert(mb, 0xFu << (query * 4), 0u);
+          insert_mask(mb, 0xFu << (query * 4), 0u);
         } else {
           if (query < 8) {
-            hash_insert(mb, 0xFu << (query * 4), 0u);
+            insert_mask(mb, 0xFu << (query * 4), 0u);
           } else {
-            hash_insert(mb, 0u, 0xFu << ((query - 8) * 4));
+            insert_mask(mb, 0u, 0xFu << ((query - 8) * 4));
           }
         }
       } else {
@@ -247,16 +293,14 @@ __launch_bounds__(256, HASH_CAP <= 4096 ? 2 : 1) void qsa_sparse_page4_plan_fast
         for (int off = 0; off < 4; ++off) {
           const int tok = __ldg(sel + off);
           if (tok >= 0 && tok < seq_len) {
-            const int mb = qsa_fast_phys_mb(
-                tok, req_idx, request_block_table, request_block_table_stride,
-                block_table_width, page_size, pages_per_blk, num_cache_blocks);
+            const int mb = page_id(tok, req_idx);
             if constexpr (Q_GROUP == 8) {
-              hash_insert(mb, 1u << (query * 4 + (tok & 3)), 0u);
+              insert_mask(mb, 1u << (query * 4 + (tok & 3)), 0u);
             } else {
               if (query < 8) {
-                hash_insert(mb, 1u << (query * 4 + (tok & 3)), 0u);
+                insert_mask(mb, 1u << (query * 4 + (tok & 3)), 0u);
               } else {
-                hash_insert(mb, 0u, 1u << ((query - 8) * 4 + (tok & 3)));
+                insert_mask(mb, 0u, 1u << ((query - 8) * 4 + (tok & 3)));
               }
             }
           }
@@ -288,17 +332,15 @@ __launch_bounds__(256, HASH_CAP <= 4096 ? 2 : 1) void qsa_sparse_page4_plan_fast
               : -1;
       const int exp_tail = (vis >> 2) * 4;
       if (tail_cnt > 0 && sel_tail == exp_tail && sel_tail < seq_len) {
-        const int mb = qsa_fast_phys_mb(
-            sel_tail, req_idx, request_block_table, request_block_table_stride,
-            block_table_width, page_size, pages_per_blk, num_cache_blocks);
+        const int mb = page_id(sel_tail, req_idx);
         const uint32_t tmask = (1u << tail_cnt) - 1u;
         if constexpr (Q_GROUP == 8) {
-          hash_insert(mb, tmask << (query * 4), 0u);
+          insert_mask(mb, tmask << (query * 4), 0u);
         } else {
           if (query < 8) {
-            hash_insert(mb, tmask << (query * 4), 0u);
+            insert_mask(mb, tmask << (query * 4), 0u);
           } else {
-            hash_insert(mb, 0u, tmask << ((query - 8) * 4));
+            insert_mask(mb, 0u, tmask << ((query - 8) * 4));
           }
         }
       }
@@ -314,6 +356,37 @@ __launch_bounds__(256, HASH_CAP <= 4096 ? 2 : 1) void qsa_sparse_page4_plan_fast
                       static_cast<int64_t>(group_idx) * output_width;
   uint64_t* out_m64 = reinterpret_cast<uint64_t*>(output_masks_void) +
                       static_cast<int64_t>(group_idx) * output_width;
+
+  if (ordered) {
+    // Prefix-sum the eight contiguous warp ranges in logical order.
+    // Physical block allocation and warp arrival order can both change
+    // across runs. Neither should change the online softmax reduction.
+    constexpr int span = HASH_CAP / 8;
+    const int warp = tid / 32;
+    const int end = (warp + 1) * span;
+    int count = 0;
+    for (int j = warp * span + lane; j < end; j += 32) {
+      count += __popc(__ballot_sync(0xffffffffu, (s_mlo[j] | s_mhi[j]) != 0));
+    }
+    if (lane == 0) s_keys[warp] = count;
+    __syncthreads();
+    int pos = 0;
+    for (int w = 0; w < warp; ++w) pos += s_keys[w];
+    if (tid == 224) output_seq_lens[group_idx] = 4 * (pos + count);
+    for (int j = warp * span + lane; j < end; j += 32) {
+      const uint64_t mask = s_mlo[j] | (static_cast<uint64_t>(s_mhi[j]) << 32);
+      const unsigned bits = __ballot_sync(0xffffffffu, mask != 0);
+      if (mask) {
+        const int index = pos + __popc(bits & ((1u << lane) - 1u));
+        out_b[index] = qsa_fast_phys_mb(
+            4 * j, 0, request_block_table, request_block_table_stride,
+            block_table_width, page_size, pages_per_blk, num_cache_blocks);
+        out_m64[index] = mask;
+      }
+      pos += __popc(bits);
+    }
+    return;
+  }
 
   for (int base = 0; base < HASH_CAP; base += 256) {
     const int slot = base + tid;

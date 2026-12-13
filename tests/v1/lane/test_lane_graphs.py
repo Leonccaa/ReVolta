@@ -155,6 +155,21 @@ def test_forward_context_of_lane_forwards(tier_mode, tokens, mode, prefill_captu
     assert ctx.additional_kwargs.get("prefill_capture", False) is prefill_capture
 
 
+def test_restricted_graph_has_a_distinct_key():
+    runner = object.__new__(PrefillLaneRunner)
+    runner.graph_sizes = frozenset([8160])
+    runner.full_tier_mode = PW
+    keys = []
+    for restricted in (False, True, False):
+        runner.restricted_graph = restricted
+        ctx = _context(8160)
+        runner._prepare_forward_context(ctx)
+        assert ctx.cudagraph_runtime_mode == PW
+        assert ctx.additional_kwargs["qsa_has_prefill"]
+        keys.append(ctx.batch_descriptor)
+    assert keys[0] == keys[2] != keys[1]
+
+
 def test_full_tier_forwards_take_the_sp_view_at_any_size():
     runner = object.__new__(PrefillLaneRunner)
     runner._hc_sp_enabled = True
@@ -195,29 +210,34 @@ class _Stream:
         pass
 
 
-def test_jobs_run_graphs_on_the_full_tier_only(monkeypatch):
-    # Idle, then a decode arrives, then it is gone.
-    loads = [0, 1, 0, 0]
+@pytest.mark.parametrize("shared", [False, True])
+def test_jobs_select_only_captured_tiers_and_sizes(monkeypatch, shared):
+    # A second decode moves the same shape to a tier with no graphs.
+    loads = [0, 1, 2, 0, 1] if shared else [0, 1, 0, 0]
     tiers = [
         SimpleNamespace(sms=80, stream=_Stream()),
         SimpleNamespace(sms=48, stream=_Stream()),
+        SimpleNamespace(sms=32, stream=_Stream()),
     ]
     lane = object.__new__(PrefillLane)
     lane.tiers = tiers
     lane._comm_timer = None
     lane.scope = SimpleNamespace(stream=tiers[0].stream)
-    lane.chunk_limit, lane.full_chunk_limit = 2144, 8192
+    lane.full_chunk_limit = 8192
+    lane.chunk_limit = 8192 if shared else 2144
+    if shared:
+        lane.restricted_graph_size = 7504
     lane.main_load = loads[0]
     seen = []
 
     def run_chunk(new_req, lo, hi):
-        seen.append((hi - lo, lane.runner.full_tier_mode))
+        seen.append((hi - lo, lane.runner.full_tier_mode, lane.runner.restricted_graph))
         lane.main_load = loads[min(len(seen), len(loads) - 1)]
 
     lane.runner = SimpleNamespace(
         host_history=None,
         state_block_size=1072,
-        graph_sizes=frozenset(full_tier_chunk_sizes(8192, 2144, 1072)),
+        graph_sizes=frozenset(full_tier_chunk_sizes(8192, lane.chunk_limit, 1072)),
         full_tier_mode=None,
         run_chunk=run_chunk,
         enter_job=lambda job_id, hot_ids: None,
@@ -233,11 +253,25 @@ def test_jobs_run_graphs_on_the_full_tier_only(monkeypatch):
     job = LaneJob(
         job_id=0,
         new_req=SimpleNamespace(req_id="L", num_computed_tokens=0),
-        end=1072 * 17,
+        end=1072 * (29 if shared else 17),
     )
     for _ in lane._run_job(job):
         pass
-    assert seen == [(7504, PW), (2144, None), (7504, PW), (1072, PW)]
+    if shared:
+        assert seen == [
+            (7504, PW, False),
+            (7504, PW, True),
+            (7504, None, False),
+            (7504, PW, False),
+            (1072, None, False),
+        ]
+    else:
+        assert seen == [
+            (7504, PW, False),
+            (2144, None, False),
+            (7504, PW, False),
+            (1072, PW, False),
+        ]
 
 
 @pytest.mark.parametrize("replay_peak_mib, ready", [(1000, True), (1100, False)])
@@ -419,3 +453,72 @@ def test_lane_shutdown_frees_its_graphs(monkeypatch):
     lane.shutdown()
     assert order[0] == "join"
     assert sorted(order[1:]) == [("clear", 0), ("clear", 1)]
+
+
+@pytest.mark.parametrize("live", [None, "full", "restricted"])
+def test_shared_graph_capture_checks_transient_storage(monkeypatch, live):
+    from vllm.v1.lane import graph_pool
+
+    events = []
+    lane = object.__new__(PrefillLane)
+    lane.tiers = [SimpleNamespace(sms=n, stream=_Stream()) for n in (80, 48)]
+    lane.shared_pool = object()
+
+    def warm(n, profile):
+        events.append(("warm", n))
+        return 10
+
+    def run_graphs(n):
+        events.append(("graph", lane.runner.restricted_graph))
+        return 20
+
+    lane.runner = SimpleNamespace(
+        restricted_graph=False, _warmup_chunk=warm, run_graphs=run_graphs
+    )
+    checked = iter(["full", "restricted"])
+    monkeypatch.setattr(
+        graph_pool, "pool_has_live_blocks", lambda pool: next(checked) == live
+    )
+    monkeypatch.setattr(prefill, "_any_rank", bool)
+    monkeypatch.setattr(ps, "set_tp_lane_concurrent", events.append)
+    monkeypatch.setattr(torch.cuda, "stream", lambda stream: contextlib.nullcontext())
+    if live:
+        with pytest.raises(RuntimeError, match="survived the chunk"):
+            lane._capture_restricted(8160)
+    else:
+        assert lane._capture_restricted(8160) == 20
+    assert not lane.runner.restricted_graph
+    if live == "full":
+        assert not events
+    else:
+        assert events == [False, ("warm", 8160), ("graph", True), ("graph", True), True]
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+def test_shared_graph_pool_aliases_only_lane_scratch():
+    from vllm.v1.lane import graph_pool, partition
+
+    device = torch.device("cuda", torch.accelerator.current_device_index())
+    ok, reason = partition.partition_status(
+        torch.cuda.get_device_capability(device), partition.driver_version()
+    )
+    if not ok:
+        pytest.skip(reason)
+    full = partition.full_partition(device, 0).stream
+    part = partition.create_partition(device, 48).stream
+    size = 40 * MiB
+    pool = graph_pool.shared_graph_pool(full, part, size)
+    with torch.cuda.use_mem_pool(pool):
+        with torch.cuda.stream(full):
+            a = torch.full((size,), 3, device=device, dtype=torch.uint8)
+        full.synchronize()
+        with torch.cuda.stream(part):
+            b = torch.empty_like(a)
+            assert a.data_ptr() != b.data_ptr()
+            assert b[0].item() == b[-1].item() == 3
+            b.fill_(4)
+        part.synchronize()
+        assert a[0].item() == a[-1].item() == 4
+        assert graph_pool.pool_has_live_blocks(pool)
+        del a, b
+    assert not graph_pool.pool_has_live_blocks(pool)

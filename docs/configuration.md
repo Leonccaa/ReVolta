@@ -193,6 +193,10 @@ With DFlash2 the profile also turns off the single-request verifier tail graphs.
 
 If the startup log shows `CUDA graphs took … more than the reserve the KV cache was sized with`, set `VLLM_V2_CUDAGRAPH_MEM_MIB` to at least the value in the message, or lower `--gpu-memory-utilization`. Otherwise the KV cache uses memory that the graphs need, and a large mixed step can run out of GPU memory. A reserve that is too high wastes KV capacity.
 
+### Prefill lane graph storage
+
+`--prefill-lane-config` accepts the experimental boolean `enable_shared_graph_pool` (default `false`, unreleased). With `cuda_graphs` enabled, the [prefill lane](prefill-lane.md) can also capture its largest full-tier shape on the first restricted tier if the shape fits that tier and uses sequence parallelism. The two streams run one chunk at a time and share physical pages for scratch space. Graph instances and allocations beyond the shared block still consume device memory. Compare the startup log's graph reserve, retained memory and available KV capacity before enabling this option. It requires a build with the CUDA allocator extension and the native PyTorch CUDA allocator.
+
 ### Multimodal input
 
 | Option | Type | Reference value | Default on V100 | Since | Status | Effect and trade-offs |

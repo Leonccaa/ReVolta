@@ -190,6 +190,13 @@ class PrefillLaneConfig:
     the same; on four PCIe V100s, where the lane waits on the GPU rather than on
     kernel launches, 0.09 s (1%)."""
 
+    enable_shared_graph_pool: bool = False
+    """With cuda_graphs, also capture the largest full-tier chunk on the
+    first restricted tier when it fits there and uses sequence parallelism.
+    The two streams reuse physical memory for graph temporaries. Graph
+    instances and allocations beyond that block still cost memory. Experimental,
+    requires the native PyTorch CUDA allocator and CUDA virtual memory."""
+
     max_jobs: int | None = Field(default=None, ge=1)
     """Lane jobs in flight at the same time; the lane takes turns between
     them one forward at a time, so a short prompt does not wait for a long one

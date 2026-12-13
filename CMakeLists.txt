@@ -281,6 +281,7 @@ if(VLLM_GPU_LANG STREQUAL "CUDA" OR VLLM_GPU_LANG STREQUAL "HIP")
   if(VLLM_GPU_LANG STREQUAL "CUDA")
     # link against cuda driver library
     list(APPEND CUMEM_LIBS CUDA::cuda_driver)
+    list(APPEND VLLM_CUMEM_EXT_SRC "csrc/lane_graph_pool.cpp")
   else()
     # link against rocm driver library. Prefer an absolute path to
     # libamdhip64.so inside ${ROCM_PATH}/lib if available, otherwise fall

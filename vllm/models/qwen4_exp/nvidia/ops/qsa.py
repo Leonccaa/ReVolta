@@ -4390,7 +4390,6 @@ def qsa_sparse_paged_attention(
                 masks,
                 g_lens,
                 int(k_cache.shape[1]),
-                int(pages_per_blk),
                 int(k_cache.shape[0]),
                 int(q_group),
                 use_small_hash,

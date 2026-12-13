@@ -19,6 +19,8 @@ if TYPE_CHECKING:
     VLLM_PROMPT_LOGPROBS_MAX_OUTPUT_BYTES: int = 64 * 1024 * 1024
     VLLM_SM70_DEBUG: set[str] = set()
     VLLM_SM70_E4M3_LONG_ATTENTION: str | None = None
+    VLLM_SM70_HMX8_CE_ALLREDUCE: bool = False
+    VLLM_SM70_HMX8_CE_MIN_BYTES: int = 512 * 1024
     VLLM_CPU_CI_ENV: str | None = None
     VLLM_CPU_SIM_MULTI_NUMA: str | None = None
     VLLM_CUTLASS_SRC_DIR: str | None = None
@@ -7768,6 +7770,34 @@ environment_variables: dict[str, Callable[[], Any]] = {
         category="experimental",
         declared_default="True",
         effective_default="True",
+        automatic_conditions=(),
+        acceleration_paths=("SM70 collectives",),
+        user_visible=False,
+    ),
+    "VLLM_SM70_HMX8_CE_ALLREDUCE": env_var(
+        lambda: bool(int(os.getenv("VLLM_SM70_HMX8_CE_ALLREDUCE", "0"))),
+        description=(
+            "Enable the opt-in SM70 H-MX8-CE Copy-Engine compressed FP16 "
+            "all-reduce for PCIe V100 TP2/TP4. Lossy: eager FP16 payloads of "
+            "at least VLLM_SM70_HMX8_CE_MIN_BYTES travel as 8-bit "
+            "block-scaled packets."
+        ),
+        category="experimental",
+        declared_default="False",
+        effective_default="False",
+        automatic_conditions=(),
+        acceleration_paths=("SM70 collectives",),
+        user_visible=False,
+    ),
+    "VLLM_SM70_HMX8_CE_MIN_BYTES": env_var(
+        lambda: int(os.getenv("VLLM_SM70_HMX8_CE_MIN_BYTES", str(512 * 1024))),
+        description=(
+            "Minimum FP16 payload size in bytes routed to SM70 H-MX8-CE "
+            "all-reduce. Smaller payloads keep the other backends."
+        ),
+        category="experimental",
+        declared_default="524288",
+        effective_default="524288",
         automatic_conditions=(),
         acceleration_paths=("SM70 collectives",),
         user_visible=False,
@@ -19526,6 +19556,10 @@ def compile_factors(speculative_config: Any = None) -> dict[str, object]:
         "VLLM_SM70_IDLE_CLOCK_SECONDS",
         # Only the resolved physical mesh changes the traced HC graph.
         "VLLM_SM70_NVLINK_HC",
+        # Routes eager all-reduce payloads only; payloads issued during graph
+        # capture keep the other backends, so no compiled graph changes.
+        "VLLM_SM70_HMX8_CE_ALLREDUCE",
+        "VLLM_SM70_HMX8_CE_MIN_BYTES",
         # Scheduler/KV planning only; never changes compiled code.
         "VLLM_SM70_HOST_KV_STATIC_HOT_POOL",
         # Runtime branches inside opaque QSA ops; no traced graph change.

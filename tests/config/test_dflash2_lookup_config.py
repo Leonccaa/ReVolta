@@ -1042,18 +1042,16 @@ def test_native_engine_uses_existing_async_rules(
             async_scheduling=async_scheduling,
         ),
     )
-    if async_scheduling is True and (ladder or padded):
-        message = (
-            "ignores dflash_concurrency_drafts"
-            if ladder
-            else "disable_padded_drafter_batch"
-        )
-        with pytest.raises(ValueError, match=message):
+    if async_scheduling is True and padded:
+        with pytest.raises(ValueError, match="disable_padded_drafter_batch"):
             VllmConfig(**kwargs)
     else:
         config = VllmConfig(**kwargs)
+        # The legacy ladder maps to a draft-width schedule: synchronous by
+        # default, but an explicit --async-scheduling is kept.
         assert config.scheduler_config.async_scheduling is (
-            async_scheduling is not False and not ladder and not padded
+            async_scheduling is True
+            or (async_scheduling is None and not ladder and not padded)
         )
 
 

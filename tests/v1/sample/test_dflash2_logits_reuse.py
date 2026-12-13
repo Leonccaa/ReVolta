@@ -116,7 +116,7 @@ def test_local_window_ties_and_value_bits():
 
 
 @pytest.mark.parametrize("tp", [1, 2, 4])
-@pytest.mark.parametrize("window", [21, 64])
+@pytest.mark.parametrize("window", [21, 24, 64])
 @pytest.mark.parametrize(
     "device",
     [
@@ -194,8 +194,12 @@ def test_target_window_matches_full_vocab_order(monkeypatch, tp, window, device)
     os.environ.get("TRITON_INTERPRET") != "1", reason="CPU Triton interpreter required"
 )
 @pytest.mark.parametrize("gather_rank", [False, True])
-def test_cutoff_fallback_records_completed_projection_on_every_rank(
-    monkeypatch, gather_rank
+@pytest.mark.parametrize(
+    "temperature, tied_until, width, needs_dense",
+    [(0.7, 23, 24, False), (0.7, 24, 24, True), (1.0, 24, 21, False)],
+)
+def test_single_request_cutoff_on_every_rank(
+    monkeypatch, gather_rank, temperature, tied_until, width, needs_dense
 ):
     class Speculator:
         def get_sparse_draft_logits(self):
@@ -211,20 +215,29 @@ def test_cutoff_fallback_records_completed_projection_on_every_rank(
     )
     logits = torch.randn(8, 64) if gather_rank else None
     fallback = Mock(return_value=logits)
-    # The temperature transform can flatten adjacent scores in the probe.
-    probe = torch.ones(8, 21)
+    # A tie in a single row can trigger fallback for the entire request.
+    scores = torch.arange(64, 0, -1, dtype=torch.float32).repeat(8, 1)
+    scores[3, 19:tied_until] = scores[3, 19].item()
+
+    def probe(_, k):
+        assert k == width
+        return torch.arange(k).expand(8, -1), scores[:, :k], fallback
+
+    compact = Mock(return_value=(torch.zeros(1, 8), torch.tensor([1])))
+    monkeypatch.setattr(
+        sparse_rejection, "dflash2_sparse_topk_rejection_sample", compact
+    )
     model = SimpleNamespace(
         get_topk_tokens_and_logits=Mock(side_effect=AssertionError("legacy call")),
-        get_topk_tokens_and_logits_with_fallback=lambda *args: (
-            torch.arange(21).expand(8, -1),
-            probe,
-            fallback,
-        ),
+        get_topk_tokens_and_logits_with_fallback=probe,
     )
     states = SimpleNamespace(
         vocab_size=64,
-        temperature=SimpleNamespace(np=np.array([0.7]), gpu=torch.tensor([0.7])),
-        top_p=SimpleNamespace(np=np.array([0.8])),
+        temperature=SimpleNamespace(
+            np=np.array([temperature]), gpu=torch.tensor([temperature])
+        ),
+        top_p=SimpleNamespace(gpu=torch.tensor([0.8])),
+        seeds=SimpleNamespace(gpu=torch.tensor([42])),
     )
     states.apply_temperature = lambda x, mapping, idx: SamplingStates.apply_temperature(
         states, x, mapping, idx
@@ -232,6 +245,11 @@ def test_cutoff_fallback_records_completed_projection_on_every_rank(
     batch = SimpleNamespace(
         has_structured_output_reqs=False,
         num_reqs=1,
+        num_tokens=8,
+        positions=torch.arange(8),
+        input_ids=torch.arange(8),
+        idx_mapping=torch.tensor([0]),
+        cu_num_logits=torch.tensor([0, 8]),
         idx_mapping_np=np.array([0]),
         is_prefilling_np=np.zeros(1, dtype=bool),
         cu_num_logits_np=np.array([0, 8]),
@@ -241,13 +259,24 @@ def test_cutoff_fallback_records_completed_projection_on_every_rank(
         model,
         Speculator(),
         SimpleNamespace(
-            sampler=SimpleNamespace(sampling_states=states, reasoning_eos=None),
+            sampler=SimpleNamespace(
+                sampling_states=states, reasoning_eos=None, use_fp64_gumbel=False
+            ),
+            num_speculative_steps=7,
             compact_window=64,
         ),
         SimpleNamespace(device=SimpleNamespace(type="cuda")),
         batch,
         None,
     )
-    assert isinstance(result, sparse_rejection.DFlash2LogitsFallback)
-    assert result.logits is logits
-    fallback.assert_called_once()
+    if needs_dense:
+        compact.assert_not_called()
+        assert isinstance(result, sparse_rejection.DFlash2LogitsFallback)
+        assert result.logits is logits
+        fallback.assert_called_once()
+    else:
+        fallback.assert_not_called()
+        compact.assert_called_once()
+        ids, values = compact.call_args.args[:2]
+        torch.testing.assert_close(ids, torch.arange(20).expand(8, -1))
+        torch.testing.assert_close(values, scores[:, :20] / temperature)

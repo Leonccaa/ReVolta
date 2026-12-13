@@ -195,11 +195,11 @@ def test_target_window_matches_full_vocab_order(monkeypatch, tp, window, device)
 )
 @pytest.mark.parametrize("gather_rank", [False, True])
 @pytest.mark.parametrize(
-    "temperature, tied_until, width, needs_dense",
-    [(0.7, 23, 24, False), (0.7, 24, 24, True), (1.0, 24, 21, False)],
+    "temperature, width, needs_dense",
+    [(1.6, 24, False), (0.7, 24, True), (1.0, 21, False)],
 )
 def test_single_request_cutoff_on_every_rank(
-    monkeypatch, gather_rank, temperature, tied_until, width, needs_dense
+    monkeypatch, gather_rank, temperature, width, needs_dense
 ):
     class Speculator:
         def get_sparse_draft_logits(self):
@@ -213,15 +213,24 @@ def test_single_request_cutoff_on_every_rank(
     monkeypatch.setattr(
         sparse_rejection, "_supports_sparse_sampling_contract", lambda *args: True
     )
-    logits = torch.randn(8, 64) if gather_rank else None
+    vocab_size = 32768
+    logits = torch.randn(8, vocab_size) if gather_rank else None
     fallback = Mock(return_value=logits)
-    # A tie in a single row can trigger fallback for the entire request.
-    scores = torch.arange(64, 0, -1, dtype=torch.float32).repeat(8, 1)
-    scores[3, 19:tied_until] = scores[3, 19].item()
+    probe_ids = torch.arange(24).repeat(8, 1)
+    scores = torch.arange(24, 0, -1, dtype=torch.float32).repeat(8, 1)
+    expected_ids = probe_ids[:, :20].clone()
+    if temperature == 1.6:
+        # Only scaling ties ranks 20-23. ID 1000 must displace ID 2000.
+        probe_ids[3, 19:23] = torch.tensor([2000, 1000, 1001, 1002])
+        scores[3, 19] = 1.600000262260437
+        scores[3, 20:23] = 1.6000001430511475
+        expected_ids[3, 19] = 1000
+    else:
+        scores[3, 19:] = scores[3, 19].item()
 
     def probe(_, k):
         assert k == width
-        return torch.arange(k).expand(8, -1), scores[:, :k], fallback
+        return probe_ids[:, :k], scores[:, :k], fallback
 
     compact = Mock(return_value=(torch.zeros(1, 8), torch.tensor([1])))
     monkeypatch.setattr(
@@ -232,7 +241,7 @@ def test_single_request_cutoff_on_every_rank(
         get_topk_tokens_and_logits_with_fallback=probe,
     )
     states = SimpleNamespace(
-        vocab_size=64,
+        vocab_size=vocab_size,
         temperature=SimpleNamespace(
             np=np.array([temperature]), gpu=torch.tensor([temperature])
         ),
@@ -278,5 +287,5 @@ def test_single_request_cutoff_on_every_rank(
         fallback.assert_not_called()
         compact.assert_called_once()
         ids, values = compact.call_args.args[:2]
-        torch.testing.assert_close(ids, torch.arange(20).expand(8, -1))
+        torch.testing.assert_close(ids, expected_ids)
         torch.testing.assert_close(values, scores[:, :20] / temperature)

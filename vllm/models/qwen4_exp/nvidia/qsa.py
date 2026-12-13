@@ -291,6 +291,31 @@ class Qwen4ExpQSAFlashAttentionImpl(FlashAttentionImpl):
 
     supports_dcp: bool = True
     supports_pcp: bool = False
+    def _get_nvfp4_views(self, kv_cache: torch.Tensor):
+        from vllm.v1.attention.kv_codecs import split_planar_nvfp4_kv_cache
+
+        key = (kv_cache.untyped_storage().data_ptr(), kv_cache.storage_offset())
+        if getattr(self, "_nvfp4_cache_key", None) != key or getattr(
+            self, "_nvfp4_views", None
+        ) is None:
+            self._nvfp4_views = split_planar_nvfp4_kv_cache(kv_cache, self.head_size)
+            self._nvfp4_cache_key = key
+        return self._nvfp4_views
+
+    def do_kv_cache_update(self, layer, key, value, kv_cache, slot_mapping) -> None:
+        if self.kv_cache_dtype == "nvfp4":
+            from .ops.qsa_shared_key import load_operator
+
+            load_operator()
+            kd, vd, ks, vs = self._get_nvfp4_views(kv_cache)
+            k_gs = float(getattr(layer, "_k_scale_float", 1.0))
+            v_gs = float(getattr(layer, "_v_scale_float", 1.0))
+            torch.ops.vllm_sm70_qsa_indexer.quantize_cache_planar_nvfp4_sm70(
+                key, value, kd, vd, ks, vs, slot_mapping, k_gs, v_gs
+            )
+            return
+        super().do_kv_cache_update(layer, key, value, kv_cache, slot_mapping)
+
 
     def __init__(self, *args, **kwargs) -> None:
         super().__init__(*args, **kwargs)

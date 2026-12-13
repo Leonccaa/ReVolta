@@ -205,6 +205,7 @@ class PrefillLaneScheduler:
         self.store_metrics: StoreMetrics | None = None
         self._next_job_id = 0
         self._pending: list[LaneJob] = []
+        self.main_idle = True
         self._last_step_at: float | None = None
         # The main path's periodic state checkpoint interval in align mode
         # (prefix_cache_retention_interval; set by the scheduler). The lane
@@ -606,9 +607,8 @@ class PrefillLaneScheduler:
         jobs, self._pending = self._pending, []
         return jobs
 
-    def update(self, report: LaneReport | None) -> list[Request]:
-        """Apply the reports every rank has made. Returns the aborted requests
-        whose blocks can be freed now."""
+    def record_main_step(self) -> None:
+        """Count one main step independently of lane completion."""
         now = time.monotonic()
         if self._last_step_at is not None:
             step_time = now - self._last_step_at
@@ -617,8 +617,12 @@ class PrefillLaneScheduler:
                     state.decode_steps += 1
                     state.decode_time += step_time
         self._last_step_at = now if self.jobs else None
+
+    def update(self, report: LaneReport | None) -> list[Request]:
+        """Settle a group report and return aborted requests safe to free."""
         if not report:
             return []
+        now = time.monotonic()
         if report.failed:
             if self._stopping:
                 # The engine is already stopping on an earlier failure (these
@@ -765,7 +769,7 @@ class PrefillLaneScheduler:
 
 
 class LaneReportAggregator:
-    """Merges the workers' lane reports onto the output the scheduler gets.
+    """Merge rank reports for direct delivery or an ordered main output.
 
     A job is reported to the scheduler as finished once every rank has
     reported it, and as failed as soon as one rank has: that stops the engine,
@@ -785,31 +789,33 @@ class LaneReportAggregator:
         self, outputs: list[ModelRunnerOutput | None], output_rank: int = 0
     ) -> ModelRunnerOutput | None:
         for output in outputs:
-            report = output.lane_report if output is not None else None
-            if not report:
-                continue
-            if report.replica_write_hashes is not None:
-                if self._hashes is None:
-                    self._hashes = {}
-                for job_id, hashes in report.replica_write_hashes.items():
-                    self._hashes.setdefault(job_id, {}).update(hashes)
-                self._ready.replica_write_dropped += report.replica_write_dropped
-            for job_id in report.finished:
-                self._count(job_id, failed=False)
-            for job_id in report.failed:
-                self._count(job_id, failed=True)
+            if output is not None and output.lane_report:
+                self.add(output.lane_report)
         output = outputs[output_rank]
-        if output is None:
-            return None
-        output.lane_report = self._ready or None
-        if self._ready:
-            self._ready = LaneReport()
+        if output is not None:
+            output.lane_report = self.take_ready()
         return output
 
-    def _count(self, job_id: int, failed: bool) -> None:
-        if failed:
-            self._ready.failed.add(job_id)
-            return
+    def add(self, report: LaneReport) -> None:
+        """Collect one rank without waiting for a main output."""
+        if report.replica_write_hashes is not None:
+            if self._hashes is None:
+                self._hashes = {}
+            for job_id, hashes in report.replica_write_hashes.items():
+                self._hashes.setdefault(job_id, {}).update(hashes)
+            self._ready.replica_write_dropped += report.replica_write_dropped
+        self._ready.failed.update(report.failed)
+        for job_id in report.finished:
+            self._finish(job_id)
+
+    def take_ready(self) -> LaneReport | None:
+        if not self._ready:
+            return None
+        report, self._ready = self._ready, LaneReport()
+        return report
+
+    def _finish(self, job_id: int) -> None:
+        # Each rank has a single consumer, either its pipe or the main output.
         remaining = self._remaining.get(job_id, self.world_size) - 1
         if remaining:
             self._remaining[job_id] = remaining

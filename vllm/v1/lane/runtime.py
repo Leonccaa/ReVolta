@@ -70,6 +70,9 @@ class LaneRuntime:
         self._workspace_manager = workspace_manager
         self._queue: queue.SimpleQueue[tuple[Any, ...] | None] = queue.SimpleQueue()
         self._cond = threading.Condition()
+        # Installed before serving. Called on the lane thread after publication,
+        # outside the condition so the consumer can take the report.
+        self.on_completion: Callable[[], None] | None = None
         self._num_pending = 0
         self._finished: set[int] = set()
         self._failed: set[int] = set()
@@ -263,3 +266,5 @@ class LaneRuntime:
             self._num_pending -= 1
             (self._finished if error is None else self._failed).add(job.job_id)
             self._cond.notify_all()
+        if self.on_completion is not None:
+            self.on_completion()

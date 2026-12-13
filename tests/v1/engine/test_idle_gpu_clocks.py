@@ -102,6 +102,7 @@ def engine(monkeypatch, request, core_type):
     core.scheduler.has_requests.return_value = False
     core.scheduler.get_idle_stats.return_value = (None, None)
     core.scheduler.get_kv_connector.return_value = None
+    core.scheduler.get_ec_connector.return_value = None
     core.engines_running = False
     core.batch_queue = deque()
     core.shutdown_state = EngineShutdownState.RUNNING
@@ -395,6 +396,15 @@ def test_inflight_batch_prevents_lock(engine):
     engine.core._process_input_queue()
     assert not engine.locked
     assert engine.sync.call_count == 4
+
+
+def test_waiting_for_lane_does_not_arm_idle_clocks(engine):
+    core = engine.core
+    assert core.start_idle_clocks(2) is not None
+    core.scheduler.has_requests.return_value = True
+    assert core._idle_clock_wait_timeout(None) is None
+    assert core._idle_gpu_clocks.deadline is None
+    engine.sync.assert_not_called()
 
 
 def test_failed_gpu_drain_prevents_lock(engine):

@@ -81,7 +81,9 @@ def _make_mq_ready_executor(monkeypatch, context, world_size):
         _api_process_count=1,
     )
     executor.vllm_config = SimpleNamespace(
-        parallel_config=executor.parallel_config, kv_transfer_config=None
+        parallel_config=executor.parallel_config,
+        kv_transfer_config=None,
+        prefill_lane_config=SimpleNamespace(enabled=False),
     )
     return executor
 

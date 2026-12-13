@@ -133,6 +133,7 @@ class Worker(WorkerBase):
     _prefill_lane: Any | None = None
     _lane_rejected: frozenset[int] = frozenset()
     _lane_held_bytes = 0
+    _lane_report_sender: Callable | None = None
     # check_lane_peer_access's answer, asked in init_device (None: not asked).
     _lane_peer_access: tuple[bool, bool | None] | None = None
 
@@ -1582,6 +1583,14 @@ class Worker(WorkerBase):
         speculator = getattr(self.model_runner, "speculator", None)
         return speculator is not None and speculator.supports_mm_inputs
 
+    def enable_lane_reports(self, send: Callable | None = None) -> None:
+        """Switch the sole consumer from main outputs to the lane thread."""
+        lane = self._prefill_lane
+        assert lane is not None
+        sender = send or self._lane_report_sender
+        assert sender is not None
+        lane.runtime.on_completion = lambda: sender(lane.take_report(idle=False))
+
     def _submit_lane_jobs(self, jobs) -> None:
         if self._prefill_lane is None:
             logger.warning(
@@ -1597,6 +1606,8 @@ class Worker(WorkerBase):
         from vllm.v1.lane.jobs import LaneReport
 
         if self._prefill_lane is not None:
+            if self._prefill_lane.runtime.on_completion is not None:
+                return output
             report = self._prefill_lane.take_report(idle)
         else:
             report = LaneReport()

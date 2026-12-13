@@ -959,6 +959,18 @@ class ECCPUScheduler:
     def has_pending_push_work(self) -> bool:
         return bool(self._load_acks) or self._has_transfers()
 
+    def has_pending_pause_work(self) -> bool:
+        """Unlike has_pending_push_work, exclude pins held until resume.
+
+        Only a pause freezes running requests while checking for idle.
+        Count each ready entry once, even when resident and pinned by
+        several requests. Saves are not ready, and loads have separate acks.
+        """
+        if self._nixl_enabled:
+            return self.has_pending_push_work()
+        held = set(self._resident).union(*self._request_pins.values())
+        return bool(self._load_acks) or self._cache.num_held_entries() > len(held)
+
     def needs_idle_poll(self) -> bool:
         # Only an engine tick drains new requests from remote consumers.
         return self._nixl_enabled and self._is_producer

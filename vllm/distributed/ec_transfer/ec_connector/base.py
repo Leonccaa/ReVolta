@@ -393,6 +393,10 @@ class ECConnectorBase(ABC):
         """
         return False
 
+    def has_pending_pause_work(self) -> bool:
+        """Transfers that must finish before a scheduler pause can complete."""
+        return self.has_pending_push_work()
+
     def needs_idle_poll(self) -> bool:
         """Whether an idle, serving engine needs to poll for new EC work."""
         return False

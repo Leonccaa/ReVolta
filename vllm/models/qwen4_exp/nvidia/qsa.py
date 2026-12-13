@@ -385,6 +385,7 @@ class Qwen4ExpQSAFlashAttentionImpl(FlashAttentionImpl):
             # split the planar views directly (same helper the write path uses).
             from vllm.v1.attention.kv_codecs import split_planar_nvfp4_kv_cache
 
+            codec = resolve_kv_codec("nvfp4")
             key_cache, value_cache, k_scale_cache, v_scale_cache = (
                 split_planar_nvfp4_kv_cache(kv_cache, self.head_size)
             )
@@ -416,7 +417,10 @@ class Qwen4ExpQSAFlashAttentionImpl(FlashAttentionImpl):
             value_cache = canonicalize_singleton_dim_strides(value_cache)
         if query.dtype not in (torch.float16, torch.bfloat16):
             raise NotImplementedError("Qwen4Exp QSA requires FP16/BF16 queries")
-        if codec.element_dtype == torch.float8_e4m3fn:
+        if self.kv_cache_dtype == "nvfp4":
+            if key_cache.dtype != torch.uint8 or value_cache.dtype != torch.uint8:
+                raise RuntimeError("Qwen4Exp QSA NVFP4 cache must use uint8 storage")
+        elif codec.element_dtype == torch.float8_e4m3fn:
             if key_cache.dtype != torch.uint8 or value_cache.dtype != torch.uint8:
                 raise RuntimeError("Qwen4Exp QSA E4M3 cache must use uint8 storage")
         elif self.kv_cache_dtype == "int8":

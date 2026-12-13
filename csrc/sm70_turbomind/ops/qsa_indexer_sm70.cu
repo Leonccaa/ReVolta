@@ -404,6 +404,75 @@ void mqa_batched_decode_out(torch::Tensor scores, torch::Tensor visible,
          compress);
   C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
+
+// --- NVFP4 KV port (P1.2a): FP8 indexer key gather, from 1cat v161 ---
+__global__ __launch_bounds__(128, 4) void gather_fp8_indexer_keys_sm70_kernel(
+    const uint8_t* __restrict__ k_cache,     // [num_pages, page_size, 1, 128]
+    const int32_t* __restrict__ page_table,  // [page_table_width]
+    half* __restrict__ keys_out,             // [columns, 128]
+    uint8_t* __restrict__ valid_out,         // [columns]
+    int64_t sb_page, int64_t sb_tok, int num_pages, int page_size,
+    int page_table_width, int columns, float k_scale_x256) {
+  const int col = blockIdx.x * 8 + (threadIdx.x >> 4);
+  const int sub16 = threadIdx.x & 15;
+  if (col >= columns) return;
+
+  const int lpage = col / page_size;
+  const int poff = col % page_size;
+  int ppage = -1;
+  if (lpage < page_table_width) {
+    ppage = __ldg(page_table + lpage);
+  }
+  const bool ok = (ppage >= 0 && ppage < num_pages);
+  if (sub16 == 0) {
+    valid_out[col] = ok ? uint8_t{1} : uint8_t{0};
+  }
+  uint4 out_u4 = make_uint4(0, 0, 0, 0);
+  if (ok) {
+    const uint64_t raw8 = __ldg(reinterpret_cast<const uint64_t*>(
+        k_cache + static_cast<int64_t>(ppage) * sb_page +
+        static_cast<int64_t>(poff) * sb_tok + sub16 * 8));
+    half* h = reinterpret_cast<half*>(&out_u4);
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+      const uint32_t c = (raw8 >> (j * 8)) & 0xffu;
+      const uint32_t mag = c & 0x7fu;
+      const uint16_t hbits =
+          (mag == 0x7fu)
+              ? uint16_t{0}
+              : static_cast<uint16_t>(((c & 0x80u) << 8) | (mag << 7));
+      h[j] =
+          __float2half_rn(__half2float(__ushort_as_half(hbits)) * k_scale_x256);
+    }
+  }
+  *reinterpret_cast<uint4*>(keys_out + static_cast<int64_t>(col) * 128 +
+                            sub16 * 8) = out_u4;
+}
+
+void gather_fp8_indexer_keys_sm70_out(torch::Tensor k_cache,
+                                      torch::Tensor page_table_row,
+                                      torch::Tensor keys_fp16_out,
+                                      torch::Tensor valid_out, double k_scale) {
+  const c10::cuda::CUDAGuard guard(k_cache.device());
+  const int columns = static_cast<int>(keys_fp16_out.size(0));
+  if (columns <= 0) return;
+  TORCH_CHECK(k_cache.is_cuda() && k_cache.dim() == 4 &&
+              k_cache.size(3) == 128);
+  TORCH_CHECK(keys_fp16_out.dtype() == torch::kHalf &&
+              keys_fp16_out.is_contiguous() && keys_fp16_out.size(1) == 128);
+  TORCH_CHECK(valid_out.dtype() == torch::kUInt8 && valid_out.is_contiguous());
+  const float k_scale_x256 = static_cast<float>(k_scale * 256.0);
+  const int grid = (columns + 7) / 8;
+  gather_fp8_indexer_keys_sm70_kernel<<<grid, 128, 0,
+                                        at::cuda::getCurrentCUDAStream()>>>(
+      reinterpret_cast<const uint8_t*>(k_cache.data_ptr()),
+      page_table_row.data_ptr<int32_t>(),
+      reinterpret_cast<half*>(keys_fp16_out.data_ptr<at::Half>()),
+      valid_out.data_ptr<uint8_t>(), k_cache.stride(0), k_cache.stride(1),
+      static_cast<int>(k_cache.size(0)), static_cast<int>(k_cache.size(1)),
+      static_cast<int>(page_table_row.size(0)), columns, k_scale_x256);
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
 }  // namespace
 TORCH_LIBRARY(vllm_sm70_qsa_indexer, m) {
   m.def(
@@ -416,5 +485,10 @@ TORCH_LIBRARY(vllm_sm70_qsa_indexer, m) {
       "Tensor cache, Tensor table, Tensor starts, Tensor positions, "
       "Tensor lengths, float divisor, int compress) -> ()");
   m.impl("run_batched_decode", torch::kCUDA, &mqa_batched_decode_out);
+  m.def(
+      "gather_fp8_indexer_keys_sm70(Tensor k_cache, Tensor page_table_row, "
+      "Tensor(a!) keys_fp16_out, Tensor(b!) valid_out, float k_scale) -> ()");
+  m.impl("gather_fp8_indexer_keys_sm70", torch::kCUDA,
+         &gather_fp8_indexer_keys_sm70_out);
 }
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {}

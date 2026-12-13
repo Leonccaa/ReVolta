@@ -716,7 +716,9 @@ class PrefillLaneRunner(GPUModelRunner):
 
         A lane chunk is pure prefill. Once it reaches the SP threshold it
         always runs the sharded view, so size the plain model at its own
-        upper bound. With graphs even the smallest chunk uses the SP view.
+        upper bound. Before KV allocation the eager threshold covers tiers
+        that may first run later. When warming the full tier for capture,
+        even the smallest chunk uses the SP view.
         """
         peak = self._warmup_chunk(num_tokens, profile)
         sp_min = self.hc_sp_min_tokens
@@ -1313,15 +1315,10 @@ class PrefillLane:
                     self.activation_peak += self._encoder_overlap
                 else:
                     self._encoder_overlap = peak
-        # Memory profiling counts this peak (the lane's activations coexist
-        # with the main forward's), so the KV cache leaves it free. What the
-        # lane needs on top only appears once the KV cache exists: buffers
-        # bound to it and a larger peak of a forward with attention. Measured
-        # on V100 TP4/DCP2 Host KV (QFN NVFP4, 8192-token full-GPU chunks):
-        # 0.82 GiB peak here, 0.53 GiB more after the KV cache, of which the
-        # attention's workspaces (about 0.3 GiB) are now created before it,
-        # by reserve_buffers. With a fixed KV cache size the restricted tiers
-        # first run after it, so the estimate is the floor there too.
+        # The main and lane forwards can overlap. Profiling already leaves
+        # room for both. Reserve space for buffers bound to the KV cache and
+        # any extra peak with attention. With fixed KV, restricted streams
+        # first run after allocation, so keep the estimate as a floor.
         peak_mib = -(-self.activation_peak >> 20)
         estimate = max(512, peak_mib * 3 // 4)
         post_kv_reserve = (
@@ -1701,7 +1698,7 @@ class PrefillLane:
             # tier is in one only when it leaves SMs to the main path. With
             # graphs, every size to capture runs eager first, as the full
             # tier runs it (sequence-parallel view only, prefill semantics);
-            # the warm-up at the limit covers plain fallback when eager.
+            # eager tiers also warm the plain path below the SP threshold.
             block = runner.state_block_size
             full = self.tiers[0]
             sizes = sorted(runner.graph_sizes)

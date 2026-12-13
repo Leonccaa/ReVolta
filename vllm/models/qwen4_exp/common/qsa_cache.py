@@ -44,6 +44,7 @@ from vllm.v1.kv_cache_interface import (
     KVCacheSpec,
     MLAAttentionSpec,
 )
+from vllm.v1.lane.scope import in_lane
 
 logger = init_logger(__name__)
 
@@ -886,7 +887,16 @@ class QSAMetadataBuilder(AttentionMetadataBuilder[QSAForwardMetadata]):
             storage_block_size=self.storage_block_size,
             compress_ratio=self.compress_ratio,
             query_start_loc_cpu=common_attn_metadata.query_start_loc_cpu,
-            max_seq_len=_host_max_seq_len(common_attn_metadata),
+            # A dummy chunk has no prefix. Size the lane indexer's score
+            # tiles for the longest prefix without changing device visibility
+            # or the slots used by the attention kernels.
+            max_seq_len=(
+                common_attn_metadata.max_seq_len
+                if common_attn_metadata.is_dummy_batch
+                and self.compress_ratio != 1
+                and in_lane()
+                else _host_max_seq_len(common_attn_metadata)
+            ),
             seq_lens_cpu_upper_bound=getattr(
                 common_attn_metadata, "seq_lens_cpu_upper_bound", None
             ),

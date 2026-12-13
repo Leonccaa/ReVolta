@@ -569,3 +569,59 @@ def test_profiling_sees_the_warmups_after_the_capture_sizes_are_rounded(
     for width in widths:
         config.adjust_cudagraph_sizes_for_spec_decode(width, 4)
     assert config.uncaptured_warmup_sizes() == expected
+
+
+def test_the_lane_graph_managers_leave_the_main_capture_sizes(monkeypatch):
+    # A graph manager rounds the capture sizes of the config it is given to
+    # its query width (adjust_cudagraph_sizes_for_spec_decode). The lane's,
+    # at a width of its own (here 12 against the main path's 8), must not
+    # round the main path's: its warm-ups after the KV cache, and the reserve
+    # profiling made for them, read those.
+    from vllm.config.compilation import (
+        CompilationConfig,
+        CompilationMode,
+        CUDAGraphMode,
+    )
+    from vllm.v1.lane import prefill
+
+    config = CompilationConfig()
+    config.mode = CompilationMode.VLLM_COMPILE
+    config.cudagraph_mode = CUDAGraphMode.FULL_AND_PIECEWISE
+    config.cudagraph_capture_sizes = [12, 24, 36, 48, 60, 84]
+    config.max_cudagraph_capture_size = 84
+    config.compile_ranges_endpoints = [48, 8192]
+    config.compile_sizes = []
+    vllm_config = SimpleNamespace(compilation_config=config, speculative_config=None)
+    main = object.__new__(GPUModelRunner)
+    main.vllm_config = vllm_config
+    main.compilation_config = config
+    main.parallel_config = SimpleNamespace(tensor_parallel_size=1)
+    main.uniform_decode_query_len = main.decode_query_len = 12
+    main.speculator = None
+    main.kv_cache_config = SimpleNamespace(kv_cache_groups=[])
+    main.block_table_kwargs = {}
+    main.kv_caches = []
+    main.host_history = None
+    profiled = main._uncaptured_warmup_sizes()
+
+    def manager(vllm_config, device, mode, decode_query_len):
+        vllm_config.compilation_config.adjust_cudagraph_sizes_for_spec_decode(
+            decode_query_len, 1
+        )
+
+    monkeypatch.setattr(prefill, "ModelCudaGraphManager", manager)
+    monkeypatch.setattr(prefill, "init_attn_backend", lambda *a: ([], None, []))
+    monkeypatch.setattr(prefill, "BlockTables", lambda **kw: None)
+    lane = object.__new__(prefill.PrefillLaneRunner)
+    lane.main = main
+    lane.vllm_config = vllm_config
+    lane.compilation_config = config
+    lane.device = torch.device("cpu")
+    lane.decode_query_len = 8
+    lane.speculator = None
+    lane.cache_config = SimpleNamespace(mamba_cache_mode="none")
+    lane.init_kv_cache_from_main(LANE_CHUNK)
+    assert config.cudagraph_capture_sizes == [12, 24, 36, 48, 60, 84]
+    # The main path's own rounding at the KV cache's start, then the worker.
+    config.adjust_cudagraph_sizes_for_spec_decode(12, 1)
+    assert config.uncaptured_warmup_sizes() == profiled

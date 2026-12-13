@@ -1261,7 +1261,6 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         the graph managers, DFlash's after set_attn), which can drop the
         largest and leave a compile range to warm up. Read on a copy."""
         config = copy(self.compilation_config)
-        config.cudagraph_capture_sizes = list(config.cudagraph_capture_sizes or [])
         mode = config.cudagraph_mode or CUDAGraphMode.NONE
         widths = []
         if mode.decode_mode() == CUDAGraphMode.FULL:

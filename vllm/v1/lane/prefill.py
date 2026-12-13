@@ -28,6 +28,7 @@ same tier.
 
 from __future__ import annotations
 
+import copy
 import faulthandler
 import functools
 import os
@@ -597,8 +598,13 @@ class PrefillLaneRunner(GPUModelRunner):
             self.kv_cache_config, self.vllm_config, self.device
         )
         self.block_tables = BlockTables(device=self.device, **main.block_table_kwargs)
+        # Graph managers round the capture sizes of the config they are given
+        # to their query width: give them a copy, so that the main path's
+        # sizes, which its warm-ups and their reserve were sized from, stay.
+        graph_config = copy.copy(self.vllm_config)
+        graph_config.compilation_config = copy.copy(graph_config.compilation_config)
         self.cudagraph_manager = ModelCudaGraphManager(
-            self.vllm_config,
+            graph_config,
             self.device,
             CUDAGraphMode.NONE,
             decode_query_len=self.decode_query_len,
@@ -618,13 +624,13 @@ class PrefillLaneRunner(GPUModelRunner):
             assert isinstance(spec, EagleSpeculator)
             # EagleSpeculator.init_cudagraph_manager reads the global mode.
             spec.prefill_cudagraph_manager = PrefillEagleCudaGraphManager(
-                self.vllm_config,
+                graph_config,
                 self.device,
                 CUDAGraphMode.NONE,
                 self.num_speculative_steps + 1,
             )
             spec.decode_cudagraph_manager = DecodeEagleCudaGraphManager(
-                self.vllm_config, self.device, CUDAGraphMode.NONE, decode_query_len=1
+                graph_config, self.device, CUDAGraphMode.NONE, decode_query_len=1
             )
             spec.set_attn(self.model_state, self.kv_cache_config, self.block_tables)
         self.kv_caches = main.kv_caches

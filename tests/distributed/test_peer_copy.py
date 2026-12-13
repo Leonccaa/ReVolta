@@ -19,6 +19,7 @@ from vllm.distributed.device_communicators.peer_copy import (
     PeerCopyCommunicator,
     PeerCopyError,
 )
+from vllm.platforms import current_platform
 from vllm.utils.network_utils import get_open_port
 
 mp = multiprocessing.get_context("spawn")
@@ -384,8 +385,8 @@ def _group_coordinator_worker(rank: int, world_size: int, port: int) -> None:
 
 
 @pytest.mark.skipif(
-    torch.accelerator.device_count() == 1,
-    reason="rank 1 needs a second GPU when CUDA is visible",
+    current_platform.is_cuda_alike() and current_platform.device_count() < 2,
+    reason="rank 1 needs a second GPU on a CUDA platform",
 )
 def test_group_coordinator_uses_peer_copy_only():
     port = get_open_port()

@@ -640,6 +640,9 @@ def test_worker_escalation_uses_remaining_shutdown_budget(clock):
 
 
 def _receipt_worker_entry(ready, writer, mode):
+    # Imports are done once the child runs this; the parent times the
+    # receipt from here.
+    ready.send("started")
     entry = mp.WorkerProc.worker_main
 
     class Worker:
@@ -694,7 +697,9 @@ def test_real_worker_entry_reports_success_or_isolation(mode, tmp_path):
     ready_writer.close()
     state = reaping.ProcessRetirement(reader)
     try:
-        assert reader.poll(120)
+        assert ready.poll(120)
+        assert ready.recv() == "started"
+        assert reader.poll(20)
         assert state.observe()
         assert state.isolated is (mode != "success")
         proc.join(3)

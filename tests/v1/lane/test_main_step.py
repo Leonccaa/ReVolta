@@ -5,11 +5,11 @@
 from types import SimpleNamespace
 
 import pytest
-import torch
 
 from vllm.config import DeviceConfig, SchedulerConfig
 from vllm.config.lane import PrefillLaneConfig
 from vllm.config.vllm import VllmConfig
+from vllm.platforms import current_platform
 
 
 def _config(enabled, step, batched=8192, scheduled=None, slots=None):
@@ -183,7 +183,7 @@ def test_unsupported_default_lane_gives_the_step_back(monkeypatch, default, reas
 
 
 @pytest.mark.skipif(
-    0 < torch.accelerator.device_count() < 4,
+    current_platform.is_cuda() and current_platform.device_count() < 4,
     reason="tensor_parallel_size=4 is checked against the visible GPUs",
 )
 @pytest.mark.parametrize("offload, seqs, on", [(4.0, 16, True), (4.0, 1, False)])

@@ -3143,6 +3143,17 @@ class Qwen4ExpPLELayer(nn.Module, MambaBase):
             conv_weights.to(dtype=inputs.dtype),
         )
 
+    def _scaled_gate_dot(self, key: torch.Tensor, query: torch.Tensor) -> torch.Tensor:
+        def dot(k: torch.Tensor, q: torch.Tensor) -> torch.Tensor:
+            total = (k.float() * q.float()).sum(dim=-1, keepdim=True)
+            return (total / math.sqrt(self.hidden_size)).to(k.dtype)
+
+        # Inductor fuses the casts into the reduction. Splitting a dynamic
+        # graph would specialize it on the chunk count. Bound eager temporaries.
+        if torch.compiler.is_compiling() or key.shape[0] <= 128:
+            return dot(key, query)
+        return torch.cat([dot(k, q) for k, q in zip(key.split(128), query.split(128))])
+
     def _gate_norm(
         self, hidden_states: torch.Tensor, key: torch.Tensor, value: torch.Tensor
     ) -> tuple[torch.Tensor, torch.Tensor]:
@@ -3151,7 +3162,10 @@ class Qwen4ExpPLELayer(nn.Module, MambaBase):
         query = hidden_states.reshape(token_count, self.hc_count, self.hidden_size)
         key = self._apply_norm(self.norm_key, key)
         query = self._apply_norm(self.norm_query, query)
-        gate = (key * query).sum(dim=-1, keepdim=True) / math.sqrt(self.hidden_size)
+        if (self.hc_count, self.hidden_size) == (4, 2048):
+            gate = self._scaled_gate_dot(key, query)
+        else:
+            gate = (key * query).sum(dim=-1, keepdim=True) / math.sqrt(self.hidden_size)
         gate = torch.sigmoid(gate.sign() * gate.abs().clamp_min(1e-6).sqrt())
         gated_value = gate * value.unsqueeze(-2)
         normalized = self._apply_norm(self.norm_conv, gated_value).flatten(-2)

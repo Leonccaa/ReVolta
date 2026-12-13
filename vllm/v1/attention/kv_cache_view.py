@@ -333,6 +333,50 @@ def bind_planar_kv_cache(
     )
 
 
+def bind_nvfp4_kv_cache(
+    raw: torch.Tensor,
+    *,
+    num_blocks: int,
+    scheduler_block_size: int,
+    kernel_block_size: int,
+    num_heads: int,
+    head_size: int,
+    page_size_bytes: int,
+    member_index: int = 0,
+    member_count: int = 1,
+    dtype: torch.dtype = torch.uint8,
+) -> torch.Tensor:
+    """NVFP4 planar carrier: (blocks, 2, tokens, nkv, D//2 + D//16) uint8.
+
+    Packed E2M1 payload (D//2 bytes) then per-16-group E4M3 scales (D//16
+    bytes) live INLINE in each token row -- no separate scale planes -- so the
+    physical page is exactly 2 * tokens * nkv * full_dim bytes and the row
+    width is full_dim, not head_size + 4 (the INT8/FP8 planar convention).
+    """
+    if scheduler_block_size % kernel_block_size:
+        raise ValueError("Kernel pages must divide scheduler blocks")
+    if head_size <= 0 or head_size % 16 != 0:
+        raise ValueError(f"NVFP4 KV cache requires head_size % 16 == 0, got {head_size}")
+    full_dim = head_size // 2 + head_size // 16
+    owner = KVPhysicalPage(page_size_bytes, member_count, member_index)
+    subdivisions = scheduler_block_size // kernel_block_size
+    minimum = 2 * kernel_block_size * num_heads * full_dim
+    kernel_bytes = owner.kernel_stride(subdivisions, minimum)
+    if kernel_bytes % 16:
+        raise ValueError("Physical padding must preserve 16-byte kernel alignment")
+    return raw.view(dtype).as_strided(
+        (num_blocks * subdivisions, 2, kernel_block_size, num_heads, full_dim),
+        (
+            kernel_bytes * member_count,
+            kernel_block_size * num_heads * full_dim,
+            num_heads * full_dim,
+            full_dim,
+            1,
+        ),
+        raw.storage_offset() * raw.element_size() + kernel_bytes * member_index,
+    )
+
+
 @dataclass(frozen=True)
 class KVPageMapping:
     owner_page_span: int

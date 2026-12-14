@@ -3306,6 +3306,75 @@ def qsa_prefill_page4_workspace(rows: int, max_pages: int) -> list[torch.Tensor]
     )
 
 
+def has_qsa_prefill_page4_int8_op() -> bool:
+    """Admit only the specified mutating INT8 Q16 operator schema."""
+    try:
+        op = torch.ops.vllm_sm70_fn_prefill.qsa_sparse_page4_fwd_d256_int8_sm70
+        schema = op.default._schema
+    except (AttributeError, RuntimeError):
+        return False
+    args = schema.arguments
+    return (
+        len(args) == 10
+        and [arg.name for arg in args]
+        == ["out", "q", "k", "v", "sk", "sv", "pages", "masks", "lengths", "scale"]
+        and [str(arg.type) for arg in args] == ["Tensor"] * 9 + ["float"]
+        and all(not arg.kwarg_only and not arg.has_default_value() for arg in args)
+        and args[0].alias_info is not None
+        and args[0].alias_info.is_write
+        and all(arg.alias_info is None for arg in args[1:])
+        and not schema.returns
+    )
+
+
+def _qsa_prefill_page4_int8_shape_supported(
+    q, k, v, indices, table, requests, positions, lengths, out, sk, sv
+) -> bool:
+    # This reader has its own INT8 contract; do not widen XQA eligibility.
+    from .qsa_int8 import validate_planes
+
+    try:
+        validate_planes(q, k, v, sk, sv)
+    except ValueError:
+        return False
+    return (
+        q.shape[1:] == (4, 256)
+        and k.shape[1] in (16, 32)
+        and k.shape[2:] == (1, 256)
+        and sk.stride() == sv.stride()
+        and sk.stride(0) >= k.shape[1]
+        and sk.stride(1) == 1
+        and sk.stride(2) > 0
+        and k.shape[0] * (1 << (k.shape[1] // 4 - 1).bit_length()) < 2**31
+        and k.data_ptr() % 8 == v.data_ptr() % 8 == 0
+        and out.shape == q.shape
+        and out.dtype == q.dtype
+        and out.device == q.device
+        and q.device
+        == indices.device
+        == table.device
+        == requests.device
+        == positions.device
+        == lengths.device
+        and indices.shape == (q.shape[0], 2051)
+        and indices.dtype == torch.int32
+        and indices.stride(1) == 1
+        and table.ndim == 2
+        and table.shape[0] == 1
+        and table.dtype == torch.int32
+        and table.stride(1) == 1
+        and requests.shape == (q.shape[0],)
+        and requests.dtype == torch.int32
+        and requests.stride(0) == 1
+        and positions.shape == (q.shape[0],)
+        and positions.dtype == torch.int64
+        and positions.stride(0) == 1
+        and lengths.shape == (1,)
+        and lengths.dtype == torch.int32
+        and lengths.stride(0) == 1
+    )
+
+
 def qsa_sparse_prefill_sm70_page4(
     q: torch.Tensor,
     k_cache: torch.Tensor,
@@ -3318,26 +3387,47 @@ def qsa_sparse_prefill_sm70_page4(
     out: torch.Tensor,
     output_gate: torch.Tensor | None,
     max_seq_len: int,
+    *,
+    k_scale_cache: torch.Tensor | None = None,
+    v_scale_cache: torch.Tensor | None = None,
 ) -> int:
     """Write complete Q16 groups; the caller handles any remaining rows."""
     rows = q.shape[0] // 16 * 16
     if (
         rows == 0
         or q.shape[1:] != (4, 256)
-        or k_cache.dtype != torch.float16
         or not q.is_contiguous()
         or not out.is_contiguous()
-        or not _qsa_xqa_page4_shape_supported(
-            q,
-            k_cache,
-            v_cache,
-            logical_indices,
-            block_table,
-            token_to_req,
-            query_positions,
-            sequence_lengths,
-        )
+        or max_seq_len <= 0
         or torch.cuda.is_current_stream_capturing()
+    ):
+        return 0
+    if k_cache.dtype == torch.int8:
+        if not has_qsa_prefill_page4_int8_op() or not (
+            _qsa_prefill_page4_int8_shape_supported(
+                q,
+                k_cache,
+                v_cache,
+                logical_indices,
+                block_table,
+                token_to_req,
+                query_positions,
+                sequence_lengths,
+                out,
+                k_scale_cache,
+                v_scale_cache,
+            )
+        ):
+            return 0
+    elif k_cache.dtype != torch.float16 or not _qsa_xqa_page4_shape_supported(
+        q,
+        k_cache,
+        v_cache,
+        logical_indices,
+        block_table,
+        token_to_req,
+        query_positions,
+        sequence_lengths,
     ):
         return 0
 
@@ -3363,9 +3453,23 @@ def qsa_sparse_prefill_sm70_page4(
         16,
         use_small_hash,
     )
-    native.qsa_sparse_page4_fwd_d256_sm70(
-        out[:rows], q[:rows], k_cache, v_cache, pages, masks, lengths, 256**-0.5
-    )
+    if k_cache.dtype == torch.int8:
+        native.qsa_sparse_page4_fwd_d256_int8_sm70(
+            out[:rows],
+            q[:rows],
+            k_cache,
+            v_cache,
+            k_scale_cache,
+            v_scale_cache,
+            pages,
+            masks,
+            lengths,
+            256**-0.5,
+        )
+    else:
+        native.qsa_sparse_page4_fwd_d256_sm70(
+            out[:rows], q[:rows], k_cache, v_cache, pages, masks, lengths, 256**-0.5
+        )
     if output_gate is not None:
         _qsa_output_gate(out[:rows], output_gate[:rows].view_as(out[:rows]))
     logger.info_once(

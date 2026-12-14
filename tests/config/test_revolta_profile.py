@@ -573,6 +573,34 @@ def test_qwen4_35b_spec_nvfp4_takes_the_skinny_experts(profile):
     )
 
 
+@pytest.mark.parametrize(
+    "target,tp,explicit,expected",
+    [
+        (_qwen4_35b("modelopt_fp4"), 4, None, True),
+        (_qwen4_35b("modelopt_fp4"), 4, False, False),
+        (_qwen4_35b("modelopt_fp4"), 2, None, False),
+        (_qwen4_35b("fp8"), 4, None, False),
+        (model("modelopt_fp4"), 4, None, False),
+    ],
+)
+def test_skinny_prefill_default(profile, target, tp, explicit, expected):
+    from vllm.config.kernel import KernelConfig
+
+    kernel = KernelConfig(sm70_skinny_pf_prefill=explicit)
+    config = SimpleNamespace(
+        model_config=target,
+        parallel_config=SimpleNamespace(
+            tensor_parallel_size=tp, decode_context_parallel_size=1
+        ),
+        speculative_config=SimpleNamespace(method="mtp"),
+    )
+    cls = profile.get_revolta_model_profile(target)
+    assert cls is not None
+    profile.apply_kernel_defaults(kernel, cls.kernel_config_defaults(config))
+    profile.resolve_unset_kernel_fields(kernel)
+    assert kernel.sm70_skinny_pf_prefill is expected
+
+
 def test_qwen4_35b_defaults_are_audited_for_that_model_only(profile):
     assert apply_profile(
         profile, _qwen4_35b("modelopt_fp4"), 4, is_sm70=True, speculative_method="mtp"
@@ -611,6 +639,7 @@ def test_qwen4_35b_spec_kernel_defaults_keep_explicit_values():
         return SimpleNamespace(
             kernel_config=KernelConfig(**kernel),
             model_config=_qwen4_35b(),
+            parallel_config=SimpleNamespace(tensor_parallel_size=4),
             speculative_config=SimpleNamespace(method=method),
         )
 
@@ -638,6 +667,7 @@ def test_qwen4_35b_spec_kernel_defaults_keep_explicit_values():
 
 
 PROFILE_KERNEL_FIELDS = (
+    "sm70_skinny_pf_prefill",
     "sm70_hc_ll_async",
     "sm70_sparse_target_sampling",
     "sm70_qsa_device_history",

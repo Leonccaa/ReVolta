@@ -877,8 +877,9 @@ class KernelConfig:
     """Admit compatible NVFP4/MXFP4 skinny MoE kernels on SM70/SM75. Unset
     admits them, except under the ReVolta profile with NVFP4 weights."""
 
-    sm70_skinny_pf_prefill: bool = False
-    """Use the QPN prefill kernels for Qwen4 NVFP4 skinny MoE."""
+    sm70_skinny_pf_prefill: bool | None = None
+    """Use QPN prefill for eligible Skinny MoE layers. The Qwen4-35B NVFP4
+    profile enables it on TP4. Set False to keep the previous prefill path."""
 
     sm70_skinny_moe_applicable: bool = Field(default=False, init=False)
     """Whether a loaded MoE family consults the skinny kernel policy."""

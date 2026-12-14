@@ -468,6 +468,7 @@ def apply_kernel_defaults(
 
 
 PROFILE_KERNEL_FIELDS = (
+    "sm70_skinny_pf_prefill",
     "sm70_hc_ll_async",
     "sm70_sparse_target_sampling",
     "sm70_qsa_device_history",

@@ -1763,7 +1763,7 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
         partial = self.dcp_partial_output_buffer
         local = self.dcp_local_indices_buffer
         _ = self.dcp_partial_lse_buffer
-        if self.sm70_qsa_prefill_page4:
+        if self.sm70_qsa_prefill_page4 and not in_lane():
             qsa_prefill_page4_workspace(max_tokens, 8192)
         if self.qsa_dcp_sharded:
             if partial is None or local is None:

@@ -164,3 +164,32 @@ def test_qwen4_prefill_page4_dispatch(
     assert calls == (["plan", "reader", "baseline"] if expected_rows else ["baseline"])
     assert torch.all(output[:expected_rows] == 1)
     assert torch.all(output[expected_rows:] == 3)
+
+
+@pytest.mark.parametrize("lane", [False, True])
+def test_qwen4_prefill_page4_reservation(monkeypatch, lane):
+    from vllm.models.qwen4_exp.nvidia import qsa as owner
+
+    layer = NS(
+        sm70_qsa_prefill_page4=True,
+        qsa_dcp_sharded=False,
+        dcp_partial_output_buffer=None,
+        dcp_local_indices_buffer=None,
+        dcp_partial_lse_buffer=None,
+        num_heads=4,
+        kv_cache_dtype="float16",
+        topk_indices_buffer=torch.empty(0),
+        sm70_qsa_tuning=None,
+    )
+    calls = []
+    monkeypatch.setattr(owner, "in_lane", lambda: lane)
+    monkeypatch.setattr(
+        owner, "qsa_prefill_page4_workspace", lambda *args: calls.append("q16")
+    )
+    monkeypatch.setattr(
+        owner,
+        "reserve_qsa_prefill_workspaces",
+        lambda *a, **kw: calls.append("grouped"),
+    )
+    owner.Qwen4ExpQSAAttention._reserve_reader_workspaces(layer, 8192, False, 1)
+    assert calls == (["grouped"] if lane else ["q16", "grouped"])

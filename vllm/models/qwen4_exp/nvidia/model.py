@@ -1577,7 +1577,7 @@ class Qwen4ExpForCausalLM(
                     for module in self.model.modules():
                         if isinstance(module, GatedResidual):
                             module.prepare_sm70_hc_prefill_projection()
-                    if self.vllm_config.kernel_config.sm70_skinny_pf_prefill:
+                    if self.vllm_config.kernel_config.use_skinny_pf_prefill:
                         self._prepare_hc_sp_shared_experts()
         config = self._hc_sp_compile_config()
         with set_current_vllm_config(config):

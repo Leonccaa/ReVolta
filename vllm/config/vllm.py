@@ -2519,6 +2519,9 @@ class VllmConfig:
             config_values["sm70_qsa_paged_int8_h12"] = apply_revolta_int8_qsa_profile(
                 self, enabled=qwen_qsa_profile
             )
+            self.kernel_config.sm70_skinny_pf_prefill_default = (
+                qwen_qsa_profile and model_profile.skinny_prefill_default(self)
+            )
             config_values["sm70_skinny_moe"] = apply_revolta_skinny_moe_profile(
                 self,
                 enabled=qwen_qsa_profile,

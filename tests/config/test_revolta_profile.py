@@ -573,6 +573,51 @@ def test_qwen4_35b_spec_nvfp4_takes_the_skinny_experts(profile):
     )
 
 
+def _skinny_prefill(profile, kernel, target, tp=4):
+    cls = profile.get_revolta_model_profile(target)
+    assert cls is not None
+    config = SimpleNamespace(
+        model_config=target, parallel_config=SimpleNamespace(tensor_parallel_size=tp)
+    )
+    kernel.sm70_skinny_pf_prefill_default = cls.skinny_prefill_default(config)
+    return kernel.use_skinny_pf_prefill
+
+
+@pytest.mark.parametrize(
+    "target,tp,explicit,expected",
+    [
+        (_qwen4_35b("modelopt_fp4"), 4, None, True),
+        (_qwen4_35b("modelopt_fp4"), 4, False, False),
+        (_qwen4_35b("modelopt_fp4"), 2, None, False),
+        (_qwen4_35b("fp8"), 4, None, False),
+        (model("modelopt_fp4"), 4, None, False),
+    ],
+)
+def test_skinny_prefill_default(profile, target, tp, explicit, expected):
+    from vllm.config.kernel import KernelConfig
+
+    kernel = KernelConfig(sm70_skinny_pf_prefill=explicit)
+    assert _skinny_prefill(profile, kernel, target, tp) is expected
+    assert (
+        kernel.compute_hash()
+        == KernelConfig(sm70_skinny_pf_prefill=expected).compute_hash()
+    )
+
+
+@pytest.mark.parametrize("first_nvfp4", [False, True])
+def test_skinny_prefill_reused_config(profile, first_nvfp4):
+    from vllm.config.kernel import KernelConfig
+
+    kernel = KernelConfig()
+    nvfp4, fp8 = _qwen4_35b("modelopt_fp4"), _qwen4_35b("fp8")
+    first, second = (nvfp4, fp8) if first_nvfp4 else (fp8, nvfp4)
+    assert _skinny_prefill(profile, kernel, first) is first_nvfp4
+    if not first_nvfp4:
+        # Explicitly request the same value that the previous profile chose.
+        kernel.sm70_skinny_pf_prefill = False
+    assert _skinny_prefill(profile, kernel, second) is False
+
+
 def test_qwen4_35b_defaults_are_audited_for_that_model_only(profile):
     assert apply_profile(
         profile, _qwen4_35b("modelopt_fp4"), 4, is_sm70=True, speculative_method="mtp"

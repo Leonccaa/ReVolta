@@ -156,6 +156,10 @@ class RevoltaModelProfile:
         return {}
 
     @classmethod
+    def skinny_prefill_default(cls, vllm_config: "VllmConfig") -> bool:
+        return False
+
+    @classmethod
     def kernel_config_defaults(cls, vllm_config: "VllmConfig") -> dict[str, Any]:
         """Kernel config fields the profile fills when unset."""
         return {}

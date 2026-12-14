@@ -526,8 +526,8 @@ class EagleSpeculator:
     def run_kv_only_prefill(
         self,
         num_tokens: int,
-        attn_metadata: dict[str, Any],
-        slot_mappings: dict[str, torch.Tensor],
+        attn_metadata: dict[str, Any] | None,
+        slot_mappings: dict[str, torch.Tensor] | None,
         num_tokens_across_dp: torch.Tensor | None,
     ) -> None:
         with set_forward_context(

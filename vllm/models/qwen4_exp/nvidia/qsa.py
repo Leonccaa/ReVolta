@@ -2168,8 +2168,12 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
     ) -> None:
         """Write main and indexer caches without sparse attention."""
         metadata = cast(
-            dict[str, AttentionMetadata], get_forward_context().attn_metadata
+            dict[str, AttentionMetadata] | None, get_forward_context().attn_metadata
         )
+        if metadata is None:
+            # Lane memory profiling runs the MTP projection before either
+            # cache exists. There is nothing to write yet.
+            return
         main_metadata = cast(FlashAttentionMetadata, metadata[self.layer_name])
         num_tokens = main_metadata.num_actual_tokens
         qkv, _ = self.qkv_proj(hidden_states)

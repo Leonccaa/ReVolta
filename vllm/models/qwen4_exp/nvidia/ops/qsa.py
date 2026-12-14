@@ -1757,7 +1757,7 @@ def _qsa_mqa_cublas_tiles(
             BLOCK_N=256,
             num_warps=4,
         )
-        del keys, key_valid
+        del scores, keys, key_valid
     return logits, visible
 
 
@@ -2292,6 +2292,7 @@ def qsa_select_paged_tokens(
                     **shard_kwargs,
                 )
             logits, visible_blocks = scores
+            del scores
         else:
             logits, visible_blocks = qsa_mqa_paged(
                 q[row_slice],
@@ -2323,6 +2324,7 @@ def qsa_select_paged_tokens(
                 out[row_slice],
                 _SM70_QSA_MTP_TOPK,
             )
+            del logits, visible_blocks
             logger.info_once("Using SM70 QSA compact Top-512 with token expansion.")
             continue
         use_cooperative_topk = (
@@ -2390,6 +2392,8 @@ def qsa_select_paged_tokens(
                 row_keys=(token_to_req[row_slice], query_positions[row_slice]),
                 owner_merge=owner_merge,
             )
+        # Drop this row chunk before allocating the next score matrix.
+        del logits, visible_blocks
         if not tp_step:
             expand_qsa_block_indices_cuda(
                 blocks,

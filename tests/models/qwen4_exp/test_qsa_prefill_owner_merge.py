@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 import os
+import weakref
 from dataclasses import replace
 from types import SimpleNamespace
 
@@ -190,7 +191,16 @@ def test_prefill_chunk_dispatch(monkeypatch, split_requests, world, chunk_rows):
     monkeypatch.setattr(
         qsa, "_LOGITS_WORKSPACE_BYTES", chunk_rows * table.shape[1] * cache.shape[1] * 4
     )
-    monkeypatch.setattr(qsa, "qsa_mqa_paged", lambda query, *_, **__: (query, None))
+    previous = None
+
+    def score(query, *_, **__):
+        nonlocal previous
+        assert previous is None or previous() is None
+        logits = torch.empty_like(query)
+        previous = weakref.ref(logits)
+        return logits, None
+
+    monkeypatch.setattr(qsa, "qsa_mqa_paged", score)
     calls = []
 
     def merge(blocks, *_, row_keys, owner_merge):

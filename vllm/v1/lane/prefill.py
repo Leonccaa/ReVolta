@@ -714,23 +714,16 @@ class PrefillLaneRunner(GPUModelRunner):
         lane never runs. ``profile`` skips attention, as the main runner's
         profile run does before the KV cache exists.
 
-        With HC sequence parallelism, chunks of ``hc_sp_min_tokens`` and more
-        run the sequence-parallel view and shorter ones the plain model. The
-        view only shards the norms and HC mixing, so the attention a full
-        forward adds after the KV cache brings the lane's peak back to the
-        plain model's. The plain model therefore runs the same chunk too and
-        the larger peak is returned: the lane's memory is then sized as
-        without sequence parallelism. That run also warms up the plain model
-        for the shorter chunks.
+        A lane chunk is pure prefill. Once it reaches the SP threshold it
+        always runs the sharded view, so size the plain model at its own
+        upper bound. Before KV allocation the eager threshold covers tiers
+        that may first run later. When warming the full tier for capture,
+        even the smallest chunk uses the SP view.
         """
         peak = self._warmup_chunk(num_tokens, profile)
         sp_min = self.hc_sp_min_tokens
-        if sp_min is not None and num_tokens >= sp_min:
-            self._hc_sp_enabled = False
-            try:
-                peak = max(peak, self._warmup_chunk(num_tokens, profile))
-            finally:
-                self._hc_sp_enabled = True
+        if sp_min is not None and MIN_LANE_CHUNK_TOKENS < sp_min <= num_tokens:
+            peak = max(peak, self._warmup_chunk(sp_min - 1, profile))
         return peak
 
     def run_graphs(self, num_tokens: int) -> int:
@@ -793,7 +786,10 @@ class PrefillLaneRunner(GPUModelRunner):
                 is_profile=profile,
                 num_speculative_tokens=0,
             )
-        elif spec is not None and not profile:
+        elif spec is not None and (not profile or self.full_tier_mode is None):
+            # Include the draft input projection even before the KV cache.
+            # Its norms can dominate the peak. It runs outside the graphs,
+            # so leave it out of the separate graph_view_peak measurement.
             assert isinstance(spec, EagleSpeculator) and state is not None
             spec.run_kv_only_prefill(
                 num_tokens, state.attn_metadata, state.slot_mappings_by_layer, None
@@ -1190,6 +1186,8 @@ class PrefillLane:
 
     _replica_hashes: dict[int, ReplicaWriteHashes]
     _replica_dropped: dict[int, int]
+    # Encoder memory that coexists with a forward, absent from dummy chunks.
+    _encoder_overlap = 0
     # Set aside for the lane's CUDA graphs (MiB): in all, the pool estimate
     # and the driver's graph instances; 0 without graphs.
     graphs_mib = 0
@@ -1270,6 +1268,19 @@ class PrefillLane:
         self.activation_peak: int = self.runtime.call(
             self.runner.warmup, self.full_chunk_limit, True
         )
+        reserve = main.vllm_config.prefill_lane_config.post_kv_reserve_mib
+        # With a reserve given (by the user or the model profile) and the KV
+        # cache sized by profiling, each restricted tier also runs once here:
+        # what a stream allocates on first use (library workspaces) is then
+        # counted by profiling, and the reserve only covers what needs the KV
+        # cache. Its stream then stays until the process exits, as the full
+        # tier's does. A fixed KV cache size would not leave room for it.
+        self.tiers_ran_before_kv = reserve is not None and not fixed_kv
+        if self.tiers_ran_before_kv:
+            self.activation_peak = max(
+                self.activation_peak,
+                self.runtime.call(self._warm_restricted_tiers, True),
+            )
         if lane_takes_multimodal(main.vllm_config) and main.supports_mm_inputs:
             mm_config = main.model_config.multimodal_config
             if mm_config is not None and not mm_config.skip_mm_profiling:
@@ -1300,29 +1311,14 @@ class PrefillLane:
                     dtype = main.model_config.dtype
                     assert isinstance(dtype, torch.dtype)
                     embeds = main.model_config.get_inputs_embeds_size()
-                    self.activation_peak += rows * embeds * dtype.itemsize
-        reserve = main.vllm_config.prefill_lane_config.post_kv_reserve_mib
-        # With a reserve given (by the user or the model profile) and the KV
-        # cache sized by profiling, each restricted tier also runs once here:
-        # what a stream allocates on first use (library workspaces) is then
-        # counted by profiling, and the reserve only covers what needs the KV
-        # cache. Its stream then stays until the process exits, as the full
-        # tier's does. A fixed KV cache size would not leave room for it.
-        self.tiers_ran_before_kv = reserve is not None and not fixed_kv
-        if self.tiers_ran_before_kv:
-            self.activation_peak = max(
-                self.activation_peak,
-                self.runtime.call(self._warm_restricted_tiers, True),
-            )
-        # Memory profiling counts this peak (the lane's activations coexist
-        # with the main forward's), so the KV cache leaves it free. What the
-        # lane needs on top only appears once the KV cache exists: buffers
-        # bound to it and a larger peak of a forward with attention. Measured
-        # on V100 TP4/DCP2 Host KV (QFN NVFP4, 8192-token full-GPU chunks):
-        # 0.82 GiB peak here, 0.53 GiB more after the KV cache, of which the
-        # attention's workspaces (about 0.3 GiB) are now created before it,
-        # by reserve_buffers. With a fixed KV cache size the restricted tiers
-        # first run after it, so the estimate is the floor there too.
+                    self._encoder_overlap = rows * embeds * dtype.itemsize
+                    self.activation_peak += self._encoder_overlap
+                else:
+                    self._encoder_overlap = peak
+        # The main and lane forwards can overlap. Profiling already leaves
+        # room for both. Reserve space for buffers bound to the KV cache and
+        # any extra peak with attention. With fixed KV, restricted streams
+        # first run after allocation, so keep the estimate as a floor.
         peak_mib = -(-self.activation_peak >> 20)
         estimate = max(512, peak_mib * 3 // 4)
         post_kv_reserve = (
@@ -1702,14 +1698,12 @@ class PrefillLane:
             # tier is in one only when it leaves SMs to the main path. With
             # graphs, every size to capture runs eager first, as the full
             # tier runs it (sequence-parallel view only, prefill semantics);
-            # the chunk limit's warm-up also gives the plain model's peak.
+            # eager tiers also warm the plain path below the SP threshold.
             block = runner.state_block_size
             full = self.tiers[0]
             sizes = sorted(runner.graph_sizes)
-            warmup = runner.warmup
             if sizes:
                 runner.full_tier_mode = CUDAGraphMode.NONE
-                warmup = runner._warmup_chunk
             elif full.sms < full.total_sms:
                 sizes = (
                     full_tier_chunk_sizes(
@@ -1722,7 +1716,7 @@ class PrefillLane:
                 peak = runner.warmup(self.full_chunk_limit, False)
                 for size in sizes:
                     if size != self.full_chunk_limit:
-                        peak = max(peak, warmup(size, False))
+                        peak = max(peak, runner._warmup_chunk(size, False))
             finally:
                 runner.full_tier_mode = None
             peak = max(peak, self._warm_restricted_tiers(False))
@@ -1744,6 +1738,7 @@ class PrefillLane:
                 format_gib(kept),
             )
         # Beyond the activation peak memory profiling already left free.
+        peak += self._encoder_overlap
         need = kept + max(0, peak - self.activation_peak)
         # Each rank compares with its own budget (with a fixed KV cache size
         # it comes from that rank's peak); every rank takes the same decision.
@@ -2124,7 +2119,7 @@ class PrefillLane:
                     continue
                 for size in aligned_chunk_sizes(self.chunk_limit, block):
                     if size != self.chunk_limit:
-                        peak = max(peak, self.runner.warmup(size, False))
+                        peak = max(peak, self.runner._warmup_chunk(size, False))
         return peak
 
     def _release_restricted_tiers(self) -> None:

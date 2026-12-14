@@ -3326,8 +3326,6 @@ def _qsa_prefill_page4_int8_shape_supported(
     out,
     sk,
     sv,
-    *,
-    allow_hot_page4: bool = False,
 ) -> bool:
     # This reader has its own INT8 contract; do not widen XQA eligibility.
     from .qsa_int8 import validate_planes
@@ -3338,7 +3336,7 @@ def _qsa_prefill_page4_int8_shape_supported(
         return False
     return (
         q.shape[1:] == (4, 256)
-        and (k.shape[1] in (16, 32) or (allow_hot_page4 and k.shape[1] == 4))
+        and k.shape[1] in (4, 16, 32)
         and k.shape[2:] == (1, 256)
         and sk.stride() == sv.stride()
         and sk.stride(0) >= k.shape[1]
@@ -3389,7 +3387,6 @@ def qsa_sparse_prefill_sm70_page4(
     *,
     k_scale_cache: torch.Tensor | None = None,
     v_scale_cache: torch.Tensor | None = None,
-    allow_hot_page4: bool = False,
 ) -> int:
     """Write complete Q16 groups; the caller handles any remaining rows."""
     rows = q.shape[0] // 16 * 16
@@ -3415,7 +3412,6 @@ def qsa_sparse_prefill_sm70_page4(
             out,
             k_scale_cache,
             v_scale_cache,
-            allow_hot_page4=allow_hot_page4,
         ):
             return 0
     elif k_cache.dtype != torch.float16 or not _qsa_xqa_page4_shape_supported(

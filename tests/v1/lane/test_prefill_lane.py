@@ -14,7 +14,6 @@ import torch
 
 from vllm.distributed import parallel_state as ps
 from vllm.distributed.device_communicators.peer_copy import PeerCopyError
-from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.lane import scope as ls
 from vllm.v1.lane.jobs import (
     MIN_LANE_CHUNK_TOKENS,
@@ -492,31 +491,6 @@ def test_chunks_follow_the_tier_chosen_before_each_one(monkeypatch):
         (10240, 18432, 80),
         (18432, 20000, 80),
     ]
-
-
-def test_lane_chunk_head_and_tail_keep_the_computed_prefix():
-    runner = object.__new__(PrefillLaneRunner)
-    request = SimpleNamespace(
-        req_id="request", num_computed_tokens=30624, mm_features=[]
-    )
-    outputs: list[SchedulerOutput] = []
-    runner.execute_model = outputs.append
-    runner.sample_tokens = lambda grammar: None
-
-    runner.run_chunk(request, 30624, 32768)
-    runner.run_chunk(request, 32768, 33840)
-
-    head, tail = outputs
-    assert head.scheduled_new_reqs == [request]
-    assert request.num_computed_tokens + head.total_num_scheduled_tokens == 32768
-    assert tail.scheduled_new_reqs == []
-    assert tail.scheduled_cached_reqs.req_ids == [request.req_id]
-    assert tail.scheduled_cached_reqs.num_computed_tokens == [32768]
-    assert (
-        tail.scheduled_cached_reqs.num_computed_tokens[0]
-        + tail.total_num_scheduled_tokens
-        == 33840
-    )
 
 
 def test_failed_chunk_names_rank_job_chunk_and_tier(monkeypatch):

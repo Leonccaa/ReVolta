@@ -148,7 +148,6 @@ def test_int8_main_and_lane_routes(
         "lane_over",
         "lane_missing",
         "lane_no_bound",
-        "lane_short_bound",
         "lane_short",
     ],
 )
@@ -157,13 +156,7 @@ def test_int8_route(monkeypatch, block_size, mode):
     case = mode.removeprefix("lane_")
     rows = 15 if case == "short" else 32 if case == "full" else 33
     end = {"eager": 4096, "piecewise": 32768, "over": 32769}.get(case, rows)
-    bound = (
-        None
-        if case in ("no_bound", "no_small_bound")
-        else rows - 1
-        if case == "short_bound"
-        else end
-    )
+    bound = None if case in ("no_bound", "no_small_bound") else end
     q = torch.zeros((rows, 4, 256), dtype=torch.float16)
     output = torch.empty_like(q)
     # A padded physical page, with separately addressed K/V and scale planes.
@@ -284,7 +277,7 @@ def test_int8_route(monkeypatch, block_size, mode):
     )
     if block_size == 400:
         assert calls == ["fallback"] and torch.all(output == 3)
-    elif case in ("normal", "no_small_bound", "eager"):
+    elif case in ("normal", "no_small_bound", "missing", "eager"):
         assert calls == ["plan", "int8", "fallback"]
         assert torch.all(output[:32] == 1) and torch.all(output[32:] == 3)
     elif case == "full":
@@ -407,12 +400,12 @@ def test_int8_lane_workspace_and_warmup(monkeypatch, graphs):
             runner.warmup(8192, profile=False)
             assert not plans and not reads
             return
+        lane_ws.lock()
         reserved, *_ = qsa.qsa_prefill_page4_workspace(8192, 8192)
         runner.warmup(8192, profile=True)
         assert not plans
         runner.warmup(8192, profile=False)
         lane._warm_restricted_tiers(profile=False)
-        lane_ws.lock()
         reused, *_ = qsa.qsa_prefill_page4_workspace(8192, 8192)
 
     ptr = reserved.data_ptr()

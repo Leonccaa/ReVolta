@@ -498,40 +498,32 @@ class Qwen4ExpQSAFlashAttentionImpl(FlashAttentionImpl):
             and query_positions is not None
             and sequence_lengths is not None
             and sequence_lengths.numel() == 1
+            and (not in_lane() or layer.sm70_qsa_lane_page4)
             and (page4_metadata is None or not page4_metadata.is_dummy_batch)
         ):
             # The raw side cache has a CPU upper bound including cached
             # prefixes. Tighten only the planner, never the visible lengths.
-            bound = page4_metadata.max_seq_len if page4_metadata is not None else None
-            if in_lane():
-                max_seq_len = (
-                    bound
-                    if layer.sm70_qsa_lane_page4
-                    and bound is not None
-                    and num_tokens <= bound <= 4 * QSA_PREFILL_PAGE4_MAX_PAGES
-                    else None
-                )
-            else:
-                max_seq_len = attn_metadata.max_seq_len
+            max_seq_len = attn_metadata.max_seq_len
+            if page4_metadata is not None:
+                bound = page4_metadata.max_seq_len
                 if bound is not None and 0 < bound < max_seq_len:
                     max_seq_len = bound
-            if max_seq_len is not None:
-                prefill_rows = qsa_sparse_prefill_sm70_page4(
-                    query[:num_tokens],
-                    key_cache,
-                    value_cache,
-                    logical_indices,
-                    attn_metadata.block_table,
-                    token_to_req,
-                    query_positions[:num_tokens],
-                    sequence_lengths,
-                    output[:num_tokens],
-                    output_gate,
-                    max_seq_len,
-                    **view.scale_kwargs,
-                )
-                if prefill_rows == num_tokens:
-                    return output
+            prefill_rows = qsa_sparse_prefill_sm70_page4(
+                query[:num_tokens],
+                key_cache,
+                value_cache,
+                logical_indices,
+                attn_metadata.block_table,
+                token_to_req,
+                query_positions[:num_tokens],
+                sequence_lengths,
+                output[:num_tokens],
+                output_gate,
+                max_seq_len,
+                **view.scale_kwargs,
+            )
+            if prefill_rows == num_tokens:
+                return output
 
         qsa_metadata: dict[str, torch.Tensor] = {}
         if query_positions is not None:
@@ -721,13 +713,9 @@ class Qwen4ExpQSAFlashAttentionImpl(FlashAttentionImpl):
                         and page4_metadata.max_seq_len is not None
                         and sequence_lengths.numel() == 1
                         and query_positions is not None
-                        and key_cache.dtype == torch.int8
                         and key_cache.shape[1] == 4
                         and layer.sm70_qsa_prefill_page4
                         and (not in_lane() or layer.sm70_qsa_lane_page4)
-                        and num_tokens
-                        <= page4_metadata.max_seq_len
-                        <= 4 * QSA_PREFILL_PAGE4_MAX_PAGES
                     ):
                         start = qsa_sparse_prefill_sm70_page4(
                             query,
@@ -741,7 +729,6 @@ class Qwen4ExpQSAFlashAttentionImpl(FlashAttentionImpl):
                             outs[0],
                             gate,
                             page4_metadata.max_seq_len,
-                            allow_hot_page4=True,
                             **scale_kwargs,
                         )
                         if start == num_tokens:
@@ -1227,6 +1214,12 @@ def _sm70_qsa_h6_decode() -> bool:
     )
 
 
+def _reserve_page4_workspace(max_tokens: int) -> None:
+    # A single request can use at most four rows per logical page.
+    pages = QSA_PREFILL_PAGE4_MAX_PAGES
+    qsa_prefill_page4_workspace(min(max_tokens, 4 * pages), pages)
+
+
 def _sm70_qsa_prefill_page4_routes(
     vllm_config: VllmConfig,
     kv_cache_dtype: str,
@@ -1575,9 +1568,7 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
         )
         if self.sm70_qsa_prefill_page4:
             # The main path's step: a lane reserves its own (per thread).
-            qsa_prefill_page4_workspace(
-                vllm_config.main_step_buffer_rows(), QSA_PREFILL_PAGE4_MAX_PAGES
-            )
+            _reserve_page4_workspace(vllm_config.main_step_buffer_rows())
         # Host KV prefill in passes reads the hot pool without positions,
         # which the native readers need (forward_qsa_host).
         self._qsa_host_passes = host_kv.enabled and host_kv.prefill_gather == "passes"
@@ -1866,15 +1857,8 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
         partial = self.dcp_partial_output_buffer
         local = self.dcp_local_indices_buffer
         _ = self.dcp_partial_lse_buffer
-        if self.sm70_qsa_prefill_page4:
-            if not in_lane():
-                qsa_prefill_page4_workspace(max_tokens, QSA_PREFILL_PAGE4_MAX_PAGES)
-            elif self.sm70_qsa_lane_page4:
-                # The lane has its own manager, shared by layers and tiers.
-                qsa_prefill_page4_workspace(
-                    min(max_tokens, 4 * QSA_PREFILL_PAGE4_MAX_PAGES),
-                    QSA_PREFILL_PAGE4_MAX_PAGES,
-                )
+        if self.sm70_qsa_prefill_page4 and (not in_lane() or self.sm70_qsa_lane_page4):
+            _reserve_page4_workspace(max_tokens)
         if self.qsa_dcp_sharded:
             if partial is None or local is None:
                 return

@@ -10,7 +10,7 @@ from vllm.v1.attention.kv_cache_view import KVCacheView
 from vllm.v1.attention.kv_codecs import INT8
 
 
-def test_hot_page_layout_is_separate_from_main_admission():
+def test_hot_page_layout_requires_matching_scale_strides():
     q = torch.zeros((16, 4, 256), dtype=torch.float16)
     carrier = torch.empty((4, 2, 4, 1, 260), dtype=torch.int8)
     view = KVCacheView.bind(carrier, INT8, 256)
@@ -27,11 +27,10 @@ def test_hot_page_layout_is_separate_from_main_admission():
         view.key_scale,
         view.value_scale,
     )
-    assert not _qsa_prefill_page4_int8_shape_supported(*args)
-    assert _qsa_prefill_page4_int8_shape_supported(*args, allow_hot_page4=True)
+    assert _qsa_prefill_page4_int8_shape_supported(*args)
     bad = list(args)
     bad[-1] = torch.empty((4, 4, 1), dtype=torch.float32)
-    assert not _qsa_prefill_page4_int8_shape_supported(*bad, allow_hot_page4=True)
+    assert not _qsa_prefill_page4_int8_shape_supported(*bad)
 
 
 @pytest.mark.parametrize(
@@ -97,7 +96,7 @@ def test_hot_q16_dispatch(monkeypatch, case):
         union(table, req if case != "split" else req.clone(), outputs)
 
     def baseline(q, k0, v0, ids, ht, req, o, **kwargs):
-        assert kwargs["query_positions"].numel() == len(q)
+        assert kwargs["query_positions"].tolist() == list(range(n - len(q), n))
         assert ht is table and k0 is k and v0 is v
         calls.append(("old", len(q)))
         o.fill_(2)
@@ -135,6 +134,9 @@ def test_hot_q16_dispatch(monkeypatch, case):
         query_positions=torch.arange(n),
         page4_metadata=side,
     )
-    assert calls == (
-        [("new", 16), ("old", 1)] if case in ("whole", "lane") else [("old", n)]
-    )
+    if case in ("whole", "lane"):
+        assert calls == [("new", 16), ("old", 1)]
+        assert torch.all(out[:16] == 1) and torch.all(out[16:] == 2)
+    else:
+        assert calls == [("old", n)]
+        assert torch.all(out == 2)

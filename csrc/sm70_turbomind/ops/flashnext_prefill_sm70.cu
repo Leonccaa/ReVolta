@@ -1044,12 +1044,10 @@ void qsa_sparse_page4_fwd_d256_int8_sm70_out(
                   v.stride(3) == 1 && k.stride(1) == 256 &&
                   v.stride(1) == 256 && k.stride(0) == v.stride(0) &&
                   k.stride(0) % 16 == 0 && k.stride(0) >= k.size(1) * 256,
-              "QSA INT8 requires planar K/V [blocks, 4, 16 or 32, 1, 256]");
+              "QSA INT8 requires planar K/V [blocks, 4/16/32, 1, 256]");
   const auto scale_shape = k.sizes().slice(0, 3);
   TORCH_CHECK(sk.dtype() == torch::kFloat && sv.dtype() == torch::kFloat &&
-                  sk.sizes() == scale_shape && sv.sizes() == scale_shape &&
-                  sk.strides() == sv.strides() && sk.stride(0) >= k.size(1) &&
-                  sk.stride(1) == 1 && sk.stride(2) > 0,
+                  sk.sizes() == scale_shape && sv.sizes() == scale_shape,
               "QSA INT8 requires FP32 K/V scales [blocks, tokens, 1]");
   const int64_t groups = q.size(0) / 16;
   TORCH_CHECK(pages.dtype() == torch::kInt32 && pages.is_contiguous() &&

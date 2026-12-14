@@ -91,6 +91,7 @@ from .ops.qsa import (
     QSA_GPU_HISTORY_MAX_WIDTH,
     _use_sm70_qsa_xqa_page4,
     expand_qsa_block_indices_cuda,
+    has_qsa_prefill_page4_int8_op,
     qsa_gpu_history,
     qsa_gpu_history_workspace,
     qsa_prefill_page4_workspace,
@@ -517,6 +518,7 @@ class Qwen4ExpQSAFlashAttentionImpl(FlashAttentionImpl):
                 output[:num_tokens],
                 output_gate,
                 max_seq_len,
+                **view.scale_kwargs,
             )
             if prefill_rows == num_tokens:
                 return output
@@ -1173,6 +1175,32 @@ def _sm70_qsa_h6_decode() -> bool:
     )
 
 
+def _sm70_qsa_prefill_page4_admitted(
+    vllm_config: VllmConfig,
+    kv_cache_dtype: str,
+    tp_size: int,
+    hidden_size: int,
+    geometry: tuple[int, int, int],
+) -> bool:
+    kernel_config = vllm_config.kernel_config
+    return (
+        kernel_config.sm70_qsa_prefill_page4 is True
+        and vllm_config.use_v2_model_runner
+        and vllm_config.scheduler_config.max_num_batched_tokens >= 16
+        and not vllm_config.is_speculative_draft
+        and vllm_config.parallel_config.decode_context_parallel_size == 1
+        and not kernel_config.long_context_kv.enabled
+        and tp_size == 4
+        and hidden_size == 2048
+        and geometry == (4, 1, 256)
+        and vllm_config.model_config.dtype == torch.float16
+        and kv_cache_dtype in ("auto", "float16", "int8")
+        and current_platform.is_device_capability(70)
+        and has_sm70_flashnext_prefill_ops()
+        and (kv_cache_dtype != "int8" or has_qsa_prefill_page4_int8_op())
+    )
+
+
 def _sm70_qsa_paged_h6_dcp1_admitted(
     vllm_config: VllmConfig,
     kv_cache_dtype: str,
@@ -1457,20 +1485,12 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
         kernel_config = vllm_config.kernel_config
         self.sm70_qsa_tuning = sm70_qsa_tuning(kernel_config.sm70_qsa_tuning)
         host_kv = kernel_config.long_context_kv
-        self.sm70_qsa_prefill_page4 = (
-            kernel_config.sm70_qsa_prefill_page4
-            and vllm_config.use_v2_model_runner
-            and vllm_config.scheduler_config.max_num_batched_tokens >= 16
-            and not vllm_config.is_speculative_draft
-            and parallel_config.decode_context_parallel_size == 1
-            and not host_kv.enabled
-            and tp_size == 4
-            and self.hidden_size == 2048
-            and (self.num_heads, self.num_kv_heads, self.head_dim) == (4, 1, 256)
-            and model_config.dtype == torch.float16
-            and self.kv_cache_dtype in ("auto", "float16")
-            and current_platform.is_device_capability(70)
-            and has_sm70_flashnext_prefill_ops()
+        self.sm70_qsa_prefill_page4 = _sm70_qsa_prefill_page4_admitted(
+            vllm_config,
+            self.kv_cache_dtype,
+            tp_size,
+            self.hidden_size,
+            (self.num_heads, self.num_kv_heads, self.head_dim),
         )
         if self.sm70_qsa_prefill_page4:
             # The main path's step: a lane reserves its own (per thread).

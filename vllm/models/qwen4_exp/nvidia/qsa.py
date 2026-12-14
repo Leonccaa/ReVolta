@@ -50,6 +50,7 @@ from vllm.utils.torch_utils import (
     canonicalize_singleton_dim_strides,
     direct_register_custom_op,
     kv_cache_dtype_str_to_dtype,
+    nvfp4_kv_cache_full_dim,
 )
 from vllm.v1.attention.backend import (
     AttentionBackend,
@@ -65,7 +66,7 @@ from vllm.v1.attention.backends.flash_attn import (
     FlashAttentionMetadata,
     FlashAttentionMetadataBuilder,
 )
-from vllm.v1.attention.backends.utils import PAD_SLOT_ID
+from vllm.v1.attention.backends.utils import PAD_SLOT_ID, get_kv_cache_layout
 from vllm.v1.attention.kv_cache_view import KVCacheView
 from vllm.v1.attention.kv_codecs import FP8_E4M3_PER_TOKEN_HEAD, resolve_kv_codec
 from vllm.v1.kv_cache_interface import (
@@ -263,6 +264,22 @@ class Qwen4ExpQSAFlashAttentionBackend(FlashAttentionBackend):
     ]
 
     @staticmethod
+    def get_kv_cache_shape(
+        num_blocks: int,
+        block_size: int,
+        num_kv_heads: int,
+        head_size: int,
+        cache_dtype_str: str = "auto",
+    ) -> tuple[int, ...]:
+        if cache_dtype_str == "nvfp4":
+            if get_kv_cache_layout() != "NHD":
+                raise ValueError("NVFP4 QSA requires block-major NHD layout")
+            head_size = nvfp4_kv_cache_full_dim(head_size)
+        return FlashAttentionBackend.get_kv_cache_shape(
+            num_blocks, block_size, num_kv_heads, head_size, cache_dtype_str
+        )
+
+    @staticmethod
     def get_name() -> str:
         return "QWEN4_EXP_QSA_TRITON"
 
@@ -386,16 +403,15 @@ class Qwen4ExpQSAFlashAttentionImpl(FlashAttentionImpl):
         value_cache = canonicalize_singleton_dim_strides(value_cache)
         if query.dtype not in (torch.float16, torch.bfloat16):
             raise NotImplementedError("Qwen4Exp QSA requires FP16/BF16 queries")
-        if self.kv_cache_dtype == "nvfp4":
-            if key_cache.dtype != torch.uint8 or value_cache.dtype != torch.uint8:
-                raise RuntimeError("Qwen4Exp QSA NVFP4 cache must use uint8 storage")
-        elif codec.element_dtype == torch.float8_e4m3fn:
+        if codec.element_dtype == torch.float8_e4m3fn:
             if key_cache.dtype != torch.uint8 or value_cache.dtype != torch.uint8:
                 raise RuntimeError("Qwen4Exp QSA E4M3 cache must use uint8 storage")
         elif self.kv_cache_dtype == "int8":
             if key_cache.dtype != torch.int8 or value_cache.dtype != torch.int8:
                 raise RuntimeError("Qwen4Exp QSA INT8 cache requires signed payloads")
-        elif key_cache.dtype != query.dtype or value_cache.dtype != query.dtype:
+        elif self.kv_cache_dtype != "nvfp4" and (
+            key_cache.dtype != query.dtype or value_cache.dtype != query.dtype
+        ):
             raise RuntimeError("Qwen4Exp QSA FP16/BF16 cache must match query dtype")
 
         from .ops.qsa import qsa_sparse_paged_attention
@@ -418,9 +434,10 @@ class Qwen4ExpQSAFlashAttentionImpl(FlashAttentionImpl):
             )
             return output
 
+        nvfp4_decode = _sm70_qsa_nvfp4_decode(self.kv_cache_dtype)
         if (
             (
-                _sm70_qsa_nvfp4_decode(self.kv_cache_dtype)
+                nvfp4_decode
                 or (
                     getattr(layer, "sm70_qsa_device_history", False)
                     and (
@@ -430,28 +447,35 @@ class Qwen4ExpQSAFlashAttentionImpl(FlashAttentionImpl):
                     )
                 )
             )
-            and num_tokens <= QSA_GPU_HISTORY_MAX_ROWS
+            and (
+                num_tokens <= QSA_GPU_HISTORY_MAX_ROWS
+                or (nvfp4_decode and layer.indexer.skip_topk)
+            )
             and logical_indices.shape[1] <= QSA_GPU_HISTORY_MAX_WIDTH
             and query_positions is not None
             and sequence_lengths is not None
             and not get_forward_context().additional_kwargs.get("qsa_has_prefill")
         ):
+            # Later MTP drafts reuse step-0 indices. Split large reused
+            # batches so page4 cannot widen a saved tail to the new position.
+            for start in range(0, num_tokens, QSA_GPU_HISTORY_MAX_ROWS):
+                rows = slice(start, min(start + QSA_GPU_HISTORY_MAX_ROWS, num_tokens))
+                qsa_gpu_history(
+                    query[rows],
+                    key_cache,
+                    value_cache,
+                    logical_indices[rows],
+                    attn_metadata.block_table,
+                    token_to_req[rows],
+                    query_positions[rows],
+                    sequence_lengths,
+                    output[rows],
+                    output_gate[rows] if output_gate is not None else None,
+                    **scale_kwargs,
+                )
             # The merge writes every active element, including empty selections.
             if num_tokens < output.shape[0]:
                 output[num_tokens:].zero_()
-            qsa_gpu_history(
-                query[:num_tokens],
-                key_cache,
-                value_cache,
-                logical_indices,
-                attn_metadata.block_table,
-                token_to_req,
-                query_positions[:num_tokens],
-                sequence_lengths,
-                output[:num_tokens],
-                output_gate[:num_tokens] if output_gate is not None else None,
-                **scale_kwargs,
-            )
             return output
 
         output.zero_()
@@ -1556,8 +1580,6 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
             (self.num_heads, self.num_kv_heads, self.head_dim),
         )
         if self.kv_cache_dtype == "nvfp4":
-            from .ops.qsa_shared_key import load_operator
-
             if not (
                 self.num_heads in (4, 8)
                 and self.num_kv_heads == 1
@@ -1570,11 +1592,13 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
                 )
                 and current_platform.is_device_capability(70)
                 and has_sm70_flashnext_prefill_ops()
-                and load_operator()
             ):
                 raise NotImplementedError(
                     "NVFP4 QSA requires SM70 MRv2, FP16, DCP1 and G4/G8 D256"
                 )
+            # Register the writer independently of shared-key indexer routing.
+            importlib.import_module("vllm._sm70_qsa_indexer_C")
+            _ = torch.ops.vllm_sm70_qsa_indexer.quantize_cache_planar_nvfp4_sm70
             importlib.import_module("vllm._sm70_qsa_device_C")
             _ = torch.ops.vllm_sm70_qsa_device.run_gpu_kv_nvfp4
             nvfp4_plan_workspace(vllm_config.main_step_buffer_rows(), self.num_heads)

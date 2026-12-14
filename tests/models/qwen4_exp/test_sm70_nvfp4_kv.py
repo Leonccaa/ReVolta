@@ -3,11 +3,12 @@
 """Qwen4 NVFP4 row layout, page unions and SM70 QSA results."""
 
 import importlib
+from types import SimpleNamespace
 
 import pytest
 import torch
 
-from vllm.v1.attention.kv_cache_view import KVCacheView, bind_nvfp4_kv_cache
+from vllm.v1.attention.kv_cache_view import KVCacheView
 from vllm.v1.attention.kv_codecs import NVFP4_ROW
 
 SM70 = pytest.mark.skipif(
@@ -65,25 +66,37 @@ def test_qat_row_rne_and_offset():
     ).repeat(16)
     assert _encode(x)[:8].tolist() == [7, 34, 68, 102, 136, 170, 204, 238]
     assert _encode(torch.zeros(256))[128:].tolist() == [1] * 16
-    raw = torch.full((16 + 2 * 2 * 12 * 144,), 0x55, dtype=torch.uint8)
-    cache = bind_nvfp4_kv_cache(
-        raw[16:],
-        num_blocks=1,
-        scheduler_block_size=12,
-        kernel_block_size=4,
-        num_heads=1,
+
+
+def test_runtime_binds_packed_padded_qat_rows(default_vllm_config):
+    from vllm.models.qwen4_exp.nvidia.qsa import Qwen4ExpQSAFlashAttentionBackend
+    from vllm.v1.kv_cache_interface import FullAttentionSpec, KVQuantMode
+    from vllm.v1.worker.gpu.attn_utils import _reshape_kv_cache
+    from vllm.v1.worker.utils import AttentionGroup
+
+    subpage_bytes = 2 * 16 * 144 + 16
+    spec = FullAttentionSpec(
+        block_size=48,
+        num_kv_heads=1,
         head_size=256,
-        page_size_bytes=2 * 12 * 144,
-        member_index=1,
-        member_count=2,
+        dtype=torch.uint8,
+        kv_quant_mode=KVQuantMode.NVFP4,
+        page_size_padded=3 * subpage_bytes,
     )
+    group = AttentionGroup(Qwen4ExpQSAFlashAttentionBackend, ["qsa"], spec, 0)
+    raw = torch.full((16 + 2 * spec.page_size_bytes,), 0x55, dtype=torch.uint8)
+    caches = _reshape_kv_cache(
+        [group], {"qsa": raw[16:]}, "auto", [16], {}, {"qsa": (1, 2)}
+    )
+    cache = caches["qsa"]
+    assert cache.shape == (3, 2, 16, 1, 144)
     view = KVCacheView.bind(cache, NVFP4_ROW, 256)
-    view.value[2, 3, 0].copy_(_encode(x)[:128])
-    view.value_scale[2, 3, 0].copy_(_encode(x)[128:])
-    assert torch.equal(raw[-144:], _encode(x))
-    assert (raw[:-144] == 0x55).all()
-    with pytest.raises(ValueError, match="packed QSA reader"):
-        NVFP4_ROW.dequantize(view.value, 1.0, torch.float16)
+    row = _encode(torch.arange(256, dtype=torch.float16) / 64)
+    view.value[2, 15, 0].copy_(row[:128])
+    view.value_scale[2, 15, 0].copy_(row[128:])
+    assert torch.equal(raw[-160:-16], row)
+    assert (raw[:-160] == 0x55).all()
+    assert (raw[-16:] == 0x55).all()
 
 
 @SM70
@@ -197,31 +210,16 @@ def test_page_union_capacity(length, nreq, shared, total, monkeypatch, device):
     assert actual == expected
 
 
-@pytest.mark.parametrize(
-    ("rows", "prefill", "lane", "expected"),
-    [
-        (1, False, False, "split"),
-        (16, False, False, "split"),
-        (64, False, False, "split"),
-        (65, False, False, "page4"),
-        (4, True, False, "page4"),
-        (4, False, True, "page4"),
-    ],
-)
-def test_gpu_reader_dispatch(rows, prefill, lane, expected, monkeypatch):
-    from types import SimpleNamespace
+def _reader_case(indices, table):
+    from vllm.models.qwen4_exp.nvidia.qsa import Qwen4ExpQSAFlashAttentionImpl
 
-    from vllm.config import VllmConfig
-    from vllm.forward_context import get_forward_context, set_forward_context
-    from vllm.models.qwen4_exp.nvidia import qsa
-    from vllm.models.qwen4_exp.nvidia.ops import qsa as qsa_ops
-
-    impl = qsa.Qwen4ExpQSAFlashAttentionImpl.__new__(qsa.Qwen4ExpQSAFlashAttentionImpl)
+    impl = Qwen4ExpQSAFlashAttentionImpl.__new__(Qwen4ExpQSAFlashAttentionImpl)
     impl.kv_cache_dtype, impl.head_size = "nvfp4", 256
     impl.alibi_slopes = impl.sinks = None
     impl.sliding_window = (-1, -1)
     layer = SimpleNamespace(
-        topk_indices_buffer=torch.zeros((rows, 2051), dtype=torch.int32),
+        topk_indices_buffer=indices,
+        indexer=SimpleNamespace(skip_topk=False),
         qsa_draft_native_scales=None,
         sm70_qsa_paged_int8_h6=False,
         sm70_qsa_prefill_page4=False,
@@ -229,10 +227,34 @@ def test_gpu_reader_dispatch(rows, prefill, lane, expected, monkeypatch):
         _v_scale_float=1.0,
     )
     metadata = SimpleNamespace(
-        num_actual_tokens=rows,
-        block_table=torch.zeros((rows, 1), dtype=torch.int32),
-        max_query_len=1,
+        num_actual_tokens=indices.shape[0], block_table=table, max_query_len=1
     )
+    return impl, layer, metadata
+
+
+@pytest.mark.parametrize(
+    ("rows", "prefill", "lane", "reuse", "expected"),
+    [
+        (1, False, False, False, [("split", 1)]),
+        (16, False, False, False, [("split", 16)]),
+        (64, False, False, False, [("split", 64)]),
+        (65, False, False, False, [("page4", 65)]),
+        (65, False, False, True, [("split", 64), ("split", 1)]),
+        (4, True, False, False, [("page4", 4)]),
+        (4, False, True, False, [("page4", 4)]),
+    ],
+)
+def test_gpu_reader_dispatch(rows, prefill, lane, reuse, expected, monkeypatch):
+    from vllm.config import VllmConfig
+    from vllm.forward_context import get_forward_context, set_forward_context
+    from vllm.models.qwen4_exp.nvidia import qsa
+    from vllm.models.qwen4_exp.nvidia.ops import qsa as qsa_ops
+
+    impl, layer, metadata = _reader_case(
+        torch.zeros((rows, 2051), dtype=torch.int32),
+        torch.zeros((rows, 1), dtype=torch.int32),
+    )
+    layer.indexer.skip_topk = reuse
     cache = torch.zeros((1, 2, 4, 1, 144), dtype=torch.uint8)
     query = torch.zeros((rows, 4, 256), dtype=torch.float16)
     out = torch.empty_like(query)
@@ -243,7 +265,11 @@ def test_gpu_reader_dispatch(rows, prefill, lane, expected, monkeypatch):
             assert args[1].shape[-1] == 128
             assert kwargs["k_scale_cache"].shape[-1] == 16
             assert kwargs["v_scale_cache"].shape[-1] == 16
-            calls.append(route)
+            requests = args[5]
+            assert torch.equal(
+                requests, torch.arange(requests[0], requests[-1] + 1, dtype=torch.int32)
+            )
+            calls.append((route, len(requests)))
 
         return run
 
@@ -264,4 +290,61 @@ def test_gpu_reader_dispatch(rows, prefill, lane, expected, monkeypatch):
             query_positions=torch.zeros(rows, dtype=torch.int64),
             sequence_lengths=torch.ones(rows, dtype=torch.int32),
         )
-    assert calls == [expected]
+    assert calls == expected
+
+
+@SM70
+@pytest.mark.parametrize("reuse", [False, True], ids=["bn64", "split_k"])
+def test_nvfp4_multi_tile_retains_tail_selection(reuse):
+    from vllm.config import VllmConfig
+    from vllm.forward_context import get_forward_context, set_forward_context
+    from vllm.v1.worker.workspace import init_workspace_manager, reset_workspace_manager
+
+    for module in ("_sm70_flashnext_prefill_C", "_sm70_qsa_device_C"):
+        importlib.import_module(f"vllm.{module}")
+    # 17 four-token pages reach BN64's second tile. The final valid index is
+    # also the first entry in split-K's second 64-column shard.
+    n = 65
+    rows = 65 if reuse else 1
+    generator = torch.Generator().manual_seed(736)
+    values = torch.randn(68, 2, 256, generator=generator).half()
+    values[n, 0].zero_()
+    values[n, 1].fill_(64)
+    encoded = _encode(values)
+    k, v = _decode(encoded).unbind(1)
+    cache = encoded.unflatten(0, (17, 4)).transpose(1, 2).unsqueeze(3)
+    cache = cache.contiguous().cuda()
+    indices = torch.full((rows, 67), -1, dtype=torch.int32)
+    indices[:, :n] = torch.arange(n, dtype=torch.int32)
+    table = torch.arange(17, dtype=torch.int32).expand(rows, -1).contiguous()
+    q = torch.randn(rows, 4, 256, generator=generator).half()
+    expected = torch.softmax(q.float() @ k[:n].T / 16, dim=-1) @ v[:n]
+    impl, layer, metadata = _reader_case(indices.cuda(), table.cuda())
+    layer.indexer.skip_topk = reuse
+    q = q.cuda()
+    output = torch.empty_like(q)
+    requests = torch.arange(rows, device=q.device, dtype=torch.int32)
+    # Fresh selection sees 65 tokens. Reuse sees a new token at index 65,
+    # whose deliberately large value must not leak into the old selection.
+    visible = n + int(reuse)
+    positions = torch.full((rows,), visible - 1, device=q.device, dtype=torch.int64)
+    lengths = torch.full((rows,), visible, device=q.device, dtype=torch.int32)
+    init_workspace_manager(q.device)
+    try:
+        with set_forward_context({}, VllmConfig()):
+            get_forward_context().additional_kwargs["qsa_has_prefill"] = not reuse
+            impl.forward_qsa(
+                layer,
+                q,
+                q,
+                q,
+                cache,
+                metadata,
+                output,
+                requests,
+                query_positions=positions,
+                sequence_lengths=lengths,
+            )
+        torch.testing.assert_close(output.cpu().float(), expected, atol=0.01, rtol=0.02)
+    finally:
+        reset_workspace_manager()

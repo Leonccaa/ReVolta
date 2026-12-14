@@ -12,6 +12,8 @@
 #include <torch/types.h>
 #include <pybind11/pybind11.h>
 
+#include "qsa_nvfp4_decode.cuh"
+
 namespace {
 #define QSA_MMA(C, A0, A1, B0, B1)                                  \
   asm volatile(                                                     \
@@ -416,16 +418,6 @@ __device__ __forceinline__ uint8_t qsa_e4m3_scale(float amax) {
                               (120u << 3));
 }
 
-__device__ __forceinline__ float e4m3_to_fp32_sm70(uint8_t code) {
-  const uint32_t mag = code & 0x7fu;
-  if (mag == 0x7fu) return 0.0f;
-  // Bitwise E4M3 (bias 7) -> FP16 (bias 15) shifts exponent by -8 (2^-8):
-  // multiplying by 256.0f (2^+8) restores exact normal & subnormal E4M3 values!
-  const uint16_t hbits =
-      static_cast<uint16_t>(((code & 0x80u) << 8) | (mag << 7));
-  return __half2float(__ushort_as_half(hbits)) * 256.0f;
-}
-
 __device__ __forceinline__ uint32_t
 pack_fp32x8_to_e2m1_rne_sm70(const float (&vals)[8], float scale) {
   uint32_t packed = 0;
@@ -491,7 +483,9 @@ __launch_bounds__(128, 4) void quantize_cache_planar_nvfp4_sm70_kernel(
     }
     amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 1));
     const uint8_t sf_e4m3 = qsa_e4m3_scale(amax);
-    const float scale = sf_e4m3 == 0x7f ? 448.f : e4m3_to_fp32_sm70(sf_e4m3);
+    const float scale =
+        sf_e4m3 == 0x7f ? 448.f
+                        : __half2float(qsa_nvfp4::nvfp4_kv_hmma_scale(sf_e4m3));
     const uint32_t packed8 = pack_fp32x8_to_e2m1_rne_sm70(xf, scale);
     reinterpret_cast<uint32_t*>(d_dst)[lane] = packed8;
     if ((lane & 1) == 0) {

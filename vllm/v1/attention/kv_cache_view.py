@@ -272,7 +272,7 @@ def bind_attention_cache(
     member_index: int = 0,
     member_count: int = 1,
 ) -> torch.Tensor:
-    """Dense carrier, preserving legacy FP16/E4M3 strides and offsets exactly."""
+    """Bind an attention carrier with a backend-defined shape."""
     owner = KVPhysicalPage(page_size_bytes, member_count, member_index)
     item = torch.empty((), dtype=dtype, device="meta").element_size()
     if scheduler_block_size % kernel_block_size:
@@ -327,46 +327,6 @@ def bind_planar_kv_cache(
             kernel_block_size * num_heads * row,
             num_heads * row,
             row,
-            1,
-        ),
-        raw.storage_offset() * raw.element_size() + kernel_bytes * member_index,
-    )
-
-
-def bind_nvfp4_kv_cache(
-    raw: torch.Tensor,
-    *,
-    num_blocks: int,
-    scheduler_block_size: int,
-    kernel_block_size: int,
-    num_heads: int,
-    head_size: int,
-    page_size_bytes: int,
-    member_index: int = 0,
-    member_count: int = 1,
-    dtype: torch.dtype = torch.uint8,
-) -> torch.Tensor:
-    """Each QSA K/V row carries packed E2M1 values followed by E4M3 scales."""
-    if scheduler_block_size % kernel_block_size:
-        raise ValueError("Kernel pages must divide scheduler blocks")
-    if head_size <= 0 or head_size % 16 != 0:
-        raise ValueError(
-            f"NVFP4 KV cache requires head_size % 16 == 0, got {head_size}"
-        )
-    full_dim = head_size // 2 + head_size // 16
-    owner = KVPhysicalPage(page_size_bytes, member_count, member_index)
-    subdivisions = scheduler_block_size // kernel_block_size
-    minimum = 2 * kernel_block_size * num_heads * full_dim
-    kernel_bytes = owner.kernel_stride(subdivisions, minimum)
-    if kernel_bytes % 16:
-        raise ValueError("Physical padding must preserve 16-byte kernel alignment")
-    return raw.view(dtype).as_strided(
-        (num_blocks * subdivisions, 2, kernel_block_size, num_heads, full_dim),
-        (
-            kernel_bytes * member_count,
-            kernel_block_size * num_heads * full_dim,
-            num_heads * full_dim,
-            full_dim,
             1,
         ),
         raw.storage_offset() * raw.element_size() + kernel_bytes * member_index,
@@ -480,6 +440,8 @@ class KVCacheView:
         if codec.layout == "nvfp4_row":
             if head_size != 256 or stored_dim != 144:
                 raise ValueError("NVFP4 QSA requires a 144-byte D256 row")
+            if stride % 16:
+                raise ValueError("NVFP4 QSA requires aligned page strides")
             kd, ks = key.split((128, 16), dim=-1)
             vd, vs = value.split((128, 16), dim=-1)
             return cls(codec, kd, vd, ks, vs, stride, 2 * b * h * stored_dim)

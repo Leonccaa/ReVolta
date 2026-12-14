@@ -16,7 +16,6 @@ from vllm.models.qwen4_exp.nvidia.host_kv.history import (
     HostHistoryShape,
     HostHistoryStore,
 )
-from vllm.platforms import current_platform
 from vllm.v1.core.kv_cache_manager import KVCacheManager
 from vllm.v1.core.kv_cache_utils import (
     generate_scheduler_kv_cache_config,
@@ -83,7 +82,7 @@ def geometry(*, max_model_len=MI, speculative_blocks=7, num_spec=7):
 
 
 @pytest.fixture
-def nvfp4_host_case(monkeypatch):
+def nvfp4_host_case():
     config = production_config(
         max_model_len=SPAN,
         max_num_seqs=1,
@@ -92,14 +91,10 @@ def nvfp4_host_case(monkeypatch):
     config.speculative_config = None
     config.main_step_max_tokens = lambda: 32
     config.model_config.original_max_model_len = SPAN
-    config.model_config.architecture = "Qwen4MoeForConditionalGeneration"
     config.model_config.get_num_attention_heads = lambda _: 4
     config.parallel_config.decode_context_parallel_size = 1
     config.cache_config.cache_dtype = "nvfp4"
     config.instance_id = uuid4().hex
-    monkeypatch.setattr(
-        current_platform, "is_device_capability", lambda capability: capability == 70
-    )
     specs = {}
     for name, spec in production_specs(drafter=False, speculative_blocks=0).items():
         if name.startswith(("model.layers.3.", "model.layers.7.")):
@@ -197,26 +192,6 @@ def test_nvfp4_host_capacity_and_binding(
                 assert store.hot[i].data_ptr() == index.data_ptr()
     finally:
         store.close()
-
-
-@pytest.mark.parametrize(
-    ("dcp", "q_heads", "sm70"), [(2, 4, True), (1, 6, True), (1, 4, False)]
-)
-def test_nvfp4_host_admission_rejects_unsupported_shape(
-    nvfp4_host_case, dcp, q_heads, sm70, monkeypatch
-):
-    config, specs = nvfp4_host_case
-    config.parallel_config.decode_context_parallel_size = dcp
-    config.model_config.get_num_attention_heads = lambda _: q_heads
-    monkeypatch.setattr(current_platform, "is_device_capability", lambda _: sm70)
-    specs = {
-        name: replace(spec, block_size=SPAN // dcp)
-        if type(spec) is FullAttentionSpec
-        else spec
-        for name, spec in specs.items()
-    }
-    with pytest.raises(ValueError, match="NVFP4 Host KV requires Qwen4 QSA on SM70"):
-        get_kv_cache_configs(config, [specs], [16 << 20])
 
 
 @pytest.mark.parametrize(

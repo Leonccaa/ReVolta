@@ -82,8 +82,6 @@ class KVCodec:
         out_dtype: torch.dtype,
     ) -> torch.Tensor:
         """Reference dequantization of contiguous cache bytes."""
-        if self.layout == "nvfp4_row":
-            raise ValueError("NVFP4 requires the packed QSA reader and group scales")
         if not self.quantized:
             return cache
         assert self.element_dtype is not None

@@ -280,7 +280,6 @@ def _reshape_kv_cache(
                 dtype = kv_cache_spec.dtype
                 from vllm.v1.attention.kv_cache_view import (
                     bind_attention_cache,
-                    bind_nvfp4_kv_cache,
                     bind_planar_kv_cache,
                 )
                 from vllm.v1.kv_cache_interface import KVQuantMode
@@ -292,21 +291,6 @@ def _reshape_kv_cache(
                     if inv_order != list(range(5)):
                         raise ValueError("Planar KV requires block-major NHD layout")
                     kv_cache = bind_planar_kv_cache(
-                        kv_raw_tensor,
-                        num_blocks=num_blocks,
-                        scheduler_block_size=kv_cache_spec.storage_block_size,
-                        kernel_block_size=kernel_block_size,
-                        num_heads=kv_cache_spec.num_kv_heads,
-                        head_size=kv_cache_spec.head_size,
-                        page_size_bytes=page_bytes,
-                        member_index=member_index,
-                        member_count=member_count,
-                        dtype=dtype,
-                    )
-                elif kv_cache_spec.kv_quant_mode.is_nvfp4:
-                    if inv_order != list(range(5)):
-                        raise ValueError("Planar KV requires block-major NHD layout")
-                    kv_cache = bind_nvfp4_kv_cache(
                         kv_raw_tensor,
                         num_blocks=num_blocks,
                         scheduler_block_size=kv_cache_spec.storage_block_size,

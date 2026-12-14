@@ -1552,6 +1552,10 @@ __launch_bounds__(512, 1) void qsa_sparse_page4_fwd_d256_bn64_nvfp4_kernel(
     }
   }
 
+  // The final tile skips the prefetch barrier. Finish reading alpha
+  // in both halves before reusing it for the normalization reciprocal.
+  __syncthreads();
+
   // Fold the 16.0f (2^4) V scale factor directly into the epilogue reciprocal!
   if (d_half == 1 && quad == 0 && (lane & 2) == 0) {
     smem.alpha[row0_g] = (rsum0 > 0.0f) ? (1.0f / rsum0) : 0.0f;

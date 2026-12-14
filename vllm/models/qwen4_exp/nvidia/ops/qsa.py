@@ -4388,28 +4388,17 @@ def qsa_sparse_paged_attention(
         return out
 
     if kv_cache_dtype == "nvfp4":
-        from vllm._sm70_flashnext_prefill_ops import has_sm70_flashnext_prefill_ops
-
-        group_heads = q.shape[1] // k_cache.shape[2]
         if (
             lse is not None
             or query_positions is None
             or sequence_lengths is None
-            or q.dtype != torch.float16
-            or out.dtype != torch.float16
-            or q.shape[2] != 256
-            or group_heads not in (4, 8)
             or logical_indices.shape[1] > 2052
-            or not has_sm70_flashnext_prefill_ops()
         ):
             # The generic reader would treat 128 packed bytes as 256 values.
             raise NotImplementedError("NVFP4 requires the SM70 D256 page4 reader")
-        if k_cache.dtype != torch.uint8 or v_cache.dtype != torch.uint8:
-            raise ValueError("QSA NVFP4 planar K/V data must use uint8 storage")
         if k_scale_cache is None or v_scale_cache is None:
             raise ValueError("QSA NVFP4 planar K/V caches require group scale views")
-        if k_cache.shape[3] != 128 or k_scale_cache.shape[3] != 16:
-            raise ValueError("QSA NVFP4 planar K/V requires 128B data + 16B scale")
+        group_heads = q.shape[1] // k_cache.shape[2]
         q_group = 16 if group_heads == 4 else 8
         m_orig = q.shape[0]
         pad_m = ((m_orig + q_group - 1) // q_group) * q_group
@@ -4454,7 +4443,6 @@ def qsa_sparse_paged_attention(
             int(q_group),
             False,
         )
-        assert k_scale_cache is not None and v_scale_cache is not None
         torch.ops.vllm_sm70_fn_prefill.qsa_sparse_page4_fwd_d256_nvfp4_sm70(
             out_buf,
             q_in,

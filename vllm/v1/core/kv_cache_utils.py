@@ -3857,31 +3857,7 @@ def _check_host_main_kv(
         for member in members:
             if type(member) is not FullAttentionSpec:
                 continue
-            if member.kv_quant_mode.is_nvfp4:
-                from vllm.platforms import current_platform
-
-                model = vllm_config.model_config
-                parallel = vllm_config.parallel_config
-                if not (
-                    member.dtype == torch.uint8
-                    and member.head_size == member.head_size_v == 256
-                    and member.num_kv_heads == 1
-                    and model.get_num_attention_heads(parallel) in (4, 8)
-                    and parallel.decode_context_parallel_size == 1
-                    and model.architecture
-                    in (
-                        "Qwen4ExpForCausalLM",
-                        "Qwen4ExpForConditionalGeneration",
-                        "Qwen4MoeForConditionalGeneration",
-                    )
-                    and current_platform.is_device_capability(70)
-                ):
-                    raise ValueError(
-                        "NVFP4 Host KV requires Qwen4 QSA on SM70 with "
-                        "D256, 4 or 8 Q heads, 1 KV head per rank, DCP1 "
-                        "and uint8 storage."
-                    )
-            elif member.dtype not in (
+            if member.dtype not in (
                 torch.uint8,
                 torch.int8,
                 torch.float16,
@@ -3890,6 +3866,7 @@ def _check_host_main_kv(
                 KVQuantMode.FP8_PER_TENSOR,
                 KVQuantMode.FP8_E4M3_PLANAR,
                 KVQuantMode.INT8_PLANAR,
+                KVQuantMode.NVFP4,
             ):
                 raise ValueError(
                     "kernel_config.long_context_kv with main_kv_placement='host' "

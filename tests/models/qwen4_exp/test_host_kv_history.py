@@ -704,6 +704,8 @@ def test_nvfp4_scale_bytes_follow_rows_through_union_and_restore(lane):
 def test_nvfp4_host_remap_preserves_partial_page(monkeypatch, tail):
     from types import SimpleNamespace
 
+    from vllm.config import VllmConfig
+    from vllm.forward_context import get_forward_context, set_forward_context
     from vllm.models.qwen4_exp.nvidia.ops import qsa as ops
     from vllm.models.qwen4_exp.nvidia.qsa import Qwen4ExpQSAFlashAttentionImpl
 
@@ -748,14 +750,16 @@ def test_nvfp4_host_remap_preserves_partial_page(monkeypatch, tail):
 
     monkeypatch.setattr(ops, "qsa_sparse_paged_attention", read)
     q = torch.zeros(1, 4, 256, dtype=torch.float16)
-    result = Qwen4ExpQSAFlashAttentionImpl.forward_qsa_host(
-        impl,
-        layer,
-        host,
-        q,
-        meta,
-        torch.empty_like(q),
-        torch.zeros(1, dtype=torch.int32),
-        torch.tensor([12 + tail], dtype=torch.int32),
-    )
+    with set_forward_context({}, VllmConfig()):
+        get_forward_context().additional_kwargs["qsa_has_prefill"] = True
+        result = Qwen4ExpQSAFlashAttentionImpl.forward_qsa_host(
+            impl,
+            layer,
+            host,
+            q,
+            meta,
+            torch.empty_like(q),
+            torch.zeros(1, dtype=torch.int32),
+            torch.tensor([12 + tail], dtype=torch.int32),
+        )
     assert (result == 1).all()

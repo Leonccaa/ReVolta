@@ -12,6 +12,8 @@
 #include <torch/types.h>
 #include <pybind11/pybind11.h>
 
+#include "qsa_nvfp4_decode.cuh"
+
 namespace {
 #define QSA_MMA(C, A0, A1, B0, B1)                                  \
   asm volatile(                                                     \
@@ -404,6 +406,121 @@ void mqa_batched_decode_out(torch::Tensor scores, torch::Tensor visible,
          compress);
   C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
+
+// Qwen4 QAT: a positive E4M3 group scale, as in vLLM's _store_qat_row.
+// The caller clamps to [2^-9, 448]. Round subnormals in units of 2^-9.
+__device__ __forceinline__ uint8_t qsa_e4m3_scale(float amax) {
+  if (!isfinite(amax)) return 0x7f;
+  const float v = fminf(448.f, fmaxf(0x1p-9f, amax * (1.f / 6.f)));
+  if (v < 0x1p-6f) return static_cast<uint8_t>(__float2uint_rn(v * 512.f));
+  const uint32_t bits = __float_as_uint(v);
+  return static_cast<uint8_t>(((bits + 0x7ffffu + ((bits >> 20) & 1)) >> 20) -
+                              (120u << 3));
+}
+
+__device__ __forceinline__ uint32_t
+pack_fp32x8_to_e2m1_rne_sm70(const float (&vals)[8], float scale) {
+  uint32_t packed = 0;
+#pragma unroll
+  for (int i = 0; i < 8; ++i) {
+    // Compare scaled midpoints, preserving ties to even and signed zero.
+    const float a = fabsf(vals[i]);
+    const unsigned mag = (a > 0.25f * scale) + (a >= 0.75f * scale) +
+                         (a > 1.25f * scale) + (a >= 1.75f * scale) +
+                         (a > 2.5f * scale) + (a >= 3.5f * scale) +
+                         (a > 5.f * scale);
+    const unsigned sign = (__float_as_uint(vals[i]) >> 28) & 8;
+    packed |= (sign | mag) << (4 * i);
+  }
+  return packed;
+}
+
+__global__
+__launch_bounds__(128, 4) void quantize_cache_planar_nvfp4_sm70_kernel(
+    const half* __restrict__ key, const half* __restrict__ value,
+    uint8_t* __restrict__ key_data, uint8_t* __restrict__ val_data,
+    uint8_t* __restrict__ k_scale_cache, uint8_t* __restrict__ v_scale_cache,
+    const int64_t* __restrict__ slots_i64,
+    const int32_t* __restrict__ slots_i32, int64_t k_st0, int64_t k_st1,
+    int64_t v_st0, int64_t v_st1, int64_t data_sb, int64_t data_st,
+    int64_t data_sh, int64_t scale_sb, int64_t scale_st, int64_t scale_sh,
+    int num_tokens, int num_kv_heads, int block_size) {
+  const int vec_id = blockIdx.x * 4 + (threadIdx.x >> 5);
+  const int lane = threadIdx.x & 31;
+  const int total_vecs = num_tokens * num_kv_heads;
+  if (vec_id >= total_vecs) return;
+
+  const int tok = vec_id / num_kv_heads;
+  const int h = vec_id % num_kv_heads;
+  const int64_t slot =
+      slots_i64 ? slots_i64[tok] : static_cast<int64_t>(slots_i32[tok]);
+  if (slot < 0) return;
+
+  const int64_t blk = slot / block_size;
+  const int64_t off = slot % block_size;
+  const int grp16 = lane >> 1;
+
+#pragma unroll
+  for (int kv = 0; kv < 2; ++kv) {
+    const half* src = (kv == 0) ? (key + tok * k_st0 + h * k_st1 + lane * 8)
+                                : (value + tok * v_st0 + h * v_st1 + lane * 8);
+    uint8_t* d_dst = ((kv == 0) ? key_data : val_data) + blk * data_sb +
+                     off * data_st + h * data_sh;
+    uint8_t* s_dst = ((kv == 0) ? k_scale_cache : v_scale_cache) +
+                     blk * scale_sb + off * scale_st + h * scale_sh;
+
+    const uint4 raw = __ldg(reinterpret_cast<const uint4*>(src));
+    const half* xh = reinterpret_cast<const half*>(&raw);
+    float xf[8];
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+      xf[j] = __half2float(xh[j]);
+    }
+    float amax = 0.f;
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+      amax = isfinite(xf[j]) ? fmaxf(amax, fabsf(xf[j])) : CUDART_INF_F;
+    }
+    amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 1));
+    const uint8_t sf_e4m3 = qsa_e4m3_scale(amax);
+    const float scale =
+        sf_e4m3 == 0x7f ? 448.f
+                        : __half2float(qsa_nvfp4::nvfp4_kv_hmma_scale(sf_e4m3));
+    const uint32_t packed8 = pack_fp32x8_to_e2m1_rne_sm70(xf, scale);
+    reinterpret_cast<uint32_t*>(d_dst)[lane] = packed8;
+    if ((lane & 1) == 0) {
+      s_dst[grp16] = sf_e4m3;
+    }
+  }
+}
+
+void quantize_cache_planar_nvfp4_sm70_out(
+    torch::Tensor key, torch::Tensor value, torch::Tensor key_data,
+    torch::Tensor val_data, torch::Tensor k_scale_cache,
+    torch::Tensor v_scale_cache, torch::Tensor slot_mapping) {
+  const c10::cuda::CUDAGuard guard(key.device());
+  const int num_tokens = static_cast<int>(slot_mapping.size(0));
+  if (num_tokens <= 0) return;
+  TORCH_CHECK(key.dtype() == torch::kHalf && value.dtype() == torch::kHalf &&
+              key.size(2) == 256 && value.size(2) == 256);
+  const int num_kv_heads = static_cast<int>(key.size(1));
+  const int total_vecs = num_tokens * num_kv_heads;
+  const bool is_i64 = slot_mapping.dtype() == torch::kInt64;
+  quantize_cache_planar_nvfp4_sm70_kernel<<<(total_vecs + 3) / 4, 128, 0,
+                                            at::cuda::getCurrentCUDAStream()>>>(
+      reinterpret_cast<const half*>(key.data_ptr<at::Half>()),
+      reinterpret_cast<const half*>(value.data_ptr<at::Half>()),
+      key_data.data_ptr<uint8_t>(), val_data.data_ptr<uint8_t>(),
+      k_scale_cache.data_ptr<uint8_t>(), v_scale_cache.data_ptr<uint8_t>(),
+      is_i64 ? slot_mapping.data_ptr<int64_t>() : nullptr,
+      is_i64 ? nullptr : slot_mapping.data_ptr<int32_t>(), key.stride(0),
+      key.stride(1), value.stride(0), value.stride(1), key_data.stride(0),
+      key_data.stride(1), key_data.stride(2), k_scale_cache.stride(0),
+      k_scale_cache.stride(1), k_scale_cache.stride(2), num_tokens,
+      num_kv_heads, static_cast<int>(key_data.size(1)));
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
+
 }  // namespace
 TORCH_LIBRARY(vllm_sm70_qsa_indexer, m) {
   m.def(
@@ -416,5 +533,11 @@ TORCH_LIBRARY(vllm_sm70_qsa_indexer, m) {
       "Tensor cache, Tensor table, Tensor starts, Tensor positions, "
       "Tensor lengths, float divisor, int compress) -> ()");
   m.impl("run_batched_decode", torch::kCUDA, &mqa_batched_decode_out);
+  m.def(
+      "quantize_cache_planar_nvfp4_sm70(Tensor key, Tensor value, "
+      "Tensor(a!) key_data, Tensor(b!) val_data, Tensor(c!) k_scale_cache, "
+      "Tensor(d!) v_scale_cache, Tensor slot_mapping) -> ()");
+  m.impl("quantize_cache_planar_nvfp4_sm70", torch::kCUDA,
+         &quantize_cache_planar_nvfp4_sm70_out);
 }
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {}

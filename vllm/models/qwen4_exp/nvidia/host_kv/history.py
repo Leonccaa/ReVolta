@@ -1532,6 +1532,33 @@ class HostHistoryLayer:
 
     # ----- writes ---------------------------------------------------------
 
+    def write_nvfp4(
+        self,
+        key: torch.Tensor,
+        value: torch.Tensor,
+        slot_mapping: torch.Tensor,
+    ) -> None:
+        """Stage each token as a self-contained payload and scale pair."""
+        n = slot_mapping.shape[0]
+        if n == 0:
+            return
+        store = self.store
+        if n > store.shape.max_write_rows:
+            raise ValueError("host history write exceeds its staging rows")
+        k, v = store.staging[:n].unbind(1)
+        kd, ks = k.split((128, 16), dim=-1)
+        vd, vs = v.split((128, 16), dim=-1)
+        torch.ops.vllm_sm70_qsa_indexer.quantize_cache_planar_nvfp4_sm70(
+            key[:n],
+            value[:n],
+            kd,
+            vd,
+            ks,
+            vs,
+            store.staging_slots[:n],
+        )
+        self.write_encoded(k[:, 0], v[:, 0], slot_mapping)
+
     def write(
         self,
         key: torch.Tensor,

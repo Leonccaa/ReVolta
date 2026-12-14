@@ -194,14 +194,6 @@ def _request(prompt_token_ids: list[int], skip_special_tokens: bool):
 def _assert_streams_like_full_prompt(
     monkeypatch, hf_tokenizer, prompt: list[int], continuation: list[int], skip: bool
 ) -> None:
-    backend = hf_tokenizer.backend_tokenizer
-    if not backend.decode(prompt, skip_special_tokens=skip).endswith("\ufffd"):
-        seed = get_decode_stream_seed(backend, prompt, skip)
-        assert seed is not None
-        seed_tokens_with_text = sum(
-            bool(backend.decode([t], skip_special_tokens=skip)) for t in seed
-        )
-        assert seed_tokens_with_text <= INITIAL_INCREMENTAL_DETOKENIZATION_OFFSET + 3
     request = _request(prompt, skip)
     tail = FastIncrementalDetokenizer(hf_tokenizer, request)
     with monkeypatch.context() as m:
@@ -235,28 +227,23 @@ def test_random_token_ids_stream_same_text_as_full_prompt(monkeypatch, hf_tokeni
     """Token-id prompts may hold any token sequence, e.g. byte tokens that do
     not form valid UTF-8, or special tokens in the middle of a character."""
     rng = random.Random(0)
-    backend = hf_tokenizer.backend_tokenizer
     pools = [
         range(len(hf_tokenizer)),
         hf_tokenizer.all_special_ids + list(hf_tokenizer.added_tokens_decoder),
         hf_tokenizer.encode(TEXT, add_special_tokens=False),
     ]
-    compared = 0
     for _ in range(500):
         prompt = [rng.choice(rng.choice(pools)) for _ in range(rng.randint(1, 30))]
         skip = rng.random() < 0.5
-        if backend.decode(prompt, skip_special_tokens=skip).endswith("\ufffd"):
-            # Full-prompt seeding streams the whole prompt text here
-            # (https://github.com/vllm-project/vllm/issues/48853).
-            continue
         continuation = [rng.choice(rng.choice(pools)) for _ in range(6)]
         _assert_streams_like_full_prompt(
             monkeypatch, hf_tokenizer, prompt, continuation, skip
         )
-        compared += 1
-    assert compared >= 200
 
 
+@pytest.mark.parametrize(
+    "hf_tokenizer", ["byte_level", "Qwen/Qwen3-0.6B"], indirect=True
+)
 @pytest.mark.parametrize("skip_special_tokens", [True, False])
 def test_seed_length_is_independent_of_prompt_length(hf_tokenizer, skip_special_tokens):
     """The first output token must not decode the whole prompt."""
@@ -285,15 +272,43 @@ def test_prompt_ending_mid_character_keeps_full_prompt_seed():
     ids = hf_tokenizer.encode("the is ok 𠜎", add_special_tokens=False)
     backend = hf_tokenizer.backend_tokenizer
     assert get_decode_stream_seed(backend, ids[:-1], True) == ids[:-1]
-    assert len(get_decode_stream_seed(backend, ids, True)) <= (
-        INITIAL_INCREMENTAL_DETOKENIZATION_OFFSET + 3
+    assert len(get_decode_stream_seed(backend, ids, True)) == (
+        INITIAL_INCREMENTAL_DETOKENIZATION_OFFSET
     )
 
 
-def test_trailing_skipped_special_tokens_keep_full_prompt_seed():
+@pytest.mark.parametrize("skipped", [251, 252])
+def test_trailing_skipped_special_tokens_seed_boundary(monkeypatch, skipped):
     hf_tokenizer = TokenizersBackend(tokenizer_object=_byte_level(), eos_token=EOS)
-    prompt = hf_tokenizer.encode("the is ok. 我很 ", add_special_tokens=False)
-    prompt += [hf_tokenizer.eos_token_id] * 257
-    assert (
-        get_decode_stream_seed(hf_tokenizer.backend_tokenizer, prompt, True) is prompt
+    backend = hf_tokenizer.backend_tokenizer
+    visible = backend.token_to_id("a")
+    assert visible is not None
+    prompt = [visible] * 12 + [hf_tokenizer.eos_token_id] * skipped
+    expected = prompt[-256:] if skipped == 251 else prompt
+    assert get_decode_stream_seed(backend, prompt, True) == expected
+    _assert_streams_like_full_prompt(
+        monkeypatch, hf_tokenizer, prompt, [visible, visible], True
     )
+
+
+@pytest.mark.parametrize("skip_special_tokens", [True, False])
+def test_left_truncated_byte_fallback_preserves_stream_and_stop(
+    monkeypatch, skip_special_tokens
+):
+    hf_tokenizer = TokenizersBackend(tokenizer_object=_byte_fallback(1), eos_token=EOS)
+    backend = hf_tokenizer.backend_tokenizer
+    prompt = hf_tokenizer.encode("𠜎𠜎𠜎", add_special_tokens=False)[-9:]
+    next_id = backend.token_to_id("a")
+    assert next_id is not None
+    assert backend.decode(prompt) == "\ufffd" * 9
+
+    _assert_streams_like_full_prompt(
+        monkeypatch, hf_tokenizer, prompt, [next_id, next_id], skip_special_tokens
+    )
+    request = _request(prompt, skip_special_tokens)
+    request.sampling_params = SamplingParams(
+        skip_special_tokens=skip_special_tokens, stop=["\ufffd"]
+    )
+    detok = FastIncrementalDetokenizer(hf_tokenizer, request)
+    assert detok.update([next_id], stop_terminated=False) == "\ufffd"
+    assert detok.get_next_output_text(finished=True, delta=True) == ""

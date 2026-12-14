@@ -31,10 +31,6 @@ USE_FAST_DETOKENIZER = version.parse(tokenizers.__version__) >= version.parse("0
 # Error string from https://github.com/huggingface/tokenizers/blob/909fdde2a4ffedd9295206f705eb612be2a91b12/tokenizers/src/tokenizer/mod.rs#L1042
 INVALID_PREFIX_ERR_MSG = "Invalid prefix encountered"
 
-# A UTF-8 character spans at most 4 bytes and byte-level / byte-fallback tokens
-# carry at least one byte each, so a window starting inside a character reaches
-# the character's first byte within 3 more tokens.
-_MAX_UTF8_SEED_EXTENSION = 3
 # Bounds the walk over prompt tokens that decode to no text (e.g. long runs of
 # skipped special tokens); such prompts are seeded with the full prompt.
 _MAX_SEED_WINDOW = 256
@@ -45,34 +41,32 @@ def get_decode_stream_seed(
     prompt_token_ids: list[int] | None,
     skip_special_tokens: bool,
 ) -> list[int] | None:
-    """Return a prompt tail that primes a `DecodeStream` like the full prompt.
-
-    The seed only shapes the first delta, so a short tail avoids an O(prompt)
-    decode. The tail holds `INITIAL_INCREMENTAL_DETOKENIZATION_OFFSET` tokens
-    that decode to text on their own (decoders like Metaspace treat the start
-    of the text specially), extended if its text ends in U+FFFD. Falls back to
-    the full prompt if the prompt's own text ends in U+FFFD.
-    """
-    if not prompt_token_ids:
+    """Use a bounded prompt tail for native ByteLevel decoding."""
+    # ByteFallback can replace an entire malformed byte run. Dropping its
+    # first bytes may change how the same suffix is decoded.
+    if (
+        not prompt_token_ids
+        or not isinstance(tokenizer, Tokenizer)
+        or not isinstance(tokenizer.decoder, tokenizers.decoders.ByteLevel)
+    ):
         return prompt_token_ids
     start = len(prompt_token_ids)
     min_start = max(0, start - _MAX_SEED_WINDOW)
     needed = INITIAL_INCREMENTAL_DETOKENIZATION_OFFSET
-    for _ in range(_MAX_UTF8_SEED_EXTENSION + 1):
-        while start > min_start and needed > 0:
-            start -= 1
-            if tokenizer.decode(
-                [prompt_token_ids[start]], skip_special_tokens=skip_special_tokens
-            ):
-                needed -= 1
-        if needed > 0:
-            break
-        window = prompt_token_ids[start:]
-        text = tokenizer.decode(window, skip_special_tokens=skip_special_tokens)
-        if not text.endswith("\ufffd"):
-            return window
-        needed = 1
-    return prompt_token_ids
+    while start > min_start and needed > 0:
+        start -= 1
+        if tokenizer.decode(
+            [prompt_token_ids[start]], skip_special_tokens=skip_special_tokens
+        ):
+            needed -= 1
+    if needed:
+        return prompt_token_ids
+    window = prompt_token_ids[start:]
+    if tokenizer.decode(window, skip_special_tokens=skip_special_tokens).endswith(
+        "\ufffd"
+    ):
+        return prompt_token_ids
+    return window
 
 
 class IncrementalDetokenizer:

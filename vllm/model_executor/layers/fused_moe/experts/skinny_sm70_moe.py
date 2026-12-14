@@ -415,7 +415,7 @@ class Nvfp4SkinnySm70Experts(Nvfp4QuantizationEmulationTritonExperts):
         from vllm.config import get_current_vllm_config
 
         self._sm70_skinny_pf_prefill = (
-            get_current_vllm_config().kernel_config.sm70_skinny_pf_prefill
+            get_current_vllm_config().kernel_config.use_skinny_pf_prefill
         )
         logger.info_once(
             "Using %s MoE backend: skinny QPN FP4 kernels on fragment-order "

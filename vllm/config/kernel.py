@@ -877,8 +877,19 @@ class KernelConfig:
     """Admit compatible NVFP4/MXFP4 skinny MoE kernels on SM70/SM75. Unset
     admits them, except under the ReVolta profile with NVFP4 weights."""
 
-    sm70_skinny_pf_prefill: bool = False
-    """Use the QPN prefill kernels for Qwen4 NVFP4 skinny MoE."""
+    sm70_skinny_pf_prefill: bool | None = None
+    """Use QPN prefill for eligible Skinny MoE layers. The Qwen4-35B NVFP4
+    profile enables it on TP4. Set False to keep the previous prefill path."""
+
+    sm70_skinny_pf_prefill_default: bool = Field(default=False, init=False)
+    """Current model profile's default. Keep it separate from the user's
+    override when reusing a resolved config for another engine."""
+
+    @property
+    def use_skinny_pf_prefill(self) -> bool:
+        if self.sm70_skinny_pf_prefill is not None:
+            return self.sm70_skinny_pf_prefill
+        return self.sm70_skinny_pf_prefill_default
 
     sm70_skinny_moe_applicable: bool = Field(default=False, init=False)
     """Whether a loaded MoE family consults the skinny kernel policy."""
@@ -1193,6 +1204,7 @@ class KernelConfig:
         ignored_factors = {
             "_profile_applied",
             "_profile_values",
+            "sm70_skinny_pf_prefill_default",  # Hash the effective choice below.
             "topology_all_reduce",  # Include enabled math policy below, not cache path.
             "enable_flashinfer_autotune",
             # These caps select the collective at CUDA graph capture time.
@@ -1296,6 +1308,7 @@ class KernelConfig:
             # An unused mode must not perturb existing graph caches.
             ignored_factors.add("long_context_kv")
         factors = get_hash_factors(self, ignored_factors)
+        factors["sm70_skinny_pf_prefill"] = self.use_skinny_pf_prefill
         if self.topology_all_reduce.enabled:
             factors["topology_all_reduce"] = dict(
                 enabled=True, precision=self.topology_all_reduce.precision

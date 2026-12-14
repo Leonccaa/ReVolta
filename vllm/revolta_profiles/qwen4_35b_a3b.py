@@ -475,9 +475,17 @@ class Qwen4_35BA3BProfile(RevoltaModelProfile):
 
     @classmethod
     def skinny_moe_default(cls, vllm_config: "VllmConfig") -> bool:
-        """The block-level Skinny decode of MTP and DFlash2 needs the option;
-        its prompt processing matches TurboMind."""
+        """Enable the block-level Skinny decode for MTP and DFlash2."""
         return cls.has_spec_profile(vllm_config)
+
+    @classmethod
+    def skinny_prefill_default(cls, vllm_config: "VllmConfig") -> bool:
+        from vllm import revolta_profile
+
+        return (
+            vllm_config.parallel_config.tensor_parallel_size == 4
+            and revolta_profile.has_nvfp4_weights(vllm_config.model_config)
+        )
 
     @classmethod
     def kernel_config_defaults(cls, vllm_config: "VllmConfig") -> dict[str, Any]:

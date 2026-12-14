@@ -3307,23 +3307,8 @@ def qsa_prefill_page4_workspace(rows: int, max_pages: int) -> list[torch.Tensor]
 
 
 def has_qsa_prefill_page4_int8_op() -> bool:
-    """Admit only the specified mutating INT8 Q16 operator schema."""
-    try:
-        op = torch.ops.vllm_sm70_fn_prefill.qsa_sparse_page4_fwd_d256_int8_sm70
-        schema = op.default._schema
-    except (AttributeError, RuntimeError):
-        return False
-    args = schema.arguments
-    return (
-        len(args) == 10
-        and [arg.name for arg in args]
-        == ["out", "q", "k", "v", "sk", "sv", "pages", "masks", "lengths", "scale"]
-        and [str(arg.type) for arg in args] == ["Tensor"] * 9 + ["float"]
-        and all(not arg.kwarg_only and not arg.has_default_value() for arg in args)
-        and args[0].alias_info is not None
-        and args[0].alias_info.is_write
-        and all(arg.alias_info is None for arg in args[1:])
-        and not schema.returns
+    return hasattr(
+        torch.ops.vllm_sm70_fn_prefill, "qsa_sparse_page4_fwd_d256_int8_sm70"
     )
 
 
@@ -3403,20 +3388,18 @@ def qsa_sparse_prefill_sm70_page4(
     ):
         return 0
     if k_cache.dtype == torch.int8:
-        if not has_qsa_prefill_page4_int8_op() or not (
-            _qsa_prefill_page4_int8_shape_supported(
-                q,
-                k_cache,
-                v_cache,
-                logical_indices,
-                block_table,
-                token_to_req,
-                query_positions,
-                sequence_lengths,
-                out,
-                k_scale_cache,
-                v_scale_cache,
-            )
+        if not _qsa_prefill_page4_int8_shape_supported(
+            q,
+            k_cache,
+            v_cache,
+            logical_indices,
+            block_table,
+            token_to_req,
+            query_positions,
+            sequence_lengths,
+            out,
+            k_scale_cache,
+            v_scale_cache,
         ):
             return 0
     elif k_cache.dtype != torch.float16 or not _qsa_xqa_page4_shape_supported(

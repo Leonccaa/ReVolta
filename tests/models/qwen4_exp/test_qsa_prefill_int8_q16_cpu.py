@@ -11,21 +11,6 @@ from vllm.v1.attention.kv_cache_view import KVCacheView
 from vllm.v1.attention.kv_codecs import INT8
 from vllm.v1.worker import workspace
 
-_SCHEMA = (
-    "qsa_sparse_page4_fwd_d256_int8_sm70(Tensor(a!) out, Tensor q, Tensor k, "
-    "Tensor v, Tensor sk, Tensor sv, Tensor pages, Tensor masks, "
-    "Tensor lengths, float scale) -> ()"
-)
-
-
-class FakeReader:
-    def __init__(self, fn, schema=_SCHEMA):
-        self.default = NS(_schema=torch._C.parse_schema(schema))
-        self.fn = fn
-
-    def __call__(self, *args):
-        self.fn(*args)
-
 
 @pytest.mark.parametrize(
     "change",
@@ -66,7 +51,10 @@ def test_int8_initial_admission(monkeypatch, change):
     monkeypatch.setattr(
         owner, "has_sm70_flashnext_prefill_ops", lambda: change != "extension"
     )
-    monkeypatch.setattr(owner, "has_qsa_prefill_page4_int8_op", lambda: change != "op")
+    native = NS()
+    if change != "op":
+        native.qsa_sparse_page4_fwd_d256_int8_sm70 = object()
+    monkeypatch.setattr(torch.ops, "vllm_sm70_fn_prefill", native, raising=False)
     admit = owner._sm70_qsa_prefill_page4_admitted(
         cfg,
         "fp8_e4m3" if change == "kv" else "int8",
@@ -97,8 +85,6 @@ def test_int8_initial_admission(monkeypatch, change):
         "over",
         "no_bound",
         "no_small_bound",
-        "no_op",
-        "bad_abi",
         "short",
     ],
 )
@@ -171,13 +157,9 @@ def test_int8_main_route(monkeypatch, block_size, mode):
         out.fill_(3)
         calls.append("fallback")
 
-    op = FakeReader(
-        reader,
-        _SCHEMA.replace("float scale", "int scale") if mode == "bad_abi" else _SCHEMA,
+    native = NS(
+        qsa_sparse_page4_plan_sm70=plan, qsa_sparse_page4_fwd_d256_int8_sm70=reader
     )
-    native = NS(qsa_sparse_page4_plan_sm70=plan)
-    if mode != "no_op":
-        native.qsa_sparse_page4_fwd_d256_int8_sm70 = op
     monkeypatch.setattr(torch.ops, "vllm_sm70_fn_prefill", native, raising=False)
     monkeypatch.setattr(
         owner,
@@ -262,31 +244,3 @@ def test_int8_layout_rejected(bad):
     assert not qsa._qsa_prefill_page4_int8_shape_supported(
         q, k, v, indices, table, req, positions, lengths, out, sk, sv
     )
-
-
-def test_real_torch_op_schema_detection(monkeypatch):
-    lib = torch.library.Library("qsa_int8_q16_cpu_test", "DEF")
-    lib.define(_SCHEMA)
-    op = torch.ops.qsa_int8_q16_cpu_test.qsa_sparse_page4_fwd_d256_int8_sm70
-    monkeypatch.setattr(
-        torch.ops,
-        "vllm_sm70_fn_prefill",
-        NS(qsa_sparse_page4_fwd_d256_int8_sm70=op),
-        raising=False,
-    )
-    assert qsa.has_qsa_prefill_page4_int8_op()
-
-
-def test_unknown_schema_rejected(monkeypatch):
-    for schema in (
-        _SCHEMA.replace("Tensor(a!) out", "Tensor out"),
-        _SCHEMA.replace("Tensor sk, Tensor sv", "Tensor sv, Tensor sk"),
-        _SCHEMA.replace("-> ()", "-> Tensor"),
-    ):
-        monkeypatch.setattr(
-            torch.ops,
-            "vllm_sm70_fn_prefill",
-            NS(qsa_sparse_page4_fwd_d256_int8_sm70=FakeReader(lambda *a: None, schema)),
-            raising=False,
-        )
-        assert not qsa.has_qsa_prefill_page4_int8_op()

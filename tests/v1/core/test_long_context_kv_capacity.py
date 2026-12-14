@@ -112,7 +112,19 @@ def nvfp4_host_case():
 def test_nvfp4_host_capacity_and_binding(
     nvfp4_host_case, q_heads, shared_hot, monkeypatch, tmp_path
 ):
+    from vllm.config import KVTransferConfig, set_current_vllm_config
+    from vllm.models.qwen4_exp.common.qsa_cache import QSAStateBackend
     from vllm.models.qwen4_exp.nvidia.host_kv.engine import build_host_history_store
+    from vllm.models.qwen4_exp.nvidia.qsa import Qwen4ExpQSAFlashAttentionBackend
+    from vllm.v1.attention.backends.gdn_attn import GDNAttentionBackend
+    from vllm.v1.attention.backends.utils import get_kv_cache_layout
+    from vllm.v1.kv_cache_interface import MambaSpec, UniformTypeKVCacheSpecs
+    from vllm.v1.worker.gpu.attn_utils import (
+        _allocate_kv_cache,
+        _packed_attention_members,
+        _reshape_kv_cache,
+    )
+    from vllm.v1.worker.utils import AttentionGroup, prepare_kernel_block_sizes
 
     config, specs = nvfp4_host_case
     config.model_config.get_num_attention_heads = lambda _: q_heads
@@ -154,16 +166,57 @@ def test_nvfp4_host_capacity_and_binding(
         name: SimpleNamespace(indexer=SimpleNamespace(output_width=geo.selection_width))
         for name in names
     }
-    index_caches = {
-        tensor.shared_by[0]: torch.empty(tensor.size, dtype=torch.uint8)
-        for tensor in cfg.kv_cache_tensors
-        if tensor.page_stride_bytes is not None
-    }
+    # MRv2 reshapes the mixed GPU cache before binding the Host history.
+    # The connector selects HND even though the skipped main K/V is NVFP4.
+    config.model_config.is_hybrid = True
+    config.cache_config.mamba_ssm_cache_dtype = "float32"
+    config.cache_config.mamba_cache_dtype = "auto"
+    config.kv_transfer_config = KVTransferConfig(
+        kv_connector="OffloadingConnector", kv_role="kv_both"
+    )
+    monkeypatch.delenv("VLLM_KV_CACHE_LAYOUT", raising=False)
+    groups = []
+    for group_id, group in enumerate(cfg.kv_cache_groups):
+        members = []
+        for name in group.layer_names:
+            spec = group.kv_cache_spec
+            if isinstance(spec, UniformTypeKVCacheSpecs):
+                spec = spec.kv_cache_specs[name]
+            if type(spec) is FullAttentionSpec:
+                backend = Qwen4ExpQSAFlashAttentionBackend
+            elif isinstance(spec, MambaSpec):
+                backend = GDNAttentionBackend
+            else:
+                backend = QSAStateBackend
+            members.append(AttentionGroup(backend, [name], spec, group_id))
+        groups.append(members)
+    get_kv_cache_layout.cache_clear()
+    try:
+        with set_current_vllm_config(config):
+            assert get_kv_cache_layout() == "HND"
+            kernel_block_sizes = prepare_kernel_block_sizes(cfg, groups)
+            index_caches = _reshape_kv_cache(
+                [member for group in groups for member in group],
+                _allocate_kv_cache(cfg, {}, torch.device("cpu")),
+                config.cache_config.cache_dtype,
+                kernel_block_sizes,
+                {},
+                _packed_attention_members(cfg),
+                names,
+                {
+                    name: tensor
+                    for tensor in cfg.kv_cache_tensors
+                    for name in tensor.shared_by
+                },
+            )
+    finally:
+        get_kv_cache_layout.cache_clear()
+    assert all(name not in index_caches for name in names)
     store = build_host_history_store(
         cfg,
         config,
         layers,
-        [16] * len(cfg.kv_cache_groups),
+        kernel_block_sizes,
         torch.device("cpu"),
         index_caches,
     )
@@ -177,7 +230,7 @@ def test_nvfp4_host_capacity_and_binding(
         )
         assert not shape.planar_scales
         assert shape.page_bytes == layout.main_bytes
-        assert store.host.shape[-5:] == (2, 2, 16, 1, 144)
+        assert store.host.shape[-5:] == (2, 2, shape.kernel_block_tokens, 1, 144)
         assert store.staging.shape == (32, 2, 1, 1, 144)
         assert store.fixed_device_memory_bytes()["write_stage"] == 32 * 2 * 144
         assert (
@@ -188,7 +241,7 @@ def test_nvfp4_host_capacity_and_binding(
             assert store.hot[i].shape == (shape.hot_slots, 2, 4, 1, 144)
             if shared_hot:
                 index = index_caches[f"{name}.compressed"]
-                assert index.numel() == shape.hot_slots * slot_bytes
+                assert index.untyped_storage().nbytes() == shape.hot_slots * slot_bytes
                 assert store.hot[i].data_ptr() == index.data_ptr()
     finally:
         store.close()

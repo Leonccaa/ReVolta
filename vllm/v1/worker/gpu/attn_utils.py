@@ -303,6 +303,10 @@ def _reshape_kv_cache(
                         dtype=dtype,
                     )
                 else:
+                    if kv_cache_spec.kv_quant_mode.is_nvfp4 and inv_order != list(
+                        range(5)
+                    ):
+                        raise ValueError("NVFP4 KV requires block-major NHD layout")
                     kv_cache = bind_attention_cache(
                         kv_raw_tensor,
                         shape=kv_cache_shape,

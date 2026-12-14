@@ -66,7 +66,7 @@ from vllm.v1.attention.backends.flash_attn import (
     FlashAttentionMetadata,
     FlashAttentionMetadataBuilder,
 )
-from vllm.v1.attention.backends.utils import PAD_SLOT_ID, get_kv_cache_layout
+from vllm.v1.attention.backends.utils import PAD_SLOT_ID
 from vllm.v1.attention.kv_cache_view import KVCacheView
 from vllm.v1.attention.kv_codecs import FP8_E4M3_PER_TOKEN_HEAD, resolve_kv_codec
 from vllm.v1.kv_cache_interface import (
@@ -272,8 +272,6 @@ class Qwen4ExpQSAFlashAttentionBackend(FlashAttentionBackend):
         cache_dtype_str: str = "auto",
     ) -> tuple[int, ...]:
         if cache_dtype_str == "nvfp4":
-            if get_kv_cache_layout() != "NHD":
-                raise ValueError("NVFP4 QSA requires block-major NHD layout")
             head_size = nvfp4_kv_cache_full_dim(head_size)
         return FlashAttentionBackend.get_kv_cache_shape(
             num_blocks, block_size, num_kv_heads, head_size, cache_dtype_str

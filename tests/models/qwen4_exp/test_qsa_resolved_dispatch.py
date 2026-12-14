@@ -71,6 +71,7 @@ def test_qwen4_prefill_page4_dispatch(
         topk_indices_buffer=indices,
         qsa_draft_native_scales=None,
         sm70_qsa_paged_int8_h6=False,
+        sm70_qsa_lane_page4=False,
         sm70_qsa_prefill_page4=enabled,
         _k_scale_float=1.0,
         _v_scale_float=1.0,
@@ -170,30 +171,41 @@ def test_qwen4_prefill_page4_dispatch(
     assert torch.all(output[expected_rows:] == 3)
 
 
-@pytest.mark.parametrize("lane", [False, True])
-def test_qwen4_prefill_page4_reservation(monkeypatch, lane):
+@pytest.mark.parametrize(
+    "lane, dtype, step, expected",
+    [
+        (False, "float16", 8192, 8192),
+        (True, "float16", 8192, 0),
+        (False, "int8", 65536, 32768),
+        (True, "int8", 65536, 32768),
+    ],
+)
+def test_qwen4_prefill_page4_reservation(monkeypatch, lane, dtype, step, expected):
     from vllm.models.qwen4_exp.nvidia import qsa as owner
 
     layer = NS(
+        sm70_qsa_lane_page4=lane and dtype == "int8",
         sm70_qsa_prefill_page4=True,
         qsa_dcp_sharded=False,
         dcp_partial_output_buffer=None,
         dcp_local_indices_buffer=None,
         dcp_partial_lse_buffer=None,
         num_heads=4,
-        kv_cache_dtype="float16",
+        kv_cache_dtype=dtype,
         topk_indices_buffer=torch.empty(0),
         sm70_qsa_tuning=None,
     )
-    calls = []
+    calls: list[str | tuple[int, int]] = []
     monkeypatch.setattr(owner, "in_lane", lambda: lane)
     monkeypatch.setattr(
-        owner, "qsa_prefill_page4_workspace", lambda *args: calls.append("q16")
+        owner,
+        "qsa_prefill_page4_workspace",
+        lambda rows, pages: calls.append((rows, pages)),
     )
     monkeypatch.setattr(
         owner,
         "reserve_qsa_prefill_workspaces",
         lambda *a, **kw: calls.append("grouped"),
     )
-    owner.Qwen4ExpQSAAttention._reserve_reader_workspaces(layer, 8192, False, 1)
-    assert calls == (["grouped"] if lane else ["q16", "grouped"])
+    owner.Qwen4ExpQSAAttention._reserve_reader_workspaces(layer, step, False, 1)
+    assert calls == ([(expected, 8192), "grouped"] if expected else ["grouped"])

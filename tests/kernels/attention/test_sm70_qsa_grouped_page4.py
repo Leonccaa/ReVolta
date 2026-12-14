@@ -208,30 +208,34 @@ def test_sm70_qsa_hmma_page4_q16(tokens: int) -> None:
         torch.testing.assert_close(out[rows].float(), reference, atol=3e-2, rtol=3e-2)
 
 
-@pytest.mark.parametrize("page_size", [16, 32])
+@pytest.mark.parametrize("page_size", [4, 16, 32])
 @torch.inference_mode()
 def test_qsa_page4_single_request_order_and_aliases(page_size):
     if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (7, 0):
         pytest.skip("requires SM70")
     pytest.importorskip("vllm._sm70_flashnext_prefill_C")
 
-    # A Q16 group with logical pages in two blocks; probe aliases and holes.
     op = torch.ops.vllm_sm70_fn_prefill.qsa_sparse_page4_plan_sm70
-    ids = torch.full((16, 2051), -1, dtype=torch.int32, device="cuda")
-    ids[:, :4] = torch.arange(4, device="cuda")
-    ids[:, 4:8] = ids[:, :4] + page_size
     req = torch.zeros(16, dtype=torch.int32, device="cuda")
-    pos = torch.full((16,), 2 * page_size - 1, device="cuda", dtype=torch.int64)
-    seq = torch.tensor([2 * page_size], dtype=torch.int32, device="cuda")
-    # Both first micro-pages hash to the same warp in reverse order.
     pitch = page_size // 4
     first = 21 * pitch
-    for name, bt, wanted in [
+    cases = [
         ("distinct", [21, 4], [first, 4 * pitch]),
         ("shared", [21, 21], [first]),
         ("pad", [21, -1], [first]),
         ("out_of_range", [21, 22], [first]),
-    ]:
+    ]
+    if page_size == 4:
+        # Physical pages 21 and 11 hash to the same warp in reverse order.
+        # The hole must neither appear in the plan nor force physical order.
+        cases.append(("hole", [21, -1, 11], [21, 11]))
+    for name, bt, wanted in cases:
+        ids = torch.full((16, 2051), -1, dtype=torch.int32, device="cuda")
+        for i in range(len(bt)):
+            ids[:, 4 * i : 4 * (i + 1)] = torch.arange(4, device="cuda") + i * page_size
+        length = len(bt) * page_size
+        pos = torch.full((16,), length - 1, device="cuda", dtype=torch.int64)
+        seq = torch.tensor([length], dtype=torch.int32, device="cuda")
         table = torch.tensor([bt], device="cuda", dtype=torch.int32)
         p = torch.empty((1, 16), device="cuda", dtype=torch.int32)
         m = torch.empty_like(p, dtype=torch.int64)

@@ -89,6 +89,7 @@ from .ops.qsa import (
     _SM70_INDEXER_CUBLAS,
     QSA_GPU_HISTORY_MAX_ROWS,
     QSA_GPU_HISTORY_MAX_WIDTH,
+    QSA_PREFILL_PAGE4_MAX_PAGES,
     _use_sm70_qsa_xqa_page4,
     expand_qsa_block_indices_cuda,
     has_qsa_prefill_page4_int8_op,
@@ -97,6 +98,7 @@ from .ops.qsa import (
     qsa_prefill_page4_workspace,
     qsa_sparse_prefill_sm70_page4,
     reserve_qsa_prefill_workspaces,
+    warmup_qsa_prefill_page4_int8,
 )
 from .ops.qsa_device_history import (
     H6_MAX_ROWS,
@@ -496,7 +498,7 @@ class Qwen4ExpQSAFlashAttentionImpl(FlashAttentionImpl):
             and query_positions is not None
             and sequence_lengths is not None
             and sequence_lengths.numel() == 1
-            and not in_lane()
+            and (not in_lane() or layer.sm70_qsa_lane_page4)
             and (page4_metadata is None or not page4_metadata.is_dummy_batch)
         ):
             # The raw side cache has a CPU upper bound including cached
@@ -559,6 +561,7 @@ class Qwen4ExpQSAFlashAttentionImpl(FlashAttentionImpl):
         output_gate: torch.Tensor | None = None,
         query_positions: torch.Tensor | None = None,
         gathered_query: torch.Tensor | None = None,
+        page4_metadata: QSAForwardMetadata | None = None,
     ) -> torch.Tensor:
         """Sparse attention over the main K/V in the host history store.
 
@@ -699,20 +702,56 @@ class Qwen4ExpQSAFlashAttentionImpl(FlashAttentionImpl):
                 def attend_union(
                     table: torch.Tensor, requests: torch.Tensor, outs
                 ) -> None:
-                    # The GPU arm's call (forward_qsa), hot K/V and table.
+                    # Only a whole-step fill uses the original request vector.
+                    # Split windows instead pass masked rows and temporary outputs.
+                    # Consume this fill's slot table and scales on the same stream.
+                    start = 0
+                    if (
+                        requests is token_to_req
+                        and page4_metadata is not None
+                        and not page4_metadata.is_dummy_batch
+                        and page4_metadata.max_seq_len is not None
+                        and sequence_lengths.numel() == 1
+                        and query_positions is not None
+                        and key_cache.shape[1] == 4
+                        and layer.sm70_qsa_prefill_page4
+                        and (not in_lane() or layer.sm70_qsa_lane_page4)
+                    ):
+                        start = qsa_sparse_prefill_sm70_page4(
+                            query,
+                            key_cache,
+                            value_cache,
+                            selection,
+                            table[:1],
+                            requests,
+                            query_positions[:num_tokens],
+                            sequence_lengths,
+                            outs[0],
+                            gate,
+                            page4_metadata.max_seq_len,
+                            **scale_kwargs,
+                        )
+                        if start == num_tokens:
+                            return
+                    tail = metadata
+                    if start:
+                        tail = dict(metadata)
+                        for name in ("query_positions", "output_gate"):
+                            if name in tail:
+                                tail[name] = tail[name][start:]
                     qsa_sparse_paged_attention(
-                        query,
+                        query[start:],
                         key_cache,
                         value_cache,
-                        selection,
+                        selection[start:],
                         table,
-                        requests,
-                        outs[0],
+                        requests[start:],
+                        outs[0][start:],
                         kv_cache_dtype=self.kv_cache_dtype,
                         k_scale=k_scale,
                         v_scale=v_scale,
                         **scale_kwargs,
-                        **metadata,
+                        **tail,
                     )
 
                 run_union_windows(
@@ -1175,21 +1214,36 @@ def _sm70_qsa_h6_decode() -> bool:
     )
 
 
-def _sm70_qsa_prefill_page4_admitted(
+def _reserve_page4_workspace(max_tokens: int) -> None:
+    # A single request can use at most four rows per logical page.
+    pages = QSA_PREFILL_PAGE4_MAX_PAGES
+    qsa_prefill_page4_workspace(min(max_tokens, 4 * pages), pages)
+
+
+def _sm70_qsa_prefill_page4_routes(
     vllm_config: VllmConfig,
     kv_cache_dtype: str,
     tp_size: int,
     hidden_size: int,
     geometry: tuple[int, int, int],
-) -> bool:
+) -> tuple[bool, bool]:
+    """Resolve main and lane admission once, before either reserves workspace."""
     kernel_config = vllm_config.kernel_config
-    return (
+    host = kernel_config.long_context_kv
+    if not (
         kernel_config.sm70_qsa_prefill_page4 is True
         and vllm_config.use_v2_model_runner
         and vllm_config.scheduler_config.max_num_batched_tokens >= 16
         and not vllm_config.is_speculative_draft
         and vllm_config.parallel_config.decode_context_parallel_size == 1
-        and not kernel_config.long_context_kv.enabled
+        and (
+            not host.enabled
+            or (
+                kv_cache_dtype == "int8"
+                and host.main_kv_placement == "host"
+                and host.prefill_gather == "union"
+            )
+        )
         and tp_size == 4
         and hidden_size == 2048
         and geometry == (4, 1, 256)
@@ -1198,7 +1252,25 @@ def _sm70_qsa_prefill_page4_admitted(
         and current_platform.is_device_capability(70)
         and has_sm70_flashnext_prefill_ops()
         and (kv_cache_dtype != "int8" or has_qsa_prefill_page4_int8_op())
+    ):
+        return False, False
+
+    # A piecewise replay can call attention outside capture. Exclude the
+    # entire graph lane, including its eager chunks. Preserve GPU KV on main.
+    lane = vllm_config.prefill_lane_config
+    if kv_cache_dtype != "int8" or (lane.enabled and lane.cuda_graphs is not False):
+        return not host.enabled, False
+    if not lane.enabled and not host.enabled:
+        return True, False
+
+    from vllm.distributed import get_tp_group
+    from vllm.distributed.device_communicators.custom_all_reduce import (
+        get_sm70_interconnect_mode,
     )
+
+    comm = get_tp_group().device_communicator
+    pcie = get_sm70_interconnect_mode(getattr(comm, "ca_comm", None)) == "pex_p2p"
+    return not host.enabled or pcie, pcie and lane.enabled is True
 
 
 def _sm70_qsa_paged_h6_dcp1_admitted(
@@ -1485,16 +1557,18 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
         kernel_config = vllm_config.kernel_config
         self.sm70_qsa_tuning = sm70_qsa_tuning(kernel_config.sm70_qsa_tuning)
         host_kv = kernel_config.long_context_kv
-        self.sm70_qsa_prefill_page4 = _sm70_qsa_prefill_page4_admitted(
-            vllm_config,
-            self.kv_cache_dtype,
-            tp_size,
-            self.hidden_size,
-            (self.num_heads, self.num_kv_heads, self.head_dim),
+        (self.sm70_qsa_prefill_page4, self.sm70_qsa_lane_page4) = (
+            _sm70_qsa_prefill_page4_routes(
+                vllm_config,
+                self.kv_cache_dtype,
+                tp_size,
+                self.hidden_size,
+                (self.num_heads, self.num_kv_heads, self.head_dim),
+            )
         )
         if self.sm70_qsa_prefill_page4:
             # The main path's step: a lane reserves its own (per thread).
-            qsa_prefill_page4_workspace(vllm_config.main_step_buffer_rows(), 8192)
+            _reserve_page4_workspace(vllm_config.main_step_buffer_rows())
         # Host KV prefill in passes reads the hot pool without positions,
         # which the native readers need (forward_qsa_host).
         self._qsa_host_passes = host_kv.enabled and host_kv.prefill_gather == "passes"
@@ -1783,8 +1857,8 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
         partial = self.dcp_partial_output_buffer
         local = self.dcp_local_indices_buffer
         _ = self.dcp_partial_lse_buffer
-        if self.sm70_qsa_prefill_page4 and not in_lane():
-            qsa_prefill_page4_workspace(max_tokens, 8192)
+        if self.sm70_qsa_prefill_page4 and (not in_lane() or self.sm70_qsa_lane_page4):
+            _reserve_page4_workspace(max_tokens)
         if self.qsa_dcp_sharded:
             if partial is None or local is None:
                 return
@@ -1825,6 +1899,12 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
                 tuning=self.sm70_qsa_tuning,
                 unflagged_rows=unflagged_rows,
             )
+
+    def warmup_lane_qsa_prefill(self, max_tokens: int) -> bool:
+        if max_tokens < 16 or not self.sm70_qsa_lane_page4:
+            return False
+        warmup_qsa_prefill_page4_int8(self.topk_indices_buffer.device)
+        return True
 
     def _warmup_sm70_qsa_folded8(self, vllm_config: VllmConfig) -> bool:
         indexer = self.indexer
@@ -2153,6 +2233,7 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
                 sequence_lengths=side_metadata.seq_lens,
                 output_gate=output_gate,
                 query_positions=logical_positions,
+                page4_metadata=side_metadata,
             )
         else:
             impl.forward_qsa(

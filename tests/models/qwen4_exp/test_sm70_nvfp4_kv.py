@@ -195,3 +195,73 @@ def test_page_union_capacity(length, nreq, shared, total, monkeypatch, device):
         assert not (actual.get(page, 0) & bits)
         actual[page] = actual.get(page, 0) | bits
     assert actual == expected
+
+
+@pytest.mark.parametrize(
+    ("rows", "prefill", "lane", "expected"),
+    [
+        (1, False, False, "split"),
+        (16, False, False, "split"),
+        (64, False, False, "split"),
+        (65, False, False, "page4"),
+        (4, True, False, "page4"),
+        (4, False, True, "page4"),
+    ],
+)
+def test_gpu_reader_dispatch(rows, prefill, lane, expected, monkeypatch):
+    from types import SimpleNamespace
+
+    from vllm.config import VllmConfig
+    from vllm.forward_context import get_forward_context, set_forward_context
+    from vllm.models.qwen4_exp.nvidia import qsa
+    from vllm.models.qwen4_exp.nvidia.ops import qsa as qsa_ops
+
+    impl = qsa.Qwen4ExpQSAFlashAttentionImpl.__new__(qsa.Qwen4ExpQSAFlashAttentionImpl)
+    impl.kv_cache_dtype, impl.head_size = "nvfp4", 256
+    impl.alibi_slopes = impl.sinks = None
+    impl.sliding_window = (-1, -1)
+    layer = SimpleNamespace(
+        topk_indices_buffer=torch.zeros((rows, 2051), dtype=torch.int32),
+        qsa_draft_native_scales=None,
+        sm70_qsa_paged_int8_h6=False,
+        sm70_qsa_prefill_page4=False,
+        _k_scale_float=1.0,
+        _v_scale_float=1.0,
+    )
+    metadata = SimpleNamespace(
+        num_actual_tokens=rows,
+        block_table=torch.zeros((rows, 1), dtype=torch.int32),
+        max_query_len=1,
+    )
+    cache = torch.zeros((1, 2, 4, 1, 144), dtype=torch.uint8)
+    query = torch.zeros((rows, 4, 256), dtype=torch.float16)
+    out = torch.empty_like(query)
+    calls = []
+
+    def record(route):
+        def run(*args, **kwargs):
+            assert args[1].shape[-1] == 128
+            assert kwargs["k_scale_cache"].shape[-1] == 16
+            assert kwargs["v_scale_cache"].shape[-1] == 16
+            calls.append(route)
+
+        return run
+
+    monkeypatch.setattr(qsa, "in_lane", lambda: lane)
+    monkeypatch.setattr(qsa, "qsa_gpu_history", record("split"))
+    monkeypatch.setattr(qsa_ops, "qsa_sparse_paged_attention", record("page4"))
+    with set_forward_context({}, VllmConfig()):
+        get_forward_context().additional_kwargs["qsa_has_prefill"] = prefill
+        impl.forward_qsa(
+            layer,
+            query,
+            query,
+            query,
+            cache,
+            metadata,
+            out,
+            torch.arange(rows, dtype=torch.int32),
+            query_positions=torch.zeros(rows, dtype=torch.int64),
+            sequence_lengths=torch.ones(rows, dtype=torch.int32),
+        )
+    assert calls == [expected]

@@ -419,12 +419,18 @@ class Qwen4ExpQSAFlashAttentionImpl(FlashAttentionImpl):
             return output
 
         if (
-            getattr(layer, "sm70_qsa_device_history", False)
-            and num_tokens <= QSA_GPU_HISTORY_MAX_ROWS
-            and (
-                num_tokens <= layer.sm70_qsa_tuning.device_history_nonuniform_max_rows
-                or get_forward_context().is_uniform_decode
+            (
+                _sm70_qsa_nvfp4_decode(self.kv_cache_dtype)
+                or (
+                    getattr(layer, "sm70_qsa_device_history", False)
+                    and (
+                        num_tokens
+                        <= layer.sm70_qsa_tuning.device_history_nonuniform_max_rows
+                        or get_forward_context().is_uniform_decode
+                    )
+                )
             )
+            and num_tokens <= QSA_GPU_HISTORY_MAX_ROWS
             and logical_indices.shape[1] <= QSA_GPU_HISTORY_MAX_WIDTH
             and query_positions is not None
             and sequence_lengths is not None
@@ -646,6 +652,7 @@ class Qwen4ExpQSAFlashAttentionImpl(FlashAttentionImpl):
             out = output[:num_tokens]
             gate = None if output_gate is None else output_gate[:num_tokens]
             single_pass = attn_metadata.max_query_len <= decode_rows
+            nvfp4_decode = _sm70_qsa_nvfp4_decode(self.kv_cache_dtype)
             legacy_draft = (
                 single_pass
                 and layer.sm70_qsa_paged_int8_h6
@@ -661,7 +668,7 @@ class Qwen4ExpQSAFlashAttentionImpl(FlashAttentionImpl):
                 rows_gate = None if gate is None else gate[start:end]
                 if (
                     single_pass
-                    and layer.sm70_qsa_host_history
+                    and (nvfp4_decode or layer.sm70_qsa_host_history)
                     and end - start <= QSA_GPU_HISTORY_MAX_ROWS
                     and hot_ids.shape[1] <= QSA_GPU_HISTORY_MAX_WIDTH
                 ):
@@ -1204,6 +1211,16 @@ def _warmup_sm70_qsa_segments(
     return False
 
 
+def _sm70_qsa_nvfp4_decode(kv_cache_dtype: str) -> bool:
+    # MRv2 and the MTP indexer mark prefill in the live context. The lane
+    # owns prefill even when its final chunk is small enough for split-K.
+    return (
+        kv_cache_dtype == "nvfp4"
+        and not in_lane()
+        and not get_forward_context().additional_kwargs.get("qsa_has_prefill")
+    )
+
+
 def _sm70_qsa_draft_decode() -> bool:
     return is_sm70_decode_graph_compiling() and bool(
         get_forward_context().additional_kwargs.get("sm70_qsa_draft_decode")
@@ -1558,6 +1575,8 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
                 raise NotImplementedError(
                     "NVFP4 QSA requires SM70 MRv2, FP16, DCP1 and G4/G8 D256"
                 )
+            importlib.import_module("vllm._sm70_qsa_device_C")
+            _ = torch.ops.vllm_sm70_qsa_device.run_gpu_kv_nvfp4
             nvfp4_plan_workspace(vllm_config.main_step_buffer_rows(), self.num_heads)
         if self.sm70_qsa_prefill_page4:
             # The main path's step: a lane reserves its own (per thread).
@@ -1853,6 +1872,12 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
         _ = self.dcp_partial_lse_buffer
         if self.kv_cache_dtype == "nvfp4":
             nvfp4_plan_workspace(max_tokens, self.num_heads)
+            if not in_lane():
+                qsa_gpu_history_workspace(
+                    min(max_tokens, QSA_GPU_HISTORY_MAX_ROWS),
+                    self.topk_indices_buffer.shape[1],
+                    self.num_heads,
+                )
             return
         if self.sm70_qsa_prefill_page4 and not in_lane():
             qsa_prefill_page4_workspace(max_tokens, 8192)

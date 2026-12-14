@@ -2903,7 +2903,9 @@ def qsa_gpu_history(
     gate = gate.view_as(q) if gate is not None else None
     tail = (indices, table, requests, positions, lengths, out, gate, partial, state)
     native = torch.ops.vllm_sm70_qsa_device
-    if k.dtype == torch.int8:
+    if k.dtype == torch.uint8:
+        native.run_gpu_kv_nvfp4(q, k, v, k_scale_cache, v_scale_cache, *tail)
+    elif k.dtype == torch.int8:
         native.run_gpu_kv_int8(q, k, v, k_scale_cache, v_scale_cache, *tail)
     else:
         native.run_gpu_kv_fp16(q, k, v, *tail)

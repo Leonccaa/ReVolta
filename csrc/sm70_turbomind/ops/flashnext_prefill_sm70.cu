@@ -3,6 +3,7 @@
 // Prefill operators from 1CatAI/1Cat-vLLM commit
 // 50dbe39f629119c51d9d3e10fa84173a17992c1b.
 
+#include "qsa_nvfp4_decode.cuh"
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
@@ -1105,26 +1106,11 @@ void qsa_sparse_page4_fwd_d256_int8_sm70_out(
   C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
+using qsa_nvfp4::decode_e2m1x8_u4;
+using qsa_nvfp4::nvfp4_kv_hmma_scale;
+
 // ==== NVFP4 KV port (P1.2a kernel 3): bn64 nvfp4 prefill, from 1cat v161 ====
 // deps already in ReVolta flashnext_prefill: FN_MMA_884_RC/RR, fast_exp2
-__device__ __forceinline__ uint4 decode_e2m1x8_u4(unsigned packed,
-                                                  half2 scale) {
-  // The positive E2M1 values all have a zero low byte in FP16. A pair
-  // of adjacent nibbles selects the two high bytes via PRMT.
-  uint4 r;
-#pragma unroll
-  for (int i = 0; i < 4; ++i) {
-    const unsigned byte = (packed >> (8 * i)) & 0xffu;
-    const unsigned hi = __byte_perm(0x3e3c3800u, 0x46444240u, byte & 0x77u);
-    const unsigned pair = ((hi & 0xffu) << 8) | ((hi & 0xff00u) << 16) |
-                          ((byte & 8u) << 12) | ((byte & 0x80u) << 24);
-    const half2 values = __hmul2(*reinterpret_cast<const half2*>(&pair), scale);
-    reinterpret_cast<unsigned*>(&r)[i] =
-        *reinterpret_cast<const unsigned*>(&values);
-  }
-  return r;
-}
-
 template <int G>
 struct SmemQsaPage4Bn64 {
   using MaskT = std::conditional_t<G == 4, uint64_t, uint32_t>;
@@ -1144,15 +1130,6 @@ struct SmemQsaPage4Bn64 {
 // row=0..31!
 __device__ __forceinline__ int qsa_kv_swz_u4(int row, int col_u4) {
   return col_u4 ^ (((row & 1) << 2) | ((row >> 1) & 3));
-}
-
-__device__ __forceinline__ half nvfp4_kv_hmma_scale(uint8_t scale_code) {
-  const unsigned code = scale_code;
-  const unsigned mag = code & 0x7fU;
-  if (mag == 0x7fU) return __ushort_as_half(0x0000U);
-  const unsigned short bits =
-      static_cast<unsigned short>(((code & 0x80U) << 8U) | (mag << 7U));
-  return __float2half_rn(__half2float(__ushort_as_half(bits)) * 256.f);
 }
 
 template <int G>

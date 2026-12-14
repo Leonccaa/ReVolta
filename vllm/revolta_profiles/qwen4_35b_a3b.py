@@ -479,8 +479,16 @@ class Qwen4_35BA3BProfile(RevoltaModelProfile):
         return cls.has_spec_profile(vllm_config)
 
     @classmethod
-    def kernel_config_defaults(cls, vllm_config: "VllmConfig") -> dict[str, Any]:
+    def skinny_prefill_default(cls, vllm_config: "VllmConfig") -> bool:
         from vllm import revolta_profile
+
+        return (
+            vllm_config.parallel_config.tensor_parallel_size == 4
+            and revolta_profile.has_nvfp4_weights(vllm_config.model_config)
+        )
+
+    @classmethod
+    def kernel_config_defaults(cls, vllm_config: "VllmConfig") -> dict[str, Any]:
         from vllm.config.kernel import Sm70GdnTuningConfig, Sm70PleTuningConfig
 
         defaults: dict[str, Any] = {
@@ -488,11 +496,6 @@ class Qwen4_35BA3BProfile(RevoltaModelProfile):
             "sm70_gdn_tuning": Sm70GdnTuningConfig(),
             **qwen_qsa.sm70_qsa_tuning_defaults(),
         }
-        if (
-            vllm_config.parallel_config.tensor_parallel_size == 4
-            and revolta_profile.has_nvfp4_weights(vllm_config.model_config)
-        ):
-            defaults["sm70_skinny_pf_prefill"] = True
         if cls.has_spec_profile(vllm_config):
             defaults.update(cls.QWEN4_35B_SPEC_KERNEL_DEFAULTS)
         return defaults

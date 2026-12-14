@@ -82,11 +82,15 @@ def test_qwen4_prefill_page4_dispatch(
         kv_cache_dtype="float16",
         head_size=256,
     )
+    slots = 2 if mode == "multi" else 1
+    owners = torch.zeros(rows, dtype=torch.int32)
+    if slots == 2:
+        owners[rows // 2 :] = 1
     metadata = NS(
         num_actual_tokens=rows,
         max_query_len=rows,
         max_seq_len=131072,
-        block_table=torch.zeros((1, 1), dtype=torch.int32),
+        block_table=torch.zeros((slots, 1), dtype=torch.int32),
     )
     calls = []
 
@@ -151,10 +155,10 @@ def test_qwen4_prefill_page4_dispatch(
         cache,
         metadata,
         output,
-        torch.zeros(rows, dtype=torch.int32),
+        owners,
         gate,
         torch.arange(rows),
-        torch.tensor([rows, rows] if mode == "multi" else [rows], dtype=torch.int32),
+        torch.full((slots,), rows, dtype=torch.int32),
         page4_metadata=NS(
             max_seq_len=32769 if mode == "over" else rows,
             is_dummy_batch=mode == "dummy",

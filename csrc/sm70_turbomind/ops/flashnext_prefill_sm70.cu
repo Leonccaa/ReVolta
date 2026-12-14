@@ -194,9 +194,9 @@ __launch_bounds__(256, HASH_CAP <= 4096 ? 2 : 1) void qsa_sparse_page4_plan_fast
   // sequence must not alias. Reuse the hash scratch for this check.
   bool ordered = false;
   if constexpr (Q_GROUP == 16) {
-    if (num_requests == 1 && page_size == 32 && output_width <= HASH_CAP) {
+    if (num_requests == 1 && output_width <= HASH_CAP) {
       const int length = __ldg(sequence_lengths);
-      const int blocks = (length + 31) / 32;
+      const int blocks = (length + page_size - 1) / page_size;
       bool invalid = length <= 0 || length > output_width * 4 ||
                      blocks > block_table_width;
       if (!invalid) {

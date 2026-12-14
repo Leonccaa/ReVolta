@@ -659,3 +659,103 @@ def test_lane_view_writes_the_store_physical_slot(rank, replicas, mtp, layer_id)
     _planar_history_roundtrip(
         "cpu", rank, replicas, mtp=mtp, layer_id=layer_id, lane=True
     )
+
+
+@pytest.mark.parametrize("lane", [False, True])
+def test_nvfp4_scale_bytes_follow_rows_through_union_and_restore(lane):
+    shape = _shape(blocks=5, requests=1, head_dim=144, layout_cache_dtype="nvfp4")
+    store = HostHistoryStore(shape, ["l0", "l1"], device="cpu")
+    store.bind_pages([(1, 3), (2, 1)])
+    store.begin_blocks([1])
+    writer = HostHistoryRunnerView(store, shape.max_write_rows) if lane else store
+    rows = torch.arange(KBS * 288).byte().reshape(KBS, 2, 1, 144)
+    writer.layers[0].write_encoded(rows[:, 0], rows[:, 1], torch.arange(KBS, 2 * KBS))
+    archive = store.host_page(1).clone()
+    selection = torch.tensor([[4, 5, 6, 7, 12, 13, 14, -1]], dtype=torch.int32)
+    requests = torch.zeros(1, dtype=torch.int32)
+    lengths = torch.tensor([15], dtype=torch.int32)
+    layer = store.layers[0]
+    for block in (1, 2):
+        if block == 2:
+            store.begin_blocks([2])
+            store.host_page(2).copy_(archive)
+            store.mark_ready([2])
+        table = torch.tensor([[block]], dtype=torch.int32)
+        result = for_each_union_window(
+            layer,
+            selection,
+            requests,
+            table,
+            lengths,
+            (),
+            lambda *_: None,
+            lambda *_: pytest.fail("unexpected fallback"),
+            capacity=shape.hot_slots,
+        )
+        assert result.windows == 1
+        ids = layer.gather(selection, requests, table, lengths, decode=True)[0]
+        assert ids[-1] == -1
+        for plane, cache in enumerate((layer.key_cache, layer.value_cache)):
+            actual = cache[ids[:-1] // 4, ids[:-1] % 4]
+            assert torch.equal(actual, rows[selection[0, :-1], plane])
+
+
+@pytest.mark.parametrize("tail", [1, 2, 3])
+def test_nvfp4_host_remap_preserves_partial_page(monkeypatch, tail):
+    from types import SimpleNamespace
+
+    from vllm.models.qwen4_exp.nvidia.ops import qsa as ops
+    from vllm.models.qwen4_exp.nvidia.qsa import Qwen4ExpQSAFlashAttentionImpl
+
+    shape = _shape(blocks=4, requests=1, head_dim=144, layout_cache_dtype="nvfp4")
+    store = HostHistoryStore(shape, ["l0", "l1"], device="cpu")
+    store.bind_pages([(1, 2)])
+    store.begin_blocks([1])
+    host = store.layers[0]
+    data = torch.arange(KBS * 288).byte().reshape(KBS, 2, 1, 144)
+    host.write_encoded(data[:, 0], data[:, 1], torch.arange(KBS, 2 * KBS))
+    idx = torch.tensor([[4, 5, 6, 7, 12, 13, 14]], dtype=torch.int32)
+    idx[0, 4 + tail :] = -1
+    layer = SimpleNamespace(
+        topk_indices_buffer=idx,
+        _k_scale_float=1.0,
+        _v_scale_float=1.0,
+        sm70_qsa_paged_int8_h6=False,
+        sm70_qsa_host_history=False,
+    )
+    impl = SimpleNamespace(
+        sliding_window=(-1, -1), alibi_slopes=None, sinks=None, kv_cache_dtype="nvfp4"
+    )
+    meta = SimpleNamespace(
+        num_actual_tokens=1,
+        max_query_len=1,
+        block_table=torch.tensor([[1]], dtype=torch.int32),
+    )
+
+    def read(q, k, v, ids, table, req, out, **kwargs):
+        assert ids.shape == (1, 8)
+        assert (ids[0, 4 + tail :] == -1).all()
+        assert (
+            kwargs["query_positions"].item() + 1
+            == kwargs["sequence_lengths"][0]
+            == table.size(1) * 4
+        )
+        slots = ids[0, : 4 + tail]
+        for i, (cache, name) in enumerate(((k, "k_scale_cache"), (v, "v_scale_cache"))):
+            rows = torch.cat((cache, kwargs[name]), dim=-1)
+            assert torch.equal(rows[slots // 4, slots % 4], data[idx[0, : 4 + tail], i])
+        out.fill_(1)
+
+    monkeypatch.setattr(ops, "qsa_sparse_paged_attention", read)
+    q = torch.zeros(1, 4, 256, dtype=torch.float16)
+    result = Qwen4ExpQSAFlashAttentionImpl.forward_qsa_host(
+        impl,
+        layer,
+        host,
+        q,
+        meta,
+        torch.empty_like(q),
+        torch.zeros(1, dtype=torch.int32),
+        torch.tensor([12 + tail], dtype=torch.int32),
+    )
+    assert (result == 1).all()

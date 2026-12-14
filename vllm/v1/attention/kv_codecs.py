@@ -37,7 +37,7 @@ class KVCodec:
     scale_granularity: Literal["none", "tensor", "token_head"] = "none"
     scale_dtype: torch.dtype | None = None
     rounding: Literal["none", "nearest_even", "truncate"] = "none"
-    layout: Literal["dense", "inline_scale", "planar_scales"] = "dense"
+    layout: Literal["dense", "inline_scale", "planar_scales", "nvfp4_row"] = "dense"
     representation: str = "ordinary"
     scale_encoding: Literal["none", "fp32", "ue8m0"] = "none"
 
@@ -82,6 +82,8 @@ class KVCodec:
         out_dtype: torch.dtype,
     ) -> torch.Tensor:
         """Reference dequantization of contiguous cache bytes."""
+        if self.layout == "nvfp4_row":
+            raise ValueError("NVFP4 requires the packed QSA reader and group scales")
         if not self.quantized:
             return cache
         assert self.element_dtype is not None
@@ -215,6 +217,16 @@ FP8_E4M3_PER_TOKEN_HEAD = KVCodec(
     layout="planar_scales",
 )
 
+NVFP4_ROW = KVCodec(
+    "nvfp4",
+    (),
+    torch.uint8,
+    torch.uint8,
+    layout="nvfp4_row",
+    rounding="nearest_even",
+    quantized=True,
+)
+
 KV_CODECS: tuple[KVCodec, ...] = (
     FP16,
     BF16,
@@ -223,6 +235,7 @@ KV_CODECS: tuple[KVCodec, ...] = (
     INT8,
     INT8_PER_TOKEN_HEAD,
     FP8_E4M3_PER_TOKEN_HEAD,
+    NVFP4_ROW,
 )
 _BY_ALIAS = {
     alias: codec for codec in KV_CODECS for alias in (codec.name, *codec.aliases)

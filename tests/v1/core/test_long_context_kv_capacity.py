@@ -16,6 +16,7 @@ from vllm.models.qwen4_exp.nvidia.host_kv.history import (
     HostHistoryShape,
     HostHistoryStore,
 )
+from vllm.platforms import current_platform
 from vllm.v1.core.kv_cache_manager import KVCacheManager
 from vllm.v1.core.kv_cache_utils import (
     generate_scheduler_kv_cache_config,
@@ -79,6 +80,143 @@ def geometry(*, max_model_len=MI, speculative_blocks=7, num_spec=7):
     return replace(
         get_long_context_geometry(config, groups), hot_staged_writethrough=True
     )
+
+
+@pytest.fixture
+def nvfp4_host_case(monkeypatch):
+    config = production_config(
+        max_model_len=SPAN,
+        max_num_seqs=1,
+        long_context=LongContextKVConfig(enabled=True, host_pool_tokens=4 * SPAN),
+    )
+    config.speculative_config = None
+    config.main_step_max_tokens = lambda: 32
+    config.model_config.original_max_model_len = SPAN
+    config.model_config.architecture = "Qwen4MoeForConditionalGeneration"
+    config.model_config.get_num_attention_heads = lambda _: 4
+    config.parallel_config.decode_context_parallel_size = 1
+    config.cache_config.cache_dtype = "nvfp4"
+    config.instance_id = uuid4().hex
+    monkeypatch.setattr(
+        current_platform, "is_device_capability", lambda capability: capability == 70
+    )
+    specs = {}
+    for name, spec in production_specs(drafter=False, speculative_blocks=0).items():
+        if name.startswith(("model.layers.3.", "model.layers.7.")):
+            specs[name] = (
+                replace(spec, block_size=SPAN, kv_quant_mode=KVQuantMode.NVFP4)
+                if type(spec) is FullAttentionSpec
+                else spec
+            )
+        elif name == "model.layers.0.linear_attn":
+            specs[name] = replace(spec, shapes=((1, 1024),))
+    return config, specs
+
+
+@pytest.mark.parametrize(("q_heads", "shared_hot"), [(4, True), (8, False)])
+def test_nvfp4_host_capacity_and_binding(
+    nvfp4_host_case, q_heads, shared_hot, monkeypatch, tmp_path
+):
+    from vllm.models.qwen4_exp.nvidia.host_kv.engine import build_host_history_store
+
+    config, specs = nvfp4_host_case
+    config.model_config.get_num_attention_heads = lambda _: q_heads
+    config.parallel_config.tensor_parallel_size = 16 // q_heads
+    monkeypatch.setenv("VLLM_SM70_HOST_KV_STATIC_HOT_POOL", str(int(not shared_hot)))
+    (cfg,) = get_kv_cache_configs(config, [specs], [16 << 20])
+    plan = cfg.long_context_plan
+    geo = plan.geometry
+    slot_bytes = 4 * 2 * 144
+    assert (geo.hot_query_heads, geo.hot_head_dim, geo.hot_layers) == (q_heads, 256, 2)
+    assert geo.hot_slot_bytes == 2 * slot_bytes
+    assert geo.hot_page_layout is None
+    assert cfg.host_kv_page_size_bytes == 2 * SPAN * 2 * 144
+    assert _union_gather_bill(geo, 1, 32)["window_output"] == 32 * q_heads * 256 * 2
+    assert plan.fits(SPAN)
+    assert bool(plan.hot_slots_per_block) == shared_hot
+    manager = KVCacheManager(
+        generate_scheduler_kv_cache_config([cfg]),
+        max_model_len=SPAN,
+        hash_block_size=16,
+    )
+    (request,) = make_requests(1, 16, 1)
+    assert manager.allocate_slots(request, 16) is not None
+
+    layout = host_region_layout(cfg, config.instance_id)
+    assert layout.main_bytes == cfg.host_kv_page_size_bytes
+    assert layout.num_pages * layout.row_bytes == plan.host_pool_bytes
+    backing = tmp_path / f"vllm_offload_host_v2_{config.instance_id}.mmap"
+    with backing.open("wb") as file:
+        file.truncate(plan.host_pool_bytes)
+    monkeypatch.setattr(
+        "vllm.v1.kv_offload.cpu.shared_offload_region._SHM_DIR", tmp_path
+    )
+    monkeypatch.setattr(
+        "vllm.distributed.get_world_group", lambda: SimpleNamespace(rank_in_group=0)
+    )
+    names = cfg.host_kv_layers
+    layers = {
+        name: SimpleNamespace(indexer=SimpleNamespace(output_width=geo.selection_width))
+        for name in names
+    }
+    index_caches = {
+        tensor.shared_by[0]: torch.empty(tensor.size, dtype=torch.uint8)
+        for tensor in cfg.kv_cache_tensors
+        if tensor.page_stride_bytes is not None
+    }
+    store = build_host_history_store(
+        cfg,
+        config,
+        layers,
+        [16] * len(cfg.kv_cache_groups),
+        torch.device("cpu"),
+        index_caches,
+    )
+    assert store is not None
+    try:
+        shape = store.shape
+        assert (shape.head_dim, shape.dtype, shape.layout_cache_dtype) == (
+            144,
+            torch.uint8,
+            "nvfp4",
+        )
+        assert not shape.planar_scales
+        assert shape.page_bytes == layout.main_bytes
+        assert store.host.shape[-5:] == (2, 2, 16, 1, 144)
+        assert store.staging.shape == (32, 2, 1, 1, 144)
+        assert store.fixed_device_memory_bytes()["write_stage"] == 32 * 2 * 144
+        assert (
+            sum(store.fixed_device_memory_bytes().values()) <= plan.gpu_hot_pool_bytes
+        )
+        for i, name in enumerate(names):
+            assert layers[name].host_history is store.layer(name)
+            assert store.hot[i].shape == (shape.hot_slots, 2, 4, 1, 144)
+            if shared_hot:
+                index = index_caches[f"{name}.compressed"]
+                assert index.numel() == shape.hot_slots * slot_bytes
+                assert store.hot[i].data_ptr() == index.data_ptr()
+    finally:
+        store.close()
+
+
+@pytest.mark.parametrize(
+    ("dcp", "q_heads", "sm70"), [(2, 4, True), (1, 6, True), (1, 4, False)]
+)
+def test_nvfp4_host_admission_rejects_unsupported_shape(
+    nvfp4_host_case, dcp, q_heads, sm70, monkeypatch
+):
+    config, specs = nvfp4_host_case
+    config.parallel_config.decode_context_parallel_size = dcp
+    config.model_config.get_num_attention_heads = lambda _: q_heads
+    monkeypatch.setattr(current_platform, "is_device_capability", lambda _: sm70)
+    specs = {
+        name: replace(spec, block_size=SPAN // dcp)
+        if type(spec) is FullAttentionSpec
+        else spec
+        for name, spec in specs.items()
+    }
+    with pytest.raises(ValueError, match="NVFP4 Host KV requires Qwen4 QSA on SM70"):
+        get_kv_cache_configs(config, [specs], [16 << 20])
 
 
 @pytest.mark.parametrize(

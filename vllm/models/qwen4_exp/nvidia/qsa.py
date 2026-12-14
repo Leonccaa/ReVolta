@@ -92,6 +92,7 @@ from .ops.qsa import (
     _use_sm70_qsa_xqa_page4,
     expand_qsa_block_indices_cuda,
     has_qsa_prefill_page4_int8_op,
+    nvfp4_plan_workspace,
     qsa_gpu_history,
     qsa_gpu_history_workspace,
     qsa_prefill_page4_workspace,
@@ -257,6 +258,7 @@ class Qwen4ExpQSAFlashAttentionBackend(FlashAttentionBackend):
         "fp8",
         "fp8_e4m3",
         "int8",
+        "nvfp4",
         cast(CacheDType, FP8_E4M3_PER_TOKEN_HEAD.name),
     ]
 
@@ -293,6 +295,23 @@ class Qwen4ExpQSAFlashAttentionImpl(FlashAttentionImpl):
     supports_dcp: bool = True
     supports_pcp: bool = False
 
+    def do_kv_cache_update(self, layer, key, value, kv_cache, slot_mapping) -> None:
+        if self.kv_cache_dtype == "nvfp4":
+            from vllm.v1.attention.kv_codecs import NVFP4_ROW
+
+            view = KVCacheView.bind(kv_cache, NVFP4_ROW, self.head_size)
+            torch.ops.vllm_sm70_qsa_indexer.quantize_cache_planar_nvfp4_sm70(
+                key,
+                value,
+                view.key,
+                view.value,
+                view.key_scale,
+                view.value_scale,
+                slot_mapping,
+            )
+            return
+        super().do_kv_cache_update(layer, key, value, kv_cache, slot_mapping)
+
     def __init__(self, *args, **kwargs) -> None:
         super().__init__(*args, **kwargs)
         if not is_flash_attn_varlen_func_available():
@@ -308,10 +327,11 @@ class Qwen4ExpQSAFlashAttentionImpl(FlashAttentionImpl):
             "fp8",
             "fp8_e4m3",
             "int8",
+            "nvfp4",
             FP8_E4M3_PER_TOKEN_HEAD.name,
         ):
             raise NotImplementedError(
-                "Qwen4Exp QSA requires FP16/BF16 or E4M3 main KV cache"
+                "Qwen4Exp QSA requires FP16/BF16, E4M3, INT8 or NVFP4 main KV cache"
             )
         if self.kv_cache_dtype in ("int8", FP8_E4M3_PER_TOKEN_HEAD.name):
             from .ops.qsa_int8 import require_row_scaled_page4_abi
@@ -360,12 +380,16 @@ class Qwen4ExpQSAFlashAttentionImpl(FlashAttentionImpl):
             codec = resolve_kv_codec("bfloat16")
         assert codec is not None
         view = KVCacheView.bind(kv_cache, codec, self.head_size)
+        scale_kwargs = view.scale_kwargs
         key_cache, value_cache = view.key, view.value
         key_cache = canonicalize_singleton_dim_strides(key_cache)
         value_cache = canonicalize_singleton_dim_strides(value_cache)
         if query.dtype not in (torch.float16, torch.bfloat16):
             raise NotImplementedError("Qwen4Exp QSA requires FP16/BF16 queries")
-        if codec.element_dtype == torch.float8_e4m3fn:
+        if self.kv_cache_dtype == "nvfp4":
+            if key_cache.dtype != torch.uint8 or value_cache.dtype != torch.uint8:
+                raise RuntimeError("Qwen4Exp QSA NVFP4 cache must use uint8 storage")
+        elif codec.element_dtype == torch.float8_e4m3fn:
             if key_cache.dtype != torch.uint8 or value_cache.dtype != torch.uint8:
                 raise RuntimeError("Qwen4Exp QSA E4M3 cache must use uint8 storage")
         elif self.kv_cache_dtype == "int8":
@@ -390,7 +414,7 @@ class Qwen4ExpQSAFlashAttentionImpl(FlashAttentionImpl):
                 token_to_req,
                 output[:num_tokens],
                 output_gate[:num_tokens],
-                **view.scale_kwargs,
+                **scale_kwargs,
             )
             return output
 
@@ -420,7 +444,7 @@ class Qwen4ExpQSAFlashAttentionImpl(FlashAttentionImpl):
                 sequence_lengths,
                 output[:num_tokens],
                 output_gate[:num_tokens] if output_gate is not None else None,
-                **view.scale_kwargs,
+                **scale_kwargs,
             )
             return output
 
@@ -485,7 +509,7 @@ class Qwen4ExpQSAFlashAttentionImpl(FlashAttentionImpl):
                 sequence_lengths,
                 output[:num_tokens],
                 gate,
-                **view.scale_kwargs,
+                **scale_kwargs,
             ):
                 return output
 
@@ -543,7 +567,7 @@ class Qwen4ExpQSAFlashAttentionImpl(FlashAttentionImpl):
             v_scale=layer._v_scale_float,
             single_row_requests=attn_metadata.max_query_len == 1,
             **qsa_metadata,
-            **view.scale_kwargs,
+            **scale_kwargs,
         )
         return output
 
@@ -604,6 +628,11 @@ class Qwen4ExpQSAFlashAttentionImpl(FlashAttentionImpl):
         scale_kwargs = (
             host.hot_cache.scale_kwargs if host.store.shape.planar_scales else {}
         )
+        if self.kv_cache_dtype == "nvfp4":
+            # Hot slots move a whole encoded row, including its 16 scales.
+            key_cache, ks = key_cache.split((128, 16), dim=-1)
+            value_cache, vs = value_cache.split((128, 16), dim=-1)
+            scale_kwargs = {"k_scale_cache": ks, "v_scale_cache": vs}
         decode_rows = host.store.shape.decode_rows
         union = (
             attn_metadata.max_query_len > decode_rows
@@ -672,6 +701,21 @@ class Qwen4ExpQSAFlashAttentionImpl(FlashAttentionImpl):
                     **scale_kwargs,
                 ):
                     return
+                hot_metadata: dict[str, torch.Tensor] = {}
+                if self.kv_cache_dtype == "nvfp4":
+                    # Remapping preserves each selected page's four columns.
+                    # The final 1-3 valid IDs are hot addresses, so present
+                    # them as a masked page instead of a logical causal tail.
+                    capacity = hot_table.shape[1] * key_cache.shape[1]
+                    hot_ids = torch.nn.functional.pad(
+                        hot_ids, (0, -hot_ids.shape[1] % 4), value=-1
+                    )
+                    hot_metadata["query_positions"] = query.new_full(
+                        (end - start,), capacity - 1, dtype=torch.int64
+                    )
+                    hot_metadata["sequence_lengths"] = hot_table.new_full(
+                        (hot_table.shape[0],), capacity
+                    )
                 qsa_sparse_paged_attention(
                     query[start:end],
                     key_cache,
@@ -684,6 +728,7 @@ class Qwen4ExpQSAFlashAttentionImpl(FlashAttentionImpl):
                     kv_cache_dtype=self.kv_cache_dtype,
                     k_scale=k_scale,
                     v_scale=v_scale,
+                    **hot_metadata,
                     **scale_kwargs,
                 )
 
@@ -1370,10 +1415,11 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
             "fp8",
             "fp8_e4m3",
             "int8",
+            "nvfp4",
             FP8_E4M3_PER_TOKEN_HEAD.name,
         ):
             raise NotImplementedError(
-                "Qwen4Exp QSA requires FP16/BF16 or E4M3 main KV cache"
+                "Qwen4Exp QSA requires FP16/BF16, E4M3, INT8 or NVFP4 main KV cache"
             )
         _verify_e4m3_kv_requirements(vllm_config, model_config, cache_config)
         if getattr(quant_config, "kv_cache_scheme", None) is not None:
@@ -1492,6 +1538,27 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
             self.hidden_size,
             (self.num_heads, self.num_kv_heads, self.head_dim),
         )
+        if self.kv_cache_dtype == "nvfp4":
+            from .ops.qsa_shared_key import load_operator
+
+            if not (
+                self.num_heads in (4, 8)
+                and self.num_kv_heads == 1
+                and self.head_dim == 256
+                and parallel_config.decode_context_parallel_size == 1
+                and model_config.dtype == torch.float16
+                # The MTP draft runs inside the target's V2 runner.
+                and (
+                    vllm_config.is_speculative_draft or vllm_config.use_v2_model_runner
+                )
+                and current_platform.is_device_capability(70)
+                and has_sm70_flashnext_prefill_ops()
+                and load_operator()
+            ):
+                raise NotImplementedError(
+                    "NVFP4 QSA requires SM70 MRv2, FP16, DCP1 and G4/G8 D256"
+                )
+            nvfp4_plan_workspace(vllm_config.main_step_buffer_rows(), self.num_heads)
         if self.sm70_qsa_prefill_page4:
             # The main path's step: a lane reserves its own (per thread).
             qsa_prefill_page4_workspace(vllm_config.main_step_buffer_rows(), 8192)
@@ -1579,6 +1646,7 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
             "fp8",
             "fp8_e4m3",
             "int8",
+            "nvfp4",
             FP8_E4M3_PER_TOKEN_HEAD.name,
         ) and (self.kv_cache_torch_dtype != model_config.dtype):
             raise NotImplementedError(
@@ -1783,6 +1851,9 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
         partial = self.dcp_partial_output_buffer
         local = self.dcp_local_indices_buffer
         _ = self.dcp_partial_lse_buffer
+        if self.kv_cache_dtype == "nvfp4":
+            nvfp4_plan_workspace(max_tokens, self.num_heads)
+            return
         if self.sm70_qsa_prefill_page4 and not in_lane():
             qsa_prefill_page4_workspace(max_tokens, 8192)
         if self.qsa_dcp_sharded:
@@ -2180,6 +2251,9 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
         self, key: torch.Tensor, value: torch.Tensor, slot_mapping: torch.Tensor
     ) -> None:
         host = scoped_get(self, "host_history")
+        if host is not None and self.kv_cache_dtype == "nvfp4":
+            host.write_nvfp4(key, value, slot_mapping)
+            return
         if host is not None:
             host.write(
                 key,

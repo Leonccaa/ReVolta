@@ -42,16 +42,21 @@ def test_unsupported_routes_unchanged(monkeypatch, bad):
 
 
 @pytest.mark.parametrize(
-    "heads,enabled,prefill,expected_rows",
+    "heads,enabled,prefill,mode,expected_rows",
     [
-        (4, True, True, 128),
-        (4, False, True, 0),
-        (4, True, False, 0),
-        (6, True, True, 0),
+        (4, True, True, "single", 128),
+        (4, True, True, "dummy", 0),
+        (4, True, True, "multi", 0),
+        (4, True, True, "lane", 0),
+        (4, True, True, "over", 0),
+        (4, True, True, "capture", 0),
+        (4, False, True, "single", 0),
+        (4, True, False, "single", 0),
+        (6, True, True, "single", 0),
     ],
 )
 def test_qwen4_prefill_page4_dispatch(
-    monkeypatch, heads, enabled, prefill, expected_rows
+    monkeypatch, heads, enabled, prefill, mode, expected_rows
 ):
     from vllm.models.qwen4_exp.nvidia import qsa as owner
     from vllm.v1.worker import workspace
@@ -77,11 +82,15 @@ def test_qwen4_prefill_page4_dispatch(
         kv_cache_dtype="float16",
         head_size=256,
     )
+    slots = 2 if mode == "multi" else 1
+    owners = torch.zeros(rows, dtype=torch.int32)
+    if slots == 2:
+        owners[rows // 2 :] = 1
     metadata = NS(
         num_actual_tokens=rows,
         max_query_len=rows,
-        max_seq_len=rows,
-        block_table=torch.zeros((1, 1), dtype=torch.int32),
+        max_seq_len=131072,
+        block_table=torch.zeros((slots, 1), dtype=torch.int32),
     )
     calls = []
 
@@ -125,7 +134,10 @@ def test_qwen4_prefill_page4_dispatch(
         workspace, "_manager", workspace.WorkspaceManager(torch.device("cpu"))
     )
     monkeypatch.setattr(torch.accelerator, "empty_cache", lambda: None)
-    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
+    monkeypatch.setattr(owner, "in_lane", lambda: mode == "lane")
+    monkeypatch.setattr(
+        torch.cuda, "is_current_stream_capturing", lambda: mode == "capture"
+    )
     monkeypatch.setattr(
         torch.ops,
         "vllm_sm70_fn_prefill",
@@ -143,12 +155,45 @@ def test_qwen4_prefill_page4_dispatch(
         cache,
         metadata,
         output,
-        torch.zeros(rows, dtype=torch.int32),
+        owners,
         gate,
         torch.arange(rows),
-        torch.tensor([rows], dtype=torch.int32),
+        torch.full((slots,), rows, dtype=torch.int32),
+        page4_metadata=NS(
+            max_seq_len=32769 if mode == "over" else rows,
+            is_dummy_batch=mode == "dummy",
+        ),
     )
     assert actual is output
     assert calls == (["plan", "reader", "baseline"] if expected_rows else ["baseline"])
     assert torch.all(output[:expected_rows] == 1)
     assert torch.all(output[expected_rows:] == 3)
+
+
+@pytest.mark.parametrize("lane", [False, True])
+def test_qwen4_prefill_page4_reservation(monkeypatch, lane):
+    from vllm.models.qwen4_exp.nvidia import qsa as owner
+
+    layer = NS(
+        sm70_qsa_prefill_page4=True,
+        qsa_dcp_sharded=False,
+        dcp_partial_output_buffer=None,
+        dcp_local_indices_buffer=None,
+        dcp_partial_lse_buffer=None,
+        num_heads=4,
+        kv_cache_dtype="float16",
+        topk_indices_buffer=torch.empty(0),
+        sm70_qsa_tuning=None,
+    )
+    calls = []
+    monkeypatch.setattr(owner, "in_lane", lambda: lane)
+    monkeypatch.setattr(
+        owner, "qsa_prefill_page4_workspace", lambda *args: calls.append("q16")
+    )
+    monkeypatch.setattr(
+        owner,
+        "reserve_qsa_prefill_workspaces",
+        lambda *a, **kw: calls.append("grouped"),
+    )
+    owner.Qwen4ExpQSAAttention._reserve_reader_workspaces(layer, 8192, False, 1)
+    assert calls == (["grouped"] if lane else ["q16", "grouped"])

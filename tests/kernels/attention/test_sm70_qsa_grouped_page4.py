@@ -206,3 +206,36 @@ def test_sm70_qsa_hmma_page4_q16(tokens: int) -> None:
         scores.masked_fill_(ids[:, None, :] < 0, float("-inf"))
         reference = scores.softmax(dim=-1) @ vs
         torch.testing.assert_close(out[rows].float(), reference, atol=3e-2, rtol=3e-2)
+
+
+@pytest.mark.parametrize("page_size", [16, 32])
+@torch.inference_mode()
+def test_qsa_page4_single_request_order_and_aliases(page_size):
+    if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (7, 0):
+        pytest.skip("requires SM70")
+    pytest.importorskip("vllm._sm70_flashnext_prefill_C")
+
+    # A Q16 group with logical pages in two blocks; probe aliases and holes.
+    op = torch.ops.vllm_sm70_fn_prefill.qsa_sparse_page4_plan_sm70
+    ids = torch.full((16, 2051), -1, dtype=torch.int32, device="cuda")
+    ids[:, :4] = torch.arange(4, device="cuda")
+    ids[:, 4:8] = ids[:, :4] + page_size
+    req = torch.zeros(16, dtype=torch.int32, device="cuda")
+    pos = torch.full((16,), 2 * page_size - 1, device="cuda", dtype=torch.int64)
+    seq = torch.tensor([2 * page_size], dtype=torch.int32, device="cuda")
+    # Both first micro-pages hash to the same warp in reverse order.
+    pitch = page_size // 4
+    first = 21 * pitch
+    for name, bt, wanted in [
+        ("distinct", [21, 4], [first, 4 * pitch]),
+        ("shared", [21, 21], [first]),
+        ("pad", [21, -1], [first]),
+        ("out_of_range", [21, 22], [first]),
+    ]:
+        table = torch.tensor([bt], device="cuda", dtype=torch.int32)
+        p = torch.empty((1, 16), device="cuda", dtype=torch.int32)
+        m = torch.empty_like(p, dtype=torch.int64)
+        lengths = torch.empty((1,), device="cuda", dtype=torch.int32)
+        op(ids, table, req, pos, seq, p, m, lengths, page_size, 22, 16, True)
+        pages = p[0, : int(lengths[0]) // 4].tolist()
+        assert pages == wanted and (m[0, : len(pages)] == -1).all(), (name, pages)

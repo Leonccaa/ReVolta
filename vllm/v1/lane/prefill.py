@@ -731,6 +731,13 @@ class PrefillLaneRunner(GPUModelRunner):
         that may first run later. When warming the full tier for capture,
         even the smallest chunk uses the SP view.
         """
+        if not profile:
+            # Prime the out-of-graph QSA kernels on each serving stream.
+            # Dummy forwards keep the grouped reader and its indexer sizing.
+            for layer in self.compilation_config.static_forward_context.values():
+                warmup = getattr(layer, "warmup_lane_qsa_prefill", None)
+                if warmup is not None and warmup(num_tokens):
+                    break
         peak = self._warmup_chunk(num_tokens, profile)
         sp_min = self.hc_sp_min_tokens
         if sp_min is not None and MIN_LANE_CHUNK_TOKENS < sp_min <= num_tokens:
@@ -1859,10 +1866,10 @@ class PrefillLane:
                     f"{self.main_load})"
                 )
                 start = time.perf_counter()
-                # Wait for each chunk, so the next one's tier follows the
-                # current load and the tier streams need no ordering. The
-                # first chunk waits for the lane thread's stream, where the
-                # job's ready event was waited for.
+                # Finish each chunk before choosing the next tier. This also
+                # orders reuse of the lane's workspace across tier streams.
+                # The first chunk waits for the lane thread's stream, where
+                # the job's ready event was waited for.
                 stream = self.tiers[tier].stream
                 with torch.cuda.stream(stream):
                     if i == 0 and stream is not self.scope.stream:

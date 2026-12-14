@@ -202,6 +202,8 @@ __launch_bounds__(256, HASH_CAP <= 4096 ? 2 : 1) void qsa_sparse_page4_plan_fast
       if (!invalid) {
         for (int i = tid; i < blocks; i += 256) {
           const int block = __ldg(request_block_table + i);
+          // Host union tables leave unselected cold micro-pages unmapped.
+          if (page_size == 4 && block == -1) continue;
           if (block < 0 || block >= num_cache_blocks) {
             invalid = true;
             break;
@@ -227,7 +229,12 @@ __launch_bounds__(256, HASH_CAP <= 4096 ? 2 : 1) void qsa_sparse_page4_plan_fast
     }
   }
   auto page_id = [&](int token, int req) {
-    if (ordered) return token >> 2;
+    if (ordered) {
+      // Match the existing physical planner's handling of an invalid page.
+      if (page_size == 4 && __ldg(request_block_table + (token >> 2)) < 0)
+        return -1;
+      return token >> 2;
+    }
     return qsa_fast_phys_mb(token, req, request_block_table,
                             request_block_table_stride, block_table_width,
                             page_size, pages_per_blk, num_cache_blocks);
@@ -1032,15 +1039,17 @@ void qsa_sparse_page4_fwd_d256_int8_sm70_out(
               "QSA INT8 requires contiguous FP16 Q/out [16*groups, 4, 256]");
   TORCH_CHECK(k.dtype() == torch::kInt8 && v.dtype() == torch::kInt8 &&
                   k.dim() == 4 && k.sizes() == v.sizes() && k.size(0) > 0 &&
-                  (k.size(1) == 16 || k.size(1) == 32) && k.size(2) == 1 &&
-                  k.size(3) == 256 && k.stride(3) == 1 && v.stride(3) == 1 &&
-                  k.stride(1) == 256 && v.stride(1) == 256 &&
-                  k.stride(0) == v.stride(0) && k.stride(0) % 16 == 0 &&
-                  k.stride(0) >= k.size(1) * 256,
-              "QSA INT8 requires planar K/V [blocks, 16 or 32, 1, 256]");
+                  (k.size(1) == 4 || k.size(1) == 16 || k.size(1) == 32) &&
+                  k.size(2) == 1 && k.size(3) == 256 && k.stride(3) == 1 &&
+                  v.stride(3) == 1 && k.stride(1) == 256 &&
+                  v.stride(1) == 256 && k.stride(0) == v.stride(0) &&
+                  k.stride(0) % 16 == 0 && k.stride(0) >= k.size(1) * 256,
+              "QSA INT8 requires planar K/V [blocks, 4, 16 or 32, 1, 256]");
   const auto scale_shape = k.sizes().slice(0, 3);
   TORCH_CHECK(sk.dtype() == torch::kFloat && sv.dtype() == torch::kFloat &&
-                  sk.sizes() == scale_shape && sv.sizes() == scale_shape,
+                  sk.sizes() == scale_shape && sv.sizes() == scale_shape &&
+                  sk.strides() == sv.strides() && sk.stride(0) >= k.size(1) &&
+                  sk.stride(1) == 1 && sk.stride(2) > 0,
               "QSA INT8 requires FP32 K/V scales [blocks, tokens, 1]");
   const int64_t groups = q.size(0) / 16;
   TORCH_CHECK(pages.dtype() == torch::kInt32 && pages.is_contiguous() &&

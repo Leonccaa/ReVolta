@@ -14,6 +14,7 @@ import torch
 
 from vllm.distributed import parallel_state as ps
 from vllm.distributed.device_communicators.peer_copy import PeerCopyError
+from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.lane import scope as ls
 from vllm.v1.lane.jobs import (
     MIN_LANE_CHUNK_TOKENS,
@@ -396,8 +397,13 @@ def _tier_lane(monkeypatch, loads, end=20000, fail_at=None):
     lane.frees = frees
 
     concurrent_at_forward: list[bool] = []
+    completed = []
+
+    for tier in tiers:
+        tier.stream.synchronize = lambda sms=tier.sms: completed.append(sms)
 
     def run_chunk(new_req, lo, hi):
+        assert completed == [sms for _, _, sms in forwards]
         if len(forwards) == fail_at:
             raise RuntimeError("boom")
         forwards.append((lo, hi, current[-1]))
@@ -458,6 +464,7 @@ def _tier_lane(monkeypatch, loads, end=20000, fail_at=None):
     # each forward.
     assert concurrent_at_forward == [sms == 80 for _, _, sms in forwards]
     assert len(concurrent) == len(forwards)
+    assert completed == [sms for _, _, sms in forwards]
     # Encoder outputs: loaded and let go of chunk by chunk, then all of them.
     per_chunk = [x for _, hi, _ in forwards for x in (("load", hi), hi)]
     assert frees == ["hold", *per_chunk, None]
@@ -485,6 +492,31 @@ def test_chunks_follow_the_tier_chosen_before_each_one(monkeypatch):
         (10240, 18432, 80),
         (18432, 20000, 80),
     ]
+
+
+def test_lane_chunk_head_and_tail_keep_the_computed_prefix():
+    runner = object.__new__(PrefillLaneRunner)
+    request = SimpleNamespace(
+        req_id="request", num_computed_tokens=30624, mm_features=[]
+    )
+    outputs: list[SchedulerOutput] = []
+    runner.execute_model = outputs.append
+    runner.sample_tokens = lambda grammar: None
+
+    runner.run_chunk(request, 30624, 32768)
+    runner.run_chunk(request, 32768, 33840)
+
+    head, tail = outputs
+    assert head.scheduled_new_reqs == [request]
+    assert request.num_computed_tokens + head.total_num_scheduled_tokens == 32768
+    assert tail.scheduled_new_reqs == []
+    assert tail.scheduled_cached_reqs.req_ids == [request.req_id]
+    assert tail.scheduled_cached_reqs.num_computed_tokens == [32768]
+    assert (
+        tail.scheduled_cached_reqs.num_computed_tokens[0]
+        + tail.total_num_scheduled_tokens
+        == 33840
+    )
 
 
 def test_failed_chunk_names_rank_job_chunk_and_tier(monkeypatch):
@@ -2186,6 +2218,7 @@ def test_lane_warmup_covers_both_forward_paths(profile, sp, graphs, tokens, chun
 
     runner = object.__new__(PrefillLaneRunner)
     runner._hc_sp_enabled = sp
+    runner.compilation_config = SimpleNamespace(static_forward_context={})
     runner.full_tier_mode = CUDAGraphMode.NONE if graphs else None
     seen = []
 

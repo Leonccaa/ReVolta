@@ -71,6 +71,7 @@ def test_qwen4_prefill_page4_dispatch(
         topk_indices_buffer=indices,
         qsa_draft_native_scales=None,
         sm70_qsa_paged_int8_h6=False,
+        sm70_qsa_lane_page4=False,
         sm70_qsa_prefill_page4=enabled,
         _k_scale_float=1.0,
         _v_scale_float=1.0,
@@ -175,6 +176,7 @@ def test_qwen4_prefill_page4_reservation(monkeypatch, lane):
     from vllm.models.qwen4_exp.nvidia import qsa as owner
 
     layer = NS(
+        sm70_qsa_lane_page4=False,
         sm70_qsa_prefill_page4=True,
         qsa_dcp_sharded=False,
         dcp_partial_output_buffer=None,

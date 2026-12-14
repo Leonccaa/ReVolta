@@ -373,6 +373,52 @@ def _side_spec(block_size: int):
     )
 
 
+def test_qsa_lane_raw_bound_keeps_prefix_and_compressed_dummy_keeps_service_limit(
+    monkeypatch,
+):
+    monkeypatch.setattr(qsa_cache, "in_lane", lambda: True)
+    monkeypatch.setattr(torch_utils, "PIN_MEMORY", False)
+    starts = torch.tensor([0, 16], dtype=torch.int32)
+    common = CommonAttentionMetadata(
+        num_actual_tokens=16,
+        num_reqs=1,
+        max_query_len=16,
+        max_seq_len=131072,
+        query_start_loc=starts,
+        query_start_loc_cpu=starts,
+        seq_lens=torch.tensor([32768], dtype=torch.int32),
+        seq_lens_cpu_upper_bound=torch.tensor([32768], dtype=torch.int32),
+        slot_mapping=torch.arange(32752, 32768, dtype=torch.int64),
+        block_table_tensor=torch.arange(2048, dtype=torch.int32).unsqueeze(0),
+    )
+    config = SimpleNamespace(
+        parallel_config=SimpleNamespace(decode_context_parallel_size=1),
+        scheduler_config=SimpleNamespace(max_num_batched_tokens=16, max_num_seqs=1),
+    )
+    spec = replace(_side_spec(16), compress_ratio=1)
+    builder = qsa_cache.QSAMetadataBuilder(spec, ["raw"], config, starts.device, 2048)
+    real = builder.build(0, common)
+    assert real.max_seq_len == 32768
+    assert real.logical_positions.tolist() == list(range(32752, 32768))
+
+    selector = qsa_cache.QSAMetadataBuilder(
+        _side_spec(16), ["compressed"], config, starts.device, 2048
+    )
+    dummy_lengths = torch.tensor([16], dtype=torch.int32)
+    dummy = selector.build(
+        0,
+        replace(
+            common,
+            is_dummy_batch=True,
+            seq_lens=dummy_lengths,
+            seq_lens_cpu_upper_bound=dummy_lengths,
+        ),
+    )
+    assert dummy.max_seq_len == 131072
+    assert dummy.seq_lens.tolist() == [16]
+    assert dummy.slot_mapping.tolist() == [-1] * 16
+
+
 def _dcp2_selector_builder(buffer_width: int) -> qsa_cache.QSAMetadataBuilder:
     """A target QSA selector builder with the measured TP4/DCP2 geometry.
 

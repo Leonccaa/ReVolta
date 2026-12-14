@@ -28,6 +28,7 @@ from vllm.models.qwen4_exp.config import QSA_INDEX_DCP_SHARD_TOPK
 from vllm.models.qwen4_exp.nvidia.ops.sm70_qsa_tuning import sm70_qsa_tuning
 from vllm.platforms import current_platform
 from vllm.triton_utils import HAS_TRITON, tl, triton
+from vllm.v1.attention.kv_cache_view import KVCacheView
 from vllm.v1.attention.kv_codecs import (
     FP8_E4M3_PER_TOKEN_HEAD,
     FP16,
@@ -45,6 +46,7 @@ logger = init_logger(__name__)
 
 QSA_GPU_HISTORY_MAX_ROWS = 64
 QSA_GPU_HISTORY_MAX_WIDTH = 4096
+QSA_PREFILL_PAGE4_MAX_PAGES = 8192
 
 _LOGITS_WORKSPACE_BYTES = 128 * 1024 * 1024
 _TOPK_WORKSPACE_BYTES = 1024 * 1024
@@ -3313,7 +3315,19 @@ def has_qsa_prefill_page4_int8_op() -> bool:
 
 
 def _qsa_prefill_page4_int8_shape_supported(
-    q, k, v, indices, table, requests, positions, lengths, out, sk, sv
+    q,
+    k,
+    v,
+    indices,
+    table,
+    requests,
+    positions,
+    lengths,
+    out,
+    sk,
+    sv,
+    *,
+    allow_hot_page4: bool = False,
 ) -> bool:
     # This reader has its own INT8 contract; do not widen XQA eligibility.
     from .qsa_int8 import validate_planes
@@ -3324,7 +3338,7 @@ def _qsa_prefill_page4_int8_shape_supported(
         return False
     return (
         q.shape[1:] == (4, 256)
-        and k.shape[1] in (16, 32)
+        and (k.shape[1] in (16, 32) or (allow_hot_page4 and k.shape[1] == 4))
         and k.shape[2:] == (1, 256)
         and sk.stride() == sv.stride()
         and sk.stride(0) >= k.shape[1]
@@ -3375,6 +3389,7 @@ def qsa_sparse_prefill_sm70_page4(
     *,
     k_scale_cache: torch.Tensor | None = None,
     v_scale_cache: torch.Tensor | None = None,
+    allow_hot_page4: bool = False,
 ) -> int:
     """Write complete Q16 groups; the caller handles any remaining rows."""
     rows = q.shape[0] // 16 * 16
@@ -3400,6 +3415,7 @@ def qsa_sparse_prefill_sm70_page4(
             out,
             k_scale_cache,
             v_scale_cache,
+            allow_hot_page4=allow_hot_page4,
         ):
             return 0
     elif k_cache.dtype != torch.float16 or not _qsa_xqa_page4_shape_supported(
@@ -3417,7 +3433,7 @@ def qsa_sparse_prefill_sm70_page4(
     # Each group can contain up to 16 requests. The hash planner drops
     # entries when its table fills, so bound the union using live lengths.
     max_pages = triton.cdiv(max_seq_len, 4) * min(sequence_lengths.numel(), 16)
-    if max_pages > 8192:
+    if max_pages > QSA_PREFILL_PAGE4_MAX_PAGES:
         return 0
     use_small_hash = max_pages <= 3584
     pages, masks, lengths = qsa_prefill_page4_workspace(rows, max_pages)
@@ -3459,6 +3475,38 @@ def qsa_sparse_prefill_sm70_page4(
         "Using native SM70 QSA page4 prefill (G=4, Q_GROUP=16, hash planner)."
     )
     return rows
+
+
+def warmup_qsa_prefill_page4_int8(device: torch.device) -> None:
+    """Prime both Q16 planners and the reader on the current lane stream."""
+    # One private KV page and one query group keep the warmup independent of
+    # the request block table, dummy metadata and the shared model KV cache.
+    view = KVCacheView.bind(
+        torch.zeros((1, 2, 16, 1, 260), dtype=torch.int8, device=device), INT8, 256
+    )
+    q = torch.zeros((16, 4, 256), dtype=torch.float16, device=device)
+    out = torch.empty_like(q)
+    selected = torch.full((16, 2051), -1, dtype=torch.int32, device=device)
+    selected[:, :4] = torch.arange(4, dtype=torch.int32, device=device)
+    table = torch.zeros((1, 1), dtype=torch.int32, device=device)
+    requests = torch.zeros(16, dtype=torch.int32, device=device)
+    positions = torch.arange(16, dtype=torch.int64, device=device)
+    lengths = torch.full((1,), 16, dtype=torch.int32, device=device)
+    for bound in (16, 4 * QSA_PREFILL_PAGE4_MAX_PAGES):
+        qsa_sparse_prefill_sm70_page4(
+            q,
+            view.key,
+            view.value,
+            selected,
+            table,
+            requests,
+            positions,
+            lengths,
+            out,
+            q,
+            bound,
+            **view.scale_kwargs,
+        )
 
 
 def _qsa_grouped_page4_scratch(

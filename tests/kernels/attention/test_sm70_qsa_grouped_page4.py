@@ -208,7 +208,7 @@ def test_sm70_qsa_hmma_page4_q16(tokens: int) -> None:
         torch.testing.assert_close(out[rows].float(), reference, atol=3e-2, rtol=3e-2)
 
 
-@pytest.mark.parametrize("page_size", [16, 32])
+@pytest.mark.parametrize("page_size", [4, 16, 32])
 @torch.inference_mode()
 def test_qsa_page4_single_request_order_and_aliases(page_size):
     if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (7, 0):

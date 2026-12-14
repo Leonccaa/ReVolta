@@ -1000,7 +1000,9 @@ class KernelConfig:
     resolves to False."""
 
     sm70_qsa_prefill_page4: bool | None = None
-    """Use the SM70 Qwen4 TP4 FP16 KV prefill page4 planner and HMMA reader.
+    """Use the SM70 Qwen4 TP4 page4 reader for FP16 or planar INT8 KV.
+    The PCIe eager lane and single-window Host KV union require INT8 KV.
+    Graph-enabled lanes keep the grouped reader, including during replay.
     None lets the Qwen4 35B profile enable single-request target prefill.
     Set False to keep the grouped reader."""
 

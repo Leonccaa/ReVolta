@@ -147,6 +147,11 @@ class RevoltaModelProfile:
         return False
 
     @classmethod
+    def lane_graph_node_bytes(cls, model_config: Any) -> int:
+        """Estimated bytes outside the pool per full-tier graph node on V100."""
+        return 4900
+
+    @classmethod
     def prefill_lane_defaults(cls, ctx: RevoltaProfileContext) -> dict[str, Any]:
         """PrefillLaneConfig fields the profile fills when unset, by
         ctx.interconnect_mode (min_prompt_tokens, sm_tiers,

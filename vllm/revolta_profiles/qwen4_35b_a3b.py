@@ -175,6 +175,17 @@ class Qwen4_35BA3BProfile(RevoltaModelProfile):
     )
 
     @classmethod
+    def lane_graph_node_bytes(cls, model_config: Any) -> int:
+        from vllm import revolta_profile
+
+        # On V100 TP4, seven NVFP4 captures added 186 MiB per rank outside
+        # the PyTorch allocator. At 40 layers and ~75 nodes per layer and
+        # shape, that is about 9 KiB per node.
+        if revolta_profile.has_nvfp4_weights(model_config):
+            return 9 * 1024
+        return super().lane_graph_node_bytes(model_config)
+
+    @classmethod
     def prefill_lane_defaults(cls, ctx: RevoltaProfileContext) -> dict[str, Any]:
         # The only main-path kernel that needs CTAs at once is the NVLink HC
         # LL up kernel: 6 CTAs per 8-row group, 8 per V100 SM (cuobjdump).

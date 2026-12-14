@@ -99,11 +99,8 @@ __all__ = ["PrefillLane", "PrefillLaneRunner"]
 # only lane work does not spin (as in PR #71544).
 IDLE_WAIT_S = 0.005
 
-# The full tier's CUDA graphs: graph nodes per model layer and size captured
-# (an estimate: about 3000 kernels in a 40-layer forward), and the driver
-# memory per node (measured on V100).
+# Estimate from a 40-layer forward with about 3000 kernels per captured size.
 GRAPH_NODES_PER_LAYER = 75
-GRAPH_NODE_BYTES = 4900
 # With the shared allocator, V100 TP4 retained 156 MiB outside the
 # scratch segments for five 48-layer graphs and 30 MiB for one more.
 SHARED_GRAPH_NODE_BYTES = 9 * 1024
@@ -307,6 +304,20 @@ def _full_tier_graph_sizes(
         )
     logger.info("Prefill lane: no CUDA graphs (%s).", reason)
     return []
+
+
+def _graph_nodes_mib(config: VllmConfig, shapes: int, *, shared: bool) -> int:
+    """Estimate capture memory outside the graph pool on one rank."""
+    from vllm.revolta_profiles import RevoltaModelProfile, get_revolta_model_profile
+
+    model = config.model_config
+    layers = model.get_num_layers(config.parallel_config)
+    if shared:
+        node_bytes = SHARED_GRAPH_NODE_BYTES
+    else:
+        profile = get_revolta_model_profile(model) or RevoltaModelProfile
+        node_bytes = profile.lane_graph_node_bytes(model)
+    return shapes * layers * GRAPH_NODES_PER_LAYER * node_bytes >> 20
 
 
 def _device_used(device: torch.device) -> int:
@@ -720,6 +731,13 @@ class PrefillLaneRunner(GPUModelRunner):
         that may first run later. When warming the full tier for capture,
         even the smallest chunk uses the SP view.
         """
+        if not profile:
+            # Prime the out-of-graph QSA kernels on each serving stream.
+            # Dummy forwards keep the grouped reader and its indexer sizing.
+            for layer in self.compilation_config.static_forward_context.values():
+                warmup = getattr(layer, "warmup_lane_qsa_prefill", None)
+                if warmup is not None and warmup(num_tokens):
+                    break
         peak = self._warmup_chunk(num_tokens, profile)
         sp_min = self.hc_sp_min_tokens
         if sp_min is not None and MIN_LANE_CHUNK_TOKENS < sp_min <= num_tokens:
@@ -1345,21 +1363,15 @@ class PrefillLane:
             shapes = len(graph_sizes) + len(self.graph_tiers) * len(
                 self.restricted_graph_sizes
             )
-            nodes = (
-                shapes
-                * config.model_config.get_num_layers(config.parallel_config)
-                * GRAPH_NODES_PER_LAYER
-            )
-            node_bytes = (
-                SHARED_GRAPH_NODE_BYTES if self.graph_tiers else GRAPH_NODE_BYTES
-            )
             self.graph_seed_bytes = self.runtime.call(
                 self.runner.graph_view_peak, max(graph_sizes)
             )
             self.graph_pool_mib = -(
                 -int(self.graph_seed_bytes * GRAPH_POOL_MARGIN) >> 20
             )
-            self.graph_nodes_mib = nodes * node_bytes >> 20
+            self.graph_nodes_mib = _graph_nodes_mib(
+                config, shapes, shared=bool(self.graph_tiers)
+            )
             self.graphs_mib = self.graph_pool_mib + self.graph_nodes_mib
             post_kv_reserve += self.graphs_mib
         self.post_kv_reserve: int = post_kv_reserve
@@ -1854,10 +1866,10 @@ class PrefillLane:
                     f"{self.main_load})"
                 )
                 start = time.perf_counter()
-                # Wait for each chunk, so the next one's tier follows the
-                # current load and the tier streams need no ordering. The
-                # first chunk waits for the lane thread's stream, where the
-                # job's ready event was waited for.
+                # Finish each chunk before choosing the next tier. This also
+                # orders reuse of the lane's workspace across tier streams.
+                # The first chunk waits for the lane thread's stream, where
+                # the job's ready event was waited for.
                 stream = self.tiers[tier].stream
                 with torch.cuda.stream(stream):
                     if i == 0 and stream is not self.scope.stream:

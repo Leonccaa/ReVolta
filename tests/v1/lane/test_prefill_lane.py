@@ -396,8 +396,13 @@ def _tier_lane(monkeypatch, loads, end=20000, fail_at=None):
     lane.frees = frees
 
     concurrent_at_forward: list[bool] = []
+    completed = []
+
+    for tier in tiers:
+        tier.stream.synchronize = lambda sms=tier.sms: completed.append(sms)
 
     def run_chunk(new_req, lo, hi):
+        assert completed == [sms for _, _, sms in forwards]
         if len(forwards) == fail_at:
             raise RuntimeError("boom")
         forwards.append((lo, hi, current[-1]))
@@ -458,6 +463,7 @@ def _tier_lane(monkeypatch, loads, end=20000, fail_at=None):
     # each forward.
     assert concurrent_at_forward == [sms == 80 for _, _, sms in forwards]
     assert len(concurrent) == len(forwards)
+    assert completed == [sms for _, _, sms in forwards]
     # Encoder outputs: loaded and let go of chunk by chunk, then all of them.
     per_chunk = [x for _, hi, _ in forwards for x in (("load", hi), hi)]
     assert frees == ["hold", *per_chunk, None]
@@ -2186,6 +2192,7 @@ def test_lane_warmup_covers_both_forward_paths(profile, sp, graphs, tokens, chun
 
     runner = object.__new__(PrefillLaneRunner)
     runner._hc_sp_enabled = sp
+    runner.compilation_config = SimpleNamespace(static_forward_context={})
     runner.full_tier_mode = CUDAGraphMode.NONE if graphs else None
     seen = []
 

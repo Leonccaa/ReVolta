@@ -122,6 +122,34 @@ def test_graph_sizes_when_on(caplog_vllm):
     assert "no CUDA graphs" not in caplog_vllm.text
 
 
+@pytest.mark.parametrize(
+    "arch, method, algo, layers, shapes, shared, expected_mib",
+    [
+        ("Qwen4Moe", "modelopt_fp4", None, 40, 7, False, 184),
+        ("Qwen4Moe", "modelopt_mixed", "NVFP4", 40, 7, False, 184),
+        ("Qwen4Moe", "modelopt_mixed", "FP8", 40, 7, False, 98),
+        ("Qwen4Moe", "fp8", None, 40, 7, False, 98),
+        ("Qwen4Moe", "modelopt_fp4", None, 40, 11, True, 290),
+        ("Qwen4Exp", "modelopt_fp4", None, 48, 5, False, 84),
+        ("Qwen4Exp", "modelopt_fp4", None, 48, 8, True, 253),
+        ("Other", "modelopt_fp4", None, 40, 7, False, 98),
+    ],
+)
+def test_capture_budget_outside_the_graph_pool(
+    arch, method, algo, layers, shapes, shared, expected_mib
+):
+    # Seven NVFP4 captures on TP4 needed 782.63 MiB in all. With 590 MiB
+    # for the pool and 64 MiB extra, the old 98 MiB estimate fell short.
+    config = _main().vllm_config
+    config.model_config = SimpleNamespace(
+        architectures=[f"{arch}ForConditionalGeneration"],
+        quantization=method,
+        hf_config=SimpleNamespace(quantization_config={"quant_algo": algo}),
+        get_num_layers=lambda parallel: layers,
+    )
+    assert prefill._graph_nodes_mib(config, shapes, shared=shared) == expected_mib
+
+
 def _context(num_tokens):
     return SimpleNamespace(
         additional_kwargs={"qsa_has_prefill": False},

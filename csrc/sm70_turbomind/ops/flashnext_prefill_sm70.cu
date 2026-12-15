@@ -544,12 +544,6 @@ void qsa_sparse_page4_plan_sm70_out(
   C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
-struct QsaInt8ScalePlane {
-  const float* data;
-  int64_t block_stride;
-  int64_t token_stride;
-};
-
 // 2-CTA/SM (16 warps/SM!) D=256 half-streaming QSA sparse page4 kernel:
 //   - G=8, Q_GROUP=8  (TP1/TP2, uint32_t masks, 64 Q-rows)
 //   - G=4, Q_GROUP=16 (TP4,     uint64_t masks, 64 Q-rows -> 2x fewer KV
@@ -557,18 +551,15 @@ struct QsaInt8ScalePlane {
 // SMEM = Q[64][264] (33.8 KB) + KV[32][136] (8.7 KB) + P[64][40] (5.1 KB)
 // = 47.6 KB <= 48 KiB! Includes warp-level empty-tile skip when a warp's
 // queries attend to 0 pages in a BN=32 tile!
-template <int G, typename KvT = half>
+template <int G>
 __global__ __launch_bounds__(256, 2) void qsa_sparse_page4_fwd_d256_2cta_kernel(
-    const half* __restrict__ q, const KvT* __restrict__ k_cache,
-    const KvT* __restrict__ v_cache, half* __restrict__ out,
+    const half* __restrict__ q, const half* __restrict__ k_cache,
+    const half* __restrict__ v_cache, half* __restrict__ out,
     const int32_t* __restrict__ group_pages,
     const void* __restrict__ token_masks_void,
     const int32_t* __restrict__ group_seq_lens, int num_kv_heads, int max_pages,
     int ppb_shift, int ppb_mask, int64_t k_sb, int64_t k_st, int64_t k_sh,
-    int64_t v_sb, int64_t v_st, int64_t v_sh, float log2_scale,
-    QsaInt8ScalePlane sk, QsaInt8ScalePlane sv) {
-  constexpr bool kInt8 = std::is_same_v<KvT, int8_t>;
-  static_assert(!kInt8 || G == 4);
+    int64_t v_sb, int64_t v_st, int64_t v_sh, float log2_scale) {
   constexpr int kQGroup = 64 / G;  // 8 for G=8, 16 for G=4
   constexpr int kThreads = 256;
   constexpr int kQRows = 64;
@@ -618,89 +609,46 @@ __global__ __launch_bounds__(256, 2) void qsa_sparse_page4_fwd_d256_2cta_kernel(
       group_pages + static_cast<int64_t>(group_idx) * max_pages;
   const MaskT* g_masks_row = reinterpret_cast<const MaskT*>(token_masks_void) +
                              static_cast<int64_t>(group_idx) * max_pages;
-  const KvT* k_head_base = k_cache + static_cast<int64_t>(kv_h) * k_sh;
-  const KvT* v_head_base = v_cache + static_cast<int64_t>(kv_h) * v_sh;
+  const half* k_head_base = k_cache + static_cast<int64_t>(kv_h) * k_sh;
+  const half* v_head_base = v_cache + static_cast<int64_t>(kv_h) * v_sh;
 
-  using KvLoadT = std::conditional_t<kInt8, uint2, uint4>;
-  KvLoadT kv_r[2];
-  float scales[2];
-  uint4 kv_half[2];
-  auto prefetch_half = [&](const KvT* base, int64_t sb, int64_t st,
-                           int page_base, int d_off, QsaInt8ScalePlane plane) {
+  auto prefetch_half = [&](const half* base, int64_t sb, int64_t st,
+                           int page_base, int d_off, uint4(&r2)[2]) {
 #pragma unroll
     for (int i = 0; i < 2; ++i) {
       const int vid = tid + i * kThreads;
       const int tok32 = vid >> 4;
       const int dc8 = (vid & 15) * 8;
       const int pi = page_base + (tok32 >> 2);
-      KvLoadT val{};
-      float scale = 0.0f;
+      uint4 val = make_uint4(0, 0, 0, 0);
       if (pi < num_pages) {
         const MaskT mk = __ldg(g_masks_row + pi);
         if (mk != static_cast<MaskT>(0)) {
           const int mb = __ldg(g_pages_row + pi);
           const int pb = mb >> ppb_shift;
           const int sub_t = ((mb & ppb_mask) << 2) | (tok32 & 3);
-          val = __ldg(reinterpret_cast<const KvLoadT*>(
+          val = __ldg(reinterpret_cast<const uint4*>(
               base + static_cast<int64_t>(pb) * sb +
               static_cast<int64_t>(sub_t) * st + d_off + dc8));
-          if constexpr (kInt8) {
-            scale = __ldg(plane.data +
-                          static_cast<int64_t>(pb) * plane.block_stride +
-                          static_cast<int64_t>(sub_t) * plane.token_stride);
-          }
         }
       }
-      kv_r[i] = val;
-      if constexpr (kInt8) scales[i] = scale;
+      r2[i] = val;
     }
   };
-  // Convert signed bytes to exact floats before the store barrier. PRMT
-  // forms 2^23 + (byte ^ 0x80), then subtraction recovers the signed value.
-  auto convert_half = [&]() {
-    if constexpr (kInt8) {
-#pragma unroll
-      for (int i = 0; i < 2; ++i) {
-        const uint32_t w[2] = {kv_r[i].x ^ 0x80808080u,
-                               kv_r[i].y ^ 0x80808080u};
-        auto* packed = reinterpret_cast<uint32_t*>(&kv_half[i]);
-#pragma unroll
-        for (int j = 0; j < 4; ++j) {
-          const uint32_t word = w[j >> 1];
-          const int byte = (j & 1) * 2;
-          const uint32_t bits_a =
-              __byte_perm(word, 0x4B000000u, 0x7540u | byte);
-          const uint32_t bits_b =
-              __byte_perm(word, 0x4B000000u, 0x7540u | (byte + 1));
-          const float a = __int_as_float(static_cast<int>(bits_a)) - 8388736.0f;
-          const float b = __int_as_float(static_cast<int>(bits_b)) - 8388736.0f;
-          const half2 h =
-              __halves2half2(__float2half_rn(__fmul_rn(a, scales[i])),
-                             __float2half_rn(__fmul_rn(b, scales[i])));
-          packed[j] = *reinterpret_cast<const uint32_t*>(&h);
-        }
-      }
-    }
-  };
-  auto store_half = [&]() {
+  auto store_half = [&](const uint4(&r2)[2]) {
 #pragma unroll
     for (int i = 0; i < 2; ++i) {
       const int vid = tid + i * kThreads;
       const int tok32 = vid >> 4;
       const int dc8 = (vid & 15) * 8;
-      auto* dst = reinterpret_cast<uint4*>(&smem.KV[tok32][dc8]);
-      if constexpr (kInt8) {
-        *dst = kv_half[i];
-      } else {
-        *dst = kv_r[i];
-      }
+      *reinterpret_cast<uint4*>(&smem.KV[tok32][dc8]) = r2[i];
     }
   };
 
+  uint4 kv_r[2];
   if (num_pages > 0) {
-    prefetch_half(k_head_base, k_sb, k_st, 0, 0, sk);
-    convert_half();
-    store_half();
+    prefetch_half(k_head_base, k_sb, k_st, 0, 0, kv_r);
+    store_half(kv_r);
     if (tid < 8) {
       smem.masks[tid] =
           (tid < num_pages) ? __ldg(g_masks_row + tid) : static_cast<MaskT>(0);
@@ -742,7 +690,7 @@ __global__ __launch_bounds__(256, 2) void qsa_sparse_page4_fwd_d256_2cta_kernel(
     }
     const bool warp_active = (wmask != 0u);
 
-    prefetch_half(k_head_base, k_sb, k_st, page_base, 128, sk);
+    prefetch_half(k_head_base, k_sb, k_st, page_base, 128, kv_r);
     float s[8] = {};
     if (warp_active) {
 #pragma unroll 4
@@ -753,12 +701,11 @@ __global__ __launch_bounds__(256, 2) void qsa_sparse_page4_fwd_d256_2cta_kernel(
         FN_MMA_884_RC(s, qa.z, qa.w, kb.z, kb.w);
       }
     }
-    convert_half();
     __syncthreads();
-    store_half();
+    store_half(kv_r);
     __syncthreads();
 
-    prefetch_half(v_head_base, v_sb, v_st, page_base, 0, sv);
+    prefetch_half(v_head_base, v_sb, v_st, page_base, 0, kv_r);
     if (warp_active) {
 #pragma unroll 4
       for (int k = 0; k < 128; k += 8) {
@@ -852,12 +799,11 @@ __global__ __launch_bounds__(256, 2) void qsa_sparse_page4_fwd_d256_2cta_kernel(
       }
     }
 
-    convert_half();
     __syncthreads();
-    store_half();
+    store_half(kv_r);
     __syncthreads();
 
-    prefetch_half(v_head_base, v_sb, v_st, page_base, 128, sv);
+    prefetch_half(v_head_base, v_sb, v_st, page_base, 128, kv_r);
     if (warp_active) {
 #pragma unroll 4
       for (int k = 0; k < 32; k += 4) {
@@ -872,14 +818,13 @@ __global__ __launch_bounds__(256, 2) void qsa_sparse_page4_fwd_d256_2cta_kernel(
         }
       }
     }
-    convert_half();
     __syncthreads();
-    store_half();
+    store_half(kv_r);
     __syncthreads();
 
     const int next_pb = page_base + 8;
     if (next_pb < num_pages) {
-      prefetch_half(k_head_base, k_sb, k_st, next_pb, 0, sk);
+      prefetch_half(k_head_base, k_sb, k_st, next_pb, 0, kv_r);
     }
     if (warp_active) {
 #pragma unroll 4
@@ -896,9 +841,8 @@ __global__ __launch_bounds__(256, 2) void qsa_sparse_page4_fwd_d256_2cta_kernel(
       }
     }
     if (next_pb < num_pages) {
-      convert_half();
       __syncthreads();
-      store_half();
+      store_half(kv_r);
       if (tid < 8) {
         const int pi = next_pb + tid;
         smem.masks[tid] =
@@ -1008,7 +952,7 @@ void qsa_sparse_page4_fwd_d256_sm70_out(
         group_seq_lens.data_ptr<int32_t>(), static_cast<int>(num_kv_heads),
         max_pages, ppb_shift, ppb_mask, k_cache.stride(0), k_cache.stride(1),
         k_cache.stride(2), v_cache.stride(0), v_cache.stride(1),
-        v_cache.stride(2), log2_scale, {}, {});
+        v_cache.stride(2), log2_scale);
   } else if (q_group == 16) {
     constexpr size_t smem_bytes =
         (64 * 264 + 32 * 136 + 64 * 40) * sizeof(half) + 8 * sizeof(uint64_t);
@@ -1031,93 +975,16 @@ void qsa_sparse_page4_fwd_d256_sm70_out(
         group_seq_lens.data_ptr<int32_t>(), static_cast<int>(num_kv_heads),
         max_pages, ppb_shift, ppb_mask, k_cache.stride(0), k_cache.stride(1),
         k_cache.stride(2), v_cache.stride(0), v_cache.stride(1),
-        v_cache.stride(2), log2_scale, {}, {});
+        v_cache.stride(2), log2_scale);
   }
-  C10_CUDA_KERNEL_LAUNCH_CHECK();
-}
-
-// 35B TP4 planar INT8. The caller supplies a Q16 plan on the current stream.
-// Lengths count four tokens per active page entry. Each nonzero mask needs a
-// valid physical microblock ID and finite dequantization for all four slots.
-void qsa_sparse_page4_fwd_d256_int8_sm70_out(
-    torch::Tensor out, torch::Tensor q, torch::Tensor k, torch::Tensor v,
-    torch::Tensor sk, torch::Tensor sv, torch::Tensor pages,
-    torch::Tensor masks, torch::Tensor lengths, double scale) {
-  const auto device = q.device();
-  TORCH_CHECK(q.is_cuda() && out.device() == device && k.device() == device &&
-                  v.device() == device && sk.device() == device &&
-                  sv.device() == device && pages.device() == device &&
-                  masks.device() == device && lengths.device() == device,
-              "QSA INT8 tensors must be on the same CUDA device");
-  TORCH_CHECK(q.dtype() == torch::kHalf && q.is_contiguous() && q.dim() == 3 &&
-                  q.size(1) == 4 && q.size(2) == 256 && q.size(0) > 0 &&
-                  q.size(0) % 16 == 0 && out.dtype() == torch::kHalf &&
-                  out.is_contiguous() && out.sizes() == q.sizes(),
-              "QSA INT8 requires contiguous FP16 Q/out [16*groups, 4, 256]");
-  TORCH_CHECK(k.dtype() == torch::kInt8 && v.dtype() == torch::kInt8 &&
-                  k.dim() == 4 && k.sizes() == v.sizes() && k.size(0) > 0 &&
-                  (k.size(1) == 4 || k.size(1) == 16 || k.size(1) == 32) &&
-                  k.size(2) == 1 && k.size(3) == 256 && k.stride(3) == 1 &&
-                  v.stride(3) == 1 && k.stride(1) == 256 &&
-                  v.stride(1) == 256 && k.stride(0) == v.stride(0) &&
-                  k.stride(0) % 16 == 0 && k.stride(0) >= k.size(1) * 256,
-              "QSA INT8 requires planar K/V [blocks, 4/16/32, 1, 256]");
-  const auto scale_shape = k.sizes().slice(0, 3);
-  TORCH_CHECK(sk.dtype() == torch::kFloat && sv.dtype() == torch::kFloat &&
-                  sk.sizes() == scale_shape && sv.sizes() == scale_shape,
-              "QSA INT8 requires FP32 K/V scales [blocks, tokens, 1]");
-  const int64_t groups = q.size(0) / 16;
-  TORCH_CHECK(pages.dtype() == torch::kInt32 && pages.is_contiguous() &&
-                  pages.dim() == 2 && pages.size(0) == groups &&
-                  pages.size(1) > 0 && pages.size(1) <= 8192 &&
-                  masks.dtype() == torch::kInt64 && masks.is_contiguous() &&
-                  masks.sizes() == pages.sizes() &&
-                  lengths.dtype() == torch::kInt32 && lengths.is_contiguous() &&
-                  lengths.dim() == 1 && lengths.size(0) == groups,
-              "QSA INT8 requires a contiguous Q16 plan of at most 8192 pages "
-              "per group");
-  TORCH_CHECK(
-      reinterpret_cast<uintptr_t>(q.data_ptr()) % alignof(uint4) == 0 &&
-          reinterpret_cast<uintptr_t>(out.data_ptr()) % alignof(half2) == 0 &&
-          reinterpret_cast<uintptr_t>(k.data_ptr()) % alignof(uint2) == 0 &&
-          reinterpret_cast<uintptr_t>(v.data_ptr()) % alignof(uint2) == 0,
-      "QSA INT8 Q/out and K/V require aligned vector accesses");
-
-  const c10::cuda::CUDAGuard guard(device);
-  const int shift = qsa_page4_block_shift(k.size(1));
-  constexpr size_t smem_bytes =
-      (64 * 264 + 32 * 136 + 64 * 40) * sizeof(half) + 8 * sizeof(uint64_t);
-  static thread_local int configured_device = -1;
-  if (configured_device != device.index()) {
-    C10_CUDA_CHECK(
-        cudaFuncSetAttribute(qsa_sparse_page4_fwd_d256_2cta_kernel<4, int8_t>,
-                             cudaFuncAttributePreferredSharedMemoryCarveout,
-                             cudaSharedmemCarveoutMaxShared));
-    configured_device = device.index();
-  }
-  const QsaInt8ScalePlane k_scale{sk.data_ptr<float>(), sk.stride(0),
-                                  sk.stride(1)};
-  const QsaInt8ScalePlane v_scale{sv.data_ptr<float>(), sv.stride(0),
-                                  sv.stride(1)};
-  qsa_sparse_page4_fwd_d256_2cta_kernel<4, int8_t>
-      <<<static_cast<unsigned>(groups), 256, smem_bytes,
-         at::cuda::getCurrentCUDAStream()>>>(
-          reinterpret_cast<const half*>(q.data_ptr<at::Half>()),
-          k.data_ptr<int8_t>(), v.data_ptr<int8_t>(),
-          reinterpret_cast<half*>(out.data_ptr<at::Half>()),
-          pages.data_ptr<int32_t>(), masks.data_ptr(),
-          lengths.data_ptr<int32_t>(), 1, static_cast<int>(pages.size(1)),
-          shift, (1 << shift) - 1, k.stride(0), k.stride(1), 0, v.stride(0),
-          v.stride(1), 0, static_cast<float>(scale * 1.4426950408889634),
-          k_scale, v_scale);
   C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
 using qsa_nvfp4::decode_e2m1x8_u4;
 using qsa_nvfp4::nvfp4_kv_hmma_scale;
 
-// ==== NVFP4 KV port (P1.2a kernel 3): bn64 nvfp4 prefill, from 1cat v161 ====
-// deps already in ReVolta flashnext_prefill: FN_MMA_884_RC/RR, fast_exp2
+// BN64 for planar INT8 and packed NVFP4 KV. The shared layout and MMA
+// schedule follow the 1cat v161 NVFP4 prefill kernel.
 template <int G>
 struct SmemQsaPage4Bn64 {
   using MaskT = std::conditional_t<G == 4, uint64_t, uint32_t>;
@@ -1139,12 +1006,11 @@ __device__ __forceinline__ int qsa_kv_swz_u4(int row, int col_u4) {
   return col_u4 ^ (((row & 1) << 2) | ((row >> 1) & 3));
 }
 
-template <int G>
-__global__
-__launch_bounds__(512, 1) void qsa_sparse_page4_fwd_d256_bn64_nvfp4_kernel(
-    const half* __restrict__ q, const uint8_t* __restrict__ k_data,
-    const uint8_t* __restrict__ v_data, const uint8_t* __restrict__ k_scale,
-    const uint8_t* __restrict__ v_scale, half* __restrict__ out,
+template <int G, typename KvT, typename ScaleT>
+__global__ __launch_bounds__(512, 1) void qsa_sparse_page4_fwd_d256_bn64_kernel(
+    const half* __restrict__ q, const KvT* __restrict__ k_data,
+    const KvT* __restrict__ v_data, const ScaleT* __restrict__ k_scale,
+    const ScaleT* __restrict__ v_scale, half* __restrict__ out,
     const int32_t* __restrict__ group_pages,
     const void* __restrict__ token_masks_void,
     const int32_t* __restrict__ group_seq_lens, int num_kv_heads, int max_pages,
@@ -1152,6 +1018,8 @@ __launch_bounds__(512, 1) void qsa_sparse_page4_fwd_d256_bn64_nvfp4_kernel(
     int64_t vd_sb, int64_t vd_st, int64_t vd_sh, int64_t ks_sb, int64_t ks_st,
     int64_t ks_sh, int64_t vs_sb, int64_t vs_st, int64_t vs_sh,
     float log2_scale) {
+  constexpr bool kInt8 = std::is_same_v<KvT, int8_t>;
+  static_assert(!kInt8 || G == 4);
   constexpr int kQGroup = 64 / G;
   constexpr int kThreads = 512;
   using SmemT = SmemQsaPage4Bn64<G>;
@@ -1195,10 +1063,13 @@ __launch_bounds__(512, 1) void qsa_sparse_page4_fwd_d256_bn64_nvfp4_kernel(
       group_pages + static_cast<int64_t>(group_idx) * max_pages;
   const MaskT* g_masks_row = reinterpret_cast<const MaskT*>(token_masks_void) +
                              static_cast<int64_t>(group_idx) * max_pages;
-  const uint8_t* kd_base = k_data + static_cast<int64_t>(kv_h) * kd_sh;
-  const uint8_t* vd_base = v_data + static_cast<int64_t>(kv_h) * vd_sh;
-  const uint8_t* ks_base = k_scale + static_cast<int64_t>(kv_h) * ks_sh;
-  const uint8_t* vs_base = v_scale + static_cast<int64_t>(kv_h) * vs_sh;
+  const KvT* kd_base = k_data + static_cast<int64_t>(kv_h) * kd_sh;
+  const KvT* vd_base = v_data + static_cast<int64_t>(kv_h) * vd_sh;
+  // INT8 has a single KV head and one FP32 scale per token.
+  const ScaleT* ks_base =
+      kInt8 ? k_scale : k_scale + static_cast<int64_t>(kv_h) * ks_sh;
+  const ScaleT* vs_base =
+      kInt8 ? v_scale : v_scale + static_cast<int64_t>(kv_h) * vs_sh;
 
   auto decode_pages = [&](int buf_idx, int page_base) {
     if (tid < 16) {
@@ -1222,55 +1093,111 @@ __launch_bounds__(512, 1) void qsa_sparse_page4_fwd_d256_bn64_nvfp4_kernel(
     }
   };
 
-  auto prefetch_nvfp4_kv = [&](const uint8_t* d_base_ptr, int64_t d_sb,
-                               int64_t d_st, const uint8_t* s_base_ptr,
-                               int64_t s_sb, int64_t s_st, int buf_idx,
-                               uint4(&r4)[4]) {
-    const int tok64 = tid >> 3;
-    const int seg32 = tid & 7;
-    const int p_loc = tok64 >> 2;
-    const int pb = smem.pb[buf_idx][p_loc];
-    if (pb >= 0) {
-      const int sub_t = smem.sub[buf_idx][p_loc] | (tok64 & 3);
-      const uint4 packed32 = __ldg(reinterpret_cast<const uint4*>(
-          d_base_ptr + static_cast<int64_t>(pb) * d_sb +
-          static_cast<int64_t>(sub_t) * d_st + seg32 * 16));
-      const uint16_t sc2 = __ldg(reinterpret_cast<const uint16_t*>(
-          s_base_ptr + static_cast<int64_t>(pb) * s_sb +
-          static_cast<int64_t>(sub_t) * s_st + seg32 * 2));
-      const half2 s0 =
-          __half2half2(nvfp4_kv_hmma_scale(static_cast<uint8_t>(sc2 & 0xffu)));
-      const half2 s1 =
-          __half2half2(nvfp4_kv_hmma_scale(static_cast<uint8_t>(sc2 >> 8)));
-      r4[0] = decode_e2m1x8_u4(packed32.x, s0);
-      r4[1] = decode_e2m1x8_u4(packed32.y, s0);
-      r4[2] = decode_e2m1x8_u4(packed32.z, s1);
-      r4[3] = decode_e2m1x8_u4(packed32.w, s1);
-    } else {
-      r4[0] = make_uint4(0, 0, 0, 0);
-      r4[1] = make_uint4(0, 0, 0, 0);
-      r4[2] = make_uint4(0, 0, 0, 0);
-      r4[3] = make_uint4(0, 0, 0, 0);
-    }
-  };
-
-  auto store_nvfp4_kv = [&](const uint4(&r4)[4]) {
-    const int tok64 = tid >> 3;
-    const int col_u4_base = (tid & 7) * 4;
+  // INT8 fetches four compact vectors with one FP32 scale per token.
+  // Defer expansion until the store so the values stay packed across MMA.
+  std::conditional_t<kInt8, uint2, uint4> kv_r[4];
+  float scales[4];
+  auto prefetch_kv = [&](const KvT* d_base_ptr, int64_t d_sb, int64_t d_st,
+                         const ScaleT* s_base_ptr, int64_t s_sb, int64_t s_st,
+                         int buf_idx) {
+    if constexpr (kInt8) {
 #pragma unroll
-    for (int i = 0; i < 4; ++i) {
-      smem.KV[tok64][qsa_kv_swz_u4(tok64, col_u4_base + i)] = r4[i];
+      for (int i = 0; i < 4; ++i) {
+        const int vid = tid + i * kThreads;
+        const int tok64 = vid >> 5;
+        const int dc8 = (vid & 31) * 8;
+        const int p_loc = tok64 >> 2;
+        const int pb = smem.pb[buf_idx][p_loc];
+        uint2 val = make_uint2(0, 0);
+        float scale = 0.0f;
+        if (pb >= 0) {
+          const int sub_t = smem.sub[buf_idx][p_loc] | (tok64 & 3);
+          val = __ldg(reinterpret_cast<const uint2*>(
+              d_base_ptr + static_cast<int64_t>(pb) * d_sb +
+              static_cast<int64_t>(sub_t) * d_st + dc8));
+          scale = __ldg(s_base_ptr + static_cast<int64_t>(pb) * s_sb +
+                        static_cast<int64_t>(sub_t) * s_st);
+        }
+        kv_r[i] = val;
+        scales[i] = scale;
+      }
+    } else {
+      const int tok64 = tid >> 3;
+      const int seg32 = tid & 7;
+      const int p_loc = tok64 >> 2;
+      const int pb = smem.pb[buf_idx][p_loc];
+      if (pb >= 0) {
+        const int sub_t = smem.sub[buf_idx][p_loc] | (tok64 & 3);
+        const uint4 packed32 = __ldg(reinterpret_cast<const uint4*>(
+            d_base_ptr + static_cast<int64_t>(pb) * d_sb +
+            static_cast<int64_t>(sub_t) * d_st + seg32 * 16));
+        const uint16_t sc2 = __ldg(reinterpret_cast<const uint16_t*>(
+            s_base_ptr + static_cast<int64_t>(pb) * s_sb +
+            static_cast<int64_t>(sub_t) * s_st + seg32 * 2));
+        const half2 s0 = __half2half2(
+            nvfp4_kv_hmma_scale(static_cast<uint8_t>(sc2 & 0xffu)));
+        const half2 s1 =
+            __half2half2(nvfp4_kv_hmma_scale(static_cast<uint8_t>(sc2 >> 8)));
+        kv_r[0] = decode_e2m1x8_u4(packed32.x, s0);
+        kv_r[1] = decode_e2m1x8_u4(packed32.y, s0);
+        kv_r[2] = decode_e2m1x8_u4(packed32.z, s1);
+        kv_r[3] = decode_e2m1x8_u4(packed32.w, s1);
+      } else {
+        kv_r[0] = make_uint4(0, 0, 0, 0);
+        kv_r[1] = make_uint4(0, 0, 0, 0);
+        kv_r[2] = make_uint4(0, 0, 0, 0);
+        kv_r[3] = make_uint4(0, 0, 0, 0);
+      }
     }
   };
 
-  uint4 kv_r[4];
+  auto store_kv = [&]() {
+    if constexpr (kInt8) {
+      // PRMT forms 2^23 + (byte ^ 0x80). Subtract 2^23 + 128
+      // to recover the signed byte before scaling in FP32.
+#pragma unroll
+      for (int i = 0; i < 4; ++i) {
+        const uint32_t w[2] = {kv_r[i].x ^ 0x80808080u,
+                               kv_r[i].y ^ 0x80808080u};
+        uint4 vec;
+        auto* packed = reinterpret_cast<uint32_t*>(&vec);
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+          const uint32_t word = w[j >> 1];
+          const int byte = (j & 1) * 2;
+          const uint32_t bits_a =
+              __byte_perm(word, 0x4B000000u, 0x7540u | byte);
+          const uint32_t bits_b =
+              __byte_perm(word, 0x4B000000u, 0x7540u | (byte + 1));
+          const float a = __int_as_float(static_cast<int>(bits_a)) - 8388736.0f;
+          const float b = __int_as_float(static_cast<int>(bits_b)) - 8388736.0f;
+          const half2 h =
+              __halves2half2(__float2half_rn(__fmul_rn(a, scales[i])),
+                             __float2half_rn(__fmul_rn(b, scales[i])));
+          packed[j] = *reinterpret_cast<const uint32_t*>(&h);
+        }
+
+        const int vid = tid + i * kThreads;
+        const int tok64 = vid >> 5;
+        smem.KV[tok64][qsa_kv_swz_u4(tok64, vid & 31)] = vec;
+      }
+    } else {
+      const int tok64 = tid >> 3;
+      const int col_u4_base = (tid & 7) * 4;
+#pragma unroll
+      for (int i = 0; i < 4; ++i) {
+        smem.KV[tok64][qsa_kv_swz_u4(tok64, col_u4_base + i)] = kv_r[i];
+      }
+    }
+  };
+
   if (num_pages > 0) {
     decode_pages(0, 0);
   }
   __syncthreads();
   if (num_pages > 0) {
-    prefetch_nvfp4_kv(kd_base, kd_sb, kd_st, ks_base, ks_sb, ks_st, 0, kv_r);
-    store_nvfp4_kv(kv_r);
+    prefetch_kv(kd_base, kd_sb, kd_st, ks_base, ks_sb, ks_st, 0);
+    store_kv();
   }
   __syncthreads();
 
@@ -1317,7 +1244,7 @@ __launch_bounds__(512, 1) void qsa_sparse_page4_fwd_d256_bn64_nvfp4_kernel(
     }
     const bool warp_active = (wmask != 0u);
 
-    prefetch_nvfp4_kv(vd_base, vd_sb, vd_st, vs_base, vs_sb, vs_st, cur, kv_r);
+    prefetch_kv(vd_base, vd_sb, vd_st, vs_base, vs_sb, vs_st, cur);
     float s0[8] = {};
     float s1[8] = {};
     if (warp_active) {
@@ -1357,7 +1284,7 @@ __launch_bounds__(512, 1) void qsa_sparse_page4_fwd_d256_bn64_nvfp4_kernel(
     }
     __syncthreads();
 
-    store_nvfp4_kv(kv_r);
+    store_kv();
     if (d_half == 1 && warp_active) {
       const uint32_t m0_lo =
           static_cast<uint32_t>(smem.masks[cur][p_lo] >> (q_loc_w * 4)) & 0xFu;
@@ -1517,8 +1444,7 @@ __launch_bounds__(512, 1) void qsa_sparse_page4_fwd_d256_bn64_nvfp4_kernel(
     __syncthreads();
 
     if (next_pb < num_pages) {
-      prefetch_nvfp4_kv(kd_base, kd_sb, kd_st, ks_base, ks_sb, ks_st, nxt,
-                        kv_r);
+      prefetch_kv(kd_base, kd_sb, kd_st, ks_base, ks_sb, ks_st, nxt);
     }
     if (warp_active) {
       if (d_half == 0) {
@@ -1554,7 +1480,7 @@ __launch_bounds__(512, 1) void qsa_sparse_page4_fwd_d256_bn64_nvfp4_kernel(
     }
     if (next_pb < num_pages) {
       __syncthreads();
-      store_nvfp4_kv(kv_r);
+      store_kv();
       __syncthreads();
     }
   }
@@ -1563,7 +1489,6 @@ __launch_bounds__(512, 1) void qsa_sparse_page4_fwd_d256_bn64_nvfp4_kernel(
   // in both halves before reusing it for the normalization reciprocal.
   __syncthreads();
 
-  // Fold the 16.0f (2^4) V scale factor directly into the epilogue reciprocal!
   if (d_half == 1 && quad == 0 && (lane & 2) == 0) {
     smem.alpha[row0_g] = (rsum0 > 0.0f) ? (1.0f / rsum0) : 0.0f;
     smem.alpha[row2_g] = (rsum2 > 0.0f) ? (1.0f / rsum2) : 0.0f;
@@ -1598,6 +1523,82 @@ __launch_bounds__(512, 1) void qsa_sparse_page4_fwd_d256_bn64_nvfp4_kernel(
     *reinterpret_cast<half2*>(out2 + d_hi) =
         __floats2half2_rn(O[db][6] * inv2, O[db][7] * inv2);
   }
+}
+
+// 35B TP4 planar INT8. The caller supplies a Q16 plan on the current stream.
+// Lengths count four tokens per active page entry. Each nonzero mask needs a
+// valid physical microblock ID and finite dequantization for all four slots.
+void qsa_sparse_page4_fwd_d256_int8_sm70_out(
+    torch::Tensor out, torch::Tensor q, torch::Tensor k, torch::Tensor v,
+    torch::Tensor sk, torch::Tensor sv, torch::Tensor pages,
+    torch::Tensor masks, torch::Tensor lengths, double scale) {
+  const auto device = q.device();
+  TORCH_CHECK(q.is_cuda() && out.device() == device && k.device() == device &&
+                  v.device() == device && sk.device() == device &&
+                  sv.device() == device && pages.device() == device &&
+                  masks.device() == device && lengths.device() == device,
+              "QSA INT8 tensors must be on the same CUDA device");
+  TORCH_CHECK(q.dtype() == torch::kHalf && q.is_contiguous() && q.dim() == 3 &&
+                  q.size(1) == 4 && q.size(2) == 256 && q.size(0) > 0 &&
+                  q.size(0) % 16 == 0 && out.dtype() == torch::kHalf &&
+                  out.is_contiguous() && out.sizes() == q.sizes(),
+              "QSA INT8 requires contiguous FP16 Q/out [16*groups, 4, 256]");
+  TORCH_CHECK(k.dtype() == torch::kInt8 && v.dtype() == torch::kInt8 &&
+                  k.dim() == 4 && k.sizes() == v.sizes() && k.size(0) > 0 &&
+                  (k.size(1) == 4 || k.size(1) == 16 || k.size(1) == 32) &&
+                  k.size(2) == 1 && k.size(3) == 256 && k.stride(3) == 1 &&
+                  v.stride(3) == 1 && k.stride(1) == 256 &&
+                  v.stride(1) == 256 && k.stride(0) == v.stride(0) &&
+                  k.stride(0) % 16 == 0 && k.stride(0) >= k.size(1) * 256,
+              "QSA INT8 requires planar K/V [blocks, 4/16/32, 1, 256]");
+  const auto scale_shape = k.sizes().slice(0, 3);
+  TORCH_CHECK(sk.dtype() == torch::kFloat && sv.dtype() == torch::kFloat &&
+                  sk.sizes() == scale_shape && sv.sizes() == scale_shape,
+              "QSA INT8 requires FP32 K/V scales [blocks, tokens, 1]");
+  const int64_t groups = q.size(0) / 16;
+  TORCH_CHECK(pages.dtype() == torch::kInt32 && pages.is_contiguous() &&
+                  pages.dim() == 2 && pages.size(0) == groups &&
+                  pages.size(1) > 0 && pages.size(1) <= 8192 &&
+                  masks.dtype() == torch::kInt64 && masks.is_contiguous() &&
+                  masks.sizes() == pages.sizes() &&
+                  lengths.dtype() == torch::kInt32 && lengths.is_contiguous() &&
+                  lengths.dim() == 1 && lengths.size(0) == groups,
+              "QSA INT8 requires a contiguous Q16 plan of at most 8192 pages "
+              "per group");
+  TORCH_CHECK(
+      reinterpret_cast<uintptr_t>(q.data_ptr()) % alignof(uint4) == 0 &&
+          reinterpret_cast<uintptr_t>(out.data_ptr()) % alignof(half2) == 0 &&
+          reinterpret_cast<uintptr_t>(k.data_ptr()) % alignof(uint2) == 0 &&
+          reinterpret_cast<uintptr_t>(v.data_ptr()) % alignof(uint2) == 0,
+      "QSA INT8 Q/out and K/V require aligned vector accesses");
+
+  const c10::cuda::CUDAGuard guard(device);
+  const int shift = qsa_page4_block_shift(k.size(1));
+  constexpr size_t smem_bytes = sizeof(SmemQsaPage4Bn64<4>);
+  static thread_local int configured_device = -1;
+  if (configured_device != device.index()) {
+    C10_CUDA_CHECK(cudaFuncSetAttribute(
+        qsa_sparse_page4_fwd_d256_bn64_kernel<4, int8_t, float>,
+        cudaFuncAttributeMaxDynamicSharedMemorySize, smem_bytes));
+    C10_CUDA_CHECK(cudaFuncSetAttribute(
+        qsa_sparse_page4_fwd_d256_bn64_kernel<4, int8_t, float>,
+        cudaFuncAttributePreferredSharedMemoryCarveout,
+        cudaSharedmemCarveoutMaxShared));
+    configured_device = device.index();
+  }
+  qsa_sparse_page4_fwd_d256_bn64_kernel<4, int8_t, float>
+      <<<static_cast<unsigned>(groups), 512, smem_bytes,
+         at::cuda::getCurrentCUDAStream()>>>(
+          reinterpret_cast<const half*>(q.data_ptr<at::Half>()),
+          k.data_ptr<int8_t>(), v.data_ptr<int8_t>(), sk.data_ptr<float>(),
+          sv.data_ptr<float>(),
+          reinterpret_cast<half*>(out.data_ptr<at::Half>()),
+          pages.data_ptr<int32_t>(), masks.data_ptr(),
+          lengths.data_ptr<int32_t>(), 1, static_cast<int>(pages.size(1)),
+          shift, (1 << shift) - 1, k.stride(0), k.stride(1), 0, v.stride(0),
+          v.stride(1), 0, sk.stride(0), sk.stride(1), 0, sv.stride(0),
+          sv.stride(1), 0, static_cast<float>(scale * 1.4426950408889634));
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
 void qsa_sparse_page4_fwd_d256_nvfp4_sm70_out(
@@ -1640,15 +1641,16 @@ void qsa_sparse_page4_fwd_d256_nvfp4_sm70_out(
     constexpr size_t smem_bytes = sizeof(SmemQsaPage4Bn64<8>);
     static bool attr_nv4_g8[16] = {};
     if (cur_dev >= 0 && cur_dev < 16 && !attr_nv4_g8[cur_dev]) {
-      cudaFuncSetAttribute(qsa_sparse_page4_fwd_d256_bn64_nvfp4_kernel<8>,
-                           cudaFuncAttributeMaxDynamicSharedMemorySize,
-                           smem_bytes);
-      cudaFuncSetAttribute(qsa_sparse_page4_fwd_d256_bn64_nvfp4_kernel<8>,
-                           cudaFuncAttributePreferredSharedMemoryCarveout,
-                           cudaSharedmemCarveoutMaxShared);
+      cudaFuncSetAttribute(
+          qsa_sparse_page4_fwd_d256_bn64_kernel<8, uint8_t, uint8_t>,
+          cudaFuncAttributeMaxDynamicSharedMemorySize, smem_bytes);
+      cudaFuncSetAttribute(
+          qsa_sparse_page4_fwd_d256_bn64_kernel<8, uint8_t, uint8_t>,
+          cudaFuncAttributePreferredSharedMemoryCarveout,
+          cudaSharedmemCarveoutMaxShared);
       attr_nv4_g8[cur_dev] = true;
     }
-    qsa_sparse_page4_fwd_d256_bn64_nvfp4_kernel<8>
+    qsa_sparse_page4_fwd_d256_bn64_kernel<8, uint8_t, uint8_t>
         <<<grid, 512, smem_bytes, stream>>>(
             reinterpret_cast<const half*>(q.data_ptr<at::Half>()),
             k_data.data_ptr<uint8_t>(), v_data.data_ptr<uint8_t>(),
@@ -1665,15 +1667,16 @@ void qsa_sparse_page4_fwd_d256_nvfp4_sm70_out(
     constexpr size_t smem_bytes = sizeof(SmemQsaPage4Bn64<4>);
     static bool attr_nv4_g4[16] = {};
     if (cur_dev >= 0 && cur_dev < 16 && !attr_nv4_g4[cur_dev]) {
-      cudaFuncSetAttribute(qsa_sparse_page4_fwd_d256_bn64_nvfp4_kernel<4>,
-                           cudaFuncAttributeMaxDynamicSharedMemorySize,
-                           smem_bytes);
-      cudaFuncSetAttribute(qsa_sparse_page4_fwd_d256_bn64_nvfp4_kernel<4>,
-                           cudaFuncAttributePreferredSharedMemoryCarveout,
-                           cudaSharedmemCarveoutMaxShared);
+      cudaFuncSetAttribute(
+          qsa_sparse_page4_fwd_d256_bn64_kernel<4, uint8_t, uint8_t>,
+          cudaFuncAttributeMaxDynamicSharedMemorySize, smem_bytes);
+      cudaFuncSetAttribute(
+          qsa_sparse_page4_fwd_d256_bn64_kernel<4, uint8_t, uint8_t>,
+          cudaFuncAttributePreferredSharedMemoryCarveout,
+          cudaSharedmemCarveoutMaxShared);
       attr_nv4_g4[cur_dev] = true;
     }
-    qsa_sparse_page4_fwd_d256_bn64_nvfp4_kernel<4>
+    qsa_sparse_page4_fwd_d256_bn64_kernel<4, uint8_t, uint8_t>
         <<<grid, 512, smem_bytes, stream>>>(
             reinterpret_cast<const half*>(q.data_ptr<at::Half>()),
             k_data.data_ptr<uint8_t>(), v_data.data_ptr<uint8_t>(),

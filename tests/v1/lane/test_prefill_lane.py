@@ -793,10 +793,11 @@ def test_lane_reserve_check_leaves_out_the_tiers_pools_and_the_twin(
         assert f"post_kv_reserve_mib to at least {least} to" in reasons[0]
 
 
-def _lane_after_kv(monkeypatch, reserve_mib, tier_peaks_mib):
+def _lane_after_kv(monkeypatch, reserve_mib, peaks, graphs_mib=0):
     """A lane at finish_setup: 503 MiB set aside for the restricted tiers'
-    pools beside ``reserve_mib``, a 700 MiB profiled peak, and the post-KV
-    warm-ups' per-tier peaks. Returns it and the warnings it logs."""
+    pools and ``graphs_mib`` for CUDA graphs beside ``reserve_mib``, a 700
+    MiB profiled peak, and the post-KV warm-ups' per-tier ``peaks`` (bytes).
+    Returns it and the warnings it logs."""
     from vllm.v1.lane import prefill
 
     MiB = 1 << 20
@@ -819,8 +820,8 @@ def _lane_after_kv(monkeypatch, reserve_mib, tier_peaks_mib):
     )
     lane.tier_pools_mib = 503
     lane.twin_reserve_mib = 0
-    lane.graphs_mib = 0
-    lane.post_kv_reserve = reserve_mib + 503
+    lane.graphs_mib = graphs_mib
+    lane.post_kv_reserve = reserve_mib + 503 + graphs_mib
     lane.activation_peak = 700 * MiB
     lane.main_headroom = 0
     lane.prebuilt_bytes = 0
@@ -828,7 +829,6 @@ def _lane_after_kv(monkeypatch, reserve_mib, tier_peaks_mib):
     lane.comm_timing = False
     lane._post_kv_placeholder = torch.empty(1)
     lane.scope = SimpleNamespace(reserved_bytes=lambda: 0)
-    peaks = [n * MiB for n in tier_peaks_mib]
     lane.runtime = SimpleNamespace(
         call=lambda fn: (0, max(peaks), peaks), serve=lambda: None
     )
@@ -855,7 +855,8 @@ def _lane_after_kv(monkeypatch, reserve_mib, tier_peaks_mib):
 def test_tiers_pools_measured_after_the_kv_cache_are_compared_with_the_reserve(
     monkeypatch, reserve_mib, tier_peaks_mib, least
 ):
-    lane, warnings = _lane_after_kv(monkeypatch, reserve_mib, tier_peaks_mib)
+    peaks = [n * MiB_ for n in tier_peaks_mib]
+    lane, warnings = _lane_after_kv(monkeypatch, reserve_mib, peaks)
     # Said, not enforced: the lane stays on either way.
     assert lane.finish_setup()
     if least is None:
@@ -865,7 +866,31 @@ def test_tiers_pools_measured_after_the_kv_cache_are_compared_with_the_reserve(
     # Two tiers: the pool beyond the largest is the smaller one.
     assert (pools, share, got) == (min(tier_peaks_mib), 503, least)
     # With the suggested reserve the same start-up says nothing.
-    lane, warnings = _lane_after_kv(monkeypatch, least, tier_peaks_mib)
+    lane, warnings = _lane_after_kv(monkeypatch, least, peaks)
+    assert lane.finish_setup()
+    assert warnings == []
+
+
+@pytest.mark.parametrize(
+    "peaks, pools_mib",
+    [
+        # 164 MiB beyond the profiled peak fit the 64 MiB given and the 100
+        # MiB of graphs exactly; the pools are one byte over their 503 MiB
+        # share.
+        ([(700 + 164) * MiB_, 503 * MiB_ + 1], 504),
+        # 512 bytes short of 164 MiB beyond the peak and 1 MiB and 512 bytes
+        # over the share: 165 MiB together, 166 rounded one by one.
+        ([(700 + 164) * MiB_ - 512, 504 * MiB_ + 512], 505),
+    ],
+)
+def test_tiers_pools_suggestion_rounds_the_bytes_once_and_leaves_out_graphs(
+    monkeypatch, peaks, pools_mib
+):
+    lane, warnings = _lane_after_kv(monkeypatch, 64, peaks, graphs_mib=100)
+    assert lane.finish_setup()
+    ((_, pools, share, least),) = warnings
+    assert (pools, share, least) == (pools_mib, 503, 65)
+    lane, warnings = _lane_after_kv(monkeypatch, 65, peaks, graphs_mib=100)
     assert lane.finish_setup()
     assert warnings == []
 
@@ -1079,23 +1104,20 @@ def test_restricted_tiers_run_before_the_kv_cache_with_a_given_reserve(
 
 
 @pytest.mark.parametrize(
-    "max_num_seqs, multimodal, given, reserve",
+    "multimodal, given, reserve",
     [
-        # Three tiers, each reachable: half the 810 MiB peak each.
-        (8, False, None, 1215),
-        # The lane job holds one of two slots: the main path selects the full
-        # tier or the first restricted one only.
-        (2, False, None, 810),
-        (1, False, None, 405),
+        # Three tiers: half the 810 MiB peak each.
+        (False, None, 1215),
         # The twin runs text-only jobs: the encoder's share of the peak is
         # not set aside for it.
-        (8, True, None, 1215),
-        # A given value as given.
-        (8, False, 100, 100),
+        (True, None, 1215),
+        # A given value as given, 0 included.
+        (False, 100, 100),
+        (False, 0, 0),
     ],
 )
-def test_twin_reserve_default_covers_the_reachable_tiers_text_only_peak(
-    monkeypatch, max_num_seqs, multimodal, given, reserve
+def test_twin_reserve_default_covers_every_tiers_text_only_peak(
+    monkeypatch, multimodal, given, reserve
 ):
     import vllm.distributed.device_communicators.peer_copy as peer_copy
     import vllm.v1.worker.workspace as ws
@@ -1154,7 +1176,6 @@ def test_twin_reserve_default_covers_the_reachable_tiers_text_only_peak(
                 multimodal_max_jobs=1,
             ),
             cache_config=SimpleNamespace(kv_cache_memory_bytes=0),
-            scheduler_config=SimpleNamespace(max_num_seqs=max_num_seqs),
             is_ec_consumer_only=False,
         ),
     )

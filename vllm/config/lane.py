@@ -38,7 +38,7 @@ _BUILTIN_DEFAULTS = {
     "graph_sm_tiers": [],
     "peer_copy_staging_mib": 64,
     "twin_pipeline": False,
-    # None: half the text-only start-up activation peak per reachable SM tier.
+    # None: half the text-only start-up activation peak per SM tier.
     "twin_reserve_mib": None,
 }
 
@@ -213,8 +213,7 @@ class PrefillLaneConfig:
     sized for the second forward in flight of a pipelined segment, on top of
     ``post_kv_reserve_mib`` (taken from the KV cache). None takes the model
     profile's value, else half the text-only start-up activation peak per SM
-    tier the main path's load can select (each tier's stream keeps its own
-    pool), at most ``max_num_seqs`` tiers."""
+    tier (each tier's stream keeps its own pool)."""
 
     cuda_graphs: bool | None = None
     """Capture the full-GPU tier's chunks as CUDA graphs, one per stretch between

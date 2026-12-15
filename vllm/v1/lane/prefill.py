@@ -1565,18 +1565,14 @@ class PrefillLane:
             # one's in that stream's pool, which keeps them cached. The
             # warm-ups run one forward at a time, so profiling leaves no room
             # for that; set it aside here, so the KV cache is smaller by it
-            # rather than the runtime peak larger. The twin runs on every
-            # tier the main path's load can select, and each tier's stream
-            # keeps its own pool, so half the peak is set aside per tier. The
-            # lane job holds one of the max_num_seqs slots, so the main path
-            # has at most max_num_seqs - 1 requests (_tier). Measured at TP4
-            # under mixed load, per tier: Qwen3.8 Flash Next 177 and 274 MiB
-            # on a 690 MiB activation peak, Qwen4-35B 289 and 252 MiB on 680.
+            # rather than the runtime peak larger. Each tier's stream keeps its
+            # own pool: half the peak per tier. The twin runs text-only jobs,
+            # so the encoder's share is left out. Measured at TP4 under mixed
+            # load, per tier: Qwen3.8 Flash Next 177 and 274 MiB on a 690 MiB
+            # activation peak, Qwen4-35B 289 and 252 MiB on 680.
             given = main.vllm_config.prefill_lane_config.twin_reserve_mib
-            max_seqs = main.vllm_config.scheduler_config.max_num_seqs
-            twin_tiers = min(len(tiers), max_seqs)
             self.twin_reserve_mib = (
-                twin_tiers * text_peak_mib // 2 if given is None else given
+                len(tiers) * text_peak_mib // 2 if given is None else given
             )
             post_kv_reserve += self.twin_reserve_mib
         # Set aside for the graphs on top of the reserve.

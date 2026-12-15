@@ -108,25 +108,29 @@ def _qwen4_mtp_pre_fc_norms_kernel(
     hidden_out,
     embed_eps,
     hidden_eps,
+    E: tl.constexpr,
+    H: tl.constexpr,
 ):
     # Two-width split-output variant from vLLM #67725 via 1Cat-vLLM 27f3c70b49.
+    # Pad only the reduction lanes. Each divisor and output stride is the
+    # actual row width, including the 2560 / 10240 prefill case.
     row = tl.program_id(0)
-    e = tl.arange(0, 2048)
-    h = tl.arange(0, 8192)
+    e = tl.arange(0, triton.next_power_of_2(E))
+    h = tl.arange(0, triton.next_power_of_2(H))
     e_norm = _mtp_gemma_rms_norm(
-        tl.load(embed + row * embed_stride + e),
-        tl.load(embed_weight + e),
+        tl.load(embed + row * embed_stride + e, e < E, other=0.0),
+        tl.load(embed_weight + e, e < E, other=0.0),
         embed_eps,
-        2048,
+        E,
     )
     h_norm = _mtp_gemma_rms_norm(
-        tl.load(hidden + row * hidden_stride + h),
-        tl.load(hidden_weight + h),
+        tl.load(hidden + row * hidden_stride + h, h < H, other=0.0),
+        tl.load(hidden_weight + h, h < H, other=0.0),
         hidden_eps,
-        8192,
+        H,
     )
-    tl.store(embed_out + row * 2048 + e, e_norm)
-    tl.store(hidden_out + row * 8192 + h, h_norm)
+    tl.store(embed_out + row * E + e, e_norm, e < E)
+    tl.store(hidden_out + row * H + h, h_norm, h < H)
 
 
 def _qwen4_mtp_pre_fc_norms(
@@ -151,7 +155,9 @@ def _qwen4_mtp_pre_fc_norms(
         h,
         embed_eps,
         hidden_eps,
-        num_warps=8,
+        E=embedding.shape[1],
+        H=hidden.shape[1],
+        num_warps=max(4, min(32, triton.next_power_of_2(hidden.shape[1]) // 1024)),
     )
     logger.info_once("SM70 Qwen4 fused MTP pre-FC norms enabled.")
     return e, h
@@ -489,14 +495,17 @@ class Qwen4ExpMultiTokenPredictor(nn.Module):
             and (self.hc_count, self.hidden_size) == (4, 2560)
             and get_tp_hc_ll() is not None
         )
-        self._sm70_mtp_pre_fc_norms = (
-            envs.VLLM_SM70_MTP_DRAFT_SINGLE_GRAPH
-            and not envs.VLLM_BATCH_INVARIANT
-            and (self.hc_count, self.hidden_size) == (4, 2048)
-            # The fused norms are replicated per rank: TP2 and TP4 match.
-            and vllm_config.parallel_config.tensor_parallel_size in (2, 4)
+        # Both inputs are replicated before projection, independent of TP.
+        self._sm70_prefill_norms = (
+            not envs.VLLM_BATCH_INVARIANT
             and model_config.dtype == torch.float16
             and current_platform.is_device_capability(70)
+        )
+        self._sm70_mtp_pre_fc_norms = (
+            self._sm70_prefill_norms
+            and envs.VLLM_SM70_MTP_DRAFT_SINGLE_GRAPH
+            and (self.hc_count, self.hidden_size) == (4, 2048)
+            and vllm_config.parallel_config.tensor_parallel_size in (2, 4)
         )
 
         self.embed_tokens = VocabParallelEmbedding(self.vocab_size, self.hidden_size)
@@ -657,15 +666,23 @@ class Qwen4ExpMultiTokenPredictor(nn.Module):
     ) -> None:
         layer = self.layers[0]
         hidden_states = self._project_inputs(
-            self.embed_input_ids(input_ids), hidden_states
+            self.embed_input_ids(input_ids),
+            hidden_states,
+            fuse_prefill=self._sm70_prefill_norms,
         )
         _, block_input, _ = layer.attn_hyper_connection.mix(hidden_states)
         layer.self_attn.forward_kv_only(positions, block_input)
 
     def _project_inputs(
-        self, inputs_embeds: torch.Tensor, hidden_states: torch.Tensor
+        self,
+        inputs_embeds: torch.Tensor,
+        hidden_states: torch.Tensor,
+        *,
+        fuse_prefill: bool = False,
     ) -> torch.Tensor:
-        if (
+        # KV-only prefill runs eagerly. Keep the FP32 reductions in registers
+        # instead of materializing full-width FP32 tensors for long prompts.
+        if fuse_prefill or (
             self._sm70_mtp_pre_fc_norms
             and is_sm70_decode_graph_compiling()
             and 1 <= inputs_embeds.shape[0] <= 64

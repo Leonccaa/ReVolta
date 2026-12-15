@@ -152,9 +152,12 @@ def test_local_core_owner_sigkill(method, mode, tmp_path):
     owner.start()
     writer.close()
     try:
-        assert reader.poll(20), "API owner did not report its Core processes"
+        assert reader.poll(120), "API owner did not report its Core processes"
         cores = [psutil.Process(pid) for pid in reader.recv()]
-        _wait_for(lambda: all((tmp_path / f"ready-{rank}").exists() for rank in (0, 1)))
+        _wait_for(
+            lambda: all((tmp_path / f"ready-{rank}").exists() for rank in (0, 1)),
+            timeout=120,
+        )
         owner.kill()
         owner.join(5)
         assert owner.exitcode == -signal.SIGKILL

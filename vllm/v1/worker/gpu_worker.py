@@ -8,20 +8,18 @@ import copy
 import gc
 import os
 from collections.abc import Callable
-from contextlib import AbstractContextManager, contextmanager, nullcontext
+from contextlib import AbstractContextManager, nullcontext
 from copy import deepcopy
 from datetime import timedelta
 from types import NoneType
 from typing import TYPE_CHECKING, Any, cast
 
 import numpy as np
-import regex as re
 import torch
 import torch.nn as nn
 
 import vllm.envs as envs
 from vllm.config import CUDAGraphMode, VllmConfig, set_current_vllm_config
-from vllm.config.compilation import CompilationMode
 from vllm.distributed import (
     ensure_model_parallel_initialized,
     init_distributed_environment,
@@ -64,8 +62,14 @@ from vllm.utils.checkpoint_cache import (
 )
 from vllm.utils.gc_utils import freeze_gc_heap, maybe_attach_gc_debug_callback
 from vllm.utils.mem_constants import GiB_bytes
-from vllm.utils.mem_utils import MemorySnapshot, format_gib, memory_profiling
+from vllm.utils.mem_utils import (
+    MemorySnapshot,
+    format_gib,
+    memory_profiling,
+    scoped_allocator_max_split,
+)
 from vllm.utils.torch_utils import (
+    current_stream,
     set_high_precision_cuda_matmul_defaults,
     set_random_seed,
 )
@@ -133,6 +137,9 @@ class Worker(WorkerBase):
     _prefill_lane: Any | None = None
     _lane_rejected: frozenset[int] = frozenset()
     _lane_held_bytes = 0
+    _lane_report_sender: Callable | None = None
+    # check_lane_peer_access's answer, asked in init_device (None: not asked).
+    _lane_peer_access: tuple[bool, bool | None] | None = None
 
     def __init__(
         self,
@@ -382,42 +389,6 @@ class Worker(WorkerBase):
             )
         return allocator.use_memory_pool(tag=tag)
 
-    @contextmanager
-    def _scoped_allocator_max_split(self, max_split_size_mb: int):
-        """Temporarily set max_split_size_mb to reduce allocator fragmentation at the
-        cost of more cudaMalloc calls (negligible in practice). Restores the original
-        value on exit."""
-        if not current_platform.is_cuda():
-            yield
-            return
-
-        set_allocator_settings = getattr(
-            torch._C, "_accelerator_setAllocatorSettings", None
-        )
-        if set_allocator_settings is None:
-            yield
-            return
-
-        # Runtime allocator settings reset omitted options such as rounding and
-        # garbage collection. Preserve the complete config, including the newer
-        # alias; PyTorch gives the legacy variable precedence even when empty.
-        conf = os.environ.get(
-            "PYTORCH_CUDA_ALLOC_CONF", os.environ.get("PYTORCH_ALLOC_CONF", "")
-        )
-        scoped_conf, count = re.subn(
-            r"(^|,)\s*max_split_size_mb\s*:\s*\d+",
-            lambda match: f"{match.group(1)}max_split_size_mb:{max_split_size_mb}",
-            conf,
-        )
-        if not count:
-            scoped_conf = f"{conf}," if conf else ""
-            scoped_conf += f"max_split_size_mb:{max_split_size_mb}"
-        set_allocator_settings(scoped_conf)
-        try:
-            yield
-        finally:
-            set_allocator_settings(conf)
-
     @instrument(span_name="Init device")
     def init_device(self):
         if self.device_config.device_type == "cuda":
@@ -456,6 +427,8 @@ class Worker(WorkerBase):
 
             self.device = torch.device(f"cuda:{self.local_rank}")
             torch.accelerator.set_device_index(self.device)
+            # Select the dedicated stream before the runner caches its main stream.
+            current_stream()
 
             current_platform.check_if_supports_dtype(self.model_config.dtype)
 
@@ -473,6 +446,14 @@ class Worker(WorkerBase):
 
             if self.use_v2_model_runner:
                 logger.info_once("Using V2 Model Runner")
+                if self.vllm_config.prefill_lane_config.enabled:
+                    # Before the runner sizes the main path's buffers: GPUs
+                    # without peer access give the main path its full step.
+                    from vllm.v1.lane.prefill import check_lane_peer_access
+
+                    self._lane_peer_access = check_lane_peer_access(
+                        self.vllm_config, self.device
+                    )
 
             # Set random seed.
             set_random_seed(self.model_config.seed)
@@ -526,7 +507,7 @@ class Worker(WorkerBase):
             self._maybe_get_memory_pool_context(tag="weights"),
             set_current_vllm_config(self.vllm_config),
             # 20 MiB is the minimum PyTorch allows for max_split_size_mb.
-            self._scoped_allocator_max_split(max_split_size_mb=20),
+            scoped_allocator_max_split(max_split_size_mb=20),
         ):
             self.model_runner.load_model(load_dummy_weights=load_dummy_weights)
 
@@ -609,7 +590,7 @@ class Worker(WorkerBase):
         # pinning large split segments behind small persistent allocations on
         # SM70, then restore the serving allocator before measuring its peak.
         warmup_allocator = (
-            self._scoped_allocator_max_split(20)
+            scoped_allocator_max_split(20)
             if current_platform.is_cuda() and current_platform.is_device_capability(70)
             else nullcontext()
         )
@@ -623,7 +604,9 @@ class Worker(WorkerBase):
 
             lane_before = torch.accelerator.memory_allocated(self.device)
             self._prefill_lane = PrefillLane.create(
-                cast(Any, self.model_runner), self.vllm_config
+                cast(Any, self.model_runner),
+                self.vllm_config,
+                self._lane_peer_access,
             )
             cast(Any, self.model_runner).profile_encoder_in_lane = (
                 self._prefill_lane is not None
@@ -833,15 +816,21 @@ class Worker(WorkerBase):
                 format_gib(self._prefill_lane.activation_peak),
             )
         if envs.VLLM_SM70_LOG_MEMORY_PEAKS:
+            # The lane's held buffers leave the warm-up residual for its term.
+            lane_held = lane_peak = 0
+            if self._prefill_lane is not None:
+                lane_held = self._lane_held_bytes
+                lane_peak = self._prefill_lane.activation_peak
             logger.info(
                 "Memory budget: requested %s GiB = weights %s + torch peak "
-                "increase %s + non-torch %s + warmup residual %s + graph "
-                "reserve %s + KV %s (GiB)",
+                "increase %s + non-torch %s + warmup residual %s + prefill "
+                "lane %s + graph reserve %s + KV %s (GiB)",
                 format_gib(self.requested_memory),
                 format_gib(profile_result.weights_memory),
                 format_gib(profile_result.torch_peak_increase),
                 format_gib(profile_result.non_torch_increase),
-                format_gib(warmup_torch_residual),
+                format_gib(warmup_torch_residual - lane_held),
+                format_gib(lane_held + lane_peak),
                 format_gib(cudagraph_memory_estimate_applied),
                 format_gib(self.available_kv_cache_memory_bytes),
             )
@@ -962,30 +951,9 @@ class Worker(WorkerBase):
             self._topology_all_reduce_routes = startup.install(self)
             self._topology_all_reduce_installed = True
 
-        warmup_sizes: list[int] = []
-
-        if self.vllm_config.compilation_config.mode == CompilationMode.VLLM_COMPILE:
-            # warm up sizes that are not in cudagraph capture sizes,
-            # but users still want to compile for better performance,
-            # e.g. for the max-num-batched token size in chunked prefill.
-            compile_sizes = self.vllm_config.compilation_config.compile_sizes
-            warmup_sizes = compile_sizes.copy() if compile_sizes is not None else []  # type: ignore[assignment]
-            cg_capture_sizes: list[int] = []
-
-            if self.vllm_config.compilation_config.cudagraph_mode != CUDAGraphMode.NONE:
-                cg_sizes = self.vllm_config.compilation_config.cudagraph_capture_sizes
-                cg_capture_sizes = [] if cg_sizes is None else cg_sizes
-                warmup_sizes = [x for x in warmup_sizes if x not in cg_capture_sizes]
-
-            compile_ranges = self.vllm_config.compilation_config.get_compile_ranges()
-            # For each compile_range, if none of the batch sizes
-            # in warmup_sizes or cudagraph_capture_sizes are in the range,
-            # add the end of the range to ensure compilation/warmup.
-            all_sizes = set(cg_capture_sizes)
-            all_sizes.update([x for x in warmup_sizes if isinstance(x, int)])
-            for compile_range in compile_ranges:
-                if not any(x in compile_range for x in all_sizes):
-                    warmup_sizes.append(compile_range.end)
+        # Sizes that are not in cudagraph capture sizes but users still want
+        # compiled, and compile ranges no such size covers.
+        warmup_sizes = self.vllm_config.compilation_config.uncaptured_warmup_sizes()
 
         # Not beyond the main path's largest step, which memory profiling ran
         # (smaller with the prefill lane on): the main path runs no larger.
@@ -1399,8 +1367,9 @@ class Worker(WorkerBase):
 
         begin_worker_activity(self)
         if self._prefill_lane is not None:
-            # The lane picks the SM tier of its next chunk from this.
-            self._prefill_lane.main_load = len(scheduler_output.num_scheduled_tokens)
+            # The lane picks the SM tier of its next chunk from this. The
+            # running requests include the step's scheduled ones.
+            self._prefill_lane.main_load = scheduler_output.num_main_requests
         # ensure any previous non-blocking PP sends are complete
         if self._pp_send_work:
             for handle in self._pp_send_work:
@@ -1576,15 +1545,26 @@ class Worker(WorkerBase):
         if self._prefill_lane is not None:
             self._main_path_encodes(self._prefill_lane)
 
-    def prefill_lane_running(self) -> bool:
-        """Whether this worker's prefill lane started (engine start-up RPC)."""
-        return self._prefill_lane is not None
+    def prefill_lane_running(self) -> tuple[bool, int | None]:
+        """Whether this worker's prefill lane started, and the main path's
+        step (max_num_scheduled_tokens), which a lane turned off before the
+        buffers were sized gave back (engine start-up RPC)."""
+        step = self.vllm_config.scheduler_config.max_num_scheduled_tokens
+        return self._prefill_lane is not None, step
 
     def prefill_lane_reads_end_input(self) -> bool:
         """Whether a lane job also reads the image or video at its end: the
         drafter reads multimodal inputs ahead (engine start-up RPC)."""
         speculator = getattr(self.model_runner, "speculator", None)
         return speculator is not None and speculator.supports_mm_inputs
+
+    def enable_lane_reports(self, send: Callable | None = None) -> None:
+        """Switch the sole consumer from main outputs to the lane thread."""
+        lane = self._prefill_lane
+        assert lane is not None
+        sender = send or self._lane_report_sender
+        assert sender is not None
+        lane.runtime.on_completion = lambda: sender(lane.take_report(idle=False))
 
     def _submit_lane_jobs(self, jobs) -> None:
         if self._prefill_lane is None:
@@ -1601,6 +1581,8 @@ class Worker(WorkerBase):
         from vllm.v1.lane.jobs import LaneReport
 
         if self._prefill_lane is not None:
+            if self._prefill_lane.runtime.on_completion is not None:
+                return output
             report = self._prefill_lane.take_report(idle)
         else:
             report = LaneReport()

@@ -172,6 +172,7 @@ class PrefillLaneScheduler:
         self._stopping = False
         # The last long prompt admit left to the main path, and why.
         self._main_path_reason: tuple[str, str] | None = None
+        self._last_main_path_reason: str | None = None
         self.config = vllm_config.prefill_lane_config
         assert self.config.min_prompt_tokens is not None
         self.min_prompt_tokens = self.config.min_prompt_tokens
@@ -204,6 +205,7 @@ class PrefillLaneScheduler:
         self.store_metrics: StoreMetrics | None = None
         self._next_job_id = 0
         self._pending: list[LaneJob] = []
+        self.main_idle = True
         self._last_step_at: float | None = None
         # The main path's periodic state checkpoint interval in align mode
         # (prefix_cache_retention_interval; set by the scheduler). The lane
@@ -325,19 +327,22 @@ class PrefillLaneScheduler:
             num_blocks = self._hot_blocks(request, end)
             if num_blocks is None:
                 # The hot region cannot lend what the job needs now. Long
-                # prompts always take the lane. While lane jobs are in flight
-                # (each holds IDs it gives back), it waits at the head of the
-                # queue, so no later request takes the IDs they give back.
-                # While only main-path requests run (their blocks and hot
-                # floor), it waits beside the queue (deferred): those requests
-                # may run for long, and later requests are still admitted.
+                # prompts wait at the head of the queue for running lane
+                # jobs to return their IDs. While only the main path runs,
+                # later requests can pass and keep taking the freed slots,
+                # so bound that wait per request.
                 # With neither, waiting frees nothing (cached IDs may keep
                 # the region short), so it takes the main path; start-up
                 # checked that an idle region lends one row's working set
                 # beside a max_model_len request's own blocks.
                 if any(not state.settled for state in self.jobs.values()):
                     return LANE_WAIT
-                if self.main_busy is not None and self.main_busy():
+                if (
+                    self.main_busy is not None
+                    and self.main_busy()
+                    and request.lane_hot_wait_steps < self.config.host_hot_wait_steps
+                ):
+                    request.lane_hot_wait_steps += 1
                     self.deferred = True
                     return None
                 return self._main_path(request, "hot region")
@@ -359,7 +364,22 @@ class PrefillLaneScheduler:
         self._main_path_reason = None
         if noted is not None and noted[0] == request.request_id:
             counts = self.stats.main_path
-            counts[noted[1]] = counts.get(noted[1], 0) + 1
+            reason = noted[1]
+            counts[reason] = counts.get(reason, 0) + 1
+            if (
+                reason == "hot region"
+                and request.lane_hot_wait_steps == self.config.host_hot_wait_steps
+            ):
+                logger.info(
+                    "Prefill lane left a long prompt on the main path: "
+                    "hot region short after %d deferred steps",
+                    request.lane_hot_wait_steps,
+                )
+            elif reason != self._last_main_path_reason:
+                logger.info(
+                    "Prefill lane left a long prompt on the main path: %s", reason
+                )
+            self._last_main_path_reason = reason
 
     def _full(self, encodes: bool) -> bool:
         """Whether a job (one with inputs to encode when ``encodes``) waits
@@ -587,9 +607,8 @@ class PrefillLaneScheduler:
         jobs, self._pending = self._pending, []
         return jobs
 
-    def update(self, report: LaneReport | None) -> list[Request]:
-        """Apply the reports every rank has made. Returns the aborted requests
-        whose blocks can be freed now."""
+    def record_main_step(self) -> None:
+        """Count one main step independently of lane completion."""
         now = time.monotonic()
         if self._last_step_at is not None:
             step_time = now - self._last_step_at
@@ -598,8 +617,12 @@ class PrefillLaneScheduler:
                     state.decode_steps += 1
                     state.decode_time += step_time
         self._last_step_at = now if self.jobs else None
+
+    def update(self, report: LaneReport | None) -> list[Request]:
+        """Settle a group report and return aborted requests safe to free."""
         if not report:
             return []
+        now = time.monotonic()
         if report.failed:
             if self._stopping:
                 # The engine is already stopping on an earlier failure (these
@@ -746,7 +769,7 @@ class PrefillLaneScheduler:
 
 
 class LaneReportAggregator:
-    """Merges the workers' lane reports onto the output the scheduler gets.
+    """Merge rank reports for direct delivery or an ordered main output.
 
     A job is reported to the scheduler as finished once every rank has
     reported it, and as failed as soon as one rank has: that stops the engine,
@@ -766,31 +789,33 @@ class LaneReportAggregator:
         self, outputs: list[ModelRunnerOutput | None], output_rank: int = 0
     ) -> ModelRunnerOutput | None:
         for output in outputs:
-            report = output.lane_report if output is not None else None
-            if not report:
-                continue
-            if report.replica_write_hashes is not None:
-                if self._hashes is None:
-                    self._hashes = {}
-                for job_id, hashes in report.replica_write_hashes.items():
-                    self._hashes.setdefault(job_id, {}).update(hashes)
-                self._ready.replica_write_dropped += report.replica_write_dropped
-            for job_id in report.finished:
-                self._count(job_id, failed=False)
-            for job_id in report.failed:
-                self._count(job_id, failed=True)
+            if output is not None and output.lane_report:
+                self.add(output.lane_report)
         output = outputs[output_rank]
-        if output is None:
-            return None
-        output.lane_report = self._ready or None
-        if self._ready:
-            self._ready = LaneReport()
+        if output is not None:
+            output.lane_report = self.take_ready()
         return output
 
-    def _count(self, job_id: int, failed: bool) -> None:
-        if failed:
-            self._ready.failed.add(job_id)
-            return
+    def add(self, report: LaneReport) -> None:
+        """Collect one rank without waiting for a main output."""
+        if report.replica_write_hashes is not None:
+            if self._hashes is None:
+                self._hashes = {}
+            for job_id, hashes in report.replica_write_hashes.items():
+                self._hashes.setdefault(job_id, {}).update(hashes)
+            self._ready.replica_write_dropped += report.replica_write_dropped
+        self._ready.failed.update(report.failed)
+        for job_id in report.finished:
+            self._finish(job_id)
+
+    def take_ready(self) -> LaneReport | None:
+        if not self._ready:
+            return None
+        report, self._ready = self._ready, LaneReport()
+        return report
+
+    def _finish(self, job_id: int) -> None:
+        # Each rank has a single consumer, either its pipe or the main output.
         remaining = self._remaining.get(job_id, self.world_size) - 1
         if remaining:
             self._remaining[job_id] = remaining

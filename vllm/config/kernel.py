@@ -877,8 +877,19 @@ class KernelConfig:
     """Admit compatible NVFP4/MXFP4 skinny MoE kernels on SM70/SM75. Unset
     admits them, except under the ReVolta profile with NVFP4 weights."""
 
-    sm70_skinny_pf_prefill: bool = False
-    """Use the QPN prefill kernels for Qwen4 NVFP4 skinny MoE."""
+    sm70_skinny_pf_prefill: bool | None = None
+    """Use QPN prefill for eligible Skinny MoE layers. The Qwen4-35B NVFP4
+    profile enables it on TP4. Set False to keep the previous prefill path."""
+
+    sm70_skinny_pf_prefill_default: bool = Field(default=False, init=False)
+    """Current model profile's default. Keep it separate from the user's
+    override when reusing a resolved config for another engine."""
+
+    @property
+    def use_skinny_pf_prefill(self) -> bool:
+        if self.sm70_skinny_pf_prefill is not None:
+            return self.sm70_skinny_pf_prefill
+        return self.sm70_skinny_pf_prefill_default
 
     sm70_skinny_moe_applicable: bool = Field(default=False, init=False)
     """Whether a loaded MoE family consults the skinny kernel policy."""
@@ -988,8 +999,12 @@ class KernelConfig:
     None (the default) leaves it to the ReVolta profile; a field no profile sets
     resolves to False."""
 
-    sm70_qsa_prefill_page4: bool = False
-    """Use the SM70 Qwen4 TP4 FP16 KV prefill page4 planner and HMMA reader."""
+    sm70_qsa_prefill_page4: bool | None = None
+    """Use the SM70 Qwen4 TP4 page4 reader for FP16 or planar INT8 KV.
+    The PCIe eager lane and single-window Host KV union require INT8 KV.
+    Graph-enabled lanes keep the grouped reader, including during replay.
+    None lets the Qwen4 35B profile enable single-request target prefill.
+    Set False to keep the grouped reader."""
 
     sm70_mtp_draft_qpn8: bool = True
     """Requantize the Qwen4Exp native MTP drafter's decoder projections to
@@ -1082,6 +1097,10 @@ class KernelConfig:
     the dense head, rows that fall back pay for both. Larger batches and heads
     with a bias keep the dense head. Shares the FP8 copy of the head with the
     draft QPN8 head, else adds it (about 0.16 GB per rank at TP4)."""
+
+    sm70_qwen4_qpn8_split_k: bool = False
+    """Use six K partitions for 33..40 row Qwen4 INT8 QPN8 input projections
+    on SM70 TP4 NVLink. Requires sm70_qwen4_qpn8_projections."""
 
     sm70_qwen4_qpn8_projections: bool = False
     """Run the SM70 Qwen4 H=2048 GDN/QSA input and output projections for
@@ -1187,6 +1206,7 @@ class KernelConfig:
         ignored_factors = {
             "_profile_applied",
             "_profile_values",
+            "sm70_skinny_pf_prefill_default",  # Hash the effective choice below.
             "topology_all_reduce",  # Include enabled math policy below, not cache path.
             "enable_flashinfer_autotune",
             # These caps select the collective at CUDA graph capture time.
@@ -1250,6 +1270,8 @@ class KernelConfig:
             ignored_factors.add("sm70_qsa_paged_h6_dcp1")
         if not self.sm70_gdn_input_skinny_k4:
             ignored_factors.add("sm70_gdn_input_skinny_k4")
+        if not self.sm70_qwen4_qpn8_split_k:
+            ignored_factors.add("sm70_qwen4_qpn8_split_k")
         if not self.sm70_qwen4_qpn8_projections:
             ignored_factors.add("sm70_qwen4_qpn8_projections")
         if not self.sm70_skinny_moe_applicable:
@@ -1288,6 +1310,7 @@ class KernelConfig:
             # An unused mode must not perturb existing graph caches.
             ignored_factors.add("long_context_kv")
         factors = get_hash_factors(self, ignored_factors)
+        factors["sm70_skinny_pf_prefill"] = self.use_skinny_pf_prefill
         if self.topology_all_reduce.enabled:
             factors["topology_all_reduce"] = dict(
                 enabled=True, precision=self.topology_all_reduce.precision

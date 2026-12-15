@@ -15,6 +15,7 @@ from enum import IntEnum
 from functools import partial
 from inspect import isclass, signature
 from logging import DEBUG
+from multiprocessing.connection import Connection
 from multiprocessing.queues import Queue
 from typing import TYPE_CHECKING, Any, TypeVar, cast
 
@@ -58,6 +59,7 @@ from vllm.v1.core.kv_cache_utils import (
     resolve_kv_cache_block_sizes,
 )
 from vllm.v1.core.sched.interface import PauseState, SchedulerInterface
+from vllm.v1.core.sched.lane import LaneReportAggregator
 from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.engine import (
     EEP_NOTIFICATION_CALL_ID,
@@ -83,6 +85,8 @@ from vllm.v1.engine.utils import (
 )
 from vllm.v1.executor import Executor
 from vllm.v1.kv_cache_interface import KVCacheConfig, get_kv_cache_spec_kind
+from vllm.v1.lane import prefill_lane_chunk_limits
+from vllm.v1.lane.jobs import LaneReport
 from vllm.v1.metrics.stats import SchedulerStats
 from vllm.v1.outputs import ModelRunnerOutput
 from vllm.v1.request import Request, RequestStatus
@@ -116,6 +120,8 @@ _R = TypeVar("_R")  # Return type for collective_rpc
 
 class EngineCore:
     """Inner loop of vLLM's Engine."""
+
+    _lane_can_wait: Callable[[], bool] | None = None
 
     def __init__(
         self,
@@ -205,9 +211,12 @@ class EngineCore:
                 block_size=scheduler_block_size,
                 hash_block_size=hash_block_size,
             )
-            if getattr(self.scheduler, "lane", None) is not None and not all(
+            lane_states: list[tuple[bool, int | None]] = (
                 self.collective_rpc("prefill_lane_running")
-            ):
+                if getattr(self.scheduler, "lane", None) is not None
+                else []
+            )
+            if lane_states and not all(running for running, _ in lane_states):
                 # A worker found the lane unsupported or over its memory budget.
                 cast(Any, self.scheduler).lane = None
             elif (
@@ -357,6 +366,28 @@ class EngineCore:
         # environment variable overrides after this point)
         enable_envs_cache()
 
+    @staticmethod
+    def _schedule_main_step_without_lane(
+        vllm_config: VllmConfig, step: int | None
+    ) -> None:
+        """The prefill lane is off; ``step`` is the workers' main step. Where
+        they turned the lane off before sizing the main path's buffers (GPUs
+        without peer access), they gave the main path its full step back:
+        schedule that. Elsewhere the main path keeps the lane's step, which
+        its buffers and graphs were built for."""
+        scheduler = vllm_config.scheduler_config
+        old = scheduler.max_num_scheduled_tokens
+        scheduler.max_num_scheduled_tokens = step
+        lane = vllm_config.prefill_lane_config
+        if step == old and lane._scheduled_tokens_from_lane:
+            logger.warning(
+                "The main path keeps the prefill lane's step of %s tokens "
+                "(max_num_scheduled_tokens; its buffers were sized before the "
+                "lane turned off). For its full step, start with "
+                "--prefill-lane-config '{\"enabled\": false}'.",
+                step,
+            )
+
     def _kv_cache_configs_without_lane_if_needed(
         self,
         vllm_config: VllmConfig,
@@ -371,13 +402,16 @@ class EngineCore:
         it. A fixed KV cache size is planned again with the same size. Turned
         on explicitly, the lane makes start-up fail there instead."""
         lane = vllm_config.prefill_lane_config
-        if lane.enabled and not all(
-            self.model_executor.collective_rpc("prefill_lane_running")
-        ):
-            # A worker found the lane unsupported: plan the KV cache (host
-            # KV's lane view included) without it.
-            self.model_executor.collective_rpc("drop_prefill_lane")
-            lane.enabled = False
+        if lane.enabled:
+            running, steps = zip(
+                *self.model_executor.collective_rpc("prefill_lane_running")
+            )
+            if not all(running):
+                # A worker found the lane unsupported: plan the KV cache (host
+                # KV's lane view included) without it.
+                self.model_executor.collective_rpc("drop_prefill_lane")
+                lane.enabled = False
+                self._schedule_main_step_without_lane(vllm_config, steps[0])
         max_model_len = vllm_config.model_config.max_model_len
         try:
             return get_kv_cache_configs(
@@ -392,24 +426,41 @@ class EngineCore:
                 max(0, without - memory)
                 for without, memory in zip(without_lane, available_gpu_memory)
             ]
-            reason = str(error).splitlines()[0]
+            # A planning error may list its problems below a header line.
+            head, *items = [
+                s.strip().removeprefix("- ").rstrip(".")
+                for s in str(error).splitlines()
+                if s.strip()
+            ] or [type(error).__name__]
+            reason = " ".join(
+                [head] + [f"({i}) {item}" for i, item in enumerate(items, 1)]
+            )
             fixed = vllm_config.cache_config.kv_cache_memory_bytes
             if not lane.enabled_by_default:
                 off = "--prefill-lane-config '{\"enabled\": false}'"
+                chunk, full = prefill_lane_chunk_limits(vllm_config)
+                smaller = (
+                    "lower chunk_tokens and chunk_tokens_full in "
+                    f"--prefill-lane-config (now {chunk} and {full}; smaller "
+                    "chunks leave more KV cache but slow down an idle long "
+                    "prompt)"
+                )
                 if fixed:
                     raise ValueError(
                         "Prefill lane cannot run: the fixed KV cache size "
-                        "would not hold a max_model_len request with the lane "
-                        f"on ({reason}). Raise "
-                        "kv_cache_memory_bytes or lower max_model_len, or turn "
-                        f"the lane off with {off}."
+                        "would not hold a --max-model-len request with the lane "
+                        f"on ({reason}). Raise --kv-cache-memory-bytes or lower "
+                        "--max-model-len. With Host KV the lane's view takes "
+                        f"room in it too: {smaller}, or turn the lane off with "
+                        f"{off}."
                     ) from error
                 raise ValueError(
                     "Prefill lane cannot run: the KV cache would not hold a "
-                    "max_model_len request with the lane, which takes "
-                    f"{format_gib(max(lane_bytes))} GiB per rank ({reason}). Raise "
-                    "gpu_memory_utilization or lower max_model_len, or turn "
-                    f"the lane off with {off}."
+                    f"--max-model-len request with the lane ({reason}). With the "
+                    "lane off, the KV cache profiled again would be up to "
+                    f"{format_gib(max(lane_bytes))} GiB larger on a rank. Raise "
+                    f"--gpu-memory-utilization, lower --max-model-len, {smaller}, "
+                    f"or turn the lane off with {off}."
                 ) from error
             # An auto-fit context length from the failed plan does not carry
             # over.
@@ -420,21 +471,24 @@ class EngineCore:
                 # lane, with the same size.
                 logger.warning(
                     "Prefill lane disabled: the fixed KV cache size would not "
-                    "hold a max_model_len request with it (%s); planning it "
+                    "hold a --max-model-len request with it (%s); planning it "
                     "again without the lane, with the same size.",
                     reason,
                 )
             else:
                 logger.warning(
                     "Prefill lane disabled: the KV cache would not hold a "
-                    "max_model_len request with it (%s). Without it the KV "
-                    "cache has %s GiB more per rank (profiled again); planning "
-                    "it again without the lane.",
+                    "--max-model-len request with it (%s). With the lane off, "
+                    "the KV cache profiled again is up to %s GiB larger on a "
+                    "rank; planning it again without the lane.",
                     reason,
                     format_gib(max(lane_bytes)),
                 )
             available_gpu_memory = without_lane
             self.available_gpu_memory_for_kv_cache = available_gpu_memory[0]
+            self._schedule_main_step_without_lane(
+                vllm_config, vllm_config.scheduler_config.max_num_scheduled_tokens
+            )
             return get_kv_cache_configs(
                 vllm_config, kv_cache_specs, available_gpu_memory
             )
@@ -752,7 +806,9 @@ class EngineCore:
 
         model_executed = False
         deferred_scheduler_output = None
-        if self._has_scheduler_work():
+        if self._has_scheduler_work() and not (
+            batch_queue and self._lane_can_wait and self._lane_can_wait()
+        ):
             trace_schedule_t0 = time.perf_counter() if trace_log else 0.0
             scheduler_output = self.scheduler.schedule()
             if trace_log:
@@ -1475,6 +1531,7 @@ class EngineCoreProc(EngineCore):
                 internal_dp_balancing,
             )
 
+            self._lane_readers = self._start_lane_reports()
             # Background Threads and Queues for IO. These enable us to
             # overlap ZMQ socket IO with GPU since they release the GIL,
             # and to overlap some serialization/deserialization with the
@@ -1823,6 +1880,32 @@ class EngineCoreProc(EngineCore):
         if isinstance(executor, MultiprocExecutor):
             executor.reap_workers()
 
+    def _start_lane_reports(self) -> list[Connection]:
+        """Route local workers' completions through the engine input queue."""
+        if getattr(self.scheduler, "lane", None) is None or (
+            self.vllm_config.parallel_config.data_parallel_size != 1
+        ):
+            return []
+
+        from vllm.v1.executor.multiproc_executor import MultiprocExecutor
+        from vllm.v1.executor.uniproc_executor import UniProcExecutor
+
+        executor = self.model_executor
+        readers: list[Connection] = []
+        if isinstance(executor, MultiprocExecutor) and executor.lane_readers:
+            executor.collective_rpc("enable_lane_reports")
+            # Transfer ownership to the input poller, which closes on EOF.
+            readers, executor.lane_readers = executor.lane_readers, []
+        elif isinstance(executor, UniProcExecutor):
+            executor.collective_rpc("enable_lane_reports", args=(self._wake_for_lane,))
+        else:
+            return []
+        self._lane_can_wait = cast(Any, self.scheduler).can_wait_for_lane
+        return readers
+
+    def _wake_for_lane(self, report: LaneReport) -> None:
+        self.input_queue.put_nowait((EngineCoreRequestType.WAKEUP, report))
+
     def _init_data_parallel(self, vllm_config: VllmConfig):
         pass
 
@@ -1846,13 +1929,28 @@ class EngineCoreProc(EngineCore):
 
         raise SystemExit
 
+    def _can_block_for_lane(self) -> bool:
+        # Shutdown never blocks here. Drain queued results before waiting.
+        return (
+            self._lane_can_wait is not None
+            and self.is_running()
+            and not self.batch_queue
+            and self._lane_can_wait()
+        )
+
     def _process_input_queue(self):
         """Exits when an engine step needs to be performed."""
 
         waited = False
-        while not self.has_work() and self.is_running():
-            # Notify callbacks waiting for engine to become idle.
-            self._notify_idle_state_callbacks()
+        while self.is_running():
+            # An outstanding lane job keeps the engine busy for pause and
+            # shutdown. It can still sleep here until a report or client input.
+            waiting_for_lane = self.has_work()
+            if waiting_for_lane:
+                if not self._can_block_for_lane():
+                    break
+            else:
+                self._notify_idle_state_callbacks()
             stats, stats_timeout = self.scheduler.get_idle_stats()
             if stats is not None:
                 # Like step statistics, send once through a frontend channel.
@@ -1888,6 +1986,8 @@ class EngineCoreProc(EngineCore):
                     persistence_step = getattr(connector, "persistence_step", None)
                     if persistence_step is not None:
                         persistence_step()
+                if waiting_for_lane and block:
+                    continue
                 break
             if not block:
                 break
@@ -1918,7 +2018,11 @@ class EngineCoreProc(EngineCore):
         # If no model execution happened but there is still scheduler work
         # (e.g. WAITING_FOR_REMOTE_KVS or delayed KV connector frees), yield
         # the GIL briefly to allow background transfer threads to make progress.
-        if not model_executed and self._has_scheduler_work():
+        if (
+            not model_executed
+            and self._has_scheduler_work()
+            and not self._can_block_for_lane()
+        ):
             time.sleep(0.001)
 
         return model_executed
@@ -1989,6 +2093,9 @@ class EngineCoreProc(EngineCore):
         """Dispatch request from client."""
 
         if request_type == EngineCoreRequestType.WAKEUP:
+            if isinstance(request, LaneReport):
+                after = self.batch_queue[0][1] if self.batch_queue else None
+                cast(Any, self.scheduler).lane_report_received(request, after)
             return
         elif request_type == EngineCoreRequestType.ADD:
             req, request_wave = request
@@ -2153,10 +2260,29 @@ class EngineCoreProc(EngineCore):
                 assert coord_socket.recv() == b"READY"
                 poller.register(coord_socket, zmq.POLLIN)
 
+            # A rank's pipe has one writer (its lane thread) and one reader
+            # (this thread). Keep main RPC replies on their original FIFO.
+            readers = {reader.fileno(): reader for reader in self._lane_readers}
+            for fd in readers:
+                poller.register(fd, zmq.POLLIN)
+            reports = LaneReportAggregator(len(readers))
             ready_event.set()
             del ready_event
             while True:
                 for input_socket, _ in poller.poll():
+                    if isinstance(input_socket, int):
+                        reader = readers[input_socket]
+                        try:
+                            report = reader.recv()
+                        except (EOFError, OSError):
+                            # The worker monitor owns process failure and exit.
+                            poller.unregister(input_socket)
+                            reader.close()
+                            continue
+                        reports.add(report)
+                        if ready := reports.take_ready():
+                            self._wake_for_lane(ready)
+                        continue
                     self._read_input(
                         input_socket, coord_socket, add_request_decoder, generic_decoder
                     )
@@ -2319,24 +2445,29 @@ class EngineCoreProc(EngineCore):
     ) -> Future | None:
         """Pause generation; behavior depends on mode.
 
-        All pause modes queue new adds -- "abort" and "keep" skip step();
-        "wait" allows step() so in-flight requests can drain.
+        All modes queue new adds. "wait" drains running requests. Even
+        when generation is frozen, issued lane jobs and worker transfers
+        must finish before the engine can clear caches.
 
         - ``abort``: Set PAUSED_NEW, abort all requests, wait for abort
           outputs to be sent (when running with output_queue), optionally
           clear caches, then complete the returned Future.
         - ``wait``: Set PAUSED_NEW (queue adds, keep stepping); when drained,
           optionally clear caches, then complete the returned Future.
-        - ``keep``: Set PAUSED_ALL; return a Future that completes when the
-          output queue is empty.
+        - ``keep``: Set PAUSED_ALL, freeze running requests, then complete
+          after outstanding work drains and optional cache clearing.
         """
         if mode not in ("keep", "abort", "wait"):
             raise ValueError(f"Invalid pause mode: {mode}")
 
         def engine_idle_callback(engine: "EngineCoreProc", future: Future[Any]) -> None:
-            if clear_cache:
-                engine._reset_caches()
-            future.set_result(None)
+            try:
+                if clear_cache:
+                    engine._reset_caches()
+            except Exception as error:
+                future.set_exception(error)
+            else:
+                future.set_result(None)
 
         if mode == "abort":
             aborted_reqs = self.scheduler.finish_requests(

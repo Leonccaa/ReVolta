@@ -1541,6 +1541,25 @@ class CompilationConfig:
         self.max_cudagraph_capture_size = rounded_sizes[-1]
         self.cudagraph_capture_sizes = rounded_sizes
 
+    def uncaptured_warmup_sizes(self) -> list[int]:
+        """The sizes the worker compiles and warms up after the KV cache
+        besides the CUDA graph capture sizes (Worker.compile_or_warm_up_model):
+        compile_sizes that are not captured, e.g. for the max-num-batched
+        token size in chunked prefill, and the end of each compile range that
+        no captured or compiled size falls in. Empty without VLLM_COMPILE."""
+        if self.mode != CompilationMode.VLLM_COMPILE:
+            return []
+        sizes = list(self.compile_sizes or [])
+        captured: list[int] = []
+        if self.cudagraph_mode != CUDAGraphMode.NONE:
+            captured = self.cudagraph_capture_sizes or []
+            sizes = [x for x in sizes if x not in captured]
+        covered = set(captured) | {x for x in sizes if isinstance(x, int)}
+        for compile_range in self.get_compile_ranges():
+            if not any(x in compile_range for x in covered):
+                sizes.append(compile_range.end)
+        return sizes  # type: ignore[return-value]
+
     def get_compile_ranges(self) -> list[Range]:
         """Get the compile ranges for the compilation config."""
         if self.compile_ranges_endpoints is None:

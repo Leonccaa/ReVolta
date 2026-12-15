@@ -534,6 +534,9 @@ def test_sm70_dflash_defaults_ignore_legacy_mtp_disable(monkeypatch):
 
 def test_sm70_speculative_defaults_do_not_apply_to_sm75(monkeypatch):
     monkeypatch.setattr("vllm.engine.arg_utils.current_platform", _FakeSM75Platform())
+    monkeypatch.setattr(
+        "vllm.engine.arg_utils.get_model_path", lambda model, revision: model
+    )
     args = EngineArgs(model="dummy", tensor_parallel_size=4)
     args.speculative_config = {"method": "dflash", "num_speculative_tokens": 7}
 

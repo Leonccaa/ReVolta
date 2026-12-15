@@ -100,15 +100,19 @@ def test_qwen4_pre_fc_norm_wide_draft_dispatch(rows, monkeypatch):
     reason="requires the Triton interpreter",
 )
 @pytest.mark.parametrize("rows", [1, 4, 5, 9, 12, 16, 17, 24, 32, 48, 64])
-def test_qwen4_fused_pre_fc_norms(rows):
+@pytest.mark.parametrize("width", [2048, 2560])
+def test_qwen4_fused_pre_fc_norms(rows, width):
     from vllm.model_executor.layers.layernorm import GemmaRMSNorm
     from vllm.models.qwen4_exp.nvidia import mtp
 
     torch.manual_seed(15)
-    e = torch.randn(rows, 2048, dtype=torch.float16)
-    h = torch.randn(rows, 8192, dtype=torch.float16)
-    ew = torch.randn(2048, dtype=torch.float16)
-    hw = torch.randn(8192, dtype=torch.float16)
+    e = torch.randn(rows, width, dtype=torch.float16)
+    h = torch.randn(rows, 4 * width, dtype=torch.float16)
+    # Make the difference between the two epsilons visible in FP16.
+    e[0] *= 0.01
+    h[0] *= 0.01
+    ew = torch.randn(width, dtype=torch.float16)
+    hw = torch.randn(4 * width, dtype=torch.float16)
     eps_e, eps_h = 1e-6, 1e-5
     en, hn = mtp._qwen4_mtp_pre_fc_norms(e, h, ew, hw, eps_e, eps_h)
     torch.testing.assert_close(
@@ -123,3 +127,38 @@ def test_qwen4_fused_pre_fc_norms(rows):
         atol=2e-3,
         rtol=2e-3,
     )
+
+
+@pytest.mark.parametrize("width", [2048, 2560])
+def test_kv_only_prefill_norms(monkeypatch, width):
+    from vllm.models.qwen4_exp.nvidia import mtp
+
+    rows = 96
+    e = torch.zeros(rows, width, dtype=torch.float16)
+    h = torch.zeros(rows, 4 * width, dtype=torch.float16)
+    fused = Mock(return_value=(e, h))
+    monkeypatch.setattr(torch.ops.vllm, "qwen4_mtp_pre_fc_norms", fused)
+    monkeypatch.setattr(mtp, "tensor_model_parallel_all_gather", lambda x: x)
+
+    predictor = mtp.Qwen4ExpMultiTokenPredictor.__new__(mtp.Qwen4ExpMultiTokenPredictor)
+    nn.Module.__init__(predictor)
+    predictor.hc_count = 4
+    predictor.hidden_size = width
+    predictor._sm70_mtp_pre_fc_norms = False
+    predictor._sm70_prefill_norms = True
+    predictor._sm70_nvlink_mtp_fc_peer = False
+    predictor.layers = [Mock()]
+    predictor.layers[0].attn_hyper_connection.mix.return_value = (None, h, None)
+    predictor.embed_input_ids = lambda ids: e
+    predictor.pre_fc_norm_embedding = predictor.pre_fc_norm_hidden = Mock(
+        weight=torch.ones(1), variance_epsilon=1e-6, side_effect=lambda x: x
+    )
+    predictor.fc_embedding = predictor.fc_hidden = nn.Identity()
+    predictor._project_inputs(e, h)
+    fused.assert_not_called()
+    ids = torch.arange(rows)
+    predictor.forward_kv_only(ids, ids, h)
+    fused.assert_called_once()
+    predictor._sm70_prefill_norms = False
+    predictor.forward_kv_only(ids, ids, h)
+    fused.assert_called_once()

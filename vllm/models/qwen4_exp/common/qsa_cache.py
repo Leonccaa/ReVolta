@@ -44,6 +44,7 @@ from vllm.v1.kv_cache_interface import (
     KVCacheSpec,
     MLAAttentionSpec,
 )
+from vllm.v1.lane.scope import in_lane
 
 logger = init_logger(__name__)
 
@@ -660,6 +661,7 @@ class QSAForwardMetadata(AttentionMetadata):
     index_dcp_rank: int = 0
     # Contiguous runs of real prefill rows, in query row order.
     prefill_ranges: tuple[tuple[int, int], ...] = ()
+    is_dummy_batch: bool = False
 
 
 class QSAMetadataBuilder(AttentionMetadataBuilder[QSAForwardMetadata]):
@@ -886,13 +888,23 @@ class QSAMetadataBuilder(AttentionMetadataBuilder[QSAForwardMetadata]):
             storage_block_size=self.storage_block_size,
             compress_ratio=self.compress_ratio,
             query_start_loc_cpu=common_attn_metadata.query_start_loc_cpu,
-            max_seq_len=_host_max_seq_len(common_attn_metadata),
+            # A dummy chunk has no prefix. Size the lane indexer's score
+            # tiles for the longest prefix without changing device visibility
+            # or the slots used by the attention kernels.
+            max_seq_len=(
+                common_attn_metadata.max_seq_len
+                if common_attn_metadata.is_dummy_batch
+                and self.compress_ratio != 1
+                and in_lane()
+                else _host_max_seq_len(common_attn_metadata)
+            ),
             seq_lens_cpu_upper_bound=getattr(
                 common_attn_metadata, "seq_lens_cpu_upper_bound", None
             ),
             index_dcp_world_size=self.index_dcp_world_size,
             index_dcp_rank=self.index_dcp_rank,
             prefill_ranges=tuple(prefill_ranges),
+            is_dummy_batch=common_attn_metadata.is_dummy_batch,
         )
 
 
@@ -1052,6 +1064,11 @@ def _current_tp_rank() -> int:
 
 class _QSAStateCache(nn.Module, AttentionLayerBase):
     supports_dcp = False
+    # Read and written in the owning QSA layer's _run_qsa, after it has
+    # called vllm.v1.lane.pipeline.enter_layer, and by the MTP layer's KV-only
+    # prefill (forward_kv_only), which needs no hook: the MTP layer is not in
+    # the main model's tree, and the MTP tail keeps the baton to its end.
+    lane_enter_layer = True
 
     def __init__(
         self,

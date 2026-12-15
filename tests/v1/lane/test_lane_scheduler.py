@@ -22,13 +22,16 @@ LONG = 1000
 MIN_TOKENS = 300
 
 
-def _scheduler(lane: bool = True, lane_kwargs=None, **kwargs):
+def _scheduler(lane: bool = True, lane_kwargs=None, mixed_prefill=False, **kwargs):
     scheduler = create_scheduler(
         max_num_batched_tokens=8192,
         enable_prefix_caching=True,
         block_size=BLOCK,
         **kwargs,
     )
+    # Mixed prefill pacing defaults on only on CUDA hosts; most cases expect
+    # the token counts of the plain scheduler on every host.
+    scheduler.mixed_prefill_enabled = mixed_prefill
     if lane:
         config = PrefillLaneConfig(
             enabled=True, min_prompt_tokens=MIN_TOKENS, **(lane_kwargs or {})
@@ -333,23 +336,31 @@ def test_abort_after_report_frees_at_once():
     assert not scheduler.lane.jobs
 
 
-def test_lane_off_schedule_unchanged():
+@pytest.mark.parametrize("mixed_prefill", [False, True])
+def test_lane_off_schedule_unchanged(mixed_prefill):
     def run(scheduler):
         trace = []
         for i, n in enumerate((10, LONG, 40, LONG)):
             (request,) = create_requests(1, num_tokens=n, req_ids=[f"r{i}"])
             scheduler.add_request(request)
-            out = _step(scheduler)
+            out = scheduler.schedule()
+            result = _output(out)
+            # Like the runner: no sampled token while a prefill is chunked.
+            result.sampled_token_ids = [
+                [] if scheduler.requests[req_id].is_prefill_chunk else tokens
+                for req_id, tokens in zip(result.req_ids, result.sampled_token_ids)
+            ]
+            scheduler.update_from_output(out, result)
             trace.append((dict(out.num_scheduled_tokens), out.lane_jobs))
         return trace
 
     assert not PrefillLaneConfig().enabled
-    baseline = _scheduler(lane=False)
+    baseline = _scheduler(lane=False, mixed_prefill=mixed_prefill)
     assert baseline.lane is None
     trace = run(baseline)
     assert all(jobs == [] for _, jobs in trace)
     # Lane on, but never admitted (prompts below the threshold): same schedule.
-    gated = _scheduler()
+    gated = _scheduler(mixed_prefill=mixed_prefill)
     gated.lane.min_prompt_tokens = 10 * LONG
     assert run(gated) == trace
 

@@ -146,6 +146,7 @@ def test_non_sampling_branch_seals_and_reports_classified_results(
         hidden_states=None,
         aux_hidden_states=None,
         finished_req_ids=set(),
+        ec_connector_output=None,
     )
     runner = SimpleNamespace(
         execute_model_state=state,

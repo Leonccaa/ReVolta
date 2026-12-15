@@ -31,6 +31,7 @@ graphs. One communicator must be driven by one thread at a time.
 """
 
 import ctypes
+import functools
 import math
 import mmap
 import os
@@ -45,6 +46,8 @@ import torch.distributed as dist
 from torch.distributed import ProcessGroup
 
 from vllm.logger import init_logger
+from vllm.utils.host_memory import register_host_range, unregister_host_range
+from vllm.v1.lane import pipeline as lane_pipeline
 
 from .base_device_communicator import DeviceCommunicatorBase
 
@@ -70,6 +73,56 @@ _WAIT_SLICE_S = 0.05
 _SPIN_S = 5e-5
 _libc_blocking = ctypes.CDLL(None)
 _libc = ctypes.PyDLL(None)
+# mbind(2), to put each rank's host staging slots on its GPU's NUMA node: a
+# GPU writing to memory of the other socket can be several times slower.
+_SYS_MBIND = 237  # x86_64
+_MPOL_PREFERRED = 1
+
+
+def _gpu_numa_node(device: torch.device) -> int:
+    """The NUMA node of the GPU's PCI device; -1 where the system does not
+    say."""
+    from cuda.bindings import runtime
+
+    _, bus_id = runtime.cudaDeviceGetPCIBusId(32, device.index)
+    name = bus_id.split(b"\0")[0].decode().lower()
+    try:
+        with open(f"/sys/bus/pci/devices/{name}/numa_node") as node:
+            return int(node.read())
+    except (OSError, ValueError):
+        return -1
+
+
+def _prefer_nodes(fd: int, nbytes: int, regions: list[tuple[int, int, int]]) -> None:
+    """Set the file's page placement: each (offset, length, node) region
+    prefers that node. Set through a mapping, it holds for the file, so it
+    applies to the pages allocated next. Only a hint: a failure leaves the
+    placement to the kernel."""
+    if os.uname().machine != "x86_64":
+        return
+    page = mmap.PAGESIZE
+    mapping = mmap.mmap(fd, nbytes)
+    base = np.frombuffer(mapping, dtype=np.uint8)
+    try:
+        for offset, length, node in regions:
+            lo = -(-offset // page) * page
+            hi = (offset + length) // page * page
+            if node < 0 or hi <= lo:
+                continue
+            mask = (ctypes.c_ulong * (node // 64 + 1))()
+            mask[node // 64] = 1 << (node % 64)
+            _libc_blocking.syscall(
+                _SYS_MBIND,
+                ctypes.c_void_p(base.ctypes.data + lo),
+                ctypes.c_ulong(hi - lo),
+                _MPOL_PREFERRED,
+                mask,
+                ctypes.c_ulong(64 * len(mask) + 1),
+                0,
+            )
+    finally:
+        del base
+        mapping.close()
 
 
 class _Timespec(ctypes.Structure):
@@ -88,6 +141,106 @@ def _not_capturing() -> None:
             "peer-copy collectives cannot run inside a CUDA graph; make the op "
             "that calls them a splitting op (parallel_state.COLLECTIVE_OPS)"
         )
+
+
+def _all_reduce_into_new(
+    comm: "PeerCopyCommunicator", input_: torch.Tensor
+) -> torch.Tensor:
+    input_ = input_.contiguous()
+    out = torch.empty_like(input_, memory_format=torch.contiguous_format)
+    PeerCopyCommunicator.all_reduce_out(comm, input_, out)
+    return out
+
+
+def _all_gather_into_new(
+    comm: "PeerCopyCommunicator", input_: torch.Tensor, dim: int = -1
+) -> torch.Tensor:
+    if dim < 0:
+        dim += input_.dim()
+    input_ = input_.contiguous()
+    world, shape = comm.world_size, list(input_.shape)
+    size = shape[:dim] + [world * shape[dim]] + shape[dim + 1 :]
+    out = input_.new_empty(size)
+    if math.prod(shape[:dim]) == 1:
+        PeerCopyCommunicator.all_gather_out(comm, input_, out, dim)
+        return out
+    # Not in place along ``dim``: gather along dim 0, where the ranks' parts
+    # lie one after another, and reorder into ``out`` here.
+    rows = input_.new_empty([world * shape[0]] + shape[1:])
+    PeerCopyCommunicator.all_gather_out(comm, input_, rows, 0)
+    out.view(shape[:dim] + [world] + shape[dim:]).copy_(
+        rows.view([world] + shape).movedim(0, dim)
+    )
+    return out
+
+
+def _reduce_scatter_into_new(
+    comm: "PeerCopyCommunicator", input_: torch.Tensor, dim: int = -1
+) -> torch.Tensor:
+    if dim < 0:
+        dim += input_.dim()
+    PeerCopyCommunicator._check_scatter(comm, input_, dim)
+    world, shape = comm.world_size, list(input_.shape)
+    out = input_.new_empty(shape[:dim] + [shape[dim] // world] + shape[dim + 1 :])
+    in_place = math.prod(shape[:dim]) == 1
+    # Not in place along ``dim``: scatter along dim 0 and reorder into
+    # ``out`` here.
+    parts = (input_ if in_place else input_.movedim(dim, 0)).contiguous()
+    work = None
+    # Past world 2, the pairwise exchange keeps partial sums between rounds.
+    if world > 2 and PeerCopyCommunicator._pairwise(
+        comm, parts.numel() * parts.element_size()
+    ):
+        work = torch.empty_like(parts, memory_format=torch.contiguous_format)
+    if in_place:
+        PeerCopyCommunicator.reduce_scatter_out(comm, parts, out, dim, work=work)
+        return out
+    rows = parts.new_empty([parts.shape[0] // world] + list(parts.shape[1:]))
+    PeerCopyCommunicator.reduce_scatter_out(comm, parts, rows, 0, work=work)
+    out.copy_(rows.movedim(0, dim))
+    return out
+
+
+# In a pipelined lane job, a collective that returns a new tensor writes into
+# one allocated first on the compute stream (the caller's), through its out
+# variant; so do its contiguous copies and scratch. Allocated on the comm
+# stream, they would return to a caching-allocator pool of that stream's own
+# when freed, which nothing else could reuse (262 MiB a GPU at 4896-token
+# forwards).
+_INTO_NEW: dict[str, Callable[..., torch.Tensor]] = {
+    "all_reduce": _all_reduce_into_new,
+    "all_gather": _all_gather_into_new,
+    "reduce_scatter": _reduce_scatter_into_new,
+}
+
+
+def _collective(outputs: int = 0) -> Callable[[Any], Any]:
+    """For a collective method whose first ``1 + outputs`` arguments are its
+    tensors: in a pipelined lane job (vllm.v1.lane.pipeline), the run on the
+    comm stream in ticket order."""
+
+    def wrap(method: Any) -> Any:
+        into_new = _INTO_NEW.get(method.__name__)
+
+        @functools.wraps(method)
+        def run(self: "PeerCopyCommunicator", *args: Any, **kwargs: Any) -> Any:
+            _not_capturing()
+            if not lane_pipeline.active:
+                return method(self, *args, **kwargs)
+            baton = lane_pipeline.current_baton(self)
+            if baton is None:
+                return method(self, *args, **kwargs)
+            if into_new is not None and not baton.in_collective():
+                return into_new(self, *args, **kwargs)
+            with baton.collective(*args[: 1 + outputs], kwargs.get("work")):
+                result = method(self, *args, **kwargs)
+            if isinstance(result, torch.Tensor) and result.is_cuda:
+                result.record_stream(baton.compute)
+            return result
+
+        return run
+
+    return wrap
 
 
 def _own_streams(device: torch.device, count: int) -> list[torch.cuda.Stream]:
@@ -146,9 +299,14 @@ class PeerCopyCommunicator(DeviceCommunicatorBase):
         one_step_bytes: int = 64 << 10,
         pairwise_min_bytes: int | None = None,
         concurrent_min_bytes: int | None = None,
+        staging: str = "device",
     ) -> None:
         super().__init__(cpu_group, device, device_group, unique_name)
         world = self.world_size
+        # Host staging: the slots live in the shared file, registered with
+        # CUDA by every rank. No rank reads another GPU's memory; every pull
+        # is a host-to-device copy, and sums read local copies only.
+        self.host_staging = staging == "host"
         # Slot offsets must stay aligned for every element size.
         self.capacity = -(-capacity_bytes // 64) * 64
         # Per round: how long a rank waits for its peers to arrive.
@@ -181,9 +339,11 @@ class PeerCopyCommunicator(DeviceCommunicatorBase):
         self._round = 0
         self._pending: list[torch.cuda.Event] = []
         self._device_pointers: list[int] = []
+        self._registered = 0
 
         on_cuda = self.device.type == "cuda"
-        host_bytes = _HEADER_BYTES + (0 if on_cuda else world * 2 * self.capacity)
+        in_file = not on_cuda or self.host_staging
+        host_bytes = _HEADER_BYTES + (world * 2 * self.capacity if in_file else 0)
         self._shm = self._map_shared_file(host_bytes)
         # Per rank: its round counter, then its two agree_max() values. Last:
         # the abort flag.
@@ -203,7 +363,9 @@ class PeerCopyCommunicator(DeviceCommunicatorBase):
         _libc.sem_init(self._semaphores[self.rank], 1, 0)
         dist.barrier(group=cpu_group)
 
-        if on_cuda:
+        if self.host_staging:
+            self._staging = self._register_host_staging()
+        elif on_cuda:
             from .custom_all_reduce import CustomAllreduce
 
             with torch.accelerator.device_index(self.device.index):
@@ -227,31 +389,137 @@ class PeerCopyCommunicator(DeviceCommunicatorBase):
                 for rank in range(world)
             ]
         logger.info(
-            "Peer-copy collectives enabled for %s (%d ranks, 2 x %d MiB staging "
+            "Peer-copy collectives enabled for %s (%d ranks, 2 x %d MiB %s staging "
             "per rank, %s path).",
             unique_name or "group",
             world,
             self.capacity >> 20,
+            "host" if self.host_staging else "device",
             "native" if self.native else "Python",
         )
 
+    def _register_host_staging(self) -> list[torch.Tensor]:
+        """``_map_host_staging()`` on every rank, one rank at a time: ranks
+        that pin the same pages at once can fail where one after another
+        does not (the CPU KV offload file is registered the same way). Every
+        rank fails if one does: a rank left out would only show as a timeout
+        at the first collective, so a failing rank still takes its turns at
+        the barriers and reports below."""
+        failure = ""
+        staging: list[torch.Tensor] = []
+        for turn in range(self.world_size):
+            if turn == self.rank:
+                try:
+                    staging = self._map_host_staging()
+                except Exception as error:  # reported by every rank below
+                    failure = str(error)
+            dist.barrier(group=self.cpu_group)
+        reasons = self._failures_on_any_rank(failure)
+        if reasons:
+            raise RuntimeError(f"peer-copy host staging failed ({reasons})")
+        return staging
+
+    def _failures_on_any_rank(self, failure: str) -> str:
+        """Every rank's ``failure`` as one message, empty if no rank has one
+        (collective over the group)."""
+        failures: list[str] = [""] * self.world_size
+        dist.all_gather_object(failures, failure, group=self.cpu_group)
+        return "; ".join(
+            f"rank {rank}: {reason}" for rank, reason in enumerate(failures) if reason
+        )
+
+    def _map_host_staging(self) -> list[torch.Tensor]:
+        """Register the shared file's staging part with CUDA (in this rank's
+        device context) and wrap each rank's two slots as tensors of this
+        rank's device, through the mapped pointer."""
+        from cuda.bindings import runtime
+
+        host = np.frombuffer(self._shm, dtype=np.uint8).ctypes.data + _HEADER_BYTES
+        slot_bytes = 2 * self.capacity
+        with torch.accelerator.device_index(self.device.index):
+            err = register_host_range(
+                host,
+                self.world_size * slot_bytes,
+                int(runtime.cudaHostRegisterPortable | runtime.cudaHostRegisterMapped),
+            )
+            if err != 0:
+                raise RuntimeError(f"peer-copy host staging: cudaHostRegister: {err}")
+            self._registered = host
+            err, pointer = runtime.cudaHostGetDevicePointer(host, 0)
+            if err != runtime.cudaError_t.cudaSuccess:
+                raise RuntimeError(
+                    f"peer-copy host staging: cudaHostGetDevicePointer: {err}"
+                )
+            return [
+                torch.as_tensor(
+                    _CudaBytes(int(pointer) + rank * slot_bytes, slot_bytes),
+                    device=self.device,
+                )
+                for rank in range(self.world_size)
+            ]
+
     def _map_shared_file(self, nbytes: int) -> mmap.mmap:
         """Map one zero-filled file in every rank, then drop its name."""
-        path = [""]
+        # The file's path, or why rank 0 could not make it: every rank
+        # waits for this broadcast, so rank 0 sends it on failure too.
+        path, error = [""], ""
         fd = -1
+        # With host staging, each rank's slots go to its GPU's NUMA node.
+        nodes: list[int] = [-1] * self.world_size
+        if self.host_staging:
+            dist.all_gather_object(
+                nodes, _gpu_numa_node(self.device), group=self.cpu_group
+            )
         if self.rank == 0:
-            fd, path[0] = tempfile.mkstemp(prefix="vllm-peer-copy-", dir="/dev/shm")
-            os.ftruncate(fd, nbytes)
-        dist.broadcast_object_list(path, src=self.ranks[0], group=self.cpu_group)
-        if self.rank != 0:
-            fd = os.open(path[0], os.O_RDWR)
+            try:
+                fd, path[0] = tempfile.mkstemp(prefix="vllm-peer-copy-", dir="/dev/shm")
+                os.ftruncate(fd, nbytes)
+                if self.host_staging:
+                    slot_bytes = 2 * self.capacity
+                    _prefer_nodes(
+                        fd,
+                        nbytes,
+                        [
+                            (_HEADER_BYTES + rank * slot_bytes, slot_bytes, node)
+                            for rank, node in enumerate(nodes)
+                        ],
+                    )
+                # tmpfs allocates lazily: a short /dev/shm would only show as
+                # a SIGBUS at the first write, so take the pages now.
+                os.posix_fallocate(fd, 0, nbytes)
+            except OSError as create_failure:
+                if fd >= 0:
+                    os.close(fd)
+                if path[0]:
+                    os.unlink(path[0])
+                path[0], error = "", str(create_failure)
+        message = [path[0], error]
+        dist.broadcast_object_list(message, src=self.ranks[0], group=self.cpu_group)
+        path[0], error = message
+        if error:
+            raise RuntimeError(
+                f"peer-copy collectives need {nbytes >> 20} MiB of /dev/shm "
+                f"per group and could not get it ({error}). In a container, "
+                "run with --ipc=host or a larger --shm-size."
+            )
+        # Every rank maps the file, then every rank learns whether all did:
+        # one that could not would otherwise leave the others waiting.
+        shared, map_failure = None, ""
         try:
+            if self.rank != 0:
+                fd = os.open(path[0], os.O_RDWR)
             shared = mmap.mmap(fd, nbytes)
+        except OSError as mapping_failure:
+            map_failure = str(mapping_failure)
         finally:
-            os.close(fd)
-        dist.barrier(group=self.cpu_group)
+            if fd >= 0:
+                os.close(fd)
+        reasons = self._failures_on_any_rank(map_failure)
         if self.rank == 0:
             os.unlink(path[0])
+        if reasons:
+            raise RuntimeError(f"peer-copy shared file could not be mapped ({reasons})")
+        assert shared is not None
         return shared
 
     # ------------------------------------------------------------------
@@ -270,8 +538,19 @@ class PeerCopyCommunicator(DeviceCommunicatorBase):
         for semaphore in self._semaphores:
             _libc.sem_post(semaphore)
 
+    def _check_round(self) -> None:
+        """A round of a pipelined lane job's group runs only in a ticketed
+        collective: the two lane threads' rounds would otherwise interleave
+        differently on each rank (and the ranks wait for each other)."""
+        if not lane_pipeline.active:
+            return
+        baton = lane_pipeline.current_baton(self)
+        if baton is not None and not baton.in_collective():
+            raise RuntimeError("a peer-copy round outside a pipelined lane collective")
+
     def _confirm(self) -> None:
         """Announce this rank's round and sleep until every rank has."""
+        self._check_round()
         world = self.world_size
         mine = self._semaphores[self.rank]
         # Wake-ups left over from rounds this rank did not have to sleep in.
@@ -370,6 +649,7 @@ class PeerCopyCommunicator(DeviceCommunicatorBase):
         return dict(zip(_NATIVE_STATS, mine.tolist()))
 
     def _call_native(self, op: Callable[..., Any], *args: Any) -> Any:
+        self._check_round()
         try:
             return op(self._header, self.rank, self.timeout_s, self.capacity, *args)
         except RuntimeError as error:
@@ -419,7 +699,9 @@ class PeerCopyCommunicator(DeviceCommunicatorBase):
         """``_sum(out, parts)``, where the parts of the other ranks are peer
         memory. Read concurrently, they are first copied here: reading three
         peers at once from a kernel is slower than the copy engines."""
-        if not self._concurrent(out.numel() * out.element_size()):
+        if not self.host_staging and not self._concurrent(
+            out.numel() * out.element_size()
+        ):
             self._sum(out, parts)
             return
         peers = [rank for rank in range(self.world_size) if rank != self.rank]
@@ -433,6 +715,15 @@ class PeerCopyCommunicator(DeviceCommunicatorBase):
             parts[rank] = dst
         self._pull(copies)
         self._sum(out, parts)
+
+    def _local(self, theirs: torch.Tensor) -> torch.Tensor:
+        """``theirs`` (a peer's slot) where a sum kernel may read it: with
+        host staging a copy in this GPU's memory, else the slot itself."""
+        if not self.host_staging:
+            return theirs
+        local = torch.empty_like(theirs)
+        local.copy_(theirs)
+        return local
 
     def _reduce(self, flat: torch.Tensor, out: torch.Tensor) -> None:
         world = self.world_size
@@ -494,8 +785,8 @@ class PeerCopyCommunicator(DeviceCommunicatorBase):
             upper = bool(self.rank & distance)
             keep, send = ((mid, hi), (lo, mid)) if upper else ((lo, mid), (mid, hi))
             offset = self._exchange(source[send[0] : send[1]])
-            theirs = self._slot(
-                self.rank ^ distance, offset, keep[1] - keep[0], flat.dtype
+            theirs = self._local(
+                self._slot(self.rank ^ distance, offset, keep[1] - keep[0], flat.dtype)
             )
             mine = source[keep[0] : keep[1]]
             self._sum(
@@ -515,15 +806,20 @@ class PeerCopyCommunicator(DeviceCommunicatorBase):
             )
             lo, hi = parent_lo, parent_hi
 
-    def _reduce_scatter_pairwise(self, parts: torch.Tensor, out: torch.Tensor) -> None:
+    def _reduce_scatter_pairwise(
+        self,
+        parts: torch.Tensor,
+        out: torch.Tensor,
+        work: torch.Tensor | None = None,
+    ) -> None:
         """Recursive halving over the rows of ``parts`` (row ``p`` is meant
         for rank ``p``): in round ``d`` rank ``r`` keeps the rows that agree
         with ``r`` in bit ``d`` and sends the others to rank ``r ^ d``. The
         rounds and sums are those of ``_reduce_pairwise``, so the result is
         bitwise this rank's share of the pairwise all-reduce."""
         world = self.world_size
-        # Partial sums of the rounds before the last; the last writes ``out``.
-        work: torch.Tensor | None = None
+        # Partial sums of the rounds before the last (of the shape of
+        # ``parts``, made here if not given); the last writes ``out``.
         # A round carries up to world / 2 rows of a piece.
         for lo, hi in self._pieces(parts.shape[1], parts.element_size() * world // 2):
             source = parts
@@ -534,9 +830,11 @@ class PeerCopyCommunicator(DeviceCommunicatorBase):
                 send = keep ^ distance
                 offset = self._exchange(source[send::step, lo:hi])
                 count = world // step
-                theirs = self._slot(
-                    self.rank ^ distance, offset, count * (hi - lo), parts.dtype
-                ).view(count, hi - lo)
+                theirs = self._local(
+                    self._slot(
+                        self.rank ^ distance, offset, count * (hi - lo), parts.dtype
+                    ).view(count, hi - lo)
+                )
                 mine = source[keep::step, lo:hi]
                 if step >= world:
                     target = out[lo:hi].view(1, -1)
@@ -580,8 +878,8 @@ class PeerCopyCommunicator(DeviceCommunicatorBase):
             self._reduce(flat[lo:hi], out[lo:hi])
         self._mark(out)
 
+    @_collective()
     def all_reduce(self, input_: torch.Tensor) -> torch.Tensor:
-        _not_capturing()
         if self.native:
             return self._call_native(
                 torch.ops._C.peer_copy_all_reduce,
@@ -596,10 +894,10 @@ class PeerCopyCommunicator(DeviceCommunicatorBase):
         self._all_reduce_into(input_, out)
         return out
 
+    @_collective(1)
     def all_reduce_out(self, input_: torch.Tensor, out: torch.Tensor) -> None:
         """``all_reduce`` written into ``out`` (contiguous, of the input's
         shape and dtype, sharing no memory with it)."""
-        _not_capturing()
         if self.native:
             self._call_native(
                 torch.ops._C.peer_copy_all_reduce_out,
@@ -637,8 +935,8 @@ class PeerCopyCommunicator(DeviceCommunicatorBase):
                 )
         self._mark(out)
 
+    @_collective()
     def all_gather(self, input_: torch.Tensor, dim: int = -1) -> torch.Tensor:
-        _not_capturing()
         if dim < 0:
             dim += input_.dim()
         if self.native:
@@ -658,11 +956,11 @@ class PeerCopyCommunicator(DeviceCommunicatorBase):
             size[:dim] + (self.world_size * size[dim],) + size[dim + 1 :]
         )
 
+    @_collective(1)
     def all_gather_out(self, input_: torch.Tensor, out: torch.Tensor, dim: int) -> None:
         """``all_gather`` along ``dim`` (not negative) written into ``out``,
         of the result's shape and the input's dtype, sharing no memory with
         the input."""
-        _not_capturing()
         if not self._writes_in_place(input_, out, dim):
             out.copy_(self.all_gather(input_, dim))
             return
@@ -701,6 +999,7 @@ class PeerCopyCommunicator(DeviceCommunicatorBase):
                 ],
             )
 
+    @_collective(1)
     def all_to_all(self, output: torch.Tensor, input_: torch.Tensor) -> None:
         """Equal-split all-to-all over contiguous tensors, taken flat.
 
@@ -708,7 +1007,6 @@ class PeerCopyCommunicator(DeviceCommunicatorBase):
         ``input_`` to rank ``p``, and receives into the ``p``-th part of
         ``output`` what rank ``p`` sent to it.
         """
-        _not_capturing()
         world = self.world_size
         if (
             output.dtype != input_.dtype
@@ -741,12 +1039,17 @@ class PeerCopyCommunicator(DeviceCommunicatorBase):
             )
         self._mark(output)
 
-    def _reduce_scatter_rows(self, parts: torch.Tensor, out: torch.Tensor) -> None:
+    def _reduce_scatter_rows(
+        self,
+        parts: torch.Tensor,
+        out: torch.Tensor,
+        work: torch.Tensor | None = None,
+    ) -> None:
         """Row ``p`` of ``parts`` (contiguous) is meant for rank ``p``; ``out``
         (contiguous) gets the sum over ranks of this rank's row."""
         out = out.view(-1)
         if self._pairwise(parts.numel() * parts.element_size()):
-            self._reduce_scatter_pairwise(parts, out)
+            self._reduce_scatter_pairwise(parts, out, work)
         else:
             for lo, hi, rows in self._exchange_parts(parts):
                 self._sum_peers(out[lo:hi], rows)
@@ -758,8 +1061,8 @@ class PeerCopyCommunicator(DeviceCommunicatorBase):
                 f"reduce_scatter needs dim {dim} divisible by {self.world_size}"
             )
 
+    @_collective()
     def reduce_scatter(self, input_: torch.Tensor, dim: int = -1) -> torch.Tensor:
-        _not_capturing()
         world = self.world_size
         if dim < 0:
             dim += input_.dim()
@@ -779,13 +1082,20 @@ class PeerCopyCommunicator(DeviceCommunicatorBase):
         self._reduce_scatter_rows(moved.view(world, -1), out)
         return out.movedim(0, dim).contiguous()
 
+    @_collective(1)
     def reduce_scatter_out(
-        self, input_: torch.Tensor, out: torch.Tensor, dim: int
+        self,
+        input_: torch.Tensor,
+        out: torch.Tensor,
+        dim: int,
+        *,
+        work: torch.Tensor | None = None,
     ) -> None:
         """``reduce_scatter`` along ``dim`` (not negative) written into
         ``out``, of the result's shape and the input's dtype, sharing no
-        memory with the input."""
-        _not_capturing()
+        memory with the input. ``work``, if given (contiguous, of the input's
+        dtype and length), holds the pairwise exchange's partial sums when
+        ``out`` is written in place."""
         if not self._writes_in_place(input_, out, dim):
             out.copy_(self.reduce_scatter(input_, dim))
             return
@@ -799,29 +1109,38 @@ class PeerCopyCommunicator(DeviceCommunicatorBase):
                 self._side_stream_handles,
                 input_,
                 out,
+                work,
             )
             return
-        self._reduce_scatter_rows(input_.contiguous().view(self.world_size, -1), out)
+        self._reduce_scatter_rows(
+            input_.contiguous().view(self.world_size, -1),
+            out,
+            None if work is None else work.view(self.world_size, -1),
+        )
 
     def destroy(self) -> None:
         """Release this rank's staging memory. Collective over the group.
 
         Every rank must have stopped issuing collectives on the group.
         """
+        if not (self._registered or self._device_pointers):
+            return
+        from cuda.bindings import runtime
+
+        torch.accelerator.synchronize(self.device)
+        if self.native:
+            torch.ops._C.peer_copy_close(self._header, self.rank)
+        self._staging = []
+        for stream in self._copy_streams:
+            runtime.cudaStreamDestroy(stream.cuda_stream)
+        self._copy_streams = self._side_streams = []
+        self._side_stream_handles = []
+        if self._registered:
+            unregister_host_range(self._registered)
+            self._registered = 0
         if self._device_pointers:
             from vllm import _custom_ops as ops
 
-            torch.accelerator.synchronize(self.device)
-            if self.native:
-                torch.ops._C.peer_copy_close(self._header, self.rank)
-            self._staging = []
-            if self._copy_streams:
-                from cuda.bindings import runtime
-
-                for stream in self._copy_streams:
-                    runtime.cudaStreamDestroy(stream.cuda_stream)
-                self._copy_streams = self._side_streams = []
-                self._side_stream_handles = []
             # CUDA IPC: every importer unmaps before the exporter frees.
             for rank, pointer in enumerate(self._device_pointers):
                 if rank != self.rank:

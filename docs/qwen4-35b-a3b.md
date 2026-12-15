@@ -167,7 +167,7 @@ With the view prepared above it needs neither `--tokenizer` nor `--trust-remote-
 The speeds on this page were measured with the command above, and most of its options decide which kernels run. A deployment that changes them is usually slower and is not comparable with these figures. Keep the following as shown unless you are measuring the difference:
 
 - **Scheduling.** No `--no-async-scheduling` with MTP: MTP schedules asynchronously by default, and synchronous scheduling was about 6% slower at one request on PCIe (an earlier build of 0.2.2rc2). DFlash2 is the exception and needs it (see DFlash2).
-- **Speculative decoding.** `--speculative-config` as shown: MTP, `"num_speculative_tokens": 3`, greedy drafts, the `FLASH_ATTN_V100` draft backend and the schedule. With `--max-num-seqs 8`, use the schedule given under MTP.
+- **Speculative decoding.** The explicit MTP3 configuration above matches the [automatic MTP](#mtp) settings for 16 requests.
 - **Kernels and graphs.** `--dtype half`, `--tensor-parallel-size 4`, `--attention-backend FLASH_ATTN_V100`, `--compilation-config '{"mode": 3, "cudagraph_mode": "FULL_AND_PIECEWISE"}'` and `--kernel-config '{"ple_disk_cascade": false}'` without further keys.
 - **Prompt scheduling.** `--max-num-batched-tokens 8192`, `--enable-chunked-prefill`, `--prefill-pressure-token-budget 1024`, `--prefill-pressure-threshold 1`, `--long-prefill-token-threshold 0` and `--mixed-prefill-step-latency-ms 0`.
 - **Checkpoint.** The view prepared above. The FP8 release as published quantizes the MTP experts twice (see Prepare the checkpoint).
@@ -191,6 +191,10 @@ After startup, check the log for:
 - Qwen recommends `temperature=1.0, top_p=0.95, top_k=20` with thinking (the checkpoint's defaults, which the server applies) and `temperature=0.7, top_p=0.8, top_k=20, presence_penalty=1.5` without.
 
 ### MTP
+
+With the [serving profile](speculative-decoding.md#automatic-mtp), omitting `--speculative-config` selects greedy MTP3 on the BF16 checkpoint, RadixArk NVFP4 and the [FP8 view with BF16 MTP experts](#prepare-the-checkpoint). The original FP8 checkpoint needs that view for automatic MTP. To disable speculative decoding, pass `--speculative-config '{}'`.
+
+The automatic schedule stops at `--max-num-seqs` (default 8) and keeps one draft per request above four. For four requests it is `[[1,1,3],[2,4,2]]`. The TP2 NVFP4 default also sets `use_local_argmax_reduction` to `false` to save memory. If you specify MTP3 yourself, include the schedule to get dynamic widths.
 
 The checkpoints include an MTP layer; no separate draft model is needed. The best number of drafts depends on the concurrency and on whether the requests think. The schedule in the command above is the one measured best for thinking requests (the server default with `--default-chat-template-kwargs '{}'`): 3 drafts for one running request, 2 for 2 to 4 and 1 for 5 to 16. For a deployment that turns thinking off for every request, use 1 draft at every concurrency: `"num_speculative_tokens": 1` without a schedule.
 
@@ -402,13 +406,13 @@ At `--tensor-parallel-size 1` the ReVolta profile applies the TP2 and TP4 values
 
 - **Packed weight copies off.** One 32 GB card has the memory of two 16 GB cards, where the packed copies did not fit. The profile sets `VLLM_SM70_QWEN38_GDN_NO_PACK=1`, `VLLM_SM70_QWEN38_BATCH_FASTPATH=0`, `VLLM_SM70_MTP_HC_BATCH=0`, `VLLM_SM70_MTP_ROUTER_BATCH=0`, `VLLM_SM70_MTP_SHARED_BATCH=0` and `VLLM_SM70_MTP_STATIC_DRAFT_VOCAB_RANKING=` (empty: the drafter reads the main `lm_head`). Setting one of them in the environment overrides it.
 - **CUDA graph reserve.** With NVFP4 weights, MTP and a planar KV cache (INT8 or `fp8_per_token_head`) only: 400 MiB with capture sizes up to 16, as above (the graphs took about 0.29 GiB on one card), and 3000 MiB for larger or default sizes (twice the TP2 value, not measured). `VLLM_V2_CUDAGRAPH_MEM_MIB` overrides it.
-- **Prefill lane off.** The lane's memory comes from the KV budget, which is a few GiB here, as on 16 GB cards. With one GPU it has no collectives to wait on, so it would run; `--prefill-lane-config '{"enabled": true}'` turns it on (not measured; its CUDA graphs need TP4).
+- **Prefill lane on by default.** The lane lets active requests keep decoding while a long prompt is processed. It uses part of the GPU KV budget and can increase the long prompt's time to first token. To disable it, pass `--prefill-lane-config '{"enabled": false}'`. Lane CUDA graphs require TP4. One measurement of the option, with Host KV and the NVFP4 checkpoint on one V100 32 GB card, one run for each setting: while a prompt of about 101K tokens was prefilled, three decoding requests had a median time per output token of 211 ms with the lane off and 19.9 ms with it on. The lane has a cost. The time to the first token of that long prompt went from 72.0 s to 82.6 s, four prompts of about 157K tokens sent together were all answered after 489 s instead of 385 s, and the GPU KV budget went from 5.91 GiB to 5.40 GiB.
 
 At one GPU the shape-specific SM70 kernels measured at TP4 and TP2 do not apply and the general kernels run, so expect lower speed per request than at TP2. There is no all-reduce.
 
 ### Measured on one card
 
-One V100 32 GB PCIe card, NVFP4, MTP3, INT8 KV, the command above (Host KV) and its GPU KV variant (`--max-model-len 65536`), on a 0.3.0 candidate:
+One V100 32 GB PCIe card, NVFP4, MTP3, INT8 KV, the command above (Host KV) and its GPU KV variant (`--max-model-len 65536`), on a 0.3.0 candidate with the prefill lane off:
 
 | | Host KV, `--max-model-len 262144` | GPU KV, `--max-model-len 65536` |
 | --- | --- | --- |

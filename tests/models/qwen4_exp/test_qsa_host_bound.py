@@ -3,6 +3,7 @@
 """CPU launch contracts; GPU score and top-k parity is a separate gate."""
 
 import os
+import weakref
 from types import SimpleNamespace as NS
 
 import pytest
@@ -96,11 +97,16 @@ def test_int8_cublas_tile_offsets_and_visibility(monkeypatch):
     visible = torch.tensor([268, 272], dtype=torch.int32)
     monkeypatch.setattr(qsa, "_qsa_indexer_score_tile_bytes", lambda: 1)
     mm = torch.mm
+    previous = None
 
     def cpu_mm(a, b, *, out_dtype):
         assert a.dtype == b.dtype == torch.float16
         assert out_dtype == torch.float32
-        return mm(a.float(), b.float())
+        nonlocal previous
+        assert previous is None or previous() is None
+        tile = mm(a.float(), b.float())
+        previous = weakref.ref(tile)
+        return tile
 
     monkeypatch.setattr(torch, "mm", cpu_mm)
     gathered = []

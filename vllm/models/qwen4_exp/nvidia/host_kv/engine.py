@@ -20,6 +20,7 @@ import torch
 from vllm import envs
 from vllm.config import VllmConfig
 from vllm.logger import init_logger
+from vllm.utils.torch_utils import nvfp4_kv_cache_full_dim
 from vllm.v1.kv_cache_interface import (
     AttentionSpec,
     KVCacheConfig,
@@ -148,13 +149,19 @@ def build_host_history_store(
     long_context = getattr(
         getattr(vllm_config, "kernel_config", None), "long_context_kv", None
     )
+    head_dim = spec.head_size
+    if mla:
+        head_dim = spec.page_size_bytes // storage_block
+    elif spec.kv_quant_mode.is_nvfp4:
+        # The history store copies each packed data-and-scale row as bytes.
+        head_dim = nvfp4_kv_cache_full_dim(head_dim)
     shape = HostHistoryShape(
         num_blocks=kv_cache_config.num_blocks,
         kernel_blocks_per_block=storage_block // kernel_block,
         kernel_block_tokens=kernel_block,
         num_layers=len(names),
         kv_heads=1 if mla else spec.num_kv_heads,
-        head_dim=spec.page_size_bytes // storage_block if mla else spec.head_size,
+        head_dim=head_dim,
         dtype=torch.uint8 if mla else spec.dtype,
         layout_cache_dtype="auto" if mla else spec.layout_cache_dtype("auto"),
         group_tokens=plan.geometry.hot_group_tokens if mla else 4,

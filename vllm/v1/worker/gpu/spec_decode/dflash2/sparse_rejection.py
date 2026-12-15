@@ -36,6 +36,7 @@ if TYPE_CHECKING:
 logger = init_logger(__name__)
 
 _TARGET_TOP_K = 20
+_SCALED_SINGLE_PROBE = 24
 _SELECTOR_ALIGNMENT_DUMP_COUNT = 0
 _SELECTOR_ALIGNMENT_STEP = 0
 
@@ -369,7 +370,10 @@ def warmup_dflash2_sparse_target_rejection(
     rows = steps + 1
     device = speculator.device
     vocab_size = rejection_sampler.sampler.sampling_states.vocab_size
-    shapes = [(_TARGET_TOP_K + 1, _TARGET_TOP_K)]
+    shapes = [
+        (_TARGET_TOP_K + 1, _TARGET_TOP_K),
+        (_SCALED_SINGLE_PROBE, _TARGET_TOP_K),
+    ]
     wide_probe = speculator.max_num_reqs > 1 and vocab_size >= 32768
     if wide_probe:
         shapes.append((window, window))
@@ -493,10 +497,16 @@ def try_dflash2_sparse_target_rejection(
     if window < _TARGET_TOP_K:
         return dense("compact_window_too_small")
     wide_probe = idx.size > 1 and getattr(states, "vocab_size", 0) >= 32768
+    scaled = states.temperature.np[idx] != np.float32(1.0)
+    apply_scaling = np.any(scaled)
     probe_k = window if wide_probe else _TARGET_TOP_K + 1
     fallback = None
     exact_window = hasattr(model, "get_topk_tokens_and_logits_with_fallback")
     if exact_window:
+        # A short tie at rank 20 can otherwise send every draft row to
+        # dense sampling. Keep the same top-20 cut and check the new tail.
+        if idx.size == 1 and apply_scaling:
+            probe_k = _SCALED_SINGLE_PROBE
         target_topk_ids, target_topk_logits, fallback = (
             model.get_topk_tokens_and_logits_with_fallback(
                 sample_hidden_states, probe_k
@@ -506,8 +516,6 @@ def try_dflash2_sparse_target_rejection(
         target_topk_ids, target_topk_logits = model.get_topk_tokens_and_logits(
             sample_hidden_states, probe_k
         )
-    scaled = states.temperature.np[idx] != np.float32(1.0)
-    apply_scaling = np.any(scaled)
     if apply_scaling:
         # Use the dense FP32 temperature operation. It may merge adjacent
         # scores, so a boundary tie at non-unit temperature still needs a

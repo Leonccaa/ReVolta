@@ -670,8 +670,7 @@ def _grouped_route(heads):
 def reserve_sparse_attention(rows, heads, out_dtype, device, *, codec=INT8):
     """Create the current stream's buffers sparse_attention's native route
     reads for a prefill batch of up to ``rows`` query rows. Without the
-    prefill flag (a prefill lane's warm-ups) it reads a subset: the same,
-    except nothing for H8."""
+    prefill flag it reads a subset: the same, except nothing for H8."""
     fold = _fold_h8(heads, rows, codec, True)
     if _grouped_heads(heads, codec, fold) and _grouped_route(heads):
         _reserve_native_grouped(
@@ -696,7 +695,11 @@ def sparse_attention(
     *,
     codec=INT8,
     compacted_indices=False,
+    single_row_requests=False,
 ):
+    """``single_row_requests``: every request has one query row (a decode step
+    without speculative tokens); four- and six-head batches then take the
+    decode reader at any row count."""
     from .qsa import (
         _SM70_QSA_XQA_PAGE4,
         _qsa_is_page4_prefill,
@@ -722,6 +725,7 @@ def sparse_attention(
     if native_shape and lse is None:
         use_decode = heads in (4, 6) and (
             q.shape[0] < 8
+            or single_row_requests
             or get_forward_context().additional_kwargs.get("sm70_qsa_draft_decode")
         )
         if use_decode:
@@ -779,10 +783,19 @@ def native_rows(q, k, v, sk, sv, indices, table, requests, out, lse):
     op(q, k, v, sk, sv, indices, table, requests, out, lse)
 
 
-def reserve_dcp_grouped(rows, heads, out_dtype, device):
+def _rows_reader(codec):
+    """Whether dcp_grouped reads a prefill batch outside a CUDA graph capture
+    with native_rows (INT8 on SM70); other batches take native_grouped."""
+    return codec is INT8 and current_platform.is_device_capability(70)
+
+
+def reserve_dcp_grouped(rows, heads, out_dtype, device, *, codec, unflagged_rows):
     """Create the current stream's buffers dcp_grouped reads for a batch of
-    up to ``rows`` query rows. Without the prefill flag (a prefill lane's
-    warm-ups) H6/H12 take native_grouped, whatever the codec."""
+    up to ``rows`` query rows. With the rows reader, only a batch without the
+    prefill flag or inside a capture takes native_grouped: at most
+    ``unflagged_rows`` rows (the largest decode step or captured size)."""
+    if _rows_reader(codec):
+        rows = min(rows, unflagged_rows)
     grouped = _dcp_grouped_rows(rows, heads)
     if grouped:
         _reserve_native_grouped(grouped, heads, out_dtype, device)
@@ -813,8 +826,7 @@ def dcp_grouped(
     if heads not in (6, 8, 12) or indices.shape[1] != 2051:
         return 0
     use_rows = (
-        codec is INT8
-        and current_platform.is_device_capability(70)
+        _rows_reader(codec)
         and not torch.cuda.is_current_stream_capturing()
         and is_forward_context_available()
         and get_forward_context().additional_kwargs.get("qsa_has_prefill", False)

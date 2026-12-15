@@ -95,6 +95,7 @@ from vllm.v1.attention.backends.utils import (
     compute_causal_conv1d_metadata,
 )
 from vllm.v1.lane.scope import scoped_get, scoped_set
+from vllm.v1.worker.gpu.mamba_align import run_layer_precopy
 from vllm.v1.worker.gpu.spec_decode import uses_dflash_selector_engine
 from vllm.v1.worker.workspace import current_workspace_manager
 
@@ -2468,6 +2469,9 @@ class ChunkGatedDeltaRule(CustomOp):
 
 @PluggableLayer.register("qwen_gated_delta_net_attention")
 class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
+    # Calls vllm.v1.lane.pipeline.enter_layer (run_layer_precopy).
+    lane_enter_layer = True
+
     def get_state_shape(
         self,
     ) -> tuple[tuple[int, ...], tuple[int, ...], tuple[int, ...], tuple[int, ...]]:
@@ -4059,14 +4063,16 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
         total_start = _sm70_gdn_prefill_profile_start()
         z_shape_og = z.shape
         core_attn_out = core_attn_out.reshape(-1, core_attn_out.shape[-1])
-        z = z.reshape(-1, z.shape[-1])
         core_attn_out = _sm70_dump_gdn_projection_tensor(
             "proj_core_in", layer_name, core_attn_out
         )
-        z = _sm70_dump_gdn_projection_tensor("proj_z", layer_name, z)
+        fused_norm = getattr(self, "_sm70_fused_verify_norm", False)
+        # After fused norm, only diagnostics need the packed copy of strided z.
+        if not fused_norm or _sm70_gdn_projection_dump_requested(layer_name):
+            z = z.reshape(-1, z.shape[-1])
+            z = _sm70_dump_gdn_projection_tensor("proj_z", layer_name, z)
         profile_start = _sm70_gdn_prefill_profile_start()
-        if not getattr(self, "_sm70_fused_verify_norm", False):
-            # Otherwise the recurrent core already applied the gated norm.
+        if not fused_norm:
             core_attn_out = self._gated_norm(core_attn_out, z, num_tokens, layer_name)
         _sm70_gdn_prefill_profile_end(
             layer_name,
@@ -5997,6 +6003,8 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
         assert isinstance(attn_metadata_raw, dict)
         attn_metadata = attn_metadata_raw[self.prefix]  # type: ignore[index]
         assert isinstance(attn_metadata, GDNAttentionMetadata)
+        # A pipelined prefill lane chunk copies this layer's state here.
+        run_layer_precopy(self.prefix)
 
         mixed_qkv_decode_requested = (
             self.enable_sm70_fused_sigmoid_mixed_qkv

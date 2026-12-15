@@ -24,6 +24,7 @@ from vllm.v1.engine.async_llm import AsyncLLM
 from vllm.v1.engine.core import EngineCoreProc
 from vllm.v1.engine.core_client import AsyncMPClient, BackgroundResources
 from vllm.v1.engine.exceptions import EngineDeadError
+from vllm.v1.engine.output_processor import OutputProcessor
 from vllm.v1.engine.utils import CoreEngineProcManager
 from vllm.v1.utils import wait_for_completion_or_failure
 
@@ -115,6 +116,7 @@ def test_http_engine_core_exit(monkeypatch, caplog, outcome):
         client.vllm_config = SimpleNamespace(
             shutdown_timeout=0, shutdown_engine_grace=5
         )
+        client.output_processor = OutputProcessor(None, log_stats=False)
         client.output_handler = None
         if outcome not in ("sigterm", "clean"):
             client.output_handler = asyncio.create_task(asyncio.sleep(0))

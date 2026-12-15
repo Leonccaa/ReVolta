@@ -1273,7 +1273,12 @@ class HostHistoryRunnerView(_RunnerState):
     main store.
     """
 
-    def __init__(self, store: HostHistoryStore, max_write_rows: int) -> None:
+    def __init__(
+        self,
+        store: HostHistoryStore,
+        max_write_rows: int,
+        job_state_of: HostHistoryRunnerView | None = None,
+    ) -> None:
         self.shape = replace(store.shape, max_write_rows=max_write_rows)
         self.device, self.debug = store.device, store.debug
         self.decode_fast = store.decode_fast
@@ -1296,6 +1301,15 @@ class HostHistoryRunnerView(_RunnerState):
             self.part_mask[0] = 0
             self.part_mine = 1
             self._job_ids: torch.Tensor | None = None
+        elif job_state_of is not None:
+            # A twin view (see ``twin``): the hot map and LRU are the other
+            # view's, and so are the gather's group marks with the list of
+            # those set (each fill clears the previous fill's marks by it).
+            v = job_state_of
+            self._init_runner_state((v.group_to_slot, v.slot_owner, v.age))
+            self.clock, self.eviction_hand = v.clock, v.eviction_hand
+            self.wanted, self.wanted_groups = v.wanted, v.wanted_groups
+            self.wanted_count = v.wanted_count
         else:
             self._init_runner_state()
         self.layer_index = store.layer_index
@@ -1375,6 +1389,21 @@ class HostHistoryRunnerView(_RunnerState):
         *tensors, self.available_slots = saved
         for name, tensor in zip(self._JOB_STATE, tensors):
             getattr(self, name).copy_(tensor)
+
+    def twin(self, store: HostHistoryStore) -> HostHistoryRunnerView:
+        """The view of a second lane runner that runs every other chunk of
+        this view's jobs: its own plans and scratch, this view's job state
+        (hot map and LRU) itself. The two runners' forwards of a job run on
+        one stream, so they update that state as one runner would. Only this
+        view switches jobs (``begin_job``, ``save_job``, ``restore_job``);
+        call ``follow`` after each switch, before the twin runs."""
+        return HostHistoryRunnerView(
+            store, self.shape.max_write_rows, job_state_of=self
+        )
+
+    def follow(self, view: HostHistoryRunnerView) -> None:
+        """Take ``view``'s current job (see ``twin``)."""
+        self.available_slots = view.available_slots
 
 
 class HostHistoryLayer:
@@ -1531,6 +1560,33 @@ class HostHistoryLayer:
         return out
 
     # ----- writes ---------------------------------------------------------
+
+    def write_nvfp4(
+        self,
+        key: torch.Tensor,
+        value: torch.Tensor,
+        slot_mapping: torch.Tensor,
+    ) -> None:
+        """Stage each token as a self-contained payload and scale pair."""
+        n = slot_mapping.shape[0]
+        if n == 0:
+            return
+        store = self.store
+        if n > store.shape.max_write_rows:
+            raise ValueError("host history write exceeds its staging rows")
+        k, v = store.staging[:n].unbind(1)
+        kd, ks = k.split((128, 16), dim=-1)
+        vd, vs = v.split((128, 16), dim=-1)
+        torch.ops.vllm_sm70_qsa_indexer.quantize_cache_planar_nvfp4_sm70(
+            key[:n],
+            value[:n],
+            kd,
+            vd,
+            ks,
+            vs,
+            store.staging_slots[:n],
+        )
+        self.write_encoded(k[:, 0], v[:, 0], slot_mapping)
 
     def write(
         self,

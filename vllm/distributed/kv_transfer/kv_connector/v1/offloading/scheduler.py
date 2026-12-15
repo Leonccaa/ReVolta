@@ -3418,6 +3418,12 @@ class OffloadingConnectorScheduler:
             self.num_demoted_states = getattr(self, "num_demoted_states", 0) + len(keys)
             self.manager.demote(keys, req_status.req_context)
 
+    def has_pending_transfers(self) -> bool:
+        """Worker transfers that require further scheduler steps."""
+        return bool(
+            self._jobs or self._stale_load_jobs or self._current_batch_jobs_to_flush
+        )
+
     def has_pending_persistence(self) -> bool:
         """Delayed secondary-tier writes are queued or in flight: the idle
         engine wakes about once a second to service them (EngineCoreProc)."""

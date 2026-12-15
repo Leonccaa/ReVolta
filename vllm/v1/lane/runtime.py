@@ -20,6 +20,7 @@ and queued jobs fail on every rank.
 
 from __future__ import annotations
 
+import os
 import queue
 import threading
 from collections import deque
@@ -35,6 +36,18 @@ from vllm.logger import init_logger
 from vllm.v1.lane.jobs import LaneReport
 from vllm.v1.lane.scope import RunnerScope, lane_scope
 
+# What a peer-copy error says when shutdown stopped the job (see _end).
+_STOPS = ("was aborted", "stopped before receiving job")
+
+
+def is_stop(error: BaseException) -> bool:
+    """``error`` is what a lane job gets when shutdown stops it: the lane's
+    group aborted or the lane stopped before the job. Other peer-copy errors
+    (a timeout, a native error on an aborted group) are errors. Whether this
+    rank is shutting down is the caller's to check."""
+    return isinstance(error, PeerCopyError) and any(s in str(error) for s in _STOPS)
+
+
 logger = init_logger(__name__)
 
 __all__ = ["LaneRuntime"]
@@ -46,6 +59,27 @@ class _Job:
     run: Callable[[], Generator[None, None, None]]
     ready: torch.cuda.Event | None
     steps: Generator[None, None, None] | None = None
+
+
+def run_in_scope(
+    scope: RunnerScope, workspace_manager: Any, body: Callable[[], None]
+) -> None:
+    """A lane thread's ``body``: on its stream's device, in its scope."""
+    if scope.stream is not None:
+        torch.accelerator.set_device_index(scope.stream.device)
+    with (
+        lane_scope(scope, workspace_manager=workspace_manager),
+        torch.inference_mode(),
+    ):
+        body()
+
+
+def run_call(fut: Future[Any], fn: Callable[..., Any], args: tuple[Any, ...]) -> None:
+    """Run a call handed to a lane thread; its result or error goes to ``fut``."""
+    try:
+        fut.set_result(fn(*args))
+    except BaseException as e:  # noqa: BLE001
+        fut.set_exception(e)
 
 
 class LaneRuntime:
@@ -70,6 +104,9 @@ class LaneRuntime:
         self._workspace_manager = workspace_manager
         self._queue: queue.SimpleQueue[tuple[Any, ...] | None] = queue.SimpleQueue()
         self._cond = threading.Condition()
+        # Installed before serving. Called on the lane thread after publication,
+        # outside the condition so the consumer can take the report.
+        self.on_completion: Callable[[], None] | None = None
         self._num_pending = 0
         self._finished: set[int] = set()
         self._failed: set[int] = set()
@@ -83,6 +120,11 @@ class LaneRuntime:
         self.agree_max: Callable[[int], int] = lambda value: value
         self._thread = threading.Thread(target=self._loop, name=name, daemon=True)
         self._thread.start()
+
+    @property
+    def has_pending(self) -> bool:
+        """Local snapshot for choosing how to wait, not a completion signal."""
+        return self._num_pending > 0
 
     def call(self, fn: Callable[..., Any], *args: Any) -> Any:
         """Run ``fn(*args)`` on the lane thread and return its result.
@@ -145,14 +187,7 @@ class LaneRuntime:
         self._thread.join()
 
     def _loop(self) -> None:
-        stream = self.stream
-        if stream is not None:
-            torch.accelerator.set_device_index(stream.device)
-        with (
-            lane_scope(self.scope, workspace_manager=self._workspace_manager),
-            torch.inference_mode(),
-        ):
-            self._serve_jobs()
+        run_in_scope(self.scope, self._workspace_manager, self._serve_jobs)
 
     def _take(self, item: tuple[Any, ...] | None, jobs: deque[_Job]) -> None:
         """Handle one queue item; None closes the queue."""
@@ -160,11 +195,7 @@ class LaneRuntime:
             self._closed = True
             return
         if item[0] == "call":
-            _, fut, fn, args = item
-            try:
-                fut.set_result(fn(*args))
-            except BaseException as e:  # noqa: BLE001
-                fut.set_exception(e)
+            run_call(*item[1:])
         else:
             _, job_id, run, ready = item
             jobs.append(_Job(job_id, run, ready))
@@ -236,12 +267,7 @@ class LaneRuntime:
             if job.steps is not None:
                 # Runs the job's cleanup (its request leaves the runner).
                 job.steps.close()
-            # A peer-copy timeout stays an error even while stopping.
-            if (
-                self._stopping
-                and isinstance(error, PeerCopyError)
-                and "timed out" not in str(error)
-            ):
+            if self._stopping and is_stop(error):
                 logger.info(
                     "Lane %s: job %d stopped by shutdown (%s)",
                     self.scope.name,
@@ -257,9 +283,32 @@ class LaneRuntime:
                 )
         # Also after a failure: no lane kernel is still queued once the job
         # is reported.
+        sync_error = None
         if self.stream is not None:
-            self.stream.synchronize()
+            try:
+                self.stream.synchronize()
+            except Exception as e:
+                sync_error = e
         with self._cond:
             self._num_pending -= 1
-            (self._finished if error is None else self._failed).add(job.job_id)
+            failed = error is not None or sync_error is not None
+            (self._failed if failed else self._finished).add(job.job_id)
             self._cond.notify_all()
+        try:
+            if self.on_completion is not None:
+                self.on_completion()
+        finally:
+            if sync_error is not None:
+                # A CUDA error that outlives the job (an illegal address:
+                # every later CUDA call fails the same way). The lane thread
+                # cannot go on: exit this worker, as the lane's watchdog
+                # does, rather than leave the engine waiting for jobs no
+                # thread runs. Also when reporting the job failed.
+                logger.critical(
+                    "Lane %s: synchronizing after job %d failed: %r. "
+                    "Exiting this worker.",
+                    self.scope.name,
+                    job.job_id,
+                    sync_error,
+                )
+                os._exit(70)

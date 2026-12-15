@@ -1128,7 +1128,7 @@ def dflash2_sparse_topk_rejection_sample(
     if not 0 < draft_topk_ids.shape[2] <= 64:
         raise ValueError("draft top-k width must be in [1, 64]")
 
-    # The cutoff probe retains 21 columns before slicing to top-20. The kernel
+    # The cutoff probe keeps extra columns before slicing to top-20. The kernel
     # already accepts a row stride, so preserve that view and avoid two copies.
     if (
         target_topk_ids.stride(-1) != 1

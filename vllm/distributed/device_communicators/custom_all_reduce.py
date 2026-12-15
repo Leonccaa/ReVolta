@@ -23,7 +23,11 @@ from vllm.distributed.parallel_state import in_the_same_node_as
 from vllm.logger import init_logger
 from vllm.platforms import current_platform
 from vllm.platforms.interface import DeviceCapability
-from vllm.platforms.sm70_interconnect import _InterconnectDecision, _select_interconnect
+from vllm.platforms.sm70_interconnect import (
+    _InterconnectDecision,
+    _select_interconnect,
+    _tp4_nvml_ids,
+)
 
 try:
     ops.meta_size()
@@ -286,8 +290,8 @@ def _sm70_hc_ll_requested() -> bool:
     ):
         return False
     from vllm.config import get_current_vllm_config_or_none
-    from vllm.config.vllm import _is_sm70_qwen38_decode_compile_contract
     from vllm.model_executor.models.config import sm70_flash_next_batch_qualified
+    from vllm.revolta_profiles.qwen_qsa import _is_sm70_qwen38_decode_compile_contract
 
     config = get_current_vllm_config_or_none()
     if config is None:
@@ -322,8 +326,17 @@ def _resolve_interconnect(
     checks disagree or fail. No PEX probe reads or writes the persistent cache.
     """
     try:
+        # Map only the NVML query. P2P admission below needs CUDA ordinals.
+        topology_ids = physical_device_ids
+        if (
+            world_size == 4
+            and capability == DeviceCapability(7, 0)
+            and not disable_custom_all_reduce
+            and envs.VLLM_SM70_INTERCONNECT == "auto"
+        ):
+            topology_ids = _tp4_nvml_ids(physical_device_ids, visible_ids=device_ids)
         candidate = _select_interconnect(
-            world_size, capability, physical_device_ids, disable_custom_all_reduce
+            world_size, capability, topology_ids, disable_custom_all_reduce
         )
     except ValueError as error:
         # Join the policy collective before reporting a typo. One rank with
@@ -1075,6 +1088,25 @@ class CustomAllreduce:
     def try_sm70_tp4_push_allgather(self, inp: torch.Tensor) -> torch.Tensor | None:
         if not self._can_sm70_tp4_push_allgather(inp):
             return None
+        return self._sm70_tp4_push_allgather(inp)
+
+    def try_sm70_dflash2_context_gather(self, inp: torch.Tensor) -> torch.Tensor | None:
+        """Gather Qwen4 draft FC columns before context graph replay."""
+        if (
+            self.disabled
+            or not self.sm70_nvlink_tp4
+            or self.sm70_tp4_push_buffer_ptrs is None
+            or inp.ndim != 2
+            or inp.shape[1] != 512
+            or not 1 <= inp.shape[0] <= 256
+            or inp.dtype != torch.float16
+            or torch.cuda.is_current_stream_capturing()
+        ):
+            return None
+        shards = self._sm70_tp4_push_allgather(inp.contiguous())
+        return shards.transpose(0, 1).reshape(inp.shape[0], 2048)
+
+    def _sm70_tp4_push_allgather(self, inp: torch.Tensor) -> torch.Tensor:
         out = torch.empty((4, *inp.shape), dtype=inp.dtype, device=inp.device)
         ops.sm70_tp4_push_allgather(
             self._ptr, inp.view(torch.uint8), out.view(torch.uint8)

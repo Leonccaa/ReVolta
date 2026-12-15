@@ -1364,6 +1364,13 @@ TORCH_LIBRARY_EXPAND(CONCAT(TORCH_EXTENSION_NAME, _custom_ar), custom_ar) {
   custom_ar.impl("open_mem_handle", torch::kCPU, &open_mem_handle);
 
   custom_ar.def("free_shared_buffer", &free_shared_buffer);
+  custom_ar.def("sm70_hmx8_ce_buffer_size", &sm70_hmx8_ce_buffer_size);
+  custom_ar.def("init_sm70_hmx8_ce", &init_sm70_hmx8_ce);
+  custom_ar.def(
+      "sm70_hmx8_ce_all_reduce(int handle, Tensor inp, Tensor! out) -> ()");
+  custom_ar.impl("sm70_hmx8_ce_all_reduce", torch::kCUDA,
+                 &sm70_hmx8_ce_all_reduce);
+  custom_ar.def("dispose_sm70_hmx8_ce", &dispose_sm70_hmx8_ce);
 #ifdef USE_ROCM
   // Quick Reduce all-reduce kernels
   custom_ar.def(

@@ -16,6 +16,7 @@ import pytest
 import torch
 
 from vllm import envs
+from vllm.config.compilation import CompilationMode, CUDAGraphMode
 from vllm.config.kernel import Sm70QsaTuningConfig
 from vllm.revolta_profiles import qwen_qsa
 from vllm.revolta_profiles.qwen4_35b_a3b import Qwen4_35BA3BProfile
@@ -573,6 +574,51 @@ def test_qwen4_35b_spec_nvfp4_takes_the_skinny_experts(profile):
     )
 
 
+def _skinny_prefill(profile, kernel, target, tp=4):
+    cls = profile.get_revolta_model_profile(target)
+    assert cls is not None
+    config = SimpleNamespace(
+        model_config=target, parallel_config=SimpleNamespace(tensor_parallel_size=tp)
+    )
+    kernel.sm70_skinny_pf_prefill_default = cls.skinny_prefill_default(config)
+    return kernel.use_skinny_pf_prefill
+
+
+@pytest.mark.parametrize(
+    "target,tp,explicit,expected",
+    [
+        (_qwen4_35b("modelopt_fp4"), 4, None, True),
+        (_qwen4_35b("modelopt_fp4"), 4, False, False),
+        (_qwen4_35b("modelopt_fp4"), 2, None, False),
+        (_qwen4_35b("fp8"), 4, None, False),
+        (model("modelopt_fp4"), 4, None, False),
+    ],
+)
+def test_skinny_prefill_default(profile, target, tp, explicit, expected):
+    from vllm.config.kernel import KernelConfig
+
+    kernel = KernelConfig(sm70_skinny_pf_prefill=explicit)
+    assert _skinny_prefill(profile, kernel, target, tp) is expected
+    assert (
+        kernel.compute_hash()
+        == KernelConfig(sm70_skinny_pf_prefill=expected).compute_hash()
+    )
+
+
+@pytest.mark.parametrize("first_nvfp4", [False, True])
+def test_skinny_prefill_reused_config(profile, first_nvfp4):
+    from vllm.config.kernel import KernelConfig
+
+    kernel = KernelConfig()
+    nvfp4, fp8 = _qwen4_35b("modelopt_fp4"), _qwen4_35b("fp8")
+    first, second = (nvfp4, fp8) if first_nvfp4 else (fp8, nvfp4)
+    assert _skinny_prefill(profile, kernel, first) is first_nvfp4
+    if not first_nvfp4:
+        # Explicitly request the same value that the previous profile chose.
+        kernel.sm70_skinny_pf_prefill = False
+    assert _skinny_prefill(profile, kernel, second) is False
+
+
 def test_qwen4_35b_defaults_are_audited_for_that_model_only(profile):
     assert apply_profile(
         profile, _qwen4_35b("modelopt_fp4"), 4, is_sm70=True, speculative_method="mtp"
@@ -602,16 +648,13 @@ def test_qwen4_35b_mtp_decode_route_override_survives(profile, monkeypatch):
 def test_qwen4_35b_spec_kernel_defaults_keep_explicit_values():
     from vllm import revolta_profile
     from vllm.config.kernel import (
-        KernelConfig,
         Sm70GdnTuningConfig,
         Sm70PleTuningConfig,
     )
 
     def config(method, **kernel):
-        return SimpleNamespace(
-            kernel_config=KernelConfig(**kernel),
-            model_config=_qwen4_35b(),
-            speculative_config=SimpleNamespace(method=method),
+        return _piecewise_scope_config(
+            method=method, quantization="compressed-tensors", schedule=None, **kernel
         )
 
     def apply(config):
@@ -619,7 +662,11 @@ def test_qwen4_35b_spec_kernel_defaults_keep_explicit_values():
             config.kernel_config, Qwen4_35BA3BProfile.kernel_config_defaults(config)
         )
 
+    assert not apply(config("mtp", sm70_qsa_prefill_page4=False))[
+        "sm70_qsa_prefill_page4"
+    ]["value"]
     assert Qwen4_35BA3BProfile.kernel_config_defaults(config(None)) == {
+        "sm70_qsa_prefill_page4": True,
         "sm70_gdn_tuning": Sm70GdnTuningConfig(),
         "sm70_ple_tuning": Sm70PleTuningConfig(),
         **qwen_qsa.sm70_qsa_tuning_defaults(),
@@ -637,6 +684,109 @@ def test_qwen4_35b_spec_kernel_defaults_keep_explicit_values():
     assert apply(resolved) == values
 
 
+def _piecewise_scope_config(
+    *,
+    topology="pex_p2p",
+    method="mtp",
+    drafts=3,
+    schedule=((1, 1, 3), (2, 4, 2), (5, 16, 1)),
+    kv="int8",
+    quantization="modelopt_fp4",
+    max_num_seqs=16,
+    mode=None,
+    compile_mode=None,
+    eager=False,
+    **kernel,
+):
+    from vllm.config.kernel import KernelConfig
+
+    model_config = _qwen4_35b(quantization)
+    model_config.enforce_eager = eager
+    return SimpleNamespace(
+        kernel_config=KernelConfig(**kernel),
+        model_config=model_config,
+        cache_config=SimpleNamespace(cache_dtype=kv),
+        speculative_config=SimpleNamespace(
+            method=method,
+            num_speculative_tokens=drafts,
+            num_speculative_tokens_per_batch_size=schedule,
+        ),
+        parallel_config=SimpleNamespace(sm70_tp4_topology=topology),
+        scheduler_config=SimpleNamespace(max_num_seqs=max_num_seqs),
+        compilation_config=SimpleNamespace(cudagraph_mode=mode, mode=compile_mode),
+    )
+
+
+@pytest.mark.parametrize(
+    ("changes", "split", "in_scope"),
+    [
+        # The form measured: four PCIe V100s, NVFP4, MTP3 with a schedule and
+        # a planar KV cache.
+        ({}, None, True),
+        ({"kv": "fp8_per_token_head"}, None, True),
+        ({}, "1", True),
+        ({"mode": CUDAGraphMode.FULL_AND_PIECEWISE}, None, True),
+        ({"max_num_seqs": 32, "sm70_mtp_graph_max_requests": 32}, None, True),
+        # No sizes would be added: eager, or the split MTP graphs turned off.
+        ({"eager": True}, None, False),
+        ({}, "0", False),
+        ({}, "00", False),
+        ({"compile_mode": CompilationMode.NONE}, None, False),
+        ({"compile_mode": CompilationMode.VLLM_COMPILE}, None, True),
+        # More requests than the MTP graph request cap would add FULL decode
+        # and draft graphs at the new sizes; a FULL mixed mode has no
+        # piecewise graphs to serve.
+        ({"max_num_seqs": 17}, None, False),
+        ({"mode": CUDAGraphMode.FULL}, None, False),
+        # Everything else keeps the fixed-order kernel.
+        ({"topology": None}, None, False),
+        ({"topology": "no_p2p"}, None, False),
+        ({"topology": "nvlink"}, None, False),
+        ({"drafts": 4}, None, False),
+        ({"schedule": None}, None, False),
+        ({"kv": "float16"}, None, False),
+        ({"method": "dflash"}, None, False),
+        ({"quantization": "fp8"}, None, False),
+    ],
+)
+def test_qwen4_35b_piecewise_prefill_scope(monkeypatch, changes, split, in_scope):
+    from vllm import revolta_profile
+
+    name = "VLLM_SM70_MTP_SPLIT_DRAFT_CUDAGRAPHS"
+    if split is None:
+        monkeypatch.delenv(name, raising=False)
+    else:
+        monkeypatch.setenv(name, split)
+    config = _piecewise_scope_config(**changes)
+    defaults = Qwen4_35BA3BProfile.kernel_config_defaults(config)
+    assert defaults["sm70_hc_down_fixed_order"] is (not in_scope)
+    values = revolta_profile.apply_kernel_defaults(config.kernel_config, defaults)
+    # An off switch is the upstream default, so it is reported as that.
+    assert values["sm70_hc_down_fixed_order"]["source"] == (
+        "upstream_default" if in_scope else "profile"
+    )
+    expected = (64, 96, 128, 160, 192, 256) if in_scope else ()
+    assert Qwen4_35BA3BProfile.mtp_prefill_graph_token_sizes(config) == expected
+
+
+@pytest.mark.parametrize("explicit", [True, False])
+@pytest.mark.parametrize("changes", [{}, {"drafts": 4}])
+def test_qwen4_35b_explicit_fixed_order_and_the_prefill_sizes(explicit, changes):
+    from vllm import revolta_profile
+
+    config = _piecewise_scope_config(sm70_hc_down_fixed_order=explicit, **changes)
+    values = revolta_profile.apply_kernel_defaults(
+        config.kernel_config, Qwen4_35BA3BProfile.kernel_config_defaults(config)
+    )
+    assert config.kernel_config.sm70_hc_down_fixed_order is explicit
+    assert values["sm70_hc_down_fixed_order"]["source"] == "explicit"
+    # The sizes need the switch off and the measured form: an explicit off
+    # outside it adds none.
+    assert bool(Qwen4_35BA3BProfile.mtp_prefill_graph_token_sizes(config)) is (
+        not explicit and not changes
+    )
+
+
 PROFILE_KERNEL_FIELDS = (
     "sm70_hc_ll_async",
     "sm70_sparse_target_sampling",
@@ -645,6 +795,7 @@ PROFILE_KERNEL_FIELDS = (
     "sm70_hc_down_fixed_order",
     "sm70_hc_single_copy",
     "sm70_qsa_paged_h6_dcp1",
+    "sm70_qsa_prefill_page4",
 )
 
 
@@ -977,7 +1128,7 @@ def test_unsupported_awq_shape_keeps_explicit_fail_closed_request(profile, monke
 def test_upstream_still_owns_fp16_projection_gates(
     profile, monkeypatch, is_sm70, dtype, override
 ):
-    from vllm.config.vllm import _apply_sm70_qwen38_decode_defaults
+    from vllm.revolta_profiles.qwen_qsa import _apply_sm70_qwen38_decode_defaults
 
     target = model(dtype=dtype)
     target.architectures = ["Qwen4ExpForConditionalGeneration"]
@@ -2083,7 +2234,6 @@ def test_engineargs_cross_root_withdraws_custom_ar_defaults(
     from vllm.platforms import current_platform
 
     monkeypatch.setattr(revolta_profile, "local_tp4_device_ids", lambda _: (0, 1, 2, 3))
-    monkeypatch.setattr(revolta_profile, "_cuda_ids_name_nvml_devices", lambda _: True)
     monkeypatch.setattr(
         revolta_profile,
         "_select_sm70_interconnect",
@@ -2281,6 +2431,9 @@ def test_engineargs_nvlink_profile(
             args.create_engine_config(usage_context=context)
         return
     config = args.create_engine_config(usage_context=context)
+    if case == "nvlink" and not declared:
+        # The MTP schedule and the final profile share the same topology.
+        topology.assert_called_once()
     kernel = config.kernel_config
     enabled = case in ("nvlink", "assigned", "deferred")
     assert (
@@ -3079,7 +3232,8 @@ def test_qwen4_35b_admits_tp2_with_the_tp4_defaults(profile):
         tp4 = Qwen4_35BA3BProfile.env_defaults(config, 4, speculative_method=method)
         tp2 = Qwen4_35BA3BProfile.env_defaults(config, 2, speculative_method=method)
         assert tp2 == tp4
-    # Only the graph reserve of NVFP4 + MTP with a planar cache differs.
+    # Only the graph reserve of NVFP4 + MTP differs, with a planar cache or
+    # the FP16 cache.
     nvfp4 = _qwen4_35b("modelopt_fp4")
     for kv in ("int8", "float16"):
         tp4, tp2 = (
@@ -3095,6 +3249,9 @@ def test_qwen4_35b_admits_tp2_with_the_tp4_defaults(profile):
         )
         if kv == "int8":
             assert tp4[GRAPH_RESERVE] == "705" and tp2[GRAPH_RESERVE] == "1500"
+            tp2[GRAPH_RESERVE] = tp4[GRAPH_RESERVE]
+        else:
+            assert tp4[GRAPH_RESERVE] == "700" and tp2[GRAPH_RESERVE] == "1200"
             tp2[GRAPH_RESERVE] = tp4[GRAPH_RESERVE]
         assert tp2 == tp4
     assert Qwen4_35BA3BProfile.admits_parallel(2, 1)
@@ -3133,6 +3290,51 @@ def test_qwen4_35b_tp1_tp2_graph_reserve_follows_the_largest_capture(
         max_cudagraph_capture_size=size,
     )
     assert defaults[GRAPH_RESERVE] == str(reserve)
+
+
+@pytest.mark.parametrize(
+    ("size", "reserve"),
+    [
+        (16, 450),
+        (17, 850),
+        (32, 850),
+        (33, 1200),
+        (64, 1200),
+        (None, 1200),
+    ],
+)
+def test_qwen4_35b_tp2_fp16_kv_graph_reserve_follows_the_largest_capture(size, reserve):
+    # The FP16 cache takes no planar-cache defaults but still has its own
+    # three tiers on TP2, by the largest capture size.
+    defaults = Qwen4_35BA3BProfile.env_defaults(
+        _qwen4_35b("modelopt_fp4"),
+        2,
+        speculative_method="mtp",
+        kv_cache_dtype="float16",
+        max_cudagraph_capture_size=size,
+    )
+    assert defaults[GRAPH_RESERVE] == str(reserve)
+
+
+@pytest.mark.parametrize(
+    ("quantization", "tp", "method"),
+    [
+        # Only NVFP4 + MTP on TP2 takes the FP16 tiers.
+        ("modelopt_fp4", 1, "mtp"),
+        ("modelopt_fp4", 4, "mtp"),
+        ("modelopt_fp4", 2, "dflash"),
+        ("fp8", 2, "mtp"),
+    ],
+)
+def test_qwen4_35b_fp16_kv_graph_tiers_stay_on_tp2_nvfp4_mtp(quantization, tp, method):
+    defaults = Qwen4_35BA3BProfile.env_defaults(
+        _qwen4_35b(quantization),
+        tp,
+        speculative_method=method,
+        kv_cache_dtype="float16",
+        max_cudagraph_capture_size=32,
+    )
+    assert defaults.get(GRAPH_RESERVE) != "850"
 
 
 @pytest.mark.skip_global_cleanup
@@ -3244,6 +3446,115 @@ def test_qwen4_35b_tp2_graph_reserve_through_the_engine_config(
         )
 
 
+@pytest.mark.skip_global_cleanup
+@pytest.mark.parametrize(
+    ("tp", "topology", "drafts", "kernel_config", "extra", "prefill", "fixed_order"),
+    [
+        # NVFP4 MTP3 on four PCIe GPUs: graphs for steps with prefill rows.
+        (4, "pex_p2p", 3, None, [], True, False),
+        # An explicit value wins; the sizes follow it.
+        (4, "pex_p2p", 3, {"sm70_hc_down_fixed_order": True}, [], False, True),
+        # An explicit capture cap builds its own list.
+        (4, "pex_p2p", 3, None, ["--max-cudagraph-capture-size", "32"], False, False),
+        # Eager mode has no graphs: the kernel switch stays on.
+        (4, "pex_p2p", 3, None, ["--enforce-eager"], False, True),
+        (4, "pex_p2p", 3, None, ["--compilation-config", '{"mode": 0}'], False, True),
+        # More requests than the graph request cap, or a FULL mixed mode, keep
+        # the old sizes; the kernel switch then stays on by default.
+        (4, "pex_p2p", 3, None, ["--max-num-seqs", "32"], False, True),
+        (
+            4,
+            "pex_p2p",
+            3,
+            None,
+            ["--compilation-config", '{"cudagraph_mode": "FULL"}'],
+            False,
+            True,
+        ),
+        # The frontend could not place the GPUs: the old behavior.
+        (4, None, 3, None, [], False, True),
+        # Other forms keep the fixed-order kernel and, when it is turned off
+        # by hand, their own capture sizes.
+        (4, "no_p2p", 3, None, [], False, True),
+        (4, "nvlink", 3, {"sm70_hc_down_fixed_order": False}, [], False, False),
+        (4, "pex_p2p", 4, None, [], False, True),
+        (2, None, 3, None, [], False, True),
+    ],
+)
+def test_qwen4_35b_mtp_prefill_graph_sizes_through_the_engine_config(
+    profile,
+    monkeypatch,
+    tmp_path,
+    tp,
+    topology,
+    drafts,
+    kernel_config,
+    extra,
+    prefill,
+    fixed_order,
+    sm70_serving_resolution,
+):
+    from copy import deepcopy
+
+    from vllm.config.parallel import ParallelConfig
+    from vllm.platforms import current_platform
+
+    monkeypatch.setattr(ParallelConfig, "sm70_tp4_topology", topology)
+    monkeypatch.setattr(current_platform, "use_custom_allreduce", lambda: True)
+    monkeypatch.setattr(current_platform, "device_count", lambda: tp)
+    # The SM70 compile graph path, with the GPU checks stubbed.
+    monkeypatch.setattr(current_platform, "check_and_update_config", lambda _: None)
+    monkeypatch.setattr(
+        current_platform,
+        "is_device_capability",
+        lambda capability, device_id=0: capability == (7, 0),
+    )
+    args, context = hybrid_serving_args(
+        profile,
+        monkeypatch,
+        tmp_path,
+        "mtp",
+        ["--tensor-parallel-size", str(tp), "--kv-cache-dtype", "int8"]
+        + ["--max-num-batched-tokens", "8192"]
+        + ([] if "--max-num-seqs" in extra else ["--max-num-seqs", "16"])
+        + ["--enable-prefix-caching"]
+        + (["--kernel-config", json.dumps(kernel_config)] if kernel_config else [])
+        + extra,
+        {
+            "num_speculative_tokens": drafts,
+            "num_speculative_tokens_per_batch_size": [[1, 1, 3], [2, 4, 2], [5, 16, 1]],
+        },
+        serving=False,
+    )
+    target = args.create_model_config()
+    target.model_arch_config.architectures = ["Qwen4MoeForConditionalGeneration"]
+    target.quantization = "modelopt_fp4"
+    target.hf_config.quantization_config = {
+        "quant_method": "modelopt",
+        "quant_algo": "NVFP4",
+        "group_size": 16,
+    }
+    target.hf_text_config.update(dict(Qwen4_35BA3BProfile.GDN_SHAPE))
+    config = args.create_engine_config(usage_context=context)
+    assert config.parallel_config.tensor_parallel_size == tp
+    assert config.kernel_config.sm70_hc_down_fixed_order is fixed_order
+    # With an explicit cap or mode the sizer may build the list later.
+    sizes = config.compilation_config.cudagraph_capture_sizes or []
+    assert bool(sizes) is not any(
+        flag in extra for flag in ("--max-cudagraph-capture-size", "--enforce-eager")
+    )
+    wanted = {64, 96, 128, 160, 192, 256}
+    assert (wanted <= set(sizes)) is prefill
+    if prefill:
+        # The decode sizes stay and the prefill sizes join them.
+        assert {4, 8, 12, 16} <= set(sizes)
+        assert sizes == sorted(set(sizes))
+        # The worker rounds sizes to the verifier width: all of them stay.
+        rounded = deepcopy(config.compilation_config)
+        rounded.adjust_cudagraph_sizes_for_spec_decode(drafts + 1, tp)
+        assert wanted <= set(rounded.cudagraph_capture_sizes)
+
+
 def test_qwen4_35b_admits_tp1_with_the_tp4_defaults():
     nvfp4 = _qwen4_35b("modelopt_fp4")
     assert Qwen4_35BA3BProfile.admits_parallel(1, 1)
@@ -3256,14 +3567,18 @@ def test_qwen4_35b_admits_tp1_with_the_tp4_defaults():
 @pytest.mark.skip_global_cleanup
 @pytest.mark.parametrize(
     ("lane_flags", "lane_on"),
-    [([], False), (["--prefill-lane-config", '{"enabled": true}'], True)],
+    [
+        ([], True),
+        (["--prefill-lane-config", '{"enabled": false}'], False),
+        (["--prefill-lane-config", '{"enabled": true}'], True),
+    ],
 )
 def test_qwen4_35b_tp1_through_the_engine_config(
     profile, monkeypatch, tmp_path, lane_flags, lane_on
 ):
     # The documented one-GPU launch: NVFP4 + MTP3, INT8 KV, graphs of up to
     # 16 tokens. The profile admits it, reserves the TP1 graph tier and
-    # leaves the prefill lane off unless it is asked for.
+    # enables the prefill lane unless explicitly disabled.
     from vllm.platforms import current_platform
 
     monkeypatch.setattr(current_platform, "device_count", lambda: 1)
@@ -3345,8 +3660,7 @@ def test_lane_main_coresident_sms(profile_name, expected, tp, reserve, mode):
         tensor_parallel_size=tp,
     )
     lane = {
-        # Off by default on one GPU, where the KV cache has a few GiB.
-        "enabled": tp != 1,
+        "enabled": True,
         "main_coresident_sms": expected,
         "chunk_tokens": 8192,
         "multimodal": True,
@@ -3356,6 +3670,8 @@ def test_lane_main_coresident_sms(profile_name, expected, tp, reserve, mode):
         "main_step_tokens": 1760 if profile_name == "flash_next" else 1200,
         "min_prompt_tokens": 3264 if profile_name == "flash_next" else 2144,
     }
+    if profile_name == "flash_next":
+        lane["twin_pipeline"] = True
     if profile_name == "qwen4":
         lane["peer_copy_staging_mib"] = 32
         # Graphs remove kernel launches, which the lane waits on over NVLink.
@@ -3379,6 +3695,18 @@ def test_lane_cuda_graphs_on_over_nvlink_unless_given(mode, given):
     lane = PrefillLaneConfig(cuda_graphs=given)
     lane.resolve(Qwen4_35BA3BProfile.prefill_lane_defaults(ctx))
     assert lane.cuda_graphs is (mode == "nvlink" if given is None else given)
+
+
+@pytest.mark.parametrize("given", [None, False, True])
+@pytest.mark.parametrize("profiled", [None, True])
+def test_lane_twin_pipeline_from_the_profile_unless_given(given, profiled):
+    from vllm.config.lane import PrefillLaneConfig
+
+    lane = PrefillLaneConfig(twin_pipeline=given)
+    defaults = {} if profiled is None else {"twin_pipeline": True}
+    lane.resolve(defaults)
+    expected = bool(profiled) if given is None else given
+    assert lane.twin_pipeline is expected
 
 
 def test_sm70_sizing_groups_leave_the_hash_at_defaults():

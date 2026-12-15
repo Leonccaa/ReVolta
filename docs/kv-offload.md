@@ -112,7 +112,7 @@ mkdir -p /data/revolta/manifests
 docker run --rm --entrypoint python3 \
   -v /data/revolta:/data/revolta \
   -v "$PWD/tools/kv_offload:/tools:ro" \
-  ghcr.io/leonccaa/revolta:0.2.1 \
+  ghcr.io/leonccaa/revolta:0.3.0 \
   /tools/make_content_manifest.py \
     --role target=/data/revolta/views/target-512k \
     --role draft=/data/revolta/views/draft-512k \

@@ -272,7 +272,7 @@ def bind_attention_cache(
     member_index: int = 0,
     member_count: int = 1,
 ) -> torch.Tensor:
-    """Dense carrier, preserving legacy FP16/E4M3 strides and offsets exactly."""
+    """Bind an attention carrier with a backend-defined shape."""
     owner = KVPhysicalPage(page_size_bytes, member_count, member_index)
     item = torch.empty((), dtype=dtype, device="meta").element_size()
     if scheduler_block_size % kernel_block_size:
@@ -377,7 +377,7 @@ class KVCacheView:
 
     @property
     def scale_kwargs(self) -> dict[str, torch.Tensor]:
-        if not self.codec.per_token_head:
+        if not self.codec.per_token_head and self.codec.layout != "nvfp4_row":
             return {}
         if self.key_scale is None or self.value_scale is None:
             raise ValueError("Missing KV scale planes")
@@ -437,6 +437,14 @@ class KVCacheView:
                 layout.page_size_bytes,
             )
         key, value = cache.unbind(1)
+        if codec.layout == "nvfp4_row":
+            if head_size != 256 or stored_dim != 144:
+                raise ValueError("NVFP4 QSA requires a 144-byte D256 row")
+            if stride % 16:
+                raise ValueError("NVFP4 QSA requires aligned page strides")
+            kd, ks = key.split((128, 16), dim=-1)
+            vd, vs = value.split((128, 16), dim=-1)
+            return cls(codec, kd, vd, ks, vs, stride, 2 * b * h * stored_dim)
         if codec.layout == "inline_scale":
             if stored_dim != head_size + 4 // item:
                 raise ValueError("Inline KV carrier must reserve FP32 scales")
@@ -536,7 +544,8 @@ def has_planar_kv_cache(kv_cache_config) -> bool:
 
     return any(
         isinstance(spec, AttentionSpec)
-        and spec.kv_quant_mode in (KVQuantMode.INT8_PLANAR, KVQuantMode.FP8_E4M3_PLANAR)
+        and spec.kv_quant_mode
+        in (KVQuantMode.INT8_PLANAR, KVQuantMode.FP8_E4M3_PLANAR, KVQuantMode.NVFP4)
         for group in kv_cache_config.kv_cache_groups
         for spec in getattr(
             group.kv_cache_spec, "kv_cache_specs", {"owner": group.kv_cache_spec}

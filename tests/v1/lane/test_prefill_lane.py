@@ -3,6 +3,7 @@
 """Prefill lane: chunk planning, SM tiers, the lane thread, start-up checks."""
 
 import contextlib
+import logging
 import threading
 import time
 import weakref
@@ -23,6 +24,7 @@ from vllm.v1.lane.jobs import (
     next_chunk_end,
     plan_chunks,
 )
+from vllm.v1.lane.pipeline import PipelineAborted
 from vllm.v1.lane.prefill import (
     PrefillLane,
     PrefillLaneRunner,
@@ -246,18 +248,46 @@ def test_jobs_stopped_by_shutdown_are_not_errors(caplog_vllm):
     def timed_out():
         raise PeerCopyError("'tp_lane:0': peer-copy group timed out after 60s")
 
+    def queue_stopped():
+        raise PeerCopyError("lane test_lane stopped before receiving job 9")
+
+    def native():
+        # A native error re-raised on an aborted group.
+        raise PeerCopyError("'tp_lane:0': CUDA error: out of memory")
+
     rt.submit(1, _whole(running))
     rt.submit(2, _whole(broken))
     rt.submit(3, _whole(timed_out))
     assert started.wait(10)
+    rt.submit(4, _whole(queue_stopped))
+    rt.submit(5, _whole(native))
     rt.shutdown(stop_jobs=stopped.set)
-    assert rt.take_report().failed == {1, 2, 3}
-    assert "job 1 stopped by shutdown" in caplog_vllm.text
-    assert "job 1 failed" not in caplog_vllm.text
+    assert rt.take_report().failed == {1, 2, 3, 4, 5}
+    for job in (1, 4):
+        assert f"job {job} stopped by shutdown" in caplog_vllm.text
+        assert f"job {job} failed" not in caplog_vllm.text
     # Not an abort: still an error, with its traceback.
     assert "job 2 failed" in caplog_vllm.text
     assert "not an abort" in caplog_vllm.text
     assert "job 3 failed" in caplog_vllm.text
+    assert "job 5 failed" in caplog_vllm.text
+
+
+def test_a_group_abort_outside_shutdown_is_an_error(caplog_vllm):
+    # Another rank's failure aborts the lane's group: not this rank's
+    # shutdown, so the job failed.
+    rt = _runtime()
+
+    def aborted():
+        raise PeerCopyError("'tp_lane:0': peer-copy group was aborted")
+
+    rt.submit(1, _whole(aborted))
+    report = _wait_all(rt, 1)
+    rt.shutdown()
+    assert report.failed == {1}
+    failed = [r for r in caplog_vllm.records if "job 1 failed" in r.getMessage()]
+    assert failed and all(r.levelno == logging.ERROR for r in failed)
+    assert "stopped by shutdown" not in caplog_vllm.text
 
 
 def test_call_is_refused_once_serving():
@@ -372,11 +402,23 @@ class _FakeStream:
         pass
 
 
-def _tier_lane(monkeypatch, loads, end=20000, fail_at=None):
+def _tier_lane(
+    monkeypatch,
+    loads,
+    end=20000,
+    fail_at=None,
+    twin_log=None,
+    twin_runs=(),
+    twin_loads=(),
+):
     """A lane with a full-GPU tier and one 48-SM tier whose fake runner
     records each forward. ``loads[k]`` is the main-path load seen before
     forward k. With ``fail_at``, that forward raises; returns the ERROR
-    lines logged."""
+    lines logged. With ``twin_log``, a twin runner (twin_pipeline) runs the
+    segments (a fake _pipelined that runs ``twin_runs[k]`` forwards of the
+    k-th segment, then sets the main-path load to ``twin_loads[k]``); each
+    segment appends ("pipelined", its chunk ends, its tier), each forward
+    (runner, fresh) and each request removal ("removed", runner)."""
     tiers = [
         SimpleNamespace(sms=80, stream=_FakeStream()),
         SimpleNamespace(sms=48, stream=_FakeStream()),
@@ -396,13 +438,25 @@ def _tier_lane(monkeypatch, loads, end=20000, fail_at=None):
     lane.frees = frees
 
     concurrent_at_forward: list[bool] = []
+    completed = []
 
-    def run_chunk(new_req, lo, hi):
+    for tier in tiers:
+        tier.stream.synchronize = lambda sms=tier.sms: completed.append(sms)
+
+    def run_chunk(new_req, lo, hi, fresh=False, who="main"):
+        assert completed == [sms for _, _, sms in forwards]
         if len(forwards) == fail_at:
             raise RuntimeError("boom")
+        if twin_log is not None:
+            twin_log.append((who, fresh))
         forwards.append((lo, hi, current[-1]))
         concurrent_at_forward.append(concurrent[-1])
         lane.main_load = loads[min(len(forwards), len(loads) - 1)]
+
+    def removed(who):
+        if twin_log is not None:
+            twin_log.append(("removed", who))
+        return True
 
     lane.runner = SimpleNamespace(
         host_history=None,
@@ -411,12 +465,25 @@ def _tier_lane(monkeypatch, loads, end=20000, fail_at=None):
         run_chunk=run_chunk,
         enter_job=lambda job_id, hot_ids: None,
         end_job=lambda job_id: None,
-        _remove_request=lambda req_id: True,
+        _remove_request=lambda req_id: removed("main"),
         hold_encoder_outputs=lambda job: frees.append("hold"),
         load_encoder_outputs=lambda job_id, hi: frees.append(("load", hi)),
         save_encoder_outputs=lambda job_id: None,
         free_encoder_outputs=lambda job_id, before=None: frees.append(before),
     )
+
+    if twin_log is not None:
+        lane.twin_runner = SimpleNamespace(
+            _remove_request=lambda req_id: removed("twin"),
+        )
+
+        def pipelined(job, chunks, ends, tier):
+            k = sum(1 for e in twin_log if e[0] == "pipelined")
+            twin_log.append(("pipelined", ends, tier))
+            lane.main_load = twin_loads[k]
+            return twin_runs[k]
+
+        lane._pipelined = pipelined
 
     @contextlib.contextmanager
     def on(stream):
@@ -432,6 +499,7 @@ def _tier_lane(monkeypatch, loads, end=20000, fail_at=None):
             num_computed_tokens=0,
             prompt_token_ids=[0] * (end + 1),
             prefill_token_ids=None,
+            mm_features=None,
         ),
         end=end,
     )
@@ -453,11 +521,13 @@ def _tier_lane(monkeypatch, loads, end=20000, fail_at=None):
         return errors
     # One step per forward: the runtime takes turns between jobs.
     steps = sum(1 for _ in lane._run_job(job))
-    assert steps == len(forwards) - 1
+    segments = sum(1 for e in twin_log or () if e[0] == "pipelined")
+    assert steps == len(forwards) - 1 + segments
     # Peers are read concurrently on the full tier only, switched before
     # each forward.
     assert concurrent_at_forward == [sms == 80 for _, _, sms in forwards]
     assert len(concurrent) == len(forwards)
+    assert completed == [sms for _, _, sms in forwards]
     # Encoder outputs: loaded and let go of chunk by chunk, then all of them.
     per_chunk = [x for _, hi, _ in forwards for x in (("load", hi), hi)]
     assert frees == ["hold", *per_chunk, None]
@@ -485,6 +555,56 @@ def test_chunks_follow_the_tier_chosen_before_each_one(monkeypatch):
         (10240, 18432, 80),
         (18432, 20000, 80),
     ]
+
+
+def test_twin_pipeline_segments_follow_the_tier_of_the_main_paths_load(monkeypatch):
+    # The job's forwards go in pipelined segments on the tier the load
+    # gives, split as the lane runner alone splits them on that tier: the
+    # full tier's segment stops when the main path gets a request, the next
+    # one runs on the 48-SM tier, and when the main path is idle again the
+    # single forward left on the full tier runs on the lane runner alone,
+    # coming in anew after the pipelined forwards. Both runners forget the
+    # request.
+    from vllm.v1.lane import prefill
+
+    lines: list[str] = []
+    monkeypatch.setattr(prefill.logger, "info", lambda msg, *a: lines.append(msg % a))
+    log: list = []
+    forwards = _tier_lane(
+        monkeypatch, [0], twin_log=log, twin_runs=(1, 4), twin_loads=(1, 0)
+    )
+    assert log == [
+        ("pipelined", [0, 4, 8, 10], 0),
+        ("pipelined", [4, 5, 6, 7, 8], 1),
+        ("main", True),
+        ("removed", "twin"),
+        ("removed", "main"),
+    ]
+    assert forwards == [(16384, 20000, 80)]
+    assert lines[-1].endswith(
+        ", 5 forwards pipelined with the twin runner (1 stopped by a change of tier)."
+    )
+
+
+def test_a_single_forward_job_runs_on_the_lane_runner_alone(monkeypatch):
+    log: list = []
+    forwards = _tier_lane(monkeypatch, [0], end=8000, twin_log=log)
+    assert log == [("main", False), ("removed", "twin"), ("removed", "main")]
+    assert forwards == [(0, 8000, 80)]
+
+
+def test_pipelined_segments_split_as_the_lane_runner_alone():
+    from vllm.v1.lane.jobs import PIPELINE_SEGMENT
+
+    lane = object.__new__(PrefillLane)
+    # A 30K prompt in state blocks of 1632, the last one short.
+    chunks = [(1632 * k, 1632 * k + 1632) for k in range(18)] + [(29376, 30000)]
+    assert PIPELINE_SEGMENT == 4
+    assert lane._pipeline_segment(chunks, 0, 4896) == [0, 3, 6, 9, 12]
+    assert lane._pipeline_segment(chunks, 12, 4896) == [12, 15, 18, 19]
+    assert lane._pipeline_segment(chunks, 18, 4896) == [18, 19]  # one forward
+    # A restricted tier's smaller forwards.
+    assert lane._pipeline_segment(chunks, 0, 3264) == [0, 2, 4, 6, 8]
 
 
 def test_failed_chunk_names_rank_job_chunk_and_tier(monkeypatch):
@@ -603,12 +723,176 @@ def test_lane_reserve_covers_only_what_profiling_did_not(
     lane._post_kv_placeholder = torch.empty(1)
     lane.scope = SimpleNamespace(reserved_bytes=lambda: 0)
     lane.runtime = SimpleNamespace(
-        call=lambda fn: (kept * MiB, peak * MiB), serve=lambda: None
+        call=lambda fn: (kept * MiB, peak * MiB, [peak * MiB]), serve=lambda: None
     )
     shut = []
     lane.shutdown = lambda: shut.append(True)
     assert lane.finish_setup() is ready
     assert shut == ([] if ready else [True])
+
+
+MiB_ = 1 << 20
+
+
+@pytest.mark.parametrize(
+    "pools, twin, graphs, kept, least",
+    [
+        # 64 + 664 MiB of pools fits the 728 MiB set aside.
+        (664, 0, 0, 64 * MiB_, None),
+        # Over the 64 MiB given, under the 728 MiB total: the pools' share is
+        # not free for it.
+        (664, 0, 0, 400 * MiB_, 400),
+        # Nor is the twin's reserve: one MiB over the 64 given.
+        (0, 332, 0, 65 * MiB_, 65),
+        # The graphs' share is (they are in ``kept``); the suggestion rounds
+        # the need up and takes the graphs off.
+        (0, 0, 100, 164 * MiB_, None),
+        (0, 0, 100, 164 * MiB_ + 1, 65),
+    ],
+)
+def test_lane_reserve_check_leaves_out_the_tiers_pools_and_the_twin(
+    monkeypatch, pools, twin, graphs, kept, least
+):
+    from vllm.v1.lane import prefill
+
+    MiB = 1 << 20
+    monkeypatch.setattr(torch.accelerator, "get_memory_info", lambda d: (4096 * MiB, 0))
+    monkeypatch.setattr(torch.accelerator, "memory_reserved", lambda d: 0)
+    monkeypatch.setattr(torch.accelerator, "memory_allocated", lambda d: 0)
+    monkeypatch.setattr(prefill, "_any_rank", lambda flag: flag)
+    monkeypatch.setattr(prefill, "_max_rank", lambda value: value)
+    reasons: list[str] = []
+    monkeypatch.setattr(
+        prefill, "_turn_off", lambda config, reason, fix="": reasons.append(reason)
+    )
+    lane = object.__new__(PrefillLane)
+    lane.tiers = []
+    lane._comm_timer = None
+    lane.main = SimpleNamespace(
+        device=torch.device("cpu"), host_history=None, vllm_config=_lane_on()
+    )
+    lane.tier_pools_mib = pools
+    lane.twin_reserve_mib = twin
+    lane.graphs_mib = graphs
+    lane.post_kv_reserve = 64 + pools + twin + graphs
+    lane.activation_peak = 664 * MiB
+    lane.main_headroom = 0
+    lane.prebuilt_bytes = 0
+    lane.hang_timeout_s = 0
+    lane.comm_timing = False
+    lane._post_kv_placeholder = torch.empty(1)
+    lane.scope = SimpleNamespace(reserved_bytes=lambda: 0)
+    lane.runtime = SimpleNamespace(
+        call=lambda fn: (kept, 664 * MiB, [664 * MiB]), serve=lambda: None
+    )
+    shut = []
+    lane.shutdown = lambda: shut.append(True)
+    assert lane.finish_setup() is (least is None)
+    assert shut == ([] if least is None else [True])
+    if least is not None:
+        assert f"post_kv_reserve_mib to at least {least} to" in reasons[0]
+
+
+def _lane_after_kv(monkeypatch, reserve_mib, peaks, graphs_mib=0):
+    """A lane at finish_setup: 503 MiB set aside for the restricted tiers'
+    pools and ``graphs_mib`` for CUDA graphs beside ``reserve_mib``, a 700
+    MiB profiled peak, and the post-KV warm-ups' per-tier ``peaks`` (bytes).
+    Returns it and the warnings it logs."""
+    from vllm.v1.lane import prefill
+
+    MiB = 1 << 20
+    monkeypatch.setattr(torch.accelerator, "get_memory_info", lambda d: (4096 * MiB, 0))
+    monkeypatch.setattr(torch.accelerator, "memory_reserved", lambda d: 0)
+    monkeypatch.setattr(torch.accelerator, "memory_allocated", lambda d: 0)
+    monkeypatch.setattr(prefill, "_any_rank", lambda flag: flag)
+    monkeypatch.setattr(prefill, "_max_rank", lambda value: value)
+    warnings: list[tuple] = []
+    monkeypatch.setattr(
+        prefill,
+        "logger",
+        SimpleNamespace(info=lambda *a: None, warning=lambda *a: warnings.append(a)),
+    )
+    lane = object.__new__(PrefillLane)
+    lane.tiers = []
+    lane._comm_timer = None
+    lane.main = SimpleNamespace(
+        device=torch.device("cpu"), host_history=None, vllm_config=_lane_on()
+    )
+    lane.tier_pools_mib = 503
+    lane.twin_reserve_mib = 0
+    lane.graphs_mib = graphs_mib
+    lane.post_kv_reserve = reserve_mib + 503 + graphs_mib
+    lane.activation_peak = 700 * MiB
+    lane.main_headroom = 0
+    lane.prebuilt_bytes = 0
+    lane.hang_timeout_s = 0
+    lane.comm_timing = False
+    lane._post_kv_placeholder = torch.empty(1)
+    lane.scope = SimpleNamespace(reserved_bytes=lambda: 0)
+    lane.runtime = SimpleNamespace(
+        call=lambda fn: (0, max(peaks), peaks), serve=lambda: None
+    )
+    lane.shutdown = lambda: None
+    return lane, warnings
+
+
+@pytest.mark.parametrize(
+    "reserve_mib, tier_peaks_mib, least",
+    [
+        # The profiled estimate held: the smaller pool fits the 503 MiB.
+        (64, [664, 503], None),
+        # With attention, at every chunk size (QFN: 664 MiB at runtime): 161
+        # MiB over, more than the 64 MiB given.
+        (64, [664, 664], 161),
+        # The given reserve covers it.
+        (512, [664, 664], None),
+        # The largest pool is the one profiling left free, whichever tier's.
+        (64, [400, 700], None),
+        # 100 MiB beyond the profiled peak on top of the pools' 161.
+        (200, [800, 664], 261),
+    ],
+)
+def test_tiers_pools_measured_after_the_kv_cache_are_compared_with_the_reserve(
+    monkeypatch, reserve_mib, tier_peaks_mib, least
+):
+    peaks = [n * MiB_ for n in tier_peaks_mib]
+    lane, warnings = _lane_after_kv(monkeypatch, reserve_mib, peaks)
+    # Said, not enforced: the lane stays on either way.
+    assert lane.finish_setup()
+    if least is None:
+        assert warnings == []
+        return
+    ((_, pools, share, got),) = warnings
+    # Two tiers: the pool beyond the largest is the smaller one.
+    assert (pools, share, got) == (min(tier_peaks_mib), 503, least)
+    # With the suggested reserve the same start-up says nothing.
+    lane, warnings = _lane_after_kv(monkeypatch, least, peaks)
+    assert lane.finish_setup()
+    assert warnings == []
+
+
+@pytest.mark.parametrize(
+    "peaks, pools_mib",
+    [
+        # 164 MiB beyond the profiled peak fit the 64 MiB given and the 100
+        # MiB of graphs exactly; the pools are one byte over their 503 MiB
+        # share.
+        ([(700 + 164) * MiB_, 503 * MiB_ + 1], 504),
+        # 512 bytes short of 164 MiB beyond the peak and 1 MiB and 512 bytes
+        # over the share: 165 MiB together, 166 rounded one by one.
+        ([(700 + 164) * MiB_ - 512, 504 * MiB_ + 512], 505),
+    ],
+)
+def test_tiers_pools_suggestion_rounds_the_bytes_once_and_leaves_out_graphs(
+    monkeypatch, peaks, pools_mib
+):
+    lane, warnings = _lane_after_kv(monkeypatch, 64, peaks, graphs_mib=100)
+    assert lane.finish_setup()
+    ((_, pools, share, least),) = warnings
+    assert (pools, share, least) == (pools_mib, 503, 65)
+    lane, warnings = _lane_after_kv(monkeypatch, 65, peaks, graphs_mib=100)
+    assert lane.finish_setup()
+    assert warnings == []
 
 
 @pytest.mark.parametrize("prebuilt_mib, ready", [(0, False), (200, True)])
@@ -641,7 +925,7 @@ def test_fixed_kv_check_leaves_out_what_was_built_before_the_kv_cache(
     lane.comm_timing = False
     lane._post_kv_placeholder = torch.empty(1)
     lane.scope = SimpleNamespace(reserved_bytes=lambda: 0)
-    lane.runtime = SimpleNamespace(call=lambda fn: (0, 0), serve=lambda: None)
+    lane.runtime = SimpleNamespace(call=lambda fn: (0, 0, [0]), serve=lambda: None)
     shut = []
     lane.shutdown = lambda: shut.append(True)
     assert lane.finish_setup() is ready
@@ -696,6 +980,7 @@ def test_restricted_tiers_warm_up_every_planned_chunk_size(monkeypatch, full_sms
         graph_sizes=frozenset(),
         init_kv_cache_from_main=lambda n: None,
         warmup=warmup,
+        _warmup_chunk=warmup,
     )
     lane.runtime = SimpleNamespace(call=lambda fn: fn(), serve=lambda: None)
     assert lane.finish_setup()
@@ -775,6 +1060,7 @@ def test_restricted_tiers_run_before_the_kv_cache_with_a_given_reserve(
             prefill_lane_config=SimpleNamespace(
                 hang_timeout_s=0,
                 comm_timing=False,
+                twin_pipeline=False,
                 post_kv_reserve_mib=reserve,
                 cuda_graphs=False,
                 multimodal=False,
@@ -799,18 +1085,113 @@ def test_restricted_tiers_run_before_the_kv_cache_with_a_given_reserve(
             (tiers[2].stream, 4096),
         ]
         assert lane.activation_peak == 900 * MiB
-        assert lane.post_kv_reserve == 256
+        # Profiling left one tier's peak free; each tier's stream keeps its
+        # own pool, so the other two (800 and 900 MiB) come on top.
+        assert lane.tier_pools_mib == 1700
+        assert lane.post_kv_reserve == 256 + 1700
     else:
         assert warmups == [(8192, True)]
         # The restricted tiers' streams get theirs after the KV cache.
         assert reserves == [("full", 8192)]
         assert lane.activation_peak == 800 * MiB
+        assert lane.tier_pools_mib == 0
         # With a fixed KV cache size the given value is no less than the
         # estimate: the restricted tiers first run after the KV cache there.
         assert lane.post_kv_reserve == 600
     # Streams that ran stay until the process exits.
     lane._release_restricted_tiers()
     assert released == ([] if ran else [48, 24])
+
+
+@pytest.mark.parametrize(
+    "multimodal, given, reserve",
+    [
+        # Three tiers: half the 810 MiB peak each.
+        (False, None, 1215),
+        # The twin runs text-only jobs: the encoder's share of the peak is
+        # not set aside for it.
+        (True, None, 1215),
+        # A given value as given, 0 included.
+        (False, 100, 100),
+        (False, 0, 0),
+    ],
+)
+def test_twin_reserve_default_covers_every_tiers_text_only_peak(
+    monkeypatch, multimodal, given, reserve
+):
+    import vllm.distributed.device_communicators.peer_copy as peer_copy
+    import vllm.v1.worker.workspace as ws
+    from vllm.v1.lane import prefill
+
+    MiB = 1 << 20
+    monkeypatch.setattr(ws, "WorkspaceManager", lambda *a, **k: None)
+    monkeypatch.setattr(
+        prefill,
+        "LaneRuntime",
+        lambda *a, **k: SimpleNamespace(call=lambda fn, *args: fn(*args)),
+    )
+    monkeypatch.setattr(prefill, "lane_takes_multimodal", lambda config: multimodal)
+    monkeypatch.setattr(prefill, "_twin_off_reason", lambda main, sizes: None)
+
+    class _Twin:
+        def __init__(self, scope, workspace):
+            self.scope = scope
+
+        def call(self, fn, *args):
+            return fn(*args)
+
+    monkeypatch.setattr(prefill, "_TwinThread", _Twin)
+    monkeypatch.setattr(peer_copy, "_own_streams", lambda device, n: ["comm"] * n)
+    monkeypatch.setattr(torch, "empty", lambda *a, **k: "held")
+    monkeypatch.setattr(torch.accelerator, "memory_allocated", lambda d: 0)
+    monkeypatch.setattr(torch.cuda, "stream", lambda s: contextlib.nullcontext())
+    runner = SimpleNamespace(
+        reserve_buffers=lambda n: None,
+        warmup=lambda n, profile: (800 if n == 8192 else 810) * MiB,
+        state_block_size=1072,
+        encoder_peak=lambda: (2000 * MiB, 137 * MiB),
+        model_state=SimpleNamespace(encoder_runner=SimpleNamespace(host_staging=None)),
+        held_encoder_rows=lambda chunk, n: 6000 * n,
+    )
+    monkeypatch.setattr(
+        prefill, "PrefillLaneRunner", lambda main, sizes=(), lender=None: runner
+    )
+    main = SimpleNamespace(
+        device=torch.device("cpu"),
+        supports_mm_inputs=True,
+        model_config=SimpleNamespace(
+            multimodal_config=SimpleNamespace(skip_mm_profiling=False),
+            dtype=torch.float16,
+            get_inputs_embeds_size=lambda: 2048,
+        ),
+        vllm_config=SimpleNamespace(
+            prefill_lane_config=SimpleNamespace(
+                hang_timeout_s=0,
+                comm_timing=False,
+                twin_pipeline=True,
+                twin_reserve_mib=given,
+                post_kv_reserve_mib=64,
+                cuda_graphs=False,
+                multimodal=multimodal,
+                multimodal_max_jobs=1,
+            ),
+            cache_config=SimpleNamespace(kv_cache_memory_bytes=0),
+            is_ec_consumer_only=False,
+        ),
+    )
+    tiers = [
+        SimpleNamespace(
+            sms=sms, stream=_FakeStream(), release=lambda: None, new_stream=list
+        )
+        for sms in (80, 48, 24)
+    ]
+
+    lane = PrefillLane(main, tiers, (4096, 8192))
+
+    assert lane.twin is not None
+    # The encoder raises the lane's peak above the text-only 810 MiB.
+    assert (lane.activation_peak > 810 * MiB) is multimodal
+    assert lane.twin_reserve_mib == reserve
 
 
 @pytest.mark.parametrize("jobs", [1, 2])
@@ -832,10 +1213,11 @@ def test_lane_instance_encoder_peak_holds_no_handover(monkeypatch, jobs):
     monkeypatch.setattr(prefill, "lane_takes_multimodal", lambda config: True)
     monkeypatch.setattr(torch, "empty", lambda *a, **k: "held")
     monkeypatch.setattr(torch.accelerator, "memory_allocated", lambda d: 0)
+    monkeypatch.setattr(torch.cuda, "stream", lambda s: contextlib.nullcontext())
     held_rows = 6000
     runner = SimpleNamespace(
         reserve_buffers=lambda n: None,
-        warmup=lambda num_tokens, profile: 800 * MiB,
+        warmup=lambda n, profile: (800 if n == 8192 else 810) * MiB,
         state_block_size=1072,
         # A 605 MiB encoder run of which 137 MiB are its outputs.
         encoder_peak=lambda: (605 * MiB, 137 * MiB),
@@ -859,7 +1241,8 @@ def test_lane_instance_encoder_peak_holds_no_handover(monkeypatch, jobs):
             prefill_lane_config=SimpleNamespace(
                 hang_timeout_s=0,
                 comm_timing=False,
-                post_kv_reserve_mib=None,
+                twin_pipeline=False,
+                post_kv_reserve_mib=64,
                 cuda_graphs=False,
                 multimodal=True,
                 multimodal_max_jobs=jobs,
@@ -868,12 +1251,17 @@ def test_lane_instance_encoder_peak_holds_no_handover(monkeypatch, jobs):
             is_ec_consumer_only=False,
         ),
     )
-    tiers = [SimpleNamespace(sms=80, stream=_FakeStream(), release=lambda: None)]
+    tiers = [
+        SimpleNamespace(sms=sms, stream=_FakeStream(), release=lambda: None)
+        for sms in (80, 48)
+    ]
 
     lane = PrefillLane(main, tiers, (4096, 8192))
 
     assert lane.encoder_peak_bytes == 605 * MiB
-    assert lane.activation_peak == 800 * MiB + jobs * held_rows * embeds * 2
+    # The outputs coexist with either tier, including the larger peak.
+    assert lane._encoder_overlap == jobs * held_rows * embeds * 2
+    assert lane.activation_peak == 810 * MiB + lane._encoder_overlap
 
 
 def test_kv_only_draft_reserves_only_its_top_k_buffers(monkeypatch):
@@ -997,6 +1385,7 @@ def test_qsa_layer_reserves_the_readers_of_its_lane_prefill(
     layer.sm70_qsa_prefill_page4 = False
     layer.sm70_qsa_tuning = qsa_layer.sm70_qsa_tuning()
     layer._qsa_host_passes = host_passes
+    layer._qsa_unflagged_rows = 48
     layer.kv_cache_dtype = "int8"
     layer.num_heads = 8
     layer.indexer = SimpleNamespace(token_topk=2048, compress_ratio=4)
@@ -1018,8 +1407,7 @@ def test_qsa_layer_reserves_the_readers_of_its_lane_prefill(
         (8, "int8", False, [(16384, 4)]),
         (8, "fp8_e4m3_per_token_head", False, []),
         (12, "int8", False, [(8192, 12)]),
-        # DCP: the gathered heads; an H8 prefill takes the row reader.
-        (12, "int8", True, [(8192, 12)]),
+        # DCP: an H8 prefill takes the row reader (H12: the test below).
         (8, "int8", True, []),
         # A KV cache without a native INT8 reader.
         (8, "auto", False, []),
@@ -1041,7 +1429,53 @@ def test_qsa_prefill_reserve_follows_the_reader_routes(
         lambda rows, h, out_dtype, device: seen.append((rows, h)),
     )
     qsa_ops.reserve_qsa_prefill_workspaces(
-        8192, heads, codec, torch.float16, torch.device("cpu"), dcp=dcp
+        8192,
+        heads,
+        codec,
+        torch.float16,
+        torch.device("cpu"),
+        dcp=dcp,
+        unflagged_rows=48,
+    )
+    assert seen == reads
+
+
+@pytest.mark.parametrize(
+    "codec, sm70, unflagged_rows, reads",
+    [
+        # INT8 on SM70: flagged prefill batches take native_rows; only a
+        # decode step or a capture would take native_grouped, under 256 rows.
+        ("int8", True, 48, []),
+        # Captured or decode batches of 256 rows and more do take it.
+        ("int8", True, 512, [(512, 12)]),
+        # E4M3 per token and head, or another device, have no rows reader.
+        ("fp8_per_token_head", True, 48, [(8192, 12)]),
+        ("int8", False, 48, [(8192, 12)]),
+    ],
+)
+def test_dcp_grouped_reserve_leaves_out_what_the_rows_reader_reads(
+    monkeypatch, codec, sm70, unflagged_rows, reads
+):
+    from vllm.models.qwen4_exp.nvidia.ops import qsa as qsa_ops
+    from vllm.models.qwen4_exp.nvidia.ops import qsa_int8
+
+    monkeypatch.setattr(
+        qsa_int8.current_platform, "is_device_capability", lambda c: sm70 and c == 70
+    )
+    seen: list[tuple[int, int]] = []
+    monkeypatch.setattr(
+        qsa_int8,
+        "_reserve_native_grouped",
+        lambda rows, h, out_dtype, device: seen.append((rows, h)),
+    )
+    qsa_ops.reserve_qsa_prefill_workspaces(
+        8192,
+        12,
+        codec,
+        torch.float16,
+        torch.device("cpu"),
+        dcp=True,
+        unflagged_rows=unflagged_rows,
     )
     assert seen == reads
 
@@ -1086,7 +1520,13 @@ def test_fp16_prefill_reserve_plans_the_grouped_reader(
     # FP16 takes no INT8 scratch.
     monkeypatch.setattr(qsa_int8, "_reserve_native_grouped", None)
     qsa_ops.reserve_qsa_prefill_workspaces(
-        rows, heads, codec, torch.float32, torch.device("cpu"), dcp=dcp
+        rows,
+        heads,
+        codec,
+        torch.float32,
+        torch.device("cpu"),
+        dcp=dcp,
+        unflagged_rows=48,
     )
     assert seen == plans
 
@@ -1182,7 +1622,7 @@ def test_lane_precheck_counts_peak_and_main_headroom(
     lane._post_kv_placeholder = torch.empty(1)
     lane.scope = SimpleNamespace(reserved_bytes=lambda: 0)
     lane.runtime = SimpleNamespace(
-        call=lambda fn: (100 * MiB, 800 * MiB), serve=lambda: None
+        call=lambda fn: (100 * MiB, 800 * MiB, [800 * MiB]), serve=lambda: None
     )
     shut = []
     lane.shutdown = lambda: shut.append(True)
@@ -1267,6 +1707,306 @@ def test_lane_watchdog_exits_on_a_hung_chunk(monkeypatch):
     assert e.value.args == (70,)
 
 
+def test_lane_watchdog_watches_the_twin_threads_forward(monkeypatch):
+    # A pipelined segment has a forward on each lane thread: the one that
+    # started first is the one the watchdog times.
+    import time
+
+    from vllm.v1.lane import prefill
+
+    def exit_(code):
+        raise _Exited(code)
+
+    monkeypatch.setattr(prefill.os, "_exit", exit_)
+    monkeypatch.setattr(prefill.faulthandler, "dump_traceback", lambda **kw: None)
+    lines: list[str] = []
+    monkeypatch.setattr(
+        prefill.logger, "critical", lambda msg, *a: lines.append(msg % a)
+    )
+    lane = _watchdog_lane((time.monotonic(), 3, 4096, 6144, 0, 0))
+    lane._twin_in_flight = (time.monotonic() - 10.0, 3, 6144, 8192, 0, 0)
+    with pytest.raises(_Exited):
+        lane._watch_hangs(0.04)
+    assert "chunk [6144, 8192)" in lines[0]
+
+
+_ABORTED = "'tp_lane:0': peer-copy group was aborted"
+
+
+@pytest.mark.parametrize(
+    "first, first_error, then, raised",
+    [
+        # The twin's forward fails and aborts the lane's collectives; the lane
+        # thread, inside a collective, then fails with the aborted group's
+        # error: the segment raises the twin's error.
+        (1, ValueError("the forward failed"), PeerCopyError(_ABORTED), "first"),
+        # The other way round; the twin, waiting for the baton, is woken.
+        (0, ValueError("the forward failed"), PipelineAborted("woken"), "first"),
+        # Shutdown aborts the group under the twin's collective, then the lane
+        # thread's own forward fails: its error is the one to report.
+        (1, PeerCopyError(_ABORTED), RuntimeError("CUDA out of memory"), "then"),
+        (0, PeerCopyError(_ABORTED), RuntimeError("CUDA out of memory"), "then"),
+        # Two errors of their own: the first is kept.
+        (1, ValueError("the forward failed"), RuntimeError("another"), "first"),
+        # Shutdown, the other thread woken: the abort is raised.
+        (1, PeerCopyError(_ABORTED), PipelineAborted("woken"), "first"),
+        # Either runner out of memory, the other then failing in the aborted
+        # group; and an abort, then an out-of-memory error of its own.
+        (0, torch.OutOfMemoryError("oom"), PeerCopyError(_ABORTED), "first"),
+        (1, torch.OutOfMemoryError("oom"), PipelineAborted("woken"), "first"),
+        (0, PeerCopyError(_ABORTED), torch.OutOfMemoryError("oom"), "then"),
+        (1, PeerCopyError(_ABORTED), torch.OutOfMemoryError("oom"), "then"),
+    ],
+)
+@pytest.mark.parametrize("tier", [0, 1])
+@pytest.mark.parametrize("sync_fails", [False, True])
+def test_a_pipelined_segment_raises_the_first_failure(
+    monkeypatch, first, first_error, then, raised, tier, sync_fails
+):
+    from concurrent.futures import Future
+
+    from vllm.v1.lane import pipeline as lp
+
+    monkeypatch.setattr(
+        ps, "get_tp_group", lambda: SimpleNamespace(device_communicator=None)
+    )
+    monkeypatch.setattr(ps, "set_tp_lane_concurrent", lambda on: None)
+    monkeypatch.setattr(torch.cuda, "stream", lambda s: contextlib.nullcontext())
+    lane = _watchdog_lane(None)
+    lane.runner = SimpleNamespace(
+        enter_job=lambda *a: None, host_history=None, full_tier_mode=None
+    )
+
+    class Stream:
+        def __init__(self):
+            self.synced = 0
+
+        def wait_stream(self, other):
+            pass
+
+        def synchronize(self):
+            self.synced += 1
+            if sync_fails:
+                raise RuntimeError("CUDA error: an illegal memory access")
+
+    compute, comm = [Stream(), Stream()], [Stream(), Stream()]
+    lane.twin_runner, lane.pipeline_streams = SimpleNamespace(), comm
+    lane.tiers = [SimpleNamespace(sms=80, stream=compute[0])]
+    lane.tiers.append(SimpleNamespace(sms=48, stream=compute[1]))
+    lane.scope = SimpleNamespace(stream=compute[0])
+    seen = []
+
+    def seat(runner, s, baton, job, spans, stream, stop, tier):
+        seen.append(stream)
+        with baton.seat(s):
+            if s == first:
+                raise first_error
+            deadline = time.monotonic() + 10
+            while baton.first_error is None:
+                assert time.monotonic() < deadline
+                time.sleep(1e-3)
+            raise then
+
+    def start(fn, *args):
+        fut: Future = Future()
+
+        def run():
+            try:
+                fut.set_result(fn(*args))
+            except BaseException as e:  # noqa: BLE001
+                fut.set_exception(e)
+
+        threading.Thread(target=run).start()
+        return fut
+
+    lane._pipeline_seat = seat
+    lane.twin = SimpleNamespace(start=start)
+    job = SimpleNamespace(job_id=3, host_hot_ids=None)
+    with pytest.raises(BaseException) as info:
+        lane._pipelined(job, [(0, 4896), (4896, 9792)], [0, 1, 2], tier)
+    assert info.value is (first_error if raised == "first" else then)
+    assert not lp.active
+    # Both runners queued on the tier's stream; before the failure is raised
+    # its compute and collective streams are synchronized, the other tier's
+    # left alone (the runtime synchronizes the full tier's).
+    assert seen == [compute[tier]] * 2
+    assert [compute[tier].synced, comm[tier].synced] == [1, 1]
+    assert [compute[1 - tier].synced, comm[1 - tier].synced] == [0, 0]
+
+
+class _SyncedStream:
+    """A stream that counts its synchronizations (and may fail them)."""
+
+    def __init__(self, fails=False):
+        self.synced = 0
+        self.fails = fails
+
+    def wait_stream(self, other):
+        pass
+
+    def wait_event(self, event):
+        pass
+
+    def synchronize(self):
+        self.synced += 1
+        if self.fails:
+            raise RuntimeError("CUDA error: an illegal memory access")
+
+
+@pytest.mark.parametrize("tier", [0, 1])
+def test_a_segment_that_fails_entering_the_job_is_synchronized_and_reported(
+    monkeypatch, tier
+):
+    # The segment's first work on the tier's stream (enter_job: the Host KV
+    # hot map) fails before the runners start: the tier's streams are
+    # synchronized before the job is reported failed, the lane thread goes
+    # on, and the error is the original one.
+    from vllm.v1.lane import pipeline as lp
+
+    monkeypatch.setattr(ps, "set_tp_lane_concurrent", lambda on: None)
+    monkeypatch.setattr(torch.cuda, "stream", lambda s: contextlib.nullcontext())
+    oom = torch.OutOfMemoryError("hot map block IDs")
+
+    def enter_job(*args):
+        raise oom
+
+    lane = _watchdog_lane(None)
+    lane.runner = SimpleNamespace(
+        enter_job=enter_job, host_history=None, full_tier_mode=None
+    )
+    compute, comm = (
+        [_SyncedStream(), _SyncedStream()],
+        [_SyncedStream(), _SyncedStream()],
+    )
+    lane.twin_runner, lane.pipeline_streams = SimpleNamespace(), comm
+    lane.tiers = [SimpleNamespace(sms=80, stream=compute[0])]
+    lane.tiers.append(SimpleNamespace(sms=48, stream=compute[1]))
+    lane.scope = SimpleNamespace(stream=compute[0])
+    lane.twin = SimpleNamespace(start=lambda *a: pytest.fail("twin started"))
+    job = SimpleNamespace(job_id=3, host_hot_ids=None)
+    seen: dict[str, Any] = {}
+
+    def run():
+        try:
+            lane._pipelined(job, [(0, 4896), (4896, 9792)], [0, 1, 2], tier)
+        except BaseException as e:
+            seen["error"] = e
+            raise
+        yield
+
+    rt = _runtime()
+
+    def completed():
+        seen.setdefault("synced", [compute[tier].synced, comm[tier].synced])
+
+    rt.on_completion = completed
+    rt.submit(3, run)
+    report = _wait_all(rt, 1)
+    alive = rt._thread.is_alive()
+    rt.shutdown()
+    assert report.failed == {3} and alive
+    assert seen["error"] is oom and not lp.active
+    assert seen["synced"] == [1, 1]
+    assert [compute[1 - tier].synced, comm[1 - tier].synced] == [0, 0]
+
+
+# The exit stub ends the lane thread with SystemExit, as os._exit ends it.
+@pytest.mark.filterwarnings("ignore::pytest.PytestUnhandledThreadExceptionWarning")
+@pytest.mark.parametrize("completion_fails", [False, True])
+@pytest.mark.parametrize("job_fails", [True, False])
+def test_a_cuda_error_that_outlives_a_job_exits_the_worker(
+    monkeypatch, caplog_vllm, job_fails, completion_fails
+):
+    # The runtime's synchronize after a job fails too (an illegal address
+    # stays): the job is reported failed, with its own error logged, and only
+    # then the worker exits, instead of leaving the lane thread gone and jobs
+    # waiting. Also when reporting it fails (the report pipe is closed).
+    from vllm.v1.lane import runtime as lr
+
+    events: list[tuple[str, int]] = []
+    exited = threading.Event()
+
+    def exit_(code):
+        events.append(("exit", code))
+        exited.set()
+        raise SystemExit(code)  # os._exit does not return
+
+    monkeypatch.setattr(lr.os, "_exit", exit_)
+    monkeypatch.setattr(
+        torch.cuda, "Event", lambda: SimpleNamespace(record=lambda: None)
+    )
+    rt = _runtime()
+    rt.stream = _SyncedStream(fails=True)
+
+    def completed():
+        events.append(("completion", rt._num_pending))
+        if completion_fails:
+            raise BrokenPipeError("the report pipe is closed")
+
+    rt.on_completion = completed
+
+    def run():
+        if job_fails:
+            raise torch.OutOfMemoryError("the job's own")
+        yield from ()
+
+    rt.submit(1, run)
+    # Bounded: before the fix the lane thread died here and nothing reported.
+    report = rt.take_report(wait_s=10.0)
+    assert exited.wait(10)
+    rt.stream = None
+    rt.shutdown()
+    assert report.failed == {1} and not report.finished
+    assert events == [("completion", 0), ("exit", 70)]
+    assert ("the job's own" in caplog_vllm.text) == job_fails
+    assert "Exiting this worker" in caplog_vllm.text
+    assert "illegal memory access" in caplog_vllm.text
+
+
+def test_lane_watchdog_times_each_pipelined_forward_from_its_start(monkeypatch):
+    # Forward 0 (lane thread) runs 0-65 s, forward 1 (twin thread) from 65 s.
+    # At 125 s the lane thread waits to run forward 2: forward 1 has run 60 s,
+    # under a 120 s limit, and forward 0's record is gone.
+    import contextlib
+
+    from vllm.v1.lane import prefill
+
+    clock = [0.0]
+    monkeypatch.setattr(prefill.time, "monotonic", lambda: clock[0])
+    exits: list[int] = []
+    monkeypatch.setattr(prefill.os, "_exit", exits.append)
+    monkeypatch.setattr(prefill.faulthandler, "dump_traceback", lambda **kw: None)
+    lane = _watchdog_lane(None)
+    lane.tiers = [SimpleNamespace(sms=80), SimpleNamespace(sms=48)]
+    lane.main_load = 0
+    lane._agree_max = lambda value: value
+
+    def acquire(n):
+        if n == 2:
+            clock[0] = 125.0
+            lane._twin_in_flight = (65.0, 3, 4896, 9792, 0, 0)
+            waits = iter([False, True])
+            lane._watchdog_stop = SimpleNamespace(wait=lambda t: next(waits))
+            lane._watch_hangs(120.0)
+
+    baton = SimpleNamespace(
+        seat=lambda seat: contextlib.nullcontext(),
+        acquire=acquire,
+        round=contextlib.nullcontext,
+        end_chunk=lambda n: None,
+    )
+
+    def run_chunk(new_req, lo, hi, fresh):
+        clock[0] += 65.0
+
+    runner = SimpleNamespace(model_state=SimpleNamespace(), run_chunk=run_chunk)
+    job = SimpleNamespace(job_id=3, new_req=SimpleNamespace(num_computed_tokens=0))
+    spans = [(0, 4896), (4896, 9792), (9792, 14688)]
+    lane._pipeline_seat(runner, 0, baton, job, spans, None, [3], 0)
+    assert exits == []
+    assert lane._chunk_in_flight is None
+
+
 def test_lane_watchdog_leaves_running_chunks_alone(monkeypatch):
     import threading
     import time
@@ -1291,6 +2031,86 @@ def test_lane_watchdog_leaves_running_chunks_alone(monkeypatch):
 # -- start-up checks --------------------------------------------------------
 
 
+def _layer(holds: bool, spec: bool = True):
+    from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
+
+    class Layer(torch.nn.Module, AttentionLayerBase):
+        lane_enter_layer = holds
+
+        def get_attn_backend(self):
+            raise NotImplementedError
+
+        def get_kv_cache_spec(self, vllm_config):
+            return object() if spec else None
+
+    return Layer()
+
+
+def _qsa_layer():
+    """A Qwen4Exp QSA layer's module tree, of the real classes: the layer, its
+    indexer and the indexer's two caches (attention layers with a KV spec)."""
+    from vllm.models.qwen4_exp.common.qsa_cache import (
+        QSACompressedKeyCache,
+        QSAKeyStateCache,
+    )
+    from vllm.models.qwen4_exp.nvidia.indexer_qsa import QSAIndexer
+    from vllm.models.qwen4_exp.nvidia.qsa import Qwen4ExpQSAAttention
+
+    def bare(cls):
+        module = object.__new__(cls)
+        torch.nn.Module.__init__(module)
+        return module
+
+    layer, indexer = bare(Qwen4ExpQSAAttention), bare(QSAIndexer)
+    indexer.raw_key_cache = bare(QSAKeyStateCache)
+    indexer.compressed_key_cache = bare(QSACompressedKeyCache)
+    layer.indexer = indexer
+    return layer
+
+
+@pytest.mark.parametrize(
+    "case, reason",
+    [
+        ("supported", None),
+        ("qsa", None),
+        ("graphs", "the lane captures CUDA graphs"),
+        ("reserved_sms", "main_reserved_sms"),
+        ("nccl", "the lane's TP collectives are not peer-copy ones"),
+        ("other_attention", "Layer layers do not hold a pipelined forward back"),
+    ],
+)
+def test_twin_off_reasons(monkeypatch, case, reason):
+    from vllm.distributed.device_communicators.peer_copy import (
+        PeerCopyCommunicator,
+    )
+    from vllm.v1.lane import prefill
+
+    comm = object() if case == "nccl" else object.__new__(PeerCopyCommunicator)
+    monkeypatch.setattr(
+        ps, "get_tp_group", lambda: SimpleNamespace(device_communicator=comm)
+    )
+    # Layers without a KV cache (an encoder's) do not count.
+    layers = [_qsa_layer() if case == "qsa" else _layer(True)]
+    layers.append(_layer(False, spec=False))
+    if case == "other_attention":
+        layers.append(_layer(False))
+    model = torch.nn.ModuleList(layers)
+    main = SimpleNamespace(
+        vllm_config=SimpleNamespace(
+            prefill_lane_config=SimpleNamespace(
+                main_reserved_sms=2 if case == "reserved_sms" else 0
+            ),
+            cache_config=SimpleNamespace(kv_cache_memory_bytes=None),
+            kernel_config=SimpleNamespace(
+                long_context_kv=SimpleNamespace(enabled=False)
+            ),
+        ),
+        get_model=lambda: model,
+    )
+    got = prefill._twin_off_reason(main, [4896] if case == "graphs" else [])
+    assert got == reason or (reason and got.startswith(reason))
+
+
 def _fake_main(model, enabled=True, by_default=True):
     vllm_config = SimpleNamespace(
         prefill_lane_config=SimpleNamespace(
@@ -1303,6 +2123,7 @@ def _fake_main(model, enabled=True, by_default=True):
             chunk_tokens_full=6144,
             comm_backend="nccl",
             peer_copy_staging_mib=64,
+            peer_copy_staging="device",
             peer_copy_one_step_kib=None,
             peer_copy_pairwise_min_kib=None,
             peer_copy_concurrent_min_kib=None,
@@ -1481,6 +2302,7 @@ def _stub_peer_copy_queries(
     from vllm.v1.lane import prefill
 
     monkeypatch.setattr(prefill, "_peer_access", lambda d, t: (reachable, None))
+    monkeypatch.setattr(prefill, "_raise_on_any_rank", lambda failure: None)
     monkeypatch.setattr(prefill, "_default_pairwise_min_kib", lambda nvlink: pairwise)
     monkeypatch.setattr(
         prefill, "_default_concurrent_min_kib", lambda nvlink: concurrent
@@ -1640,7 +2462,68 @@ def test_peer_copy_lane_groups_take_no_nccl_cap(monkeypatch):
     monkeypatch.setattr(parallel_state, "init_tp_lane_group", init_lane)
     with pytest.raises(Stop):
         PrefillLane.create(main, vllm_config)
-    assert calls == [(None, {"capacity_bytes": 64 << 20, "timeout_s": 20.0})]
+    assert calls == [
+        (None, {"capacity_bytes": 64 << 20, "timeout_s": 20.0, "staging": "device"})
+    ]
+
+
+@pytest.mark.parametrize(
+    "staging,reachable,expected",
+    [("host", False, "host"), ("host", True, "host"), ("device", True, "device")],
+)
+def test_peer_copy_lane_staging(monkeypatch, staging, reachable, expected):
+    # Host staging runs without peer access and never reads the peers at once.
+    from vllm.distributed import parallel_state
+
+    class Stop(Exception):
+        pass
+
+    calls: list[dict] = []
+
+    def init_lane(nccl_max_ctas=None, peer_copy=None):
+        calls.append(peer_copy)
+        raise Stop
+
+    _stub_partitions(monkeypatch, [])
+    main, vllm_config, _ = _declared_main(monkeypatch, lambda flag: flag)
+    _stub_peer_copy_queries(monkeypatch, reachable=reachable, concurrent=2048)
+    vllm_config.prefill_lane_config.comm_backend = "peer_copy"
+    vllm_config.prefill_lane_config.peer_copy_staging = staging
+    monkeypatch.setattr(parallel_state, "init_tp_lane_group", init_lane)
+    with pytest.raises(Stop):
+        PrefillLane.create(main, vllm_config)
+    assert calls[0]["staging"] == expected
+    assert ("concurrent_min_bytes" in calls[0]) == (expected == "device")
+
+
+@pytest.mark.parametrize("staging", ["host", "device"])
+def test_peer_copy_lane_setup_failure_reaches_every_rank(monkeypatch, staging):
+    # With host staging, a rank whose lane communicators fail reports before
+    # raising, so the other ranks (in other DCP groups too) raise with its
+    # reason. Device staging raises at once, as before: its ranks can fail
+    # apart, and one sitting in the report would leave the others waiting
+    # in the group's IPC exchange.
+    from vllm.distributed import parallel_state
+    from vllm.v1.lane import prefill
+
+    def init_lane(nccl_max_ctas=None, peer_copy=None):
+        raise RuntimeError("peer-copy host staging failed (rank 1: no memory)")
+
+    reported: list[str] = []
+    _stub_partitions(monkeypatch, [])
+    main, vllm_config, _ = _declared_main(monkeypatch, lambda flag: flag)
+    _stub_peer_copy_queries(monkeypatch)
+    monkeypatch.setattr(prefill, "_raise_on_any_rank", reported.append)
+    vllm_config.prefill_lane_config.comm_backend = "peer_copy"
+    vllm_config.prefill_lane_config.peer_copy_staging = staging
+    monkeypatch.setattr(parallel_state, "init_tp_lane_group", init_lane)
+    with pytest.raises(RuntimeError, match="rank 1: no memory"):
+        PrefillLane.create(main, vllm_config)
+    assert reported == (
+        ["peer-copy host staging failed (rank 1: no memory)"]
+        if staging == "host"
+        else []
+    )
 
 
 def test_lane_sets_switch_interval_and_one_step(monkeypatch):
@@ -1714,6 +2597,7 @@ def test_pcie_lane_pairs_without_custom_all_reduce(monkeypatch, nvlink, expected
     _stub_partitions(monkeypatch, [])
     main, vllm_config, _ = _declared_main(monkeypatch, lambda flag: flag)
     monkeypatch.setattr(prefill, "_peer_access", lambda d, t: (True, nvlink))
+    monkeypatch.setattr(prefill, "_raise_on_any_rank", lambda failure: None)
     tp = SimpleNamespace(device_communicator=SimpleNamespace(ca_comm=None))
     monkeypatch.setattr(parallel_state, "get_tp_group", lambda: tp)
     vllm_config.prefill_lane_config.comm_backend = "peer_copy"
@@ -1759,7 +2643,8 @@ def test_peer_copy_lane_off_without_peer_access(monkeypatch):
     reason = (
         "the GPUs have no peer-to-peer access between them (the tensor-parallel "
         "GPUs cannot all map each other's memory through CUDA IPC, which the "
-        "lane's collectives need)"
+        "lane's collectives need; the experimental "
+        '{"peer_copy_staging": "host"} works without it)'
     )
     assert warnings[-1] == f"Prefill lane disabled: {reason}"
     assert released == []
@@ -2046,30 +2931,36 @@ def test_lane_runner_takes_its_own_sp_view(monkeypatch, main_sp, has_hook, expec
     assert calls == (["lane view"] if expected else [])
 
 
+@pytest.mark.parametrize("profile", [True, False])
 @pytest.mark.parametrize(
-    "sp, tokens, chunks",
+    "sp, graphs, tokens, chunks",
     [
-        (True, 7504, [(7504, True), (7504, False)]),  # SP view, then plain
-        (True, 3216, [(3216, True)]),  # under 4096: the plain model only
-        (False, 7504, [(7504, False)]),
+        (True, False, 8192, [(8192, True), (4095, False)]),
+        (True, False, 4096, [(4096, True), (4095, False)]),
+        (True, False, 3264, [(3264, False)]),
+        (True, True, 8192, [(8192, True)]),
+        (False, False, 8192, [(8192, False)]),
     ],
 )
-def test_lane_warmup_covers_both_forward_paths(sp, tokens, chunks):
+def test_lane_warmup_covers_both_forward_paths(profile, sp, graphs, tokens, chunks):
+    from vllm.config.compilation import CUDAGraphMode
+
     runner = object.__new__(PrefillLaneRunner)
     runner._hc_sp_enabled = sp
-    seen: list[tuple[int, bool]] = []
-    # The SP view's profile peak is lower than the plain model's.
-    peaks = {(7504, True): 100, (3216, True): 50}
-    peaks[(7504, False)] = 300 if sp else 100
+    runner.compilation_config = SimpleNamespace(static_forward_context={})
+    runner.full_tier_mode = CUDAGraphMode.NONE if graphs else None
+    seen = []
 
-    def chunk(num_tokens, profile):
-        seen.append((num_tokens, runner._hc_sp_enabled))
-        return peaks[(num_tokens, runner._hc_sp_enabled)]
+    def chunk(n, is_profile):
+        assert is_profile is profile
+        threshold = runner.hc_sp_min_tokens
+        sharded = threshold is not None and n >= threshold
+        seen.append((n, sharded))
+        return n if sharded else 2 * n
 
     runner._warmup_chunk = chunk
-    assert runner.warmup(tokens, True) == max(peaks[c] for c in chunks)
+    assert runner.warmup(tokens, profile) == max(n if sh else 2 * n for n, sh in chunks)
     assert seen == chunks
-    assert runner._hc_sp_enabled is sp
 
 
 @pytest.mark.parametrize("profile", [True, False])
@@ -2112,6 +3003,37 @@ def test_lane_warmup_chunks_select_sp_before_and_after_the_kv_cache(
         skip_compiled=False,
         profile_hc_sp=kwargs["profile_hc_sp"] and kwargs["dummy_run"],
     )
+
+
+def test_mtp_projection_counts_toward_activations_but_not_graph_pool(monkeypatch):
+    from vllm.v1.lane import prefill
+
+    runner = object.__new__(PrefillLaneRunner)
+    runner.device = torch.device("cpu")
+    runner.speculator = object.__new__(prefill.EagleSpeculator)
+    calls = []
+
+    def execute(out, **kwargs):
+        runner.execute_model_state = SimpleNamespace(
+            attn_metadata=None if kwargs["skip_attn_for_dummy_run"] else {},
+            slot_mappings_by_layer=None,
+        )
+
+    def draft(n, metadata, slots, dp):
+        calls.append((n, metadata))
+
+    runner.execute_model = execute
+    runner.speculator.run_kv_only_prefill = draft
+    monkeypatch.setattr(torch.cuda, "current_stream", _FakeStream)
+    monkeypatch.setattr(torch.accelerator, "reset_peak_memory_stats", lambda d: None)
+    monkeypatch.setattr(torch.accelerator, "memory_allocated", lambda d: 50)
+    monkeypatch.setattr(torch.accelerator, "max_memory_allocated", lambda d: 100)
+    assert runner._warmup_chunk(8192, True) == 50
+    assert calls == [(8192, None)]
+    runner.graph_view_peak(8160)
+    assert calls == [(8192, None)]
+    runner.run_graphs(8160)
+    assert calls == [(8192, None), (8160, {})]
 
 
 @pytest.mark.parametrize("capture", [512, 8192])
@@ -2163,9 +3085,10 @@ def test_jobs_take_turns_one_forward_at_a_time():
     assert [k for name, k in log if name == "long"] == list(range(6))
 
 
-def _two_ranks(aborted=None):
+def _two_ranks(aborted=None, on_agree=None):
     """Two lanes whose ``agree_max`` is a MAX over both, like the lane's
-    group; it raises once ``aborted`` is set, as after a peer-copy abort."""
+    group; it raises once ``aborted`` is set, as after a peer-copy abort.
+    ``on_agree(rank, value)`` is called with each rank's result."""
     agreed: dict[int, list[int]] = {}
     lock = threading.Condition()
     calls = [0, 0]
@@ -2184,7 +3107,10 @@ def _two_ranks(aborted=None):
                         raise PeerCopyError("'tp_lane:0': peer-copy group was aborted")
                     lock.wait(0.05)
                 lock.notify_all()
-                return max(agreed[k])
+                value = max(agreed[k])
+            if on_agree is not None:
+                on_agree(rank, value)
+            return value
 
         return agree_max
 
@@ -2288,11 +3214,16 @@ def test_shutdown_fails_the_running_and_queued_jobs_on_every_rank():
     assert not queued_ran
 
 
-def test_a_rank_that_stops_before_receiving_the_voted_job_exits():
+def test_a_rank_that_stops_before_receiving_the_voted_job_exits(caplog_vllm):
     # Rank 0 has received job 2 and the ranks agreed on it, but rank 1's worker
     # shuts down before job 2 is submitted there: rank 1 must not wait for it.
-    aborted = threading.Event()
-    runtimes = _two_ranks(aborted)
+    aborted, voted = threading.Event(), threading.Event()
+
+    def on_agree(rank, value):
+        if rank == 1 and value == 2:
+            voted.set()
+
+    runtimes = _two_ranks(aborted, on_agree)
     go = threading.Event()
 
     def two_forwards():
@@ -2303,15 +3234,20 @@ def test_a_rank_that_stops_before_receiving_the_voted_job_exits():
         rt.submit(1, two_forwards)
     runtimes[0].submit(2, _whole(lambda: None))
     go.set()
-    deadline = time.monotonic() + 10
-    while runtimes[1]._received != 1 or not runtimes[1]._queue.empty():
-        assert time.monotonic() < deadline
-        time.sleep(0.01)
+    # Rank 1 has job 1 and the ranks' vote for job 2.
+    assert voted.wait(10)
     runtimes[1].shutdown(stop_jobs=aborted.set)
     runtimes[0].shutdown(stop_jobs=aborted.set)
     for rt in runtimes:
         assert not rt._thread.is_alive()
     assert runtimes[1].take_report().failed == {1}
+    # Rank 1's job 1 was stopped by its shutdown, not failed.
+    stops = [
+        r
+        for r in caplog_vllm.records
+        if "stopped before receiving job 2" in r.getMessage()
+    ]
+    assert stops and all(r.levelno == logging.INFO for r in stops)
     report = runtimes[0].take_report()
     assert report.failed | report.finished == {1, 2} and 1 in report.failed
 

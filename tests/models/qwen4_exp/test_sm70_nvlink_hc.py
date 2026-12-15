@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import os
 from itertools import combinations
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -10,7 +11,13 @@ import torch
 
 import vllm.config as config_module
 import vllm.config.vllm as vllm_config_module
-from vllm.config import SchedulerConfig, VllmConfig, set_current_vllm_config
+from vllm.config import (
+    CompilationConfig,
+    DeviceConfig,
+    SchedulerConfig,
+    VllmConfig,
+    set_current_vllm_config,
+)
 from vllm.config.kernel import KernelConfig
 from vllm.distributed.device_communicators import custom_all_reduce as car
 from vllm.distributed.device_communicators import sm70_hc_ll as hc_ll
@@ -19,11 +26,23 @@ from vllm.model_executor import parameter
 from vllm.model_executor.layers.linear import ReplicatedLinear
 from vllm.models.qwen4_exp.nvidia import hyperconnection as hc
 from vllm.models.qwen4_exp.nvidia import sm70_fp16_hc
-from vllm.platforms import sm70_interconnect
+from vllm.platforms import current_platform, sm70_interconnect
 from vllm.platforms.interface import DeviceCapability
+from vllm.triton_utils import HAS_TRITON
 
 _UUIDS = ["GPU-0", "GPU-1", "GPU-2", "GPU-3"]
 _MESH = set(combinations(range(4), 2))
+_HC_DEVICE = current_platform.dispatch_key.lower()
+
+requires_hc_device = pytest.mark.skipif(
+    _HC_DEVICE == "cuda" and not torch.cuda.is_available(),
+    reason="CUDA HC operators require a visible GPU",
+)
+requires_hc_kernels = pytest.mark.skipif(
+    _HC_DEVICE == "cpu"
+    and (not HAS_TRITON or os.environ.get("TRITON_INTERPRET") != "1"),
+    reason="CPU HC kernels require Triton with TRITON_INTERPRET=1",
+)
 
 
 class FakeNvml:
@@ -96,14 +115,17 @@ def test_async_scheduling_warns_when_hc_ll_requested(
     monkeypatch.delenv("VLLM_SM70_NVLINK_HC", raising=False)
     if hc_ll_request is not None:
         monkeypatch.setenv("VLLM_SM70_NVLINK_HC", hc_ll_request)
-    if not platform_disables_async:
-        monkeypatch.setattr(
-            car.current_platform, "check_and_update_config", lambda _: None
-        )
+
+    def update_config(config):
+        if platform_disables_async:
+            config.scheduler_config.async_scheduling = False
+
+    monkeypatch.setattr(current_platform, "check_and_update_config", update_config)
     warning_once = Mock()
     monkeypatch.setattr(vllm_config_module.logger, "warning_once", warning_once)
 
     config = VllmConfig(
+        device_config=DeviceConfig(device=torch.device(_HC_DEVICE)),
         scheduler_config=SchedulerConfig(
             max_model_len=1024,
             is_encoder_decoder=False,
@@ -249,6 +271,7 @@ def test_fc_peer_mailbox_and_hash_require_admitted_mtp(monkeypatch, method):
     config.sm70_nvlink_hc_active = True
     vllm_config = SimpleNamespace(
         model_config=None,
+        compilation_config=CompilationConfig(),
         speculative_config=SimpleNamespace(method=method),
         kernel_config=config,
     )
@@ -281,11 +304,14 @@ def test_lossless_tp4_packs_keep_checkpoint_weights():
 
 
 @pytest.mark.parametrize("rows,use_ll", [(5, True), (8, True), (40, True), (65, False)])
+@requires_hc_device
+@requires_hc_kernels
 def test_partial_is_reduced_once_with_legacy_fallback(monkeypatch, rows, use_ll):
-    residual = torch.randn((rows, 10240), dtype=torch.float16)
-    partial = torch.randn((rows, 2560), dtype=torch.float16)
-    injection = torch.zeros((rows, 4), dtype=torch.float16)
-    weight = torch.zeros(10240, dtype=torch.float16)
+    with torch.device(_HC_DEVICE):
+        residual = torch.randn((rows, 10240), dtype=torch.float16)
+        partial = torch.randn((rows, 2560), dtype=torch.float16)
+        injection = torch.zeros((rows, 4), dtype=torch.float16)
+        weight = torch.zeros(10240, dtype=torch.float16)
     eps = 1e-6
 
     def baseline(block, res, inject, w, eps, secondary=None):
@@ -317,7 +343,7 @@ def test_partial_is_reduced_once_with_legacy_fallback(monkeypatch, rows, use_ll)
 def test_mrv2_capture_rows_reach_partial_hc(monkeypatch, method, widths, expected):
     import numpy as np
 
-    from vllm.config import CompilationConfig, CUDAGraphMode
+    from vllm.config import CUDAGraphMode
     from vllm.models.qwen4_exp.nvidia import model
     from vllm.v1.attention.ops import sm70_e4m3_long
     from vllm.v1.worker.gpu import cudagraph_utils as cg
@@ -354,6 +380,11 @@ def test_mrv2_capture_rows_reach_partial_hc(monkeypatch, method, widths, expecte
         num_computed_prefill_tokens=np.full(8, 800),
         prefill_len=SimpleNamespace(np=np.full(8, 800)),
     )
+    # Route CPU tensors to the same implementation on CUDA-only dispatch builds.
+    if _HC_DEVICE != "cpu":
+        monkeypatch.setattr(
+            torch.ops.vllm, "qwen4exp_sm70_hc_ll_combine_norm", hc._hc_ll_combine_norm
+        )
     use_ll = Mock(side_effect=lambda p, r, i, w, e, s=None: (r, r))
     monkeypatch.setattr(
         hc,
@@ -406,13 +437,16 @@ def test_mrv2_capture_rows_reach_partial_hc(monkeypatch, method, widths, expecte
         assert use_ll.call_args.args[0].shape == (rows, 2560)
 
 
+@requires_hc_device
+@requires_hc_kernels
 def test_ll_projection_uses_tp_pack_with_legacy_route_intact(monkeypatch):
-    x = torch.zeros((8, 10240), dtype=torch.float16)
-    down = torch.zeros((336, 10240), dtype=torch.float16)
-    up = torch.zeros((10240, 320), dtype=torch.float16)
+    with torch.device(_HC_DEVICE):
+        x = torch.zeros((8, 10240), dtype=torch.float16)
+        down = torch.zeros((336, 10240), dtype=torch.float16)
+        up = torch.zeros((10240, 320), dtype=torch.float16)
+        output = (torch.ones((8, 2560)), torch.ones((8, 4)))
     down_pack = sm70_fp16_hc._pack_hc_batch_weight(down, "down", 0)
     up_pack = sm70_fp16_hc._pack_hc_batch_weight(up, "up", 0)
-    output = (torch.ones((8, 2560)), torch.ones((8, 4)))
     project = Mock(return_value=output)
     get_ll = Mock(return_value=SimpleNamespace(device=x.device, project=project))
     monkeypatch.setattr(sm70_fp16_hc, "get_tp_hc_ll", get_ll)
@@ -509,13 +543,20 @@ def _generic_final_mix(x, down_weight, up_weight):
 
 
 @pytest.mark.parametrize(
-    "rows,hc_sp,use_ll", [(64, False, True), (65, False, False), (4, True, False)]
+    "rows,hc_sp,use_ll",
+    [
+        (64, False, True),
+        pytest.param(65, False, False, marks=requires_hc_kernels),
+        pytest.param(4, True, False, marks=requires_hc_kernels),
+    ],
 )
+@requires_hc_device
 def test_final_mixer_uses_ll_projection(monkeypatch, rows, hc_sp, use_ll):
-    x = torch.randn((rows, 10240)).half()
-    module = _final_mixer(monkeypatch)
+    with torch.device(_HC_DEVICE):
+        x = torch.randn((rows, 10240)).half()
+        module = _final_mixer(monkeypatch)
+        project = _mock_ll(monkeypatch, rows)
     down, up = module.input_mix_weight_down, module.input_mix_weight_up
-    project = _mock_ll(monkeypatch, rows)
 
     block, injection = hc.GatedResidual._project(module, x, hc_sp=hc_sp)
     assert injection is None
@@ -533,9 +574,12 @@ def test_final_mixer_uses_ll_projection(monkeypatch, rows, hc_sp, use_ll):
     )
 
 
+@requires_hc_device
+@requires_hc_kernels
 def test_final_mixer_keeps_lora_wrapped_projection(monkeypatch):
-    x = torch.randn((4, 10240)).half()
-    module = _final_mixer(monkeypatch)
+    with torch.device(_HC_DEVICE):
+        x = torch.randn((4, 10240)).half()
+        module = _final_mixer(monkeypatch)
     base = module.input_mix_weight_up
     module.input_mix_weight_up = ReplicatedLinearWithLoRA(base)
     # Stand-in for the adapter update; the wrapper's own forward must run.

@@ -16,6 +16,7 @@ from contextlib import suppress
 from dataclasses import dataclass
 from enum import Enum, auto
 from functools import cached_property, partial
+from multiprocessing import util as mp_util
 from multiprocessing.connection import Connection
 from multiprocessing.process import BaseProcess
 from multiprocessing.synchronize import Lock as LockType
@@ -115,6 +116,7 @@ class FutureWrapper(Future):
 class MultiprocExecutor(Executor):
     supports_pp: bool = True
     _defer_worker_reap: bool = False
+    _finalizer: Callable[[], object]
 
     def __init__(self, vllm_config: VllmConfig, monitor_workers: bool = True):
         self._shutdown_lock = threading.Lock()
@@ -122,9 +124,11 @@ class MultiprocExecutor(Executor):
         super().__init__(vllm_config)
 
     def _init_executor(self) -> None:
-        # Call self.shutdown at exit to clean up
-        # and ensure workers will be terminated.
-        self._finalizer = weakref.finalize(self, self.shutdown)
+        # Shut the workers down when this process exits. In a multiprocessing
+        # child such as the engine core, atexit does not run, and the exit
+        # joins the workers, which ignore SIGTERM once ready and leave only on
+        # the death pipe: a Finalize with an exit priority runs before that join.
+        self._finalizer = mp_util.Finalize(self, self.shutdown, exitpriority=0)
         self.is_failed = False
         self.failure_callback: FailureCallback | None = None
 
@@ -172,6 +176,13 @@ class MultiprocExecutor(Executor):
         # Create workers
         context = get_mp_context()
         shared_worker_lock = context.Lock()
+        # One writer per rank. The core's input poller reads these separately
+        # from the ordered RPC response queues, including while a batch runs.
+        self.lane_readers: list[Connection] = []
+        local_lane = (
+            self.vllm_config.prefill_lane_config.enabled
+            and self.local_world_size == self.world_size
+        )
         unready_workers: list[UnreadyWorkerProcHandle] = []
         success = False
         try:
@@ -190,6 +201,12 @@ class MultiprocExecutor(Executor):
             for local_rank in range(self.local_world_size):
                 global_rank = global_start_rank + local_rank
                 is_driver_worker = self._is_driver_worker(global_rank)
+                lane_writer = None
+                if local_lane:
+                    reader, lane_writer = context.Pipe(duplex=False)
+                    self.lane_readers.append(reader)
+                    if inherited_fds is not None:
+                        inherited_fds.append(reader.fileno())
                 with cpu_omp_manager.configure_omp_envs(
                     rank=global_rank, local_rank=local_rank
                 ):
@@ -202,7 +219,10 @@ class MultiprocExecutor(Executor):
                         shared_worker_lock=shared_worker_lock,
                         is_driver_worker=is_driver_worker,
                         inherited_fds=inherited_fds,
+                        lane_writer=lane_writer,
                     )
+                if lane_writer is not None:
+                    lane_writer.close()
                 unready_workers.append(unready_worker_handle)
                 if inherited_fds is not None:
                     inherited_fds.append(unready_worker_handle.death_writer.fileno())
@@ -569,6 +589,9 @@ class MultiprocExecutor(Executor):
                         w.worker_response_mq.shutdown()
                         w.worker_response_mq = None
 
+        # A lane disabled during capacity planning never gets a poller.
+        for reader in getattr(self, "lane_readers", ()):
+            reader.close()
         if rpc_broadcast_mq := getattr(self, "rpc_broadcast_mq", None):
             rpc_broadcast_mq.shutdown()
             self.rpc_broadcast_mq = None
@@ -651,6 +674,12 @@ class WorkerProcHandle:
         )
 
 
+def _spin_for_rpc(worker: WorkerWrapperBase) -> bool:
+    # Repeated sched_yield competes with solo prefill for the GIL.
+    lane = getattr(worker, "_prefill_lane", None)
+    return lane is None or lane.main_load != 0 or not lane.runtime.has_pending
+
+
 class WorkerProc:
     """Wrapper that runs one Worker in a separate process."""
 
@@ -700,6 +729,7 @@ class WorkerProc:
         input_shm_handle: Handle,
         shared_worker_lock: LockType,
         is_driver_worker: bool,
+        lane_writer: Connection | None = None,
     ):
         self.rank = rank
         wrapper = WorkerWrapperBase(rpc_rank=local_rank, global_rank=rank)
@@ -716,6 +746,8 @@ class WorkerProc:
             "shared_worker_lock": shared_worker_lock,
         }
         wrapper.init_worker(all_kwargs)
+        if lane_writer is not None:
+            cast(Any, wrapper.worker)._lane_report_sender = lane_writer.send
         self.worker = wrapper
 
         self.setup_proc_title_and_log_prefix(
@@ -776,6 +808,7 @@ class WorkerProc:
         shared_worker_lock: LockType,
         is_driver_worker: bool,
         inherited_fds: list[int] | None = None,
+        lane_writer: Connection | None = None,
     ) -> UnreadyWorkerProcHandle:
         context = get_mp_context()
         # Ready pipe to communicate readiness from child to parent
@@ -799,6 +832,7 @@ class WorkerProc:
             "distributed_init_method": distributed_init_method,
             "input_shm_handle": input_shm_handle,
             "ready_pipe": ready_writer,
+            "lane_writer": lane_writer,
             "death_pipe": death_reader,
             "retirement_pipe": retirement_writer,
             "shared_worker_lock": shared_worker_lock,
@@ -1200,7 +1234,7 @@ class WorkerProc:
             watchdog = get_watch_dog()
             with watchdog.disable():
                 method, args, kwargs, output_rank = self.rpc_broadcast_mq.dequeue(
-                    indefinite=True
+                    indefinite=True, spin=_spin_for_rpc(self.worker)
                 )
             try:
                 if isinstance(method, str):

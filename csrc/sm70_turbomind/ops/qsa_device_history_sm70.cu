@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+#include "qsa_nvfp4_decode.cuh"
+
 #include <algorithm>
 // Direct device E4M3/FP16 history: FP16 QK operands, FP32 QK/PV,
 // probability and merge. No protected-hot ownership or staging is required.
@@ -48,6 +50,8 @@ struct Args {
   const float* k_scales;
   const float* v_scales;
   int64_t ksb, kst, vsb, vst;
+  const uint8_t* k_group_scales;
+  const uint8_t* v_group_scales;
 };
 
 __device__ __forceinline__ float fast_exp2(float x) {
@@ -555,7 +559,18 @@ __global__ __launch_bounds__(256, 3) void partial_fp8_lite(Args a) {
     a.partial[((row * NH + h) * a.splits + split) * D + t] = result[h];
 }
 
-template <int NH = H>
+__device__ __forceinline__ uint4 load_nvfp4_chunk(const unsigned char* data,
+                                                  const uint8_t* scales,
+                                                  int64_t base,
+                                                  int64_t scale_base, int dim) {
+  const auto packed =
+      __ldg(reinterpret_cast<const unsigned*>(data + base + dim / 2));
+  const half scale =
+      qsa_nvfp4::nvfp4_kv_hmma_scale(__ldg(scales + scale_base + dim / 16));
+  return qsa_nvfp4::decode_e2m1x8_u4(packed, __half2half2(scale));
+}
+
+template <int NH = H, bool NVFP4 = false>
 __global__ __launch_bounds__(256) void partial_gpu_fp16(Args a) {
   const int row = blockIdx.y, split = blockIdx.x;
   const int t = threadIdx.x, warp = t >> 5, lane = t & 31;
@@ -613,9 +628,15 @@ __global__ __launch_bounds__(256) void partial_gpu_fp16(Args a) {
       const int b = block_s[token];
       uint4 kv_val = make_uint4(0, 0, 0, 0);
       if (b >= 0) {
-        const int64_t el =
-            int64_t(b) * a.kb + int64_t(off_s[token]) * a.kt + dim;
-        kv_val = __ldg(reinterpret_cast<const uint4*>(kc + el));
+        const int64_t el = int64_t(b) * a.kb + int64_t(off_s[token]) * a.kt;
+        if constexpr (NVFP4) {
+          const int64_t scale_base =
+              int64_t(b) * a.ksb + int64_t(off_s[token]) * a.kst;
+          kv_val = load_nvfp4_chunk(a.history, a.k_group_scales, el, scale_base,
+                                    dim);
+        } else {
+          kv_val = __ldg(reinterpret_cast<const uint4*>(kc + el + dim));
+        }
       }
       *reinterpret_cast<uint4*>(&kv[token][dim]) = kv_val;
     }
@@ -627,9 +648,15 @@ __global__ __launch_bounds__(256) void partial_gpu_fp16(Args a) {
       const int b = block_s[token];
       v_raw[i] = make_uint4(0, 0, 0, 0);
       if (b >= 0) {
-        const int64_t el =
-            int64_t(b) * a.vb + int64_t(off_s[token]) * a.vt + dim;
-        v_raw[i] = __ldg(reinterpret_cast<const uint4*>(vc + el));
+        const int64_t el = int64_t(b) * a.vb + int64_t(off_s[token]) * a.vt;
+        if constexpr (NVFP4) {
+          const int64_t scale_base =
+              int64_t(b) * a.vsb + int64_t(off_s[token]) * a.vst;
+          v_raw[i] = load_nvfp4_chunk(a.paged_v, a.v_group_scales, el,
+                                      scale_base, dim);
+        } else {
+          v_raw[i] = __ldg(reinterpret_cast<const uint4*>(vc + el + dim));
+        }
       }
     }
     float acc[8] = {};
@@ -720,7 +747,7 @@ __global__ void merge_n(Args a) {
 
 // GPU-resident K/V uses the engine's block table directly. H4 and H8
 // each load the tile once for all local query heads.
-template <bool INT8_KV, int NH>
+template <bool INT8_KV, int NH, bool NVFP4 = false>
 void gpu_kv_out(torch::Tensor q, torch::Tensor k, torch::Tensor v,
                 torch::Tensor indices, torch::Tensor table,
                 torch::Tensor requests, torch::Tensor positions,
@@ -728,7 +755,8 @@ void gpu_kv_out(torch::Tensor q, torch::Tensor k, torch::Tensor v,
                 std::optional<torch::Tensor> gate, torch::Tensor partial,
                 torch::Tensor state, std::optional<torch::Tensor> k_scales,
                 std::optional<torch::Tensor> v_scales) {
-  constexpr auto kv_type = INT8_KV ? at::kChar : at::kHalf;
+  constexpr auto kv_type =
+      NVFP4 ? at::kByte : (INT8_KV ? at::kChar : at::kHalf);
   const c10::cuda::CUDAGuard guard(q.device());
   TORCH_CHECK(q.dim() == 3 && q.size(0) > 0 && q.size(1) == NH &&
               q.size(2) == D && q.scalar_type() == at::kHalf &&
@@ -736,7 +764,7 @@ void gpu_kv_out(torch::Tensor q, torch::Tensor k, torch::Tensor v,
               q.stride(1) % 8 == 0 &&
               reinterpret_cast<uintptr_t>(q.data_ptr()) % 16 == 0);
   TORCH_CHECK(
-      k.dim() == 4 && k.size(2) == 1 && k.size(3) == D &&
+      k.dim() == 4 && k.size(2) == 1 && k.size(3) == (NVFP4 ? D / 2 : D) &&
       v.sizes() == k.sizes() && k.scalar_type() == kv_type &&
       v.scalar_type() == kv_type && k.stride(3) == 1 && v.stride(3) == 1 &&
       k.stride(0) % 8 == 0 && k.stride(1) % 8 == 0 && v.stride(0) % 8 == 0 &&
@@ -752,9 +780,20 @@ void gpu_kv_out(torch::Tensor q, torch::Tensor k, torch::Tensor v,
   a.kt = k.stride(1);
   a.vb = v.stride(0);
   a.vt = v.stride(1);
-  if constexpr (INT8_KV) {
-    a.k_scales = k_scales->data_ptr<float>();
-    a.v_scales = v_scales->data_ptr<float>();
+  if constexpr (NVFP4 || INT8_KV) {
+    if constexpr (NVFP4) {
+      for (const auto* scale : {&*k_scales, &*v_scales}) {
+        TORCH_CHECK(scale->dim() == 4 && scale->size(0) == k.size(0) &&
+                    scale->size(1) == k.size(1) && scale->size(2) == 1 &&
+                    scale->size(3) == D / 16 && scale->stride(3) == 1 &&
+                    scale->scalar_type() == at::kByte);
+      }
+      a.k_group_scales = k_scales->data_ptr<uint8_t>();
+      a.v_group_scales = v_scales->data_ptr<uint8_t>();
+    } else {
+      a.k_scales = k_scales->data_ptr<float>();
+      a.v_scales = v_scales->data_ptr<float>();
+    }
     a.ksb = k_scales->stride(0);
     a.kst = k_scales->stride(1);
     a.vsb = v_scales->stride(0);
@@ -795,7 +834,7 @@ void gpu_kv_out(torch::Tensor q, torch::Tensor k, torch::Tensor v,
   if constexpr (INT8_KV) {
     partial_fp8_lite<false, true, NH><<<grid, D, 0, stream>>>(a);
   } else {
-    partial_gpu_fp16<NH><<<grid, D, 0, stream>>>(a);
+    partial_gpu_fp16<NH, NVFP4><<<grid, D, 0, stream>>>(a);
   }
   merge_n<NH><<<a.M * NH, D, 0, stream>>>(a);
   C10_CUDA_KERNEL_LAUNCH_CHECK();
@@ -2372,6 +2411,23 @@ TORCH_LIBRARY(vllm_sm70_qsa_device, m) {
             torch::Tensor state) {
            auto run = q.size(1) == 8 ? device_qsa::gpu_kv_out<true, 8>
                                      : device_qsa::gpu_kv_out<true, 4>;
+           run(q, k, v, indices, table, requests, positions, lengths, out, gate,
+               partial, state, k_scales, v_scales);
+         });
+  m.def(
+      "run_gpu_kv_nvfp4(Tensor q, Tensor k, Tensor v, Tensor k_scales, "
+      "Tensor v_scales, Tensor indices, Tensor table, Tensor requests, "
+      "Tensor positions, Tensor lengths, Tensor(a!) out, Tensor? gate, "
+      "Tensor(b!) partial, Tensor(c!) state) -> ()");
+  m.impl("run_gpu_kv_nvfp4", torch::kCUDA,
+         [](torch::Tensor q, torch::Tensor k, torch::Tensor v,
+            torch::Tensor k_scales, torch::Tensor v_scales,
+            torch::Tensor indices, torch::Tensor table, torch::Tensor requests,
+            torch::Tensor positions, torch::Tensor lengths, torch::Tensor out,
+            std::optional<torch::Tensor> gate, torch::Tensor partial,
+            torch::Tensor state) {
+           auto run = q.size(1) == 8 ? device_qsa::gpu_kv_out<false, 8, true>
+                                     : device_qsa::gpu_kv_out<false, 4, true>;
            run(q, k, v, indices, table, requests, positions, lengths, out, gate,
                partial, state, k_scales, v_scales);
          });

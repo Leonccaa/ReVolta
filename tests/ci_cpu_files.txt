@@ -12,6 +12,7 @@ tests/models/qwen4_exp/test_mtp_shard_selection.py
 tests/v1/core/test_host_kv_initialization.py
 tests/v1/executor/test_engine_exit_reaps_workers_cpu.py
 tests/v1/lane/test_lane_default_on.py
+tests/v1/lane/test_lane_sampler_seed.py
 tests/v1/lane/test_main_step.py
 tests/v1/lane/test_main_step_buffers.py
 tests/v1/lane/test_ple_offload_channels.py

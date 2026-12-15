@@ -1047,6 +1047,12 @@ RUN if [ "$INSTALL_KV_CONNECTORS" = "true" ]; then \
         fi; \
     fi
 
+# Precompile the bytecode of everything installed above. Without it every worker process of a cold
+# start compiles its modules in memory (tens of thousands of files, roughly 380 MB of bytecode), and
+# images usually run with PYTHONDONTWRITEBYTECODE set, so the result would never be cached.
+RUN PYTHONWARNINGS=ignore python3 -m compileall -q -j 0 \
+    "$(python3 -c 'import sysconfig; print(sysconfig.get_paths()["purelib"])')"
+
 ENV VLLM_USAGE_SOURCE production-docker-image
 ENV VLLM_BUILD_COMMIT=${VLLM_BUILD_COMMIT:-unknown} \
     VLLM_BUILD_PIPELINE=${VLLM_BUILD_PIPELINE:-local} \

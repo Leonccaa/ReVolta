@@ -723,7 +723,7 @@ def test_lane_reserve_covers_only_what_profiling_did_not(
     lane._post_kv_placeholder = torch.empty(1)
     lane.scope = SimpleNamespace(reserved_bytes=lambda: 0)
     lane.runtime = SimpleNamespace(
-        call=lambda fn: (kept * MiB, peak * MiB), serve=lambda: None
+        call=lambda fn: (kept * MiB, peak * MiB, [peak * MiB]), serve=lambda: None
     )
     shut = []
     lane.shutdown = lambda: shut.append(True)
@@ -783,7 +783,7 @@ def test_lane_reserve_check_leaves_out_the_tiers_pools_and_the_twin(
     lane._post_kv_placeholder = torch.empty(1)
     lane.scope = SimpleNamespace(reserved_bytes=lambda: 0)
     lane.runtime = SimpleNamespace(
-        call=lambda fn: (kept, 664 * MiB), serve=lambda: None
+        call=lambda fn: (kept, 664 * MiB, [664 * MiB]), serve=lambda: None
     )
     shut = []
     lane.shutdown = lambda: shut.append(True)
@@ -791,6 +791,65 @@ def test_lane_reserve_check_leaves_out_the_tiers_pools_and_the_twin(
     assert shut == ([] if least is None else [True])
     if least is not None:
         assert f"post_kv_reserve_mib to at least {least} to" in reasons[0]
+
+
+@pytest.mark.parametrize(
+    "tier_peaks_mib, short",
+    [
+        # The profiled estimate held: the smaller pool fits the 503 MiB.
+        ([664, 503], None),
+        # With attention, at every chunk size (QFN: 664 MiB at runtime).
+        ([664, 664], 161),
+        # The largest pool is the one profiling left free, whichever tier's.
+        ([400, 700], None),
+    ],
+)
+def test_tiers_pools_measured_after_the_kv_cache_are_compared_with_their_share(
+    monkeypatch, tier_peaks_mib, short
+):
+    from vllm.v1.lane import prefill
+
+    MiB = 1 << 20
+    monkeypatch.setattr(torch.accelerator, "get_memory_info", lambda d: (4096 * MiB, 0))
+    monkeypatch.setattr(torch.accelerator, "memory_reserved", lambda d: 0)
+    monkeypatch.setattr(torch.accelerator, "memory_allocated", lambda d: 0)
+    monkeypatch.setattr(prefill, "_any_rank", lambda flag: flag)
+    monkeypatch.setattr(prefill, "_max_rank", lambda value: value)
+    warnings: list[tuple] = []
+    monkeypatch.setattr(
+        prefill,
+        "logger",
+        SimpleNamespace(info=lambda *a: None, warning=lambda *a: warnings.append(a)),
+    )
+    lane = object.__new__(PrefillLane)
+    lane.tiers = []
+    lane._comm_timer = None
+    lane.main = SimpleNamespace(
+        device=torch.device("cpu"), host_history=None, vllm_config=_lane_on()
+    )
+    lane.tier_pools_mib = 503
+    lane.twin_reserve_mib = 0
+    lane.graphs_mib = 0
+    lane.post_kv_reserve = 512 + 503
+    lane.activation_peak = 700 * MiB
+    lane.main_headroom = 0
+    lane.prebuilt_bytes = 0
+    lane.hang_timeout_s = 0
+    lane.comm_timing = False
+    lane._post_kv_placeholder = torch.empty(1)
+    lane.scope = SimpleNamespace(reserved_bytes=lambda: 0)
+    peaks = [n * MiB for n in tier_peaks_mib]
+    lane.runtime = SimpleNamespace(
+        call=lambda fn: (0, max(peaks), peaks), serve=lambda: None
+    )
+    lane.shutdown = lambda: None
+    # Said, not enforced: the lane stays on either way.
+    assert lane.finish_setup()
+    if short is None:
+        assert warnings == []
+    else:
+        ((_, pools, got, least),) = warnings
+        assert (pools, got, least) == (503 + short, short, 512 + short)
 
 
 @pytest.mark.parametrize("prebuilt_mib, ready", [(0, False), (200, True)])
@@ -823,7 +882,7 @@ def test_fixed_kv_check_leaves_out_what_was_built_before_the_kv_cache(
     lane.comm_timing = False
     lane._post_kv_placeholder = torch.empty(1)
     lane.scope = SimpleNamespace(reserved_bytes=lambda: 0)
-    lane.runtime = SimpleNamespace(call=lambda fn: (0, 0), serve=lambda: None)
+    lane.runtime = SimpleNamespace(call=lambda fn: (0, 0, [0]), serve=lambda: None)
     shut = []
     lane.shutdown = lambda: shut.append(True)
     assert lane.finish_setup() is ready
@@ -1429,7 +1488,7 @@ def test_lane_precheck_counts_peak_and_main_headroom(
     lane._post_kv_placeholder = torch.empty(1)
     lane.scope = SimpleNamespace(reserved_bytes=lambda: 0)
     lane.runtime = SimpleNamespace(
-        call=lambda fn: (100 * MiB, 800 * MiB), serve=lambda: None
+        call=lambda fn: (100 * MiB, 800 * MiB, [800 * MiB]), serve=lambda: None
     )
     shut = []
     lane.shutdown = lambda: shut.append(True)

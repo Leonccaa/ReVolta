@@ -1563,11 +1563,15 @@ class PrefillLane:
             # one's in that stream's pool, which keeps them cached. The
             # warm-ups run one forward at a time, so profiling leaves no room
             # for that; set it aside here, so the KV cache is smaller by it
-            # rather than the runtime peak larger. Measured on the full tier
-            # (Qwen3.8 Flash Next and Qwen4-35B, TP4): 70-244 MiB above the
-            # serial pool, against an activation peak of 0.61-0.66 GiB.
+            # rather than the runtime peak larger. The twin runs on every
+            # tier, and each tier's stream keeps its own pool, so half the
+            # peak is set aside per tier. Measured at TP4 under mixed load,
+            # per tier: Qwen3.8 Flash Next 177 and 274 MiB on a 690 MiB
+            # activation peak, Qwen4-35B 289 and 252 MiB on 680 MiB.
             given = main.vllm_config.prefill_lane_config.twin_reserve_mib
-            self.twin_reserve_mib = peak_mib // 2 if given is None else given
+            self.twin_reserve_mib = (
+                len(tiers) * peak_mib // 2 if given is None else given
+            )
             post_kv_reserve += self.twin_reserve_mib
         # Set aside for the graphs on top of the reserve.
         if graph_sizes:
@@ -1929,7 +1933,7 @@ class PrefillLane:
             self._release_restricted_tiers()
             return False
 
-        def setup() -> tuple[int, int]:
+        def setup() -> tuple[int, int, list[int]]:
             runner = self.runner
             # With graphs, the driver's graph instances and pools count too.
             used = (
@@ -1966,18 +1970,21 @@ class PrefillLane:
                         peak = max(peak, runner._warmup_chunk(size, False))
             finally:
                 runner.full_tier_mode = None
-            peak = max([peak, *self._warm_restricted_tiers(False)])
+            tier_peaks = [peak, *self._warm_restricted_tiers(False)]
+            peak = max(tier_peaks)
             self.scope.freeze()
             self.workspace.lock()
             if runner.graph_sizes:
                 peak = max(peak, self._capture_graphs())
-            return used(device) - before, peak
+            return used(device) - before, peak, tier_peaks
 
-        kept, peak = self.runtime.call(setup)
+        kept, peak, tier_peaks = self.runtime.call(setup)
         if self.twin is not None:
             twin_kept, twin_peak = self.twin.call(self._twin_setup)
             kept += twin_kept
             peak = max(peak, twin_peak)
+            # The twin runs on the full tier's stream, in its pool.
+            tier_peaks[0] = max(tier_peaks[0], twin_peak)
         if self.graphs_mib:
             logger.info(
                 "Prefill lane CUDA graphs: %d MiB set aside (pool %d MiB "
@@ -2019,6 +2026,29 @@ class PrefillLane:
             )
             self.shutdown()
             return False
+        if self.tier_pools_mib:
+            # Profiling skips attention and runs the chunk limit only, so the
+            # tiers' pools can outgrow tier_pools_mib (Qwen3.8 Flash Next TP4:
+            # 503 MiB set aside, 664 MiB at runtime). Said, not enforced: the
+            # KV cache is already allocated.
+            pools_mib = -(-(sum(tier_peaks) - max(tier_peaks)) >> 20)
+            short = pools_mib - self.tier_pools_mib
+            if short > 0:
+                given = (
+                    self.post_kv_reserve
+                    - self.tier_pools_mib
+                    - self.twin_reserve_mib
+                    - self.graphs_mib
+                )
+                logger.warning(
+                    "Prefill lane: the restricted tiers' allocator pools took "
+                    "%d MiB after the KV cache, %d MiB more than set aside for "
+                    "them; the main path may run short by that much. Raise "
+                    "prefill_lane_config.post_kv_reserve_mib to at least %d.",
+                    pools_mib,
+                    short,
+                    given + short,
+                )
         if store is not None and store.replica_debug is not None:
             self._replica_hashes = {}
             self._replica_dropped = {}

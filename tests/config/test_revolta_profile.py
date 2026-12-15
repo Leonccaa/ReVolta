@@ -3234,7 +3234,8 @@ def test_qwen4_35b_admits_tp2_with_the_tp4_defaults(profile):
         tp4 = Qwen4_35BA3BProfile.env_defaults(config, 4, speculative_method=method)
         tp2 = Qwen4_35BA3BProfile.env_defaults(config, 2, speculative_method=method)
         assert tp2 == tp4
-    # Only the graph reserve of NVFP4 + MTP with a planar cache differs.
+    # Only the graph reserve of NVFP4 + MTP differs, with a planar cache or
+    # the FP16 cache.
     nvfp4 = _qwen4_35b("modelopt_fp4")
     for kv in ("int8", "float16"):
         tp4, tp2 = (
@@ -3250,6 +3251,9 @@ def test_qwen4_35b_admits_tp2_with_the_tp4_defaults(profile):
         )
         if kv == "int8":
             assert tp4[GRAPH_RESERVE] == "705" and tp2[GRAPH_RESERVE] == "1500"
+            tp2[GRAPH_RESERVE] = tp4[GRAPH_RESERVE]
+        else:
+            assert tp4[GRAPH_RESERVE] == "700" and tp2[GRAPH_RESERVE] == "1200"
             tp2[GRAPH_RESERVE] = tp4[GRAPH_RESERVE]
         assert tp2 == tp4
     assert Qwen4_35BA3BProfile.admits_parallel(2, 1)
@@ -3288,6 +3292,51 @@ def test_qwen4_35b_tp1_tp2_graph_reserve_follows_the_largest_capture(
         max_cudagraph_capture_size=size,
     )
     assert defaults[GRAPH_RESERVE] == str(reserve)
+
+
+@pytest.mark.parametrize(
+    ("size", "reserve"),
+    [
+        (16, 450),
+        (17, 850),
+        (32, 850),
+        (33, 1200),
+        (64, 1200),
+        (None, 1200),
+    ],
+)
+def test_qwen4_35b_tp2_fp16_kv_graph_reserve_follows_the_largest_capture(size, reserve):
+    # The FP16 cache takes no planar-cache defaults but still has its own
+    # three tiers on TP2, by the largest capture size.
+    defaults = Qwen4_35BA3BProfile.env_defaults(
+        _qwen4_35b("modelopt_fp4"),
+        2,
+        speculative_method="mtp",
+        kv_cache_dtype="float16",
+        max_cudagraph_capture_size=size,
+    )
+    assert defaults[GRAPH_RESERVE] == str(reserve)
+
+
+@pytest.mark.parametrize(
+    ("quantization", "tp", "method"),
+    [
+        # Only NVFP4 + MTP on TP2 takes the FP16 tiers.
+        ("modelopt_fp4", 1, "mtp"),
+        ("modelopt_fp4", 4, "mtp"),
+        ("modelopt_fp4", 2, "dflash"),
+        ("fp8", 2, "mtp"),
+    ],
+)
+def test_qwen4_35b_fp16_kv_graph_tiers_stay_on_tp2_nvfp4_mtp(quantization, tp, method):
+    defaults = Qwen4_35BA3BProfile.env_defaults(
+        _qwen4_35b(quantization),
+        tp,
+        speculative_method=method,
+        kv_cache_dtype="float16",
+        max_cudagraph_capture_size=32,
+    )
+    assert defaults.get(GRAPH_RESERVE) != "850"
 
 
 @pytest.mark.skip_global_cleanup

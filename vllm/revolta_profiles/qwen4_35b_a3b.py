@@ -166,6 +166,20 @@ class Qwen4_35BA3BProfile(RevoltaModelProfile):
         (16, 600),
         (None, 1200),
     )
+    # The same for NVFP4 + MTP3 with an explicit FP16 cache on TP2, which
+    # takes no planar-cache defaults and so had no tier before. Measured per
+    # rank on two 32 GB V100s with NCCL and the prefill lane off: sizes up to
+    # 16 took 0.29-0.36 GiB at four requests, sizes [4, ..., 32] 0.80 GiB at
+    # eight requests (about 820 MiB), and sizes up to 64 tokens 0.98 GiB at
+    # sixteen requests. The 850 tier is the eight-request measurement rounded
+    # up, with a small margin; 450 and 1200 are the maintainers' values for
+    # the four- and sixteen-request measurements. Only NCCL was measured: the
+    # custom all-reduce, 16 GB cards and Host KV at sixteen requests were not.
+    TP2_MTP_FP16_KV_GRAPH_TIERS: tuple[tuple[int | None, int], ...] = (
+        (16, 450),
+        (32, 850),
+        (None, 1200),
+    )
     # Graph reserve (MiB) of NVFP4 + MTP with a planar cache on TP1. Graphs
     # of up to 16 tokens took about 0.29 GiB on one V100; above that is
     # twice the TP2 tier, not measured.
@@ -358,6 +372,14 @@ class Qwen4_35BA3BProfile(RevoltaModelProfile):
                     graph_reserve = _graph_reserve_tier(
                         tiers, max_cudagraph_capture_size
                     )
+            elif (
+                speculative_method == "mtp"
+                and kv_cache_dtype == "float16"
+                and tensor_parallel_size == 2
+            ):
+                graph_reserve = _graph_reserve_tier(
+                    cls.TP2_MTP_FP16_KV_GRAPH_TIERS, max_cudagraph_capture_size
+                )
         elif quantization == "fp8" and speculative_method == "dflash":
             # Not measured with FP8 weights: the NVFP4 values, since the
             # graphs follow the speculative method rather than the format.

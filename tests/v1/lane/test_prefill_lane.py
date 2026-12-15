@@ -1651,21 +1651,26 @@ def test_a_segment_that_fails_entering_the_job_is_synchronized_and_reported(
     assert [compute[1 - tier].synced, comm[1 - tier].synced] == [0, 0]
 
 
+# The exit stub ends the lane thread with SystemExit, as os._exit ends it.
+@pytest.mark.filterwarnings("ignore::pytest.PytestUnhandledThreadExceptionWarning")
+@pytest.mark.parametrize("completion_fails", [False, True])
 @pytest.mark.parametrize("job_fails", [True, False])
 def test_a_cuda_error_that_outlives_a_job_exits_the_worker(
-    monkeypatch, caplog_vllm, job_fails
+    monkeypatch, caplog_vllm, job_fails, completion_fails
 ):
     # The runtime's synchronize after a job fails too (an illegal address
-    # stays): the job is reported failed, with its own error logged, and the
-    # worker exits instead of leaving the lane thread gone and jobs waiting.
+    # stays): the job is reported failed, with its own error logged, and only
+    # then the worker exits, instead of leaving the lane thread gone and jobs
+    # waiting. Also when reporting it fails (the report pipe is closed).
     from vllm.v1.lane import runtime as lr
 
-    exits: list[int] = []
+    events: list[tuple[str, int]] = []
     exited = threading.Event()
 
     def exit_(code):
-        exits.append(code)
+        events.append(("exit", code))
         exited.set()
+        raise SystemExit(code)  # os._exit does not return
 
     monkeypatch.setattr(lr.os, "_exit", exit_)
     monkeypatch.setattr(
@@ -1673,8 +1678,13 @@ def test_a_cuda_error_that_outlives_a_job_exits_the_worker(
     )
     rt = _runtime()
     rt.stream = _SyncedStream(fails=True)
-    completions = []
-    rt.on_completion = lambda: completions.append(rt._num_pending)
+
+    def completed():
+        events.append(("completion", rt._num_pending))
+        if completion_fails:
+            raise BrokenPipeError("the report pipe is closed")
+
+    rt.on_completion = completed
 
     def run():
         if job_fails:
@@ -1688,7 +1698,7 @@ def test_a_cuda_error_that_outlives_a_job_exits_the_worker(
     rt.stream = None
     rt.shutdown()
     assert report.failed == {1} and not report.finished
-    assert completions == [0] and exits == [70]
+    assert events == [("completion", 0), ("exit", 70)]
     assert ("the job's own" in caplog_vllm.text) == job_fails
     assert "Exiting this worker" in caplog_vllm.text
     assert "illegal memory access" in caplog_vllm.text

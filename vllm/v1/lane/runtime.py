@@ -289,17 +289,21 @@ class LaneRuntime:
             failed = error is not None or sync_error is not None
             (self._failed if failed else self._finished).add(job.job_id)
             self._cond.notify_all()
-        if self.on_completion is not None:
-            self.on_completion()
-        if sync_error is not None:
-            # A CUDA error that outlives the job (an illegal address: every
-            # later CUDA call fails the same way). The lane thread cannot go
-            # on: exit this worker, as the lane's watchdog does, rather than
-            # leave the engine waiting for jobs no thread runs.
-            logger.critical(
-                "Lane %s: synchronizing after job %d failed: %r. Exiting this worker.",
-                self.scope.name,
-                job.job_id,
-                sync_error,
-            )
-            os._exit(70)
+        try:
+            if self.on_completion is not None:
+                self.on_completion()
+        finally:
+            if sync_error is not None:
+                # A CUDA error that outlives the job (an illegal address:
+                # every later CUDA call fails the same way). The lane thread
+                # cannot go on: exit this worker, as the lane's watchdog
+                # does, rather than leave the engine waiting for jobs no
+                # thread runs. Also when reporting the job failed.
+                logger.critical(
+                    "Lane %s: synchronizing after job %d failed: %r. "
+                    "Exiting this worker.",
+                    self.scope.name,
+                    job.job_id,
+                    sync_error,
+                )
+                os._exit(70)

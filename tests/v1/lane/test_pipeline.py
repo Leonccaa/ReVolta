@@ -583,8 +583,10 @@ def _ranks_job(
     ],
 )
 def test_ranks_seeing_the_load_at_different_times_take_the_same_segment(
-    fake_cuda, tier, load_at, ran, stop
+    fake_cuda, monkeypatch, tier, load_at, ran, stop
 ):
+    # As in a pipelined job: each load round must run in a ticketed round.
+    monkeypatch.setattr(lp, "active", True)
     for _ in range(3):
         results = _ranks_job(load_at, tier=tier)
         # The same forwards, stop and agreed load rounds on every rank.

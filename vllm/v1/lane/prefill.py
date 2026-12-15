@@ -1980,6 +1980,9 @@ class PrefillLane:
         # it comes from that rank's peak); every rank takes the same decision.
         if _any_rank(need > budget):
             most = _max_rank(need)
+            # What each rank would have to set aside itself (its graphs and
+            # twin reserve come on top), the largest over the ranks.
+            least = _max_rank(-(-need >> 20) - self.graphs_mib - self.twin_reserve_mib)
             _turn_off(
                 self.main.vllm_config.prefill_lane_config,
                 "at least one rank needs more after the KV cache than it set "
@@ -1990,7 +1993,7 @@ class PrefillLane:
                 f"{self.twin_reserve_mib} MiB for the twin runner; the most on "
                 f"a rank is {format_gib(most)} GiB. Raise "
                 "prefill_lane_config.post_kv_reserve_mib to at least "
-                f"{-(-most >> 20) - self.graphs_mib - self.twin_reserve_mib} to "
+                f"{least} to "
                 "use the lane",
             )
             self.shutdown()

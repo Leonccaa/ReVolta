@@ -67,6 +67,8 @@ With `VLLM_SM70_INTERCONNECT=auto` (the default), the SM70 profile selects NVLin
 | Paged QSA readers | The [INT8 readers](#kv-cache-format) also apply on NVLink. With FP16 KV at DCP2, H12 applies to eligible GPU main KV and H6 to an eligible FP16 MTP draft without Host KV. FP16 main KV in host memory uses the Triton reader. |
 | MTP draft schedule | With prefix caching and a configured maximum of four or five drafts, the default is `[[1, 8, 3]]` without changing the maximum. |
 
+On hosts with more than four GPUs, set `CUDA_DEVICE_ORDER=PCI_BUS_ID` or select the intended GPUs by UUID in `CUDA_VISIBLE_DEVICES` so each TP4 group uses the intended links.
+
 See [NVLink TP4 acceptance](performance.md#nvlink-tp4-acceptance) for the measured configurations and the automatic versus manual comparisons.
 
 With the default `auto`, if the selected GPUs do not form a six-pair direct mesh, startup warns that they are not fully connected and does not apply the NVLink profile. Check `nvidia-smi topo -m` and select a fully connected group in `CUDA_VISIBLE_DEVICES`, or declare the mesh with `VLLM_SM70_INTERCONNECT=nvlink` where NVML does not report links that are there.

@@ -146,7 +146,8 @@ def _not_capturing() -> None:
 def _all_reduce_into_new(
     comm: "PeerCopyCommunicator", input_: torch.Tensor
 ) -> torch.Tensor:
-    out = torch.empty_like(input_, memory_format=torch.contiguous_format)
+    input_ = input_.contiguous()
+    out = torch.empty_like(input_)
     PeerCopyCommunicator.all_reduce_out(comm, input_, out)
     return out
 
@@ -156,11 +157,18 @@ def _all_gather_into_new(
 ) -> torch.Tensor:
     if dim < 0:
         dim += input_.dim()
+    input_ = input_.contiguous()
     size = list(input_.shape)
     size[dim] *= comm.world_size
-    out = input_.new_empty(size)
-    PeerCopyCommunicator.all_gather_out(comm, input_, out, dim)
-    return out
+    if math.prod(size[:dim]) == 1:
+        out = input_.new_empty(size)
+        PeerCopyCommunicator.all_gather_out(comm, input_, out, dim)
+        return out
+    # Not in place along ``dim``: gather along dim 0, where the ranks' parts
+    # lie one after another, and reorder here.
+    rows = input_.new_empty((comm.world_size * input_.shape[0],) + input_.shape[1:])
+    PeerCopyCommunicator.all_gather_out(comm, input_, rows, 0)
+    return rows.view(comm.world_size, *input_.shape).movedim(0, dim).reshape(size)
 
 
 def _reduce_scatter_into_new(
@@ -169,18 +177,21 @@ def _reduce_scatter_into_new(
     if dim < 0:
         dim += input_.dim()
     PeerCopyCommunicator._check_scatter(comm, input_, dim)
-    size = list(input_.shape)
-    size[dim] //= comm.world_size
-    out = input_.new_empty(size)
-    PeerCopyCommunicator.reduce_scatter_out(comm, input_, out, dim)
-    return out
+    moved = input_.movedim(dim, 0).contiguous()
+    out = moved.new_empty((moved.shape[0] // comm.world_size,) + moved.shape[1:])
+    work = None
+    if PeerCopyCommunicator._pairwise(comm, moved.numel() * moved.element_size()):
+        work = torch.empty_like(moved)
+    PeerCopyCommunicator.reduce_scatter_out(comm, moved, out, 0, work=work)
+    return out.movedim(0, dim).contiguous()
 
 
 # In a pipelined lane job, a collective that returns a new tensor writes into
 # one allocated first on the compute stream (the caller's), through its out
-# variant. Allocated on the comm stream, outputs would return to a
-# caching-allocator pool of that stream's own when the compute stream frees
-# them, which nothing else could reuse (262 MiB a GPU at 4896-token forwards).
+# variant; so do its contiguous copies and scratch. Allocated on the comm
+# stream, they would return to a caching-allocator pool of that stream's own
+# when freed, which nothing else could reuse (262 MiB a GPU at 4896-token
+# forwards).
 _INTO_NEW: dict[str, Callable[..., torch.Tensor]] = {
     "all_reduce": _all_reduce_into_new,
     "all_gather": _all_gather_into_new,
@@ -206,7 +217,7 @@ def _collective(outputs: int = 0) -> Callable[[Any], Any]:
                 return method(self, *args, **kwargs)
             if into_new is not None and not baton.in_collective():
                 return into_new(self, *args, **kwargs)
-            with baton.collective(*args[: 1 + outputs]):
+            with baton.collective(*args[: 1 + outputs], kwargs.get("work")):
                 result = method(self, *args, **kwargs)
             if isinstance(result, torch.Tensor) and result.is_cuda:
                 result.record_stream(baton.compute)
@@ -780,15 +791,20 @@ class PeerCopyCommunicator(DeviceCommunicatorBase):
             )
             lo, hi = parent_lo, parent_hi
 
-    def _reduce_scatter_pairwise(self, parts: torch.Tensor, out: torch.Tensor) -> None:
+    def _reduce_scatter_pairwise(
+        self,
+        parts: torch.Tensor,
+        out: torch.Tensor,
+        work: torch.Tensor | None = None,
+    ) -> None:
         """Recursive halving over the rows of ``parts`` (row ``p`` is meant
         for rank ``p``): in round ``d`` rank ``r`` keeps the rows that agree
         with ``r`` in bit ``d`` and sends the others to rank ``r ^ d``. The
         rounds and sums are those of ``_reduce_pairwise``, so the result is
         bitwise this rank's share of the pairwise all-reduce."""
         world = self.world_size
-        # Partial sums of the rounds before the last; the last writes ``out``.
-        work: torch.Tensor | None = None
+        # Partial sums of the rounds before the last (of the shape of
+        # ``parts``, made here if not given); the last writes ``out``.
         # A round carries up to world / 2 rows of a piece.
         for lo, hi in self._pieces(parts.shape[1], parts.element_size() * world // 2):
             source = parts
@@ -1008,12 +1024,17 @@ class PeerCopyCommunicator(DeviceCommunicatorBase):
             )
         self._mark(output)
 
-    def _reduce_scatter_rows(self, parts: torch.Tensor, out: torch.Tensor) -> None:
+    def _reduce_scatter_rows(
+        self,
+        parts: torch.Tensor,
+        out: torch.Tensor,
+        work: torch.Tensor | None = None,
+    ) -> None:
         """Row ``p`` of ``parts`` (contiguous) is meant for rank ``p``; ``out``
         (contiguous) gets the sum over ranks of this rank's row."""
         out = out.view(-1)
         if self._pairwise(parts.numel() * parts.element_size()):
-            self._reduce_scatter_pairwise(parts, out)
+            self._reduce_scatter_pairwise(parts, out, work)
         else:
             for lo, hi, rows in self._exchange_parts(parts):
                 self._sum_peers(out[lo:hi], rows)
@@ -1048,11 +1069,17 @@ class PeerCopyCommunicator(DeviceCommunicatorBase):
 
     @_collective(1)
     def reduce_scatter_out(
-        self, input_: torch.Tensor, out: torch.Tensor, dim: int
+        self,
+        input_: torch.Tensor,
+        out: torch.Tensor,
+        dim: int,
+        work: torch.Tensor | None = None,
     ) -> None:
         """``reduce_scatter`` along ``dim`` (not negative) written into
         ``out``, of the result's shape and the input's dtype, sharing no
-        memory with the input."""
+        memory with the input. ``work``, if given (contiguous, of the input's
+        dtype and length), holds the pairwise exchange's partial sums when
+        ``out`` is written in place."""
         if not self._writes_in_place(input_, out, dim):
             out.copy_(self.reduce_scatter(input_, dim))
             return
@@ -1066,9 +1093,14 @@ class PeerCopyCommunicator(DeviceCommunicatorBase):
                 self._side_stream_handles,
                 input_,
                 out,
+                work,
             )
             return
-        self._reduce_scatter_rows(input_.contiguous().view(self.world_size, -1), out)
+        self._reduce_scatter_rows(
+            input_.contiguous().view(self.world_size, -1),
+            out,
+            None if work is None else work.view(self.world_size, -1),
+        )
 
     def destroy(self) -> None:
         """Release this rank's staging memory. Collective over the group.

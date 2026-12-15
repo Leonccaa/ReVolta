@@ -1356,6 +1356,8 @@ class PrefillLane:
     pipeline_streams: list[torch.cuda.Stream] | None = None
     # Set aside for a second forward in flight (MiB): see the twin's setup.
     twin_reserve_mib = 0
+    # The restricted tiers' own allocator pools, set aside after the KV cache.
+    tier_pools_mib = 0
     # The twin thread's forward in flight (_pipeline_seat), as
     # _chunk_in_flight is the lane thread's.
     _twin_in_flight: tuple[float, int, int, int, int, int] | None = None
@@ -1440,11 +1442,10 @@ class PrefillLane:
         # cache. Its stream then stays until the process exits, as the full
         # tier's does. A fixed KV cache size would not leave room for it.
         self.tiers_ran_before_kv = reserve is not None and not fixed_kv
+        tier_peaks = [self.activation_peak]
         if self.tiers_ran_before_kv:
-            self.activation_peak = max(
-                self.activation_peak,
-                self.runtime.call(self._warm_restricted_tiers, True),
-            )
+            tier_peaks += self.runtime.call(self._warm_restricted_tiers, True)
+            self.activation_peak = max(tier_peaks)
         # prefill_lane_config.twin_pipeline: a second runner and thread.
         if main.vllm_config.prefill_lane_config.twin_pipeline:
             reason = self.runtime.call(_twin_off_reason, main, graph_sizes)
@@ -1547,6 +1548,16 @@ class PrefillLane:
             if reserve is not None and self.tiers_ran_before_kv
             else max(reserve or 0, estimate)
         )
+        given_reserve = post_kv_reserve
+        if self.tiers_ran_before_kv:
+            # Profiling leaves one tier's activation peak free, but each
+            # tier's stream keeps its own caching-allocator pool (a free block
+            # only serves the stream it was allocated on): once a restricted
+            # tier has run, both pools stay. Set the others aside too, the
+            # same on every rank.
+            others = sum(tier_peaks) - max(tier_peaks)
+            self.tier_pools_mib = _max_rank(-(-others >> 20))
+            post_kv_reserve += self.tier_pools_mib
         if self.twin is not None:
             # A pipelined segment has two forwards in flight on its tier's
             # stream: the second one's transients come on top of the first
@@ -1595,6 +1606,16 @@ class PrefillLane:
             self.graphs_mib = self.graph_pool_mib + self.graph_nodes_mib
             post_kv_reserve += self.graphs_mib
         self.post_kv_reserve: int = post_kv_reserve
+        logger.info(
+            "Prefill lane after the KV cache: %d MiB set aside (%d MiB "
+            "post_kv_reserve, %d MiB for the restricted tiers' own allocator "
+            "pools, %d MiB for the twin runner, %d MiB for CUDA graphs).",
+            post_kv_reserve,
+            given_reserve,
+            self.tier_pools_mib,
+            self.twin_reserve_mib,
+            self.graphs_mib,
+        )
         # What the main path still needs after the KV cache that no profile
         # set aside (only with a fixed KV cache size; see gpu_worker).
         self.main_headroom = 0
@@ -1951,7 +1972,7 @@ class PrefillLane:
                         peak = max(peak, runner._warmup_chunk(size, False))
             finally:
                 runner.full_tier_mode = None
-            peak = max(peak, self._warm_restricted_tiers(False))
+            peak = max([peak, *self._warm_restricted_tiers(False)])
             self.scope.freeze()
             self.workspace.lock()
             if runner.graph_sizes:
@@ -1982,7 +2003,12 @@ class PrefillLane:
             most = _max_rank(need)
             # What each rank would have to set aside itself (its graphs and
             # twin reserve come on top), the largest over the ranks.
-            least = _max_rank(-(-need >> 20) - self.graphs_mib - self.twin_reserve_mib)
+            least = _max_rank(
+                -(-need >> 20)
+                - self.graphs_mib
+                - self.twin_reserve_mib
+                - self.tier_pools_mib
+            )
             _turn_off(
                 self.main.vllm_config.prefill_lane_config,
                 "at least one rank needs more after the KV cache than it set "
@@ -1990,8 +2016,9 @@ class PrefillLane:
                 f"profiled activation peak ({format_gib(kept)} GiB kept, "
                 f"{format_gib(peak)} GiB peak) of {self.post_kv_reserve} MiB set "
                 f"aside, {self.graphs_mib} MiB of it for CUDA graphs and "
-                f"{self.twin_reserve_mib} MiB for the twin runner; the most on "
-                f"a rank is {format_gib(most)} GiB. Raise "
+                f"{self.twin_reserve_mib} MiB for the twin runner and "
+                f"{self.tier_pools_mib} MiB for the restricted tiers' pools; the "
+                f"most on a rank is {format_gib(most)} GiB. Raise "
                 "prefill_lane_config.post_kv_reserve_mib to at least "
                 f"{least} to "
                 "use the lane",
@@ -2585,8 +2612,8 @@ class PrefillLane:
         )
         return peak
 
-    def _warm_restricted_tiers(self, profile: bool) -> int:
-        """Run each restricted tier on its stream; returns the largest peak.
+    def _warm_restricted_tiers(self, profile: bool) -> list[int]:
+        """Run each restricted tier on its stream; returns each one's peak.
 
         At the chunk limit first, so what the tier allocates on first use
         (e.g. per-stream library workspaces) is counted. ``profile`` (before
@@ -2594,19 +2621,19 @@ class PrefillLane:
         attention's are per stream) and stops after that run; after the KV
         cache, every planned chunk size runs."""
         block = self.runner.state_block_size
-        peak = 0
+        peaks = []
         for tier in self.tiers[1:]:
             with torch.cuda.stream(tier.stream):
                 tier.stream.wait_stream(self.scope.stream)
                 if profile:
                     self.runner.reserve_buffers(self.chunk_limit)
-                peak = max(peak, self.runner.warmup(self.chunk_limit, profile))
-                if profile:
-                    continue
-                for size in aligned_chunk_sizes(self.chunk_limit, block):
-                    if size != self.chunk_limit:
-                        peak = max(peak, self.runner._warmup_chunk(size, False))
-        return peak
+                peak = self.runner.warmup(self.chunk_limit, profile)
+                if not profile:
+                    for size in aligned_chunk_sizes(self.chunk_limit, block):
+                        if size != self.chunk_limit:
+                            peak = max(peak, self.runner._warmup_chunk(size, False))
+            peaks.append(peak)
+        return peaks
 
     def _release_restricted_tiers(self) -> None:
         # Before setup() nothing has run on the restricted tiers' streams,

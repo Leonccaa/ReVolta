@@ -226,17 +226,24 @@ def test_a_pipelined_collective_into_a_new_output_matches_the_method(
         for r, row in enumerate(out.view(world, -1)):
             row.copy_(input_.reshape(-1) + r)
 
-    def reduce_scatter_rows(parts, out):
+    works: list[torch.Tensor | None] = []
+
+    def reduce_scatter_rows(parts, out, work=None):
+        works.append(work)
+        if work is not None:
+            assert work.shape == parts.shape
         out.view(-1).copy_(parts[0] * world + sum(range(world)))
 
     comm = NS(
         native=False,
         world_size=world,
         rank=0,
+        pairwise_min_bytes=0,
         _gather_rows=gather_rows,
         _reduce_scatter_rows=reduce_scatter_rows,
         _writes_in_place=PeerCopyCommunicator._writes_in_place,
     )
+    comm._pairwise = lambda n: PeerCopyCommunicator._pairwise(comm, n)
     comm._check_scatter = lambda *a: PeerCopyCommunicator._check_scatter(comm, *a)
     comm.all_gather = lambda *a: PeerCopyCommunicator.all_gather(comm, *a)
     comm.reduce_scatter = lambda *a: PeerCopyCommunicator.reduce_scatter(comm, *a)
@@ -244,26 +251,42 @@ def test_a_pipelined_collective_into_a_new_output_matches_the_method(
     if method == "reduce_scatter" and shape[dim] % world:
         pytest.skip("not divisible")
     want = getattr(PeerCopyCommunicator, method)(comm, x, dim)
+    works.clear()
     scope = ls.RunnerScope(name="lane")
     monkeypatch.setattr(ls._local, "scope", scope, raising=False)
     baton = _baton(comm, alone=True)
     monkeypatch.setattr(lp, "active", True)
     lp.set_baton(baton)
-    # The output is allocated before the collective (on the compute stream).
+    # The output, contiguous copies and scratch are allocated before the
+    # collective (on the compute stream), also where the output is not
+    # written in place.
     allocated_in_collective = []
-    new_empty = torch.Tensor.new_empty
+    new_empty, empty_like = torch.Tensor.new_empty, torch.empty_like
+    contiguous, reshape = torch.Tensor.contiguous, torch.Tensor.reshape
 
-    def tracked(self, *args, **kwargs):
-        allocated_in_collective.append(baton.in_collective())
-        return new_empty(self, *args, **kwargs)
+    def track(fn, copies=False):
+        def tracked(self, *args, **kwargs):
+            result = fn(self, *args, **kwargs)
+            ptr = result.untyped_storage().data_ptr()
+            if not copies or ptr != self.untyped_storage().data_ptr():
+                allocated_in_collective.append(baton.in_collective())
+            return result
 
-    monkeypatch.setattr(torch.Tensor, "new_empty", tracked)
+        return tracked
+
+    monkeypatch.setattr(torch.Tensor, "new_empty", track(new_empty))
+    monkeypatch.setattr(torch, "empty_like", track(empty_like))
+    monkeypatch.setattr(torch.Tensor, "contiguous", track(contiguous, True))
+    monkeypatch.setattr(torch.Tensor, "reshape", track(reshape, True))
     try:
         with baton.seat(0):
             got = getattr(PeerCopyCommunicator, method)(comm, x, dim)
     finally:
         lp.set_baton(None)
-    assert allocated_in_collective[0] is False
+    assert allocated_in_collective and not any(allocated_in_collective)
+    if method == "reduce_scatter":
+        # The pairwise exchange's partial sums too.
+        assert len(works) == 1 and works[0] is not None
     assert got.shape == want.shape
     torch.testing.assert_close(got, want)
     assert baton._next_ticket == baton._serving >= 1

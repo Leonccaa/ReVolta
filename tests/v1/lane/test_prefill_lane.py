@@ -851,6 +851,7 @@ def test_restricted_tiers_run_before_the_kv_cache_with_a_given_reserve(
         "LaneRuntime",
         lambda *a, **k: SimpleNamespace(call=lambda fn, *args: fn(*args)),
     )
+    monkeypatch.setattr(prefill, "_max_rank", lambda value: value)
     entered: list[object] = []
 
     @contextlib.contextmanager
@@ -921,12 +922,16 @@ def test_restricted_tiers_run_before_the_kv_cache_with_a_given_reserve(
             (tiers[2].stream, 4096),
         ]
         assert lane.activation_peak == 900 * MiB
-        assert lane.post_kv_reserve == 256
+        # Profiling left one tier's peak free; each tier's stream keeps its
+        # own pool, so the other two (800 and 900 MiB) come on top.
+        assert lane.tier_pools_mib == 1700
+        assert lane.post_kv_reserve == 256 + 1700
     else:
         assert warmups == [(8192, True)]
         # The restricted tiers' streams get theirs after the KV cache.
         assert reserves == [("full", 8192)]
         assert lane.activation_peak == 800 * MiB
+        assert lane.tier_pools_mib == 0
         # With a fixed KV cache size the given value is no less than the
         # estimate: the restricted tiers first run after the KV cache there.
         assert lane.post_kv_reserve == 600
@@ -952,6 +957,7 @@ def test_lane_instance_encoder_peak_holds_no_handover(monkeypatch, jobs):
         lambda *a, **k: SimpleNamespace(call=lambda fn, *args: fn(*args)),
     )
     monkeypatch.setattr(prefill, "lane_takes_multimodal", lambda config: True)
+    monkeypatch.setattr(prefill, "_max_rank", lambda value: value)
     monkeypatch.setattr(torch, "empty", lambda *a, **k: "held")
     monkeypatch.setattr(torch.accelerator, "memory_allocated", lambda d: 0)
     monkeypatch.setattr(torch.cuda, "stream", lambda s: contextlib.nullcontext())

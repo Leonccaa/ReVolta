@@ -32,10 +32,12 @@ import copy
 import faulthandler
 import functools
 import os
+import queue
 import sys
 import threading
 import time
 from collections.abc import Generator, Iterable, Sequence
+from concurrent.futures import Future
 from contextlib import nullcontext
 from dataclasses import replace
 from typing import TYPE_CHECKING, Any, cast
@@ -60,8 +62,10 @@ from vllm.v1.lane import (
     lane_unsupported_reason,
     prefill_lane_chunk_limits,
 )
+from vllm.v1.lane import pipeline as lane_pipeline
 from vllm.v1.lane.jobs import (
     MIN_LANE_CHUNK_TOKENS,
+    PIPELINE_SEGMENT,
     LaneJob,
     LaneReport,
     aligned_chunk_sizes,
@@ -69,11 +73,19 @@ from vllm.v1.lane.jobs import (
     next_chunk_end,
     plan_chunks,
 )
-from vllm.v1.lane.runtime import LaneRuntime
-from vllm.v1.lane.scope import RunnerScope, lane_reserve, lane_support, scoped_set
+from vllm.v1.lane.pipeline import Baton, PipelineAborted, set_baton
+from vllm.v1.lane.runtime import LaneRuntime, is_stop, run_call, run_in_scope
+from vllm.v1.lane.scope import (
+    RunnerScope,
+    lane_reserve,
+    lane_support,
+    scoped_get,
+    scoped_set,
+)
 from vllm.v1.worker.gpu.attn_utils import init_attn_backend
 from vllm.v1.worker.gpu.block_table import BlockTables
 from vllm.v1.worker.gpu.cudagraph_utils import ModelCudaGraphManager
+from vllm.v1.worker.gpu.mamba_align import LAYER_PRECOPY
 from vllm.v1.worker.gpu.model_runner import HC_SP_MIN_TOKENS, GPUModelRunner
 from vllm.v1.worker.gpu.model_states import init_model_state
 from vllm.v1.worker.gpu.spec_decode.dflash.speculator import DFlashSpeculator
@@ -360,7 +372,8 @@ def _use_own_graph_pool(
 
 class _CommTimer:
     """Debug (prefill_lane_config.comm_timing): wall time the lane thread
-    spends inside its collectives and between consecutive ones."""
+    spends inside its collectives and between consecutive ones. Not timed
+    while ``paused`` (a pipelined segment: two threads)."""
 
     # all_reduce_sum2 runs through all_reduce on the lane's communicators.
     METHODS = (
@@ -376,6 +389,7 @@ class _CommTimer:
         self.calls = 0
         self.inside = 0.0
         self.between = 0.0
+        self.paused = False
         self._last: float | None = None
         # The peer-copy backend's own counters (time waiting for this
         # device's queued work and for the peers), where it keeps them.
@@ -395,6 +409,8 @@ class _CommTimer:
     def _timed(self, fn):
         @functools.wraps(fn)
         def timed(*args, **kwargs):
+            if self.paused:
+                return fn(*args, **kwargs)
             start = time.perf_counter()
             if self._last is not None:
                 self.between += start - self._last
@@ -418,11 +434,13 @@ class _CommTimer:
         # The CPU time before a chunk's first collective is not "between".
         self._last = None
 
-    def take(self) -> str:
+    def take(self, pipelined: int = 0) -> str:
         out = (
             f"; collectives {self.calls} calls, {self.inside:.2f} s inside, "
             f"{self.between:.2f} s between"
         )
+        if pipelined:
+            out += " (pipelined forwards not timed; the native counters count them)"
         self.calls, self.inside, self.between = 0, 0.0, 0.0
         if self._stats:
             now = self._read_stats()
@@ -448,6 +466,85 @@ def _lane_registration(new_req: NewRequestData) -> NewRequestData:
     return replace(new_req, sampling_params=params)
 
 
+class _TwinThread:
+    """The second lane thread of prefill_lane_config.twin_pipeline: lives in a
+    scope of its own and runs what the lane thread hands it, one call at a
+    time (a pipelined job's other forwards while the lane thread runs its
+    own)."""
+
+    def __init__(self, scope: RunnerScope, workspace_manager: Any) -> None:
+        self.scope = scope
+        self._workspace_manager = workspace_manager
+        self._queue: queue.SimpleQueue[tuple[Any, ...] | None] = queue.SimpleQueue()
+        self._thread = threading.Thread(
+            target=self._loop, name="prefill-lane-twin", daemon=True
+        )
+        self._thread.start()
+
+    def call(self, fn: Any, *args: Any) -> Any:
+        """Run ``fn(*args)`` on the twin thread; re-raise what it raises."""
+        return self.start(fn, *args).result()
+
+    def start(self, fn: Any, *args: Any) -> Future[Any]:
+        """Run ``fn(*args)`` on the twin thread; returns at once."""
+        fut: Future[Any] = Future()
+        self._queue.put((fut, fn, args))
+        return fut
+
+    def stop(self) -> None:
+        self._queue.put(None)
+        self._thread.join()
+
+    def _loop(self) -> None:
+        run_in_scope(self.scope, self._workspace_manager, self._serve)
+
+    def _serve(self) -> None:
+        while (item := self._queue.get()) is not None:
+            run_call(*item)
+            del item
+
+
+def _twin_off_reason(main: GPUModelRunner, graph_sizes: Sequence[int]) -> str | None:
+    """Why the twin runner cannot run with this configuration, or None. On
+    the lane thread (the lane's TP group)."""
+    from vllm.distributed.device_communicators.peer_copy import PeerCopyCommunicator
+    from vllm.distributed.parallel_state import get_tp_group
+    from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
+
+    if graph_sizes:
+        return "the lane captures CUDA graphs"
+    if main.vllm_config.prefill_lane_config.main_reserved_sms:
+        # The comm stream would run outside the lane's SM partition.
+        return "main_reserved_sms"
+    if not isinstance(get_tp_group().device_communicator, PeerCopyCommunicator):
+        return "the lane's TP collectives are not peer-copy ones"
+    for module in main.get_model().modules():
+        if (
+            isinstance(module, AttentionLayerBase)
+            and not getattr(module, "lane_enter_layer", False)
+            and module.get_kv_cache_spec(main.vllm_config)
+        ):
+            return (
+                f"{type(module).__name__} layers do not hold a pipelined forward "
+                "back (vllm.v1.lane.pipeline.enter_layer)"
+            )
+    if getattr(main, "_ple_offload_connector", None) is not None:
+        return "PLE offload has one lane channel"
+    if main.vllm_config.cache_config.kv_cache_memory_bytes:
+        return "a fixed KV cache size"
+    long_context = main.vllm_config.kernel_config.long_context_kv
+    if long_context.enabled:
+        import vllm.envs as envs
+
+        if envs.VLLM_SM70_HOST_KV_COMPARE_REPLICAS:
+            return "host KV replica debug"
+        hot_mode = envs.VLLM_SM70_HOST_KV_HOT_MODE or long_context.host_hot_mode
+        if hot_mode == "shared":
+            # The twin's host KV view follows the lane view's own hot map.
+            return "the shared host KV hot map"
+    return None
+
+
 class PrefillLaneRunner(GPUModelRunner):
     """Model runner for the prefill lane; runs only on the lane thread."""
 
@@ -459,9 +556,20 @@ class PrefillLaneRunner(GPUModelRunner):
     # stream. NONE warms the path, PIECEWISE captures or replays it.
     full_tier_mode: CUDAGraphMode | None = None
     graph_tier: int = 0
+    # The lane runner this one is the twin of (prefill_lane_config.twin_pipeline).
+    twin_of: PrefillLaneRunner | None = None
 
-    def __init__(self, main: GPUModelRunner, graph_sizes: Sequence[int] = ()):
+    def __init__(
+        self,
+        main: GPUModelRunner,
+        graph_sizes: Sequence[int] = (),
+        twin_of: PrefillLaneRunner | None = None,
+    ):
         self.main = main
+        # A twin overlaps forwards with the lane runner ``twin_of``
+        # (prefill_lane_config.twin_pipeline): it adopts that runner's lane
+        # view of the model and the job state of its host-history view.
+        self.twin_of = twin_of
         self.state_block_size: int | None = None
         # The job whose host-history state is in the view, and the others'.
         self._host_job: int | None = None
@@ -606,7 +714,10 @@ class PrefillLaneRunner(GPUModelRunner):
         # the lane's communicator), where the model provides one.
         self._hc_sp_enabled = False
         prepare_lane_sp = getattr(self.model, "prepare_hc_sp_lane_model", None)
-        if main._hc_sp_enabled and prepare_lane_sp is not None:
+        if self.twin_of is not None:
+            # The lane runner built the view; no graphs (PrefillLane checks).
+            self._hc_sp_enabled = self.twin_of._hc_sp_enabled
+        elif main._hc_sp_enabled and prepare_lane_sp is not None:
             self.graph_compilation = prepare_lane_sp(sorted(self.graph_sizes))
             self._hc_sp_enabled = True
         if self.speculator is not None:
@@ -694,7 +805,9 @@ class PrefillLaneRunner(GPUModelRunner):
         if store is not None:
             view = store.lane_view
             assert view is not None, "finish_setup checks the lane view"
-            if store.replica_debug is not None:
+            if self.twin_of is not None:
+                view = view.twin(store)
+            elif store.replica_debug is not None:
                 view.init_replica_debug(full_chunk_limit)
             # The runner's host-history hooks (write and pass plans) take the
             # view, which has the store's runner-state interface.
@@ -875,13 +988,23 @@ class PrefillLaneRunner(GPUModelRunner):
         )
         super()._set_host_kv_plan(scheduler_output, input_batch)
 
-    def run_chunk(self, new_req: NewRequestData, lo: int, hi: int) -> None:
+    def run_chunk(
+        self, new_req: NewRequestData, lo: int, hi: int, fresh: bool = False
+    ) -> None:
         """Prefill prompt tokens [lo, hi) of the job's request; the first
-        chunk (lo at the job's start) adds the request."""
+        chunk (lo at the job's start) adds the request.
+
+        ``fresh`` (prefill_lane_config.twin_pipeline): the other runner ran the
+        forward before, so the request comes in anew with the tokens before
+        ``lo`` computed, as a prefix hit does; the runner's per-request state
+        (the recurrent state's running column) then starts from ``lo``."""
         req_id = new_req.req_id
         out = SchedulerOutput.make_empty()
-        if lo == new_req.num_computed_tokens:
-            out.scheduled_new_reqs = [_lane_registration(new_req)]
+        if fresh or lo == new_req.num_computed_tokens:
+            new_req = _lane_registration(new_req)
+            if fresh:
+                new_req = replace(new_req, num_computed_tokens=lo)
+            out.scheduled_new_reqs = [new_req]
         else:
             out.scheduled_cached_reqs = CachedRequestData(
                 req_ids=[req_id],
@@ -1226,6 +1349,18 @@ class PrefillLane:
     graph_tiers: tuple[int, ...] = ()
     restricted_graph_sizes: tuple[int, ...] = ()
     shared_pool: torch.cuda.MemPool | None = None
+    # prefill_lane_config.twin_pipeline: the second lane thread and runner,
+    # and per tier the stream of the TP collectives of pipelined jobs.
+    twin: _TwinThread | None = None
+    twin_runner: PrefillLaneRunner | None = None
+    pipeline_streams: list[torch.cuda.Stream] | None = None
+    # Set aside for a second forward in flight (MiB): see the twin's setup.
+    twin_reserve_mib = 0
+    # The restricted tiers' own allocator pools, set aside after the KV cache.
+    tier_pools_mib = 0
+    # The twin thread's forward in flight (_pipeline_seat), as
+    # _chunk_in_flight is the lane thread's.
+    _twin_in_flight: tuple[float, int, int, int, int, int] | None = None
 
     def __init__(
         self,
@@ -1246,8 +1381,9 @@ class PrefillLane:
         )
         # Largest chunk on a restricted tier and on the full tier.
         self.chunk_limit, self.full_chunk_limit = chunk_limits
-        # Requests in the main path's latest step. Written by the worker's
-        # main thread at each step head, read by the lane thread.
+        # Requests on the main path (running, decodes included) at its latest
+        # step. Written by the worker's main thread at each step head, read
+        # by the lane threads.
         self.main_load = 0
         # The lane runs eager, so its workspace may grow during the warm-ups,
         # without the device-wide sync of releasing the old buffer.
@@ -1306,11 +1442,69 @@ class PrefillLane:
         # cache. Its stream then stays until the process exits, as the full
         # tier's does. A fixed KV cache size would not leave room for it.
         self.tiers_ran_before_kv = reserve is not None and not fixed_kv
+        tier_peaks = [self.activation_peak]
         if self.tiers_ran_before_kv:
-            self.activation_peak = max(
-                self.activation_peak,
-                self.runtime.call(self._warm_restricted_tiers, True),
-            )
+            tier_peaks += self.runtime.call(self._warm_restricted_tiers, True)
+            self.activation_peak = max(tier_peaks)
+        # prefill_lane_config.twin_pipeline: a second runner and thread.
+        if main.vllm_config.prefill_lane_config.twin_pipeline:
+            reason = self.runtime.call(_twin_off_reason, main, graph_sizes)
+            if reason is not None:
+                logger.info("Prefill lane twin runner off: %s.", reason)
+            else:
+                # The twin borrows the lane runner's scoped buffers (but
+                # those kept across collectives) and its workspace.
+                twin_before = torch.accelerator.memory_allocated(main.device)
+                self.twin = _TwinThread(
+                    RunnerScope(
+                        name="prefill_lane_twin",
+                        stream=tiers[0].stream,
+                        max_tokens=chunk_limits[1],
+                        lender=self.scope,
+                    ),
+                    self.workspace,
+                )
+                self.twin_runner = self.twin.call(
+                    PrefillLaneRunner, main, graph_sizes, self.runner
+                )
+                # Text-only forwards: no host-resident encoder outputs to
+                # stage on the GPU.
+                encoder_runner = getattr(
+                    self.twin_runner.model_state, "encoder_runner", None
+                )
+                if encoder_runner is not None:
+                    encoder_runner.host_staging = None
+                self.twin.call(self.twin_runner.reserve_buffers, self.full_chunk_limit)
+                # Either runner's warm-up peak. What two forwards in flight
+                # add on top is twin_reserve_mib's.
+                self.activation_peak = max(
+                    self.activation_peak,
+                    self.twin.call(
+                        self.twin_runner.warmup, self.full_chunk_limit, True
+                    ),
+                )
+                # Per tier, a comm stream of its own: torch.cuda.Stream comes
+                # round-robin from a pool the whole process shares (round()
+                # waits for it). A restricted tier's is in its green context,
+                # so the collectives stay off the main path's SMs.
+                from vllm.distributed.device_communicators.peer_copy import (
+                    _own_streams,
+                )
+
+                (full_comm,) = _own_streams(main.device, 1)
+                self.pipeline_streams = [full_comm] + [
+                    tier.new_stream() for tier in tiers[1:]
+                ]
+                twin_bytes = (
+                    torch.accelerator.memory_allocated(main.device) - twin_before
+                )
+                logger.info(
+                    "Prefill lane twin runner: %s GiB of its own before the KV "
+                    "cache (runner inputs and state).",
+                    format_gib(twin_bytes),
+                )
+        # The twin runs text-only jobs: its reserve leaves the encoder out.
+        text_peak_mib = -(-self.activation_peak >> 20)
         if lane_takes_multimodal(main.vllm_config) and main.supports_mm_inputs:
             mm_config = main.model_config.multimodal_config
             if mm_config is not None and not mm_config.skip_mm_profiling:
@@ -1356,6 +1550,31 @@ class PrefillLane:
             if reserve is not None and self.tiers_ran_before_kv
             else max(reserve or 0, estimate)
         )
+        given_reserve = post_kv_reserve
+        if self.tiers_ran_before_kv:
+            # Profiling leaves one tier's activation peak free, but each
+            # tier's stream keeps its own caching-allocator pool (a free block
+            # only serves the stream it was allocated on): once a restricted
+            # tier has run, both pools stay. Set the others aside too.
+            others = sum(tier_peaks) - max(tier_peaks)
+            self.tier_pools_mib = -(-others >> 20)
+            post_kv_reserve += self.tier_pools_mib
+        if self.twin is not None:
+            # A pipelined segment has two forwards in flight on its tier's
+            # stream: the second one's transients come on top of the first
+            # one's in that stream's pool, which keeps them cached. The
+            # warm-ups run one forward at a time, so profiling leaves no room
+            # for that; set it aside here, so the KV cache is smaller by it
+            # rather than the runtime peak larger. Each tier's stream keeps its
+            # own pool: half the peak per tier. The twin runs text-only jobs,
+            # so the encoder's share is left out. Measured at TP4 under mixed
+            # load, per tier: Qwen3.8 Flash Next 177 and 274 MiB on a 690 MiB
+            # activation peak, Qwen4-35B 289 and 252 MiB on 680.
+            given = main.vllm_config.prefill_lane_config.twin_reserve_mib
+            self.twin_reserve_mib = (
+                len(tiers) * text_peak_mib // 2 if given is None else given
+            )
+            post_kv_reserve += self.twin_reserve_mib
         # Set aside for the graphs on top of the reserve.
         if graph_sizes:
             # The reserve covers the eager lane; the full tier's graph pool
@@ -1387,6 +1606,16 @@ class PrefillLane:
             self.graphs_mib = self.graph_pool_mib + self.graph_nodes_mib
             post_kv_reserve += self.graphs_mib
         self.post_kv_reserve: int = post_kv_reserve
+        logger.info(
+            "Prefill lane after the KV cache: %d MiB set aside (%d MiB "
+            "post_kv_reserve, %d MiB for the restricted tiers' own allocator "
+            "pools, %d MiB for the twin runner, %d MiB for CUDA graphs).",
+            post_kv_reserve,
+            given_reserve,
+            self.tier_pools_mib,
+            self.twin_reserve_mib,
+            self.graphs_mib,
+        )
         # What the main path still needs after the KV cache that no profile
         # set aside (only with a fixed KV cache size; see gpu_worker).
         self.main_headroom = 0
@@ -1706,7 +1935,7 @@ class PrefillLane:
             self._release_restricted_tiers()
             return False
 
-        def setup() -> tuple[int, int]:
+        def setup() -> tuple[int, int, list[int]]:
             runner = self.runner
             # With graphs, the driver's graph instances and pools count too.
             used = (
@@ -1743,14 +1972,21 @@ class PrefillLane:
                         peak = max(peak, runner._warmup_chunk(size, False))
             finally:
                 runner.full_tier_mode = None
-            peak = max(peak, self._warm_restricted_tiers(False))
+            tier_peaks = [peak, *self._warm_restricted_tiers(False)]
+            peak = max(tier_peaks)
             self.scope.freeze()
             self.workspace.lock()
             if runner.graph_sizes:
                 peak = max(peak, self._capture_graphs())
-            return used(device) - before, peak
+            return used(device) - before, peak, tier_peaks
 
-        kept, peak = self.runtime.call(setup)
+        kept, peak, tier_peaks = self.runtime.call(setup)
+        if self.twin is not None:
+            twin_kept, twin_peak = self.twin.call(self._twin_setup)
+            kept += twin_kept
+            peak = max(peak, twin_peak)
+            # The twin runs on the full tier's stream, in its pool.
+            tier_peaks[0] = max(tier_peaks[0], twin_peak)
         if self.graphs_mib:
             logger.info(
                 "Prefill lane CUDA graphs: %d MiB set aside (pool %d MiB "
@@ -1764,23 +2000,53 @@ class PrefillLane:
         # Beyond the activation peak memory profiling already left free.
         peak += self._encoder_overlap
         need = kept + max(0, peak - self.activation_peak)
+        # The restricted tiers' pools and a second forward in flight, set
+        # aside with the rest, hold what neither ``kept`` nor ``peak`` counts:
+        # they are not free for it.
+        held = (self.tier_pools_mib + self.twin_reserve_mib) << 20
         # Each rank compares with its own budget (with a fixed KV cache size
         # it comes from that rank's peak); every rank takes the same decision.
-        if _any_rank(need > budget):
+        if _any_rank(need > budget - held):
             most = _max_rank(need)
+            # What each rank would have to set aside itself (its graphs, twin
+            # reserve and tiers' pools come on top), the largest over the
+            # ranks.
+            least = _max_rank(-(-need >> 20) - self.graphs_mib)
             _turn_off(
                 self.main.vllm_config.prefill_lane_config,
                 "at least one rank needs more after the KV cache than it set "
                 f"aside. This rank needs {format_gib(need)} GiB beyond its "
                 f"profiled activation peak ({format_gib(kept)} GiB kept, "
                 f"{format_gib(peak)} GiB peak) of {self.post_kv_reserve} MiB set "
-                f"aside, {self.graphs_mib} MiB of it for CUDA graphs; the most "
-                f"on a rank is {format_gib(most)} GiB. Raise "
+                f"aside, {self.graphs_mib} MiB of it for CUDA graphs and "
+                f"{self.twin_reserve_mib} MiB for the twin runner and "
+                f"{self.tier_pools_mib} MiB for the restricted tiers' pools; the "
+                f"most on a rank is {format_gib(most)} GiB. Raise "
                 "prefill_lane_config.post_kv_reserve_mib to at least "
-                f"{-(-most >> 20) - self.graphs_mib} to use the lane",
+                f"{least} to "
+                "use the lane",
             )
             self.shutdown()
             return False
+        if self.tier_pools_mib:
+            # Profiling skips attention and runs the chunk limit only, so the
+            # tiers' pools can outgrow tier_pools_mib (Qwen3.8 Flash Next TP4:
+            # 503 MiB set aside, 664 MiB at runtime). What the rest of the
+            # reserve leaves over covers the excess, as in the check above.
+            # Said, not enforced: the KV cache is already allocated.
+            pools = sum(tier_peaks) - max(tier_peaks)
+            excess = max(0, pools - (self.tier_pools_mib << 20))
+            if excess and need + excess > budget - held:
+                logger.warning(
+                    "Prefill lane: on this rank the restricted tiers' allocator "
+                    "pools took %d MiB after the KV cache, more than the %d MiB "
+                    "set aside for them and what the rest of the reserve leaves "
+                    "over; the main path may run short. Raise "
+                    "prefill_lane_config.post_kv_reserve_mib to at least %d.",
+                    -(-pools >> 20),
+                    self.tier_pools_mib,
+                    -(-(need + excess) >> 20) - self.graphs_mib,
+                )
         if store is not None and store.replica_debug is not None:
             self._replica_hashes = {}
             self._replica_dropped = {}
@@ -1809,6 +2075,20 @@ class PrefillLane:
         )
         self.runtime.serve()
         return True
+
+    def _twin_setup(self) -> tuple[int, int]:
+        """On the twin thread: bind the twin to the KV cache, warm it up on
+        the full tier, freeze its scope. Returns what it kept and its peak.
+        The restricted tiers ran the same kernels for the lane runner."""
+        twin = self.twin_runner
+        assert twin is not None and self.twin is not None
+        device = self.main.device
+        before = torch.accelerator.memory_allocated(device)
+        twin.init_kv_cache_from_main(self.full_chunk_limit)
+        peak = twin.warmup(self.full_chunk_limit, False)
+        # The workspace is the lane runner's, locked in its setup.
+        self.twin.scope.freeze()
+        return torch.accelerator.memory_allocated(device) - before, peak
 
     def submit(self, jobs: Iterable[LaneJob]) -> None:
         """Queue the step's jobs; call on the main thread at the step head."""
@@ -1849,6 +2129,17 @@ class PrefillLane:
         assert stream is not None
         used = [[0, 0.0] for _ in self.tiers]
         i = 0
+        # prefill_lane_config.twin_pipeline: a text-only job's forwards
+        # overlap on the twin runner (_pipelined), on the tier of each
+        # segment.
+        twin = self.twin_runner
+        if twin is not None and new_req.mm_features:
+            twin = None
+        # The pipelined forwards; the segments a change of tier stopped; the
+        # chunk after the last pipelined forward.
+        piped = 0
+        piped_stops = 0
+        piped_end = -1
         # Where the job stands, for the error log of a failure.
         where = "choosing the tier of its first forward"
         try:
@@ -1856,8 +2147,27 @@ class PrefillLane:
             while i < len(chunks):
                 # Tier 0 is the full tier, then the restricted tiers from the
                 # largest down: n requests on the main path take the n-th.
-                tier = min(self._agree_max(self.main_load), len(self.tiers) - 1)
+                tier = self._tier(self._agree_max(self.main_load))
                 limit = self.full_chunk_limit if tier == 0 else self.chunk_limit
+                if twin is not None:
+                    segment = self._pipeline_segment(chunks, i, limit)
+                    if len(segment) > 2:  # two forwards or more
+                        where = (
+                            f"the pipelined forwards of chunks {i + 1}-"
+                            f"{segment[-1]} of {len(chunks)} on the "
+                            f"{self.tiers[tier].sms}-SM tier"
+                        )
+                        start = time.perf_counter()
+                        done = self._pipelined(job, chunks, segment, tier)
+                        used[tier][1] += time.perf_counter() - start
+                        used[tier][0] += done
+                        piped += done
+                        piped_stops += done < len(segment) - 1
+                        i = piped_end = segment[done]
+                        if i < len(chunks):
+                            where = f"after chunk {i} of {len(chunks)}"
+                            yield
+                        continue
                 j = next_chunk_end(chunks, i, limit)
                 runner.graph_tier = (
                     tier
@@ -1910,7 +2220,11 @@ class PrefillLane:
                     try:
                         if self._comm_timer is not None:
                             self._comm_timer.start_chunk()
-                        runner.run_chunk(new_req, lo, chunks[j - 1][1])
+                        # After a pipelined segment, the twin runner may
+                        # have run the forward before.
+                        runner.run_chunk(
+                            new_req, lo, chunks[j - 1][1], fresh=i == piped_end
+                        )
                     finally:
                         # Shared Host KV hot map: the main path unlends a
                         # settled job's IDs without waiting on an event and
@@ -1964,6 +2278,10 @@ class PrefillLane:
                 )
             raise
         finally:
+            if twin is not None:
+                # The twin thread is idle: _pipelined waits for its forwards,
+                # also when one fails.
+                twin._remove_request(new_req.req_id)
             runner.end_job(job.job_id)
             runner.free_encoder_outputs(job.job_id)
             if (
@@ -1973,15 +2291,204 @@ class PrefillLane:
                 # No forward added the request: only the encoder cache has it.
                 runner.encoder_cache.remove_request(new_req.req_id)
         logger.info(
-            "Prefill lane job %d: %s%s.",
+            "Prefill lane job %d: %s%s%s.",
             job.job_id,
             ", ".join(
                 f"{t.sms} SMs {n} chunks {s:.2f} s"
                 for t, (n, s) in zip(self.tiers, used)
                 if n
             ),
-            self._comm_timer.take() if self._comm_timer is not None else "",
+            (
+                f", {piped} forwards pipelined with the twin runner"
+                + (
+                    f" ({piped_stops} stopped by a change of tier)"
+                    if piped_stops
+                    else ""
+                )
+            )
+            if piped
+            else "",
+            self._comm_timer.take(piped) if self._comm_timer is not None else "",
         )
+
+    def _tier(self, load: int) -> int:
+        """The tier for the main path's load (agreed by the ranks): the full
+        tier without requests on the main path, then with n requests the
+        n-th restricted tier, or the smallest."""
+        return min(load, len(self.tiers) - 1)
+
+    def _pipeline_segment(
+        self, chunks: list[tuple[int, int]], i: int, limit: int
+    ) -> list[int]:
+        """The chunk ends of the next pipelined segment from chunk ``i``: up
+        to PIPELINE_SEGMENT forwards of up to ``limit`` tokens (the tier's),
+        split as the lane runner alone splits them (so a pipelined job's
+        outputs are those of the lane runner alone). The runtime takes turns
+        between jobs after each segment, as after each forward of a job that
+        is not pipelined."""
+        ends = [i]
+        while ends[-1] < len(chunks) and len(ends) <= PIPELINE_SEGMENT:
+            ends.append(next_chunk_end(chunks, ends[-1], limit))
+        return ends
+
+    def _pipelined(
+        self, job: LaneJob, chunks: list[tuple[int, int]], ends: list[int], tier: int
+    ) -> int:
+        """prefill_lane_config.twin_pipeline: run the forwards of chunks
+        [ends[k], ends[k + 1]) on ``tier``, the lane runner's and the twin's
+        overlapping (vllm.v1.lane.pipeline). Before each later forward the
+        ranks agree on the main path's load: when it gives another tier, the
+        segment stops there. Returns the number of forwards run."""
+        from vllm.distributed.parallel_state import get_tp_group, set_tp_lane_concurrent
+
+        runner, twin, streams = self.runner, self.twin_runner, self.pipeline_streams
+        assert twin is not None and self.twin is not None and streams is not None
+        spans = [(chunks[a][0], chunks[b - 1][1]) for a, b in zip(ends, ends[1:])]
+        # No CUDA graphs: the twin runs only without them (_twin_off_reason).
+        # Full tier only: see peer_copy_concurrent_min_kib.
+        set_tp_lane_concurrent(tier == 0)
+        stream = self.tiers[tier].stream
+        try:
+            with torch.cuda.stream(stream):
+                # After the job's ready event (on the lane thread's stream), as a
+                # forward that is not pipelined.
+                if stream is not self.scope.stream:
+                    stream.wait_stream(self.scope.stream)
+                runner.enter_job(job.job_id, job.host_hot_ids)
+            if runner.host_history is not None:
+                assert twin.host_history is not None
+                twin.host_history.follow(runner.host_history)  # type: ignore[attr-defined]
+            baton = Baton(get_tp_group().device_communicator, stream, streams[tier])
+            # The first forward the segment leaves to the caller.
+            stop = [len(spans)]
+            args = (baton, job, spans, stream, stop, tier)
+            if self._comm_timer is not None:
+                self._comm_timer.paused = True
+            lane_pipeline.active = True
+            mine: BaseException | None = None
+            try:
+                other = self.twin.start(self._pipeline_seat, twin, 1, *args)
+                try:
+                    self._pipeline_seat(runner, 0, *args)
+                except BaseException as e:
+                    mine = e
+                # A failed thread aborted the collectives: the other one returns.
+                theirs = other.exception()
+            finally:
+                lane_pipeline.active = False
+                if self._comm_timer is not None:
+                    self._comm_timer.paused = False
+            # The first failure: the other thread's may only follow from it (a
+            # collective it aborted). Unless a group abort (shutdown's, another
+            # rank's) came first and the other thread then failed on its own.
+            error = baton.first_error or mine or theirs
+            if error is not None and is_stop(error):
+                for other_error in (mine, theirs):
+                    if other_error is not None and not (
+                        isinstance(other_error, PipelineAborted) or is_stop(other_error)
+                    ):
+                        error = other_error
+                        break
+            if error is not None:
+                raise error
+        except BaseException:
+            # No GPU work of the segment in flight once the job is reported
+            # failed, from its first work on the tier's stream (enter_job)
+            # on: the runtime synchronizes only the full tier's stream, which
+            # a restricted tier's does not wait for. The runners have
+            # returned and the collectives are aborted.
+            for s in (stream, streams[tier]):
+                try:
+                    s.synchronize()
+                except Exception as sync_error:
+                    logger.warning(
+                        "Prefill lane job %d: synchronizing the %d-SM tier "
+                        "after its failure failed too: %r",
+                        job.job_id,
+                        self.tiers[tier].sms,
+                        sync_error,
+                    )
+            raise
+        done = stop[0]
+        # For the watchdog, as a forward.
+        self._chunk_in_flight = (
+            time.monotonic(),
+            job.job_id,
+            spans[0][0],
+            spans[done - 1][1],
+            tier,
+            self.main_load,
+        )
+        try:
+            stream.synchronize()
+        finally:
+            self._chunk_in_flight = None
+        return done
+
+    def _pipeline_seat(
+        self,
+        runner: PrefillLaneRunner,
+        seat: int,
+        baton: Baton,
+        job: LaneJob,
+        spans: list[tuple[int, int]],
+        stream: torch.cuda.Stream,
+        stop: list[int],
+        tier: int,
+    ) -> None:
+        """On either lane thread: its forwards of a pipelined segment (seat
+        0's the even ones) on ``stream``, each with the baton, up to ``stop[0]``.
+        Before each later forward, as the seat starts queuing it, the main
+        path's load agreed with the other ranks (a ticketed round): when it
+        gives a tier other than ``tier``, that forward becomes the stop of
+        both seats."""
+        from vllm.distributed.parallel_state import abort_tp_lane_collectives
+
+        # The watchdog's record of this seat's forward in flight.
+        slot = "_twin_in_flight" if seat else "_chunk_in_flight"
+        state = runner.model_state
+        set_baton(baton)
+        state.defer_align_precopy = True  # type: ignore[attr-defined]
+        try:
+            with baton.seat(seat), torch.cuda.stream(stream):
+                for n in range(seat, len(spans), 2):
+                    lo, hi = spans[n]
+                    baton.acquire(n)
+                    # The seat that stopped left: the baton came here.
+                    if n >= stop[0]:
+                        break
+                    # The round's collectives count as the forward's.
+                    setattr(
+                        self,
+                        slot,
+                        (time.monotonic(), job.job_id, lo, hi, tier, self.main_load),
+                    )
+                    try:
+                        if n > 0:
+                            with baton.round():
+                                load = self._agree_max(self.main_load)
+                            if self._tier(load) != tier:
+                                stop[0] = n
+                                break
+                        # The other runner may have run the forward before.
+                        fresh = lo > job.new_req.num_computed_tokens
+                        runner.run_chunk(job.new_req, lo, hi, fresh=fresh)
+                        precopy = scoped_get(LAYER_PRECOPY, "hook")
+                        if precopy is not None and (missing := precopy.pending()):
+                            raise RuntimeError(
+                                f"recurrent layers {missing[:4]} never took "
+                                "their deferred align precopy"
+                            )
+                        baton.end_chunk(n)
+                    finally:
+                        setattr(self, slot, None)
+        except BaseException:
+            abort_tp_lane_collectives()
+            raise
+        finally:
+            state.defer_align_precopy = False  # type: ignore[attr-defined]
+            scoped_set(LAYER_PRECOPY, "hook", None)
+            set_baton(None)
 
     def _agree_max(self, value: int) -> int:
         """The largest ``value`` any TP rank has, so all ranks take the same
@@ -2020,7 +2527,11 @@ class PrefillLane:
     def _watch_hangs(self, timeout: float) -> None:
         """Exit the worker with an error when a chunk outlives ``timeout``."""
         while not self._watchdog_stop.wait(min(5.0, timeout / 4)):
-            chunk = self._chunk_in_flight
+            # A pipelined segment's two forwards: the earlier one.
+            chunk = min(
+                (c for c in (self._chunk_in_flight, self._twin_in_flight) if c),
+                default=None,
+            )
             if chunk is None or time.monotonic() - chunk[0] < timeout:
                 continue
             start, job_id, lo, hi, tier, main_load = chunk
@@ -2123,8 +2634,8 @@ class PrefillLane:
         )
         return peak
 
-    def _warm_restricted_tiers(self, profile: bool) -> int:
-        """Run each restricted tier on its stream; returns the largest peak.
+    def _warm_restricted_tiers(self, profile: bool) -> list[int]:
+        """Run each restricted tier on its stream; returns each one's peak.
 
         At the chunk limit first, so what the tier allocates on first use
         (e.g. per-stream library workspaces) is counted. ``profile`` (before
@@ -2132,19 +2643,19 @@ class PrefillLane:
         attention's are per stream) and stops after that run; after the KV
         cache, every planned chunk size runs."""
         block = self.runner.state_block_size
-        peak = 0
+        peaks = []
         for tier in self.tiers[1:]:
             with torch.cuda.stream(tier.stream):
                 tier.stream.wait_stream(self.scope.stream)
                 if profile:
                     self.runner.reserve_buffers(self.chunk_limit)
-                peak = max(peak, self.runner.warmup(self.chunk_limit, profile))
-                if profile:
-                    continue
-                for size in aligned_chunk_sizes(self.chunk_limit, block):
-                    if size != self.chunk_limit:
-                        peak = max(peak, self.runner._warmup_chunk(size, False))
-        return peak
+                peak = self.runner.warmup(self.chunk_limit, profile)
+                if not profile:
+                    for size in aligned_chunk_sizes(self.chunk_limit, block):
+                        if size != self.chunk_limit:
+                            peak = max(peak, self.runner._warmup_chunk(size, False))
+            peaks.append(peak)
+        return peaks
 
     def _release_restricted_tiers(self) -> None:
         # Before setup() nothing has run on the restricted tiers' streams,
@@ -2162,6 +2673,11 @@ class PrefillLane:
         from vllm.distributed.parallel_state import abort_tp_lane_collectives
 
         self.runtime.shutdown(stop_jobs=abort_tp_lane_collectives)
+        if self.twin is not None:
+            self.twin.stop()
+            self.twin.scope.state.clear()
+        self.twin = self.twin_runner = None
+        self.pipeline_streams = None
         self._watchdog_stop.set()
         if self._switch_interval_before is not None:
             sys.setswitchinterval(self._switch_interval_before)

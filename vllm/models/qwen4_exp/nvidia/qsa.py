@@ -75,6 +75,7 @@ from vllm.v1.kv_cache_interface import (
     KVCacheSpec,
     get_kv_quant_mode,
 )
+from vllm.v1.lane import pipeline as lane_pipeline
 from vllm.v1.lane.scope import in_lane, scoped_buffer, scoped_get, scoped_max_tokens
 
 from ..common.qsa_cache import (
@@ -1480,6 +1481,8 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
     """Merged Qwen full-attention owner with a QSA index side branch."""
 
     supports_dcp = True
+    # Calls vllm.v1.lane.pipeline.enter_layer (prefill_lane_config.twin_pipeline).
+    lane_enter_layer = True
 
     # The paged indexer and sparse attention switch launch profiles after 32
     # query rows. Advertise the first row count in the wider profile so the
@@ -1887,7 +1890,11 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
         paths), never from a traced module body.
         """
         buf = self._topk_indices_buffer
-        return scoped_buffer(buf, "qsa_topk_indices", buf, per_token=True)
+        # Selected in row batches, each merged across the ranks before the
+        # next: kept across collectives.
+        return scoped_buffer(
+            buf, "qsa_topk_indices", buf, per_token=True, across_collectives=True
+        )
 
     @topk_indices_buffer.setter
     def topk_indices_buffer(self, buf: torch.Tensor) -> None:
@@ -2224,6 +2231,9 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
             raise RuntimeError(
                 f"QSA E4M3 scales were not finalized for {self.layer_name}"
             )
+        # A pipelined lane forward reads the KV the forward before wrote.
+        if lane_pipeline.active:
+            lane_pipeline.enter_layer()
         metadata = get_forward_context().attn_metadata
         if isinstance(metadata, list):
             metadata = metadata[0]

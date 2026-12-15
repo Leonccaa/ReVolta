@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+import functools
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
@@ -42,6 +43,7 @@ from vllm.v1.attention.backends.short_conv_attn import (
 from vllm.v1.core.kv_cache_utils import MambaStateGather
 from vllm.v1.core.sched.output import NewRequestData
 from vllm.v1.kv_cache_interface import KVCacheConfig, MambaSpec
+from vllm.v1.lane.scope import scoped_set
 from vllm.v1.utils import CpuGpuBuffer
 from vllm.v1.worker.gpu.attn_utils import (
     CommonGDNSpecMetadata,
@@ -55,6 +57,10 @@ from vllm.v1.worker.gpu.gdn_spec_replay import (
 )
 from vllm.v1.worker.gpu.input_batch import InputBatch
 from vllm.v1.worker.gpu.mamba_align import (
+    LAYER_PRECOPY,
+    DeferredPrecopy,
+    layer_state_ranges,
+    layer_views,
     preprocess_mamba_align_fused_kernel,
     run_mamba_align_postprocess,
     run_mamba_align_precopy,
@@ -148,6 +154,13 @@ class MambaHybridModelState(DefaultModelState):
     _max_unsettled_draft_tokens = 0
     _native_replay: SpecReplayState | None = None
     _native_layers: tuple[tuple[int, "QwenGatedDeltaNetAttention"], ...] = ()
+    # A prefill lane runner whose chunks are pipelined with another's sets
+    # this: the align precopy runs layer by layer (run_layer_precopy), after
+    # the other chunk's forward wrote that layer's state.
+    defer_align_precopy = False
+    # Each layer's view of the align context, built for the first deferred
+    # precopy.
+    _layer_views: dict[str, MambaSpecDecodeGPUContext] | None = None
     _end_checkpoints: (
         tuple[torch.Tensor, torch.Tensor, tuple[torch.Tensor, ...]] | None
     ) = None
@@ -438,6 +451,35 @@ class MambaHybridModelState(DefaultModelState):
                 mamba_spec.block_size,
                 num_computed_tokens,
             )
+        if self.defer_align_precopy:
+            # Run by each layer's first recurrent op (run_layer_precopy).
+            precopy = functools.partial(
+                run_mamba_align_precopy,
+                num_reqs=input_batch.num_reqs,
+                state_idx=self._mamba_state_idx_gpu,
+                src_col=self._mamba_src_col_gpu,
+                token_bias=self._mamba_token_bias_gpu,
+                idx_mapping=input_batch.idx_mapping,
+                query_start_loc=input_batch.query_start_loc,
+                spec_state_replay=self._spec_state_replay,
+                plain_pending=(
+                    self._native_replay.plain_pending
+                    if self._native_replay is not None
+                    else None
+                ),
+            )
+            if self._layer_views is None:
+                forward_context = (
+                    self.vllm_config.compilation_config.static_forward_context
+                )
+                ranges = layer_state_ranges(
+                    kv_cache_config, mamba_group_ids, forward_context
+                )
+                self._layer_views = layer_views(ctx, ranges)
+            scoped_set(
+                LAYER_PRECOPY, "hook", DeferredPrecopy(precopy, self._layer_views)
+            )
+            return
         run_mamba_align_precopy(
             ctx,
             input_batch.num_reqs,

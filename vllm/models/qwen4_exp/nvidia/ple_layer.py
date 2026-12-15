@@ -93,6 +93,7 @@ from vllm.v1.attention.backends.short_conv_attn import (
 from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
 from vllm.v1.kv_cache_interface import MambaSpec
 from vllm.v1.lane.scope import scoped_buffer
+from vllm.v1.worker.gpu.mamba_align import run_layer_precopy
 
 from ..common.ple import (
     PLE_SHARD_PREFIX,
@@ -2207,6 +2208,9 @@ def _warmup_sm70_ple_ngram_ids(forward_context: dict[str, object]) -> bool:
 
 
 class Qwen4ExpPLELayer(nn.Module, MambaBase):
+    # Calls vllm.v1.lane.pipeline.enter_layer (run_layer_precopy).
+    lane_enter_layer = True
+
     def __init__(
         self,
         config: Qwen4ExpTextConfig,
@@ -3122,6 +3126,8 @@ class Qwen4ExpPLELayer(nn.Module, MambaBase):
                 f"{type(layer_attn_metadata).__name__}."
             )
 
+        # A pipelined prefill lane chunk copies this layer's state here.
+        run_layer_precopy(self.prefix)
         conv_state = self.kv_cache[0]
         if not is_conv_state_dim_first():
             conv_state = conv_state.transpose(-1, -2)

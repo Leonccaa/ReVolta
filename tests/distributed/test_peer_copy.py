@@ -3,6 +3,7 @@
 """Tests for the peer-copy collectives: host transport on the CPU, and CUDA
 IPC transport when a GPU is present (every rank may share one GPU)."""
 
+import functools
 import mmap
 import multiprocessing
 import os
@@ -179,6 +180,14 @@ def _out_versions(comm: PeerCopyCommunicator, dtype: torch.dtype) -> None:
     ):
         x = _payload(rank, shape, dtype).to(device)
         check(comm.reduce_scatter_out, x, comm.reduce_scatter(x, dim), dim)
+        # With the pairwise exchange's scratch given (used where in place).
+        work = torch.empty(x.shape, dtype=dtype, device=device)
+        check(
+            functools.partial(comm.reduce_scatter_out, work=work),
+            x,
+            comm.reduce_scatter(x, dim),
+            dim,
+        )
 
 
 @pytest.mark.parametrize("world_size", [2, 4])

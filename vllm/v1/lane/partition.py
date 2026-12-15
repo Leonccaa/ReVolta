@@ -83,10 +83,29 @@ class SmPartition:
     stream: torch.cuda.Stream
     # Driver handles, kept alive for the lifetime of the stream.
     _handles: tuple[Any, ...] = field(default=(), repr=False)
+    # The handles of the streams new_stream created.
+    _more: list[Any] = field(default_factory=list, repr=False)
+
+    def new_stream(self) -> torch.cuda.Stream:
+        """Another non-blocking stream on the same SMs, in the partition's
+        green context (a restricted tier's)."""
+        from cuda.bindings import driver as drv
+
+        green, _ = self._handles
+        assert green is not None, "only a green context partition"
+        cu_stream = _check(
+            drv.cuGreenCtxStreamCreate(
+                green, drv.CUstream_flags.CU_STREAM_NON_BLOCKING, 0
+            )
+        )
+        self._more.append(cu_stream)
+        return torch.cuda.ExternalStream(
+            int(cu_stream), device=torch.device("cuda", self.stream.device.index)
+        )
 
     def release(self) -> None:
-        """Destroy the stream and its green context, if any. Only for a
-        partition whose stream never ran: the caching allocator keeps
+        """Destroy the streams and the green context, if any. Only for a
+        partition whose streams never ran: the caching allocator keeps
         synchronizing the streams it allocated on."""
         if not self._handles:
             return
@@ -94,6 +113,9 @@ class SmPartition:
 
         green, cu_stream = self._handles
         self._handles = ()
+        for more in self._more:
+            _check(drv.cuStreamDestroy(more))
+        self._more.clear()
         _check(drv.cuStreamDestroy(cu_stream))
         if green is not None:
             _check(drv.cuGreenCtxDestroy(green))

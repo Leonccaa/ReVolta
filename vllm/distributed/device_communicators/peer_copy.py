@@ -31,6 +31,7 @@ graphs. One communicator must be driven by one thread at a time.
 """
 
 import ctypes
+import functools
 import math
 import mmap
 import os
@@ -46,6 +47,7 @@ from torch.distributed import ProcessGroup
 
 from vllm.logger import init_logger
 from vllm.utils.host_memory import register_host_range, unregister_host_range
+from vllm.v1.lane import pipeline as lane_pipeline
 
 from .base_device_communicator import DeviceCommunicatorBase
 
@@ -139,6 +141,106 @@ def _not_capturing() -> None:
             "peer-copy collectives cannot run inside a CUDA graph; make the op "
             "that calls them a splitting op (parallel_state.COLLECTIVE_OPS)"
         )
+
+
+def _all_reduce_into_new(
+    comm: "PeerCopyCommunicator", input_: torch.Tensor
+) -> torch.Tensor:
+    input_ = input_.contiguous()
+    out = torch.empty_like(input_, memory_format=torch.contiguous_format)
+    PeerCopyCommunicator.all_reduce_out(comm, input_, out)
+    return out
+
+
+def _all_gather_into_new(
+    comm: "PeerCopyCommunicator", input_: torch.Tensor, dim: int = -1
+) -> torch.Tensor:
+    if dim < 0:
+        dim += input_.dim()
+    input_ = input_.contiguous()
+    world, shape = comm.world_size, list(input_.shape)
+    size = shape[:dim] + [world * shape[dim]] + shape[dim + 1 :]
+    out = input_.new_empty(size)
+    if math.prod(shape[:dim]) == 1:
+        PeerCopyCommunicator.all_gather_out(comm, input_, out, dim)
+        return out
+    # Not in place along ``dim``: gather along dim 0, where the ranks' parts
+    # lie one after another, and reorder into ``out`` here.
+    rows = input_.new_empty([world * shape[0]] + shape[1:])
+    PeerCopyCommunicator.all_gather_out(comm, input_, rows, 0)
+    out.view(shape[:dim] + [world] + shape[dim:]).copy_(
+        rows.view([world] + shape).movedim(0, dim)
+    )
+    return out
+
+
+def _reduce_scatter_into_new(
+    comm: "PeerCopyCommunicator", input_: torch.Tensor, dim: int = -1
+) -> torch.Tensor:
+    if dim < 0:
+        dim += input_.dim()
+    PeerCopyCommunicator._check_scatter(comm, input_, dim)
+    world, shape = comm.world_size, list(input_.shape)
+    out = input_.new_empty(shape[:dim] + [shape[dim] // world] + shape[dim + 1 :])
+    in_place = math.prod(shape[:dim]) == 1
+    # Not in place along ``dim``: scatter along dim 0 and reorder into
+    # ``out`` here.
+    parts = (input_ if in_place else input_.movedim(dim, 0)).contiguous()
+    work = None
+    # Past world 2, the pairwise exchange keeps partial sums between rounds.
+    if world > 2 and PeerCopyCommunicator._pairwise(
+        comm, parts.numel() * parts.element_size()
+    ):
+        work = torch.empty_like(parts, memory_format=torch.contiguous_format)
+    if in_place:
+        PeerCopyCommunicator.reduce_scatter_out(comm, parts, out, dim, work=work)
+        return out
+    rows = parts.new_empty([parts.shape[0] // world] + list(parts.shape[1:]))
+    PeerCopyCommunicator.reduce_scatter_out(comm, parts, rows, 0, work=work)
+    out.copy_(rows.movedim(0, dim))
+    return out
+
+
+# In a pipelined lane job, a collective that returns a new tensor writes into
+# one allocated first on the compute stream (the caller's), through its out
+# variant; so do its contiguous copies and scratch. Allocated on the comm
+# stream, they would return to a caching-allocator pool of that stream's own
+# when freed, which nothing else could reuse (262 MiB a GPU at 4896-token
+# forwards).
+_INTO_NEW: dict[str, Callable[..., torch.Tensor]] = {
+    "all_reduce": _all_reduce_into_new,
+    "all_gather": _all_gather_into_new,
+    "reduce_scatter": _reduce_scatter_into_new,
+}
+
+
+def _collective(outputs: int = 0) -> Callable[[Any], Any]:
+    """For a collective method whose first ``1 + outputs`` arguments are its
+    tensors: in a pipelined lane job (vllm.v1.lane.pipeline), the run on the
+    comm stream in ticket order."""
+
+    def wrap(method: Any) -> Any:
+        into_new = _INTO_NEW.get(method.__name__)
+
+        @functools.wraps(method)
+        def run(self: "PeerCopyCommunicator", *args: Any, **kwargs: Any) -> Any:
+            _not_capturing()
+            if not lane_pipeline.active:
+                return method(self, *args, **kwargs)
+            baton = lane_pipeline.current_baton(self)
+            if baton is None:
+                return method(self, *args, **kwargs)
+            if into_new is not None and not baton.in_collective():
+                return into_new(self, *args, **kwargs)
+            with baton.collective(*args[: 1 + outputs], kwargs.get("work")):
+                result = method(self, *args, **kwargs)
+            if isinstance(result, torch.Tensor) and result.is_cuda:
+                result.record_stream(baton.compute)
+            return result
+
+        return run
+
+    return wrap
 
 
 def _own_streams(device: torch.device, count: int) -> list[torch.cuda.Stream]:
@@ -436,8 +538,19 @@ class PeerCopyCommunicator(DeviceCommunicatorBase):
         for semaphore in self._semaphores:
             _libc.sem_post(semaphore)
 
+    def _check_round(self) -> None:
+        """A round of a pipelined lane job's group runs only in a ticketed
+        collective: the two lane threads' rounds would otherwise interleave
+        differently on each rank (and the ranks wait for each other)."""
+        if not lane_pipeline.active:
+            return
+        baton = lane_pipeline.current_baton(self)
+        if baton is not None and not baton.in_collective():
+            raise RuntimeError("a peer-copy round outside a pipelined lane collective")
+
     def _confirm(self) -> None:
         """Announce this rank's round and sleep until every rank has."""
+        self._check_round()
         world = self.world_size
         mine = self._semaphores[self.rank]
         # Wake-ups left over from rounds this rank did not have to sleep in.
@@ -536,6 +649,7 @@ class PeerCopyCommunicator(DeviceCommunicatorBase):
         return dict(zip(_NATIVE_STATS, mine.tolist()))
 
     def _call_native(self, op: Callable[..., Any], *args: Any) -> Any:
+        self._check_round()
         try:
             return op(self._header, self.rank, self.timeout_s, self.capacity, *args)
         except RuntimeError as error:
@@ -692,15 +806,20 @@ class PeerCopyCommunicator(DeviceCommunicatorBase):
             )
             lo, hi = parent_lo, parent_hi
 
-    def _reduce_scatter_pairwise(self, parts: torch.Tensor, out: torch.Tensor) -> None:
+    def _reduce_scatter_pairwise(
+        self,
+        parts: torch.Tensor,
+        out: torch.Tensor,
+        work: torch.Tensor | None = None,
+    ) -> None:
         """Recursive halving over the rows of ``parts`` (row ``p`` is meant
         for rank ``p``): in round ``d`` rank ``r`` keeps the rows that agree
         with ``r`` in bit ``d`` and sends the others to rank ``r ^ d``. The
         rounds and sums are those of ``_reduce_pairwise``, so the result is
         bitwise this rank's share of the pairwise all-reduce."""
         world = self.world_size
-        # Partial sums of the rounds before the last; the last writes ``out``.
-        work: torch.Tensor | None = None
+        # Partial sums of the rounds before the last (of the shape of
+        # ``parts``, made here if not given); the last writes ``out``.
         # A round carries up to world / 2 rows of a piece.
         for lo, hi in self._pieces(parts.shape[1], parts.element_size() * world // 2):
             source = parts
@@ -759,8 +878,8 @@ class PeerCopyCommunicator(DeviceCommunicatorBase):
             self._reduce(flat[lo:hi], out[lo:hi])
         self._mark(out)
 
+    @_collective()
     def all_reduce(self, input_: torch.Tensor) -> torch.Tensor:
-        _not_capturing()
         if self.native:
             return self._call_native(
                 torch.ops._C.peer_copy_all_reduce,
@@ -775,10 +894,10 @@ class PeerCopyCommunicator(DeviceCommunicatorBase):
         self._all_reduce_into(input_, out)
         return out
 
+    @_collective(1)
     def all_reduce_out(self, input_: torch.Tensor, out: torch.Tensor) -> None:
         """``all_reduce`` written into ``out`` (contiguous, of the input's
         shape and dtype, sharing no memory with it)."""
-        _not_capturing()
         if self.native:
             self._call_native(
                 torch.ops._C.peer_copy_all_reduce_out,
@@ -816,8 +935,8 @@ class PeerCopyCommunicator(DeviceCommunicatorBase):
                 )
         self._mark(out)
 
+    @_collective()
     def all_gather(self, input_: torch.Tensor, dim: int = -1) -> torch.Tensor:
-        _not_capturing()
         if dim < 0:
             dim += input_.dim()
         if self.native:
@@ -837,11 +956,11 @@ class PeerCopyCommunicator(DeviceCommunicatorBase):
             size[:dim] + (self.world_size * size[dim],) + size[dim + 1 :]
         )
 
+    @_collective(1)
     def all_gather_out(self, input_: torch.Tensor, out: torch.Tensor, dim: int) -> None:
         """``all_gather`` along ``dim`` (not negative) written into ``out``,
         of the result's shape and the input's dtype, sharing no memory with
         the input."""
-        _not_capturing()
         if not self._writes_in_place(input_, out, dim):
             out.copy_(self.all_gather(input_, dim))
             return
@@ -880,6 +999,7 @@ class PeerCopyCommunicator(DeviceCommunicatorBase):
                 ],
             )
 
+    @_collective(1)
     def all_to_all(self, output: torch.Tensor, input_: torch.Tensor) -> None:
         """Equal-split all-to-all over contiguous tensors, taken flat.
 
@@ -887,7 +1007,6 @@ class PeerCopyCommunicator(DeviceCommunicatorBase):
         ``input_`` to rank ``p``, and receives into the ``p``-th part of
         ``output`` what rank ``p`` sent to it.
         """
-        _not_capturing()
         world = self.world_size
         if (
             output.dtype != input_.dtype
@@ -920,12 +1039,17 @@ class PeerCopyCommunicator(DeviceCommunicatorBase):
             )
         self._mark(output)
 
-    def _reduce_scatter_rows(self, parts: torch.Tensor, out: torch.Tensor) -> None:
+    def _reduce_scatter_rows(
+        self,
+        parts: torch.Tensor,
+        out: torch.Tensor,
+        work: torch.Tensor | None = None,
+    ) -> None:
         """Row ``p`` of ``parts`` (contiguous) is meant for rank ``p``; ``out``
         (contiguous) gets the sum over ranks of this rank's row."""
         out = out.view(-1)
         if self._pairwise(parts.numel() * parts.element_size()):
-            self._reduce_scatter_pairwise(parts, out)
+            self._reduce_scatter_pairwise(parts, out, work)
         else:
             for lo, hi, rows in self._exchange_parts(parts):
                 self._sum_peers(out[lo:hi], rows)
@@ -937,8 +1061,8 @@ class PeerCopyCommunicator(DeviceCommunicatorBase):
                 f"reduce_scatter needs dim {dim} divisible by {self.world_size}"
             )
 
+    @_collective()
     def reduce_scatter(self, input_: torch.Tensor, dim: int = -1) -> torch.Tensor:
-        _not_capturing()
         world = self.world_size
         if dim < 0:
             dim += input_.dim()
@@ -958,13 +1082,20 @@ class PeerCopyCommunicator(DeviceCommunicatorBase):
         self._reduce_scatter_rows(moved.view(world, -1), out)
         return out.movedim(0, dim).contiguous()
 
+    @_collective(1)
     def reduce_scatter_out(
-        self, input_: torch.Tensor, out: torch.Tensor, dim: int
+        self,
+        input_: torch.Tensor,
+        out: torch.Tensor,
+        dim: int,
+        *,
+        work: torch.Tensor | None = None,
     ) -> None:
         """``reduce_scatter`` along ``dim`` (not negative) written into
         ``out``, of the result's shape and the input's dtype, sharing no
-        memory with the input."""
-        _not_capturing()
+        memory with the input. ``work``, if given (contiguous, of the input's
+        dtype and length), holds the pairwise exchange's partial sums when
+        ``out`` is written in place."""
         if not self._writes_in_place(input_, out, dim):
             out.copy_(self.reduce_scatter(input_, dim))
             return
@@ -978,9 +1109,14 @@ class PeerCopyCommunicator(DeviceCommunicatorBase):
                 self._side_stream_handles,
                 input_,
                 out,
+                work,
             )
             return
-        self._reduce_scatter_rows(input_.contiguous().view(self.world_size, -1), out)
+        self._reduce_scatter_rows(
+            input_.contiguous().view(self.world_size, -1),
+            out,
+            None if work is None else work.view(self.world_size, -1),
+        )
 
     def destroy(self) -> None:
         """Release this rank's staging memory. Collective over the group.

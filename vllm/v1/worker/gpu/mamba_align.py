@@ -7,10 +7,17 @@ kept separate from :mod:`vllm.v1.worker.mamba_utils` because that module also
 owns this tree's V1 DDTree state-selection compatibility path.
 """
 
+import copy
+from collections.abc import Callable
+from typing import Any
+
 import torch
 
 from vllm.triton_utils import tl, triton
 from vllm.v1.core.kv_cache_utils import MambaStateGather
+from vllm.v1.kv_cache_interface import KVCacheConfig
+from vllm.v1.lane import pipeline as lane_pipeline
+from vllm.v1.lane.scope import scoped_get
 from vllm.v1.worker.mamba_utils import MambaSpecDecodeGPUContext
 
 # Temporal states are much larger than conv states. Splitting their byte range
@@ -413,3 +420,94 @@ def run_mamba_align_postprocess(
         SPEC_STATE_REPLAY=spec_state_replay,
         DEFERRED_REPLAY=deferred_replay,
     )
+
+
+class _LayerPrecopy:
+    """Key of the running runner's per-layer precopy (vllm.v1.lane.scope)."""
+
+
+LAYER_PRECOPY = _LayerPrecopy()
+
+
+def layer_state_ranges(
+    kv_cache_config: KVCacheConfig,
+    mamba_group_ids: list[int],
+    forward_context: dict[str, Any],
+) -> dict[str, tuple[int, int]]:
+    """Each layer's states as [start, end) of the align state index, in the
+    order MambaSpecDecodeGPUContext.initialize_from_forward_context lays
+    them out."""
+    ranges: dict[str, tuple[int, int]] = {}
+    idx = 0
+    for group_id in mamba_group_ids:
+        for name in kv_cache_config.kv_cache_groups[group_id].layer_names:
+            n = len(forward_context[name].kv_cache)
+            ranges[name] = (idx, idx + n)
+            idx += n
+    return ranges
+
+
+_PER_STATE = (
+    "state_base_addrs",
+    "state_block_strides",
+    "state_elem_sizes",
+    "state_inner_sizes",
+    "state_conv_widths",
+    "state_group_indices",
+)
+
+
+def layer_views(
+    ctx: MambaSpecDecodeGPUContext, ranges: dict[str, tuple[int, int]]
+) -> dict[str, MambaSpecDecodeGPUContext]:
+    """``ctx`` restricted to each layer's states (``ranges``), for an
+    initialized ``ctx``: its tensors change in place, the views with them."""
+    assert sum(end - start for start, end in ranges.values()) == ctx.num_states
+    views = {}
+    for layer_name, (start, end) in ranges.items():
+        view = copy.copy(ctx)
+        view.num_states = end - start
+        for name in _PER_STATE:
+            setattr(view, name, getattr(ctx, name)[start:end])
+        views[layer_name] = view
+    return views
+
+
+class DeferredPrecopy:
+    """One forward's align precopy (``precopy(ctx)``), run per layer at that
+    layer's first recurrent op (run_layer_precopy), once each, on the layer's
+    view of ``ctx`` (layer_views; each state is copied on its own).
+    ``pending()`` names the layers whose state no op has copied yet: a
+    forward must end with none."""
+
+    def __init__(
+        self,
+        precopy: Callable[[MambaSpecDecodeGPUContext], None],
+        views: dict[str, MambaSpecDecodeGPUContext],
+    ) -> None:
+        self._precopy = precopy
+        self._views = views
+        self._done: set[str] = set()
+
+    def __call__(self, layer_name: str) -> None:
+        # A layer without align states (an MTP layer's) has none to copy.
+        view = self._views.get(layer_name)
+        if view is None or layer_name in self._done:
+            return
+        self._done.add(layer_name)
+        self._precopy(view)
+
+    def pending(self) -> list[str]:
+        return [name for name in self._views if name not in self._done]
+
+
+def run_layer_precopy(layer_name: str) -> None:
+    """Before a recurrent layer reads its state: the running forward's
+    deferred align precopy of that layer, if it has one (a prefill lane's
+    pipelined chunks: MambaHybridModelState.defer_align_precopy)."""
+    if not lane_pipeline.active:
+        return
+    lane_pipeline.enter_layer()
+    hook = scoped_get(LAYER_PRECOPY, "hook")
+    if hook is not None:
+        hook(layer_name)

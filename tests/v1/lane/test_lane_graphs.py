@@ -282,7 +282,7 @@ def test_jobs_select_only_captured_tiers_and_sizes(monkeypatch, shared):
     lane.main_load = loads[0]
     seen = []
 
-    def run_chunk(new_req, lo, hi):
+    def run_chunk(new_req, lo, hi, fresh=False):
         seen.append((hi - lo, lane.runner.full_tier_mode, lane.runner.graph_tier))
         lane.main_load = loads[min(len(seen), len(loads) - 1)]
 

@@ -1,3 +1,4 @@
+tests/distributed/test_shm_broadcast_ready.py
 tests/distributed/test_shutdown_entry_io_cpu.py
 tests/distributed/test_shutdown_lifecycle_cpu.py
 tests/distributed/test_shutdown_reaping_cpu.py

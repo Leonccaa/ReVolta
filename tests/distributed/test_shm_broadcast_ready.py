@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+from types import SimpleNamespace
 from unittest import mock
 
 import pytest
@@ -51,7 +52,8 @@ def test_wait_until_ready_default():
 
 
 @pytest.fixture
-def local_broadcast_pair(monkeypatch):
+def local_broadcast(monkeypatch, request):
+    count = getattr(request, "param", 1)
     # Use inproc sockets and let the shared context own their cleanup.
     with zmq.Context() as context:
         monkeypatch.setattr(shm_broadcast, "Context", lambda: context)
@@ -62,12 +64,71 @@ def local_broadcast_pair(monkeypatch):
         )
         with mock.patch.object(MessageQueue, "_close_zmq_on_collect"):
             writer = MessageQueue(
-                n_reader=1, n_local_reader=1, max_chunk_bytes=1024, max_chunks=2
+                n_reader=count, n_local_reader=count, max_chunk_bytes=1024, max_chunks=2
             )
-            reader = MessageQueue.create_from_handle(writer.export_handle(), rank=0)
+            readers = [
+                MessageQueue.create_from_handle(writer.export_handle(), rank=i)
+                for i in range(count)
+            ]
         writer.wait_until_ready()
-        reader.wait_until_ready()
-        yield writer, reader
+        for reader in readers:
+            reader.wait_until_ready()
+        yield writer, *readers
+
+
+@pytest.mark.parametrize("local_broadcast", [2], indirect=True)
+@pytest.mark.parametrize("native", [False, True])
+def test_worker_only_polls_during_solo_lane_work(local_broadcast, monkeypatch, native):
+    from vllm.v1.executor.multiproc_executor import WorkerProc
+
+    writer, reader, peer = local_broadcast
+    runtime = SimpleNamespace(has_pending=True)
+    lane = SimpleNamespace(main_load=0, runtime=runtime)
+    worker = SimpleNamespace(_prefill_lane=lane)
+    proc = SimpleNamespace(worker=worker, rpc_broadcast_mq=reader, rank=0)
+
+    def start_decode(load):
+        lane.main_load = load
+
+    worker.start_decode = start_decode
+    cond = reader._spin_condition
+
+    real_poll = cond.poller.poll
+    command = ("start_decode", (), {"load": 1}, 1)
+
+    def wake(timeout):
+        assert poll.call_count == 1
+        writer.enqueue(command)
+        events = real_poll(timeout=1000)
+        assert cond.local_notify_socket in dict(events)
+        return events
+
+    monkeypatch.setattr(shm_broadcast.envs, "VLLM_USE_SPINLOOP_EXT", native)
+    poll = mock.Mock(side_effect=wake)
+    monkeypatch.setattr(cond.poller, "poll", poll)
+    spin = mock.Mock(side_effect=InterruptedError)
+    monkeypatch.setattr(
+        shm_broadcast, "spinloop" if native else "sched_yield", spin, raising=False
+    )
+
+    # First wait polls. The received RPC starts decode, so the next wait spins.
+    cond.record_read()
+    with pytest.raises(InterruptedError):
+        WorkerProc.worker_busy_loop(proc)
+    poll.assert_called_once()
+    assert lane.main_load == 1
+    assert peer.dequeue(timeout=1) == command
+
+    # This rank can be idle even if other ranks are still finishing lane work.
+    lane.main_load = 0
+    runtime.has_pending = False
+    for current in (lane, None):
+        worker._prefill_lane = current
+        cond.record_read()
+        with pytest.raises(InterruptedError):
+            WorkerProc.worker_busy_loop(proc)
+    poll.assert_called_once()
+    assert spin.call_count == 3
 
 
 @pytest.mark.parametrize("should_warn", [False, True])
@@ -98,9 +159,9 @@ def test_reader_timeout_respects_deadline_and_warnings(monkeypatch):
 
 
 def test_reader_rechecks_shm_after_idle_wait_timeout_without_notify(
-    local_broadcast_pair,
+    local_broadcast,
 ):
-    writer, reader = local_broadcast_pair
+    writer, reader = local_broadcast
     reader._spin_condition.last_read = 0
     reader._spin_condition.busy_loop_s = 0
 
@@ -118,8 +179,8 @@ def test_reader_rechecks_shm_after_idle_wait_timeout_without_notify(
         poll.assert_called_once_with(timeout=5000)
 
 
-def test_acquire_read_releases_slot_when_reader_raises(local_broadcast_pair):
-    writer, reader = local_broadcast_pair
+def test_acquire_read_releases_slot_when_reader_raises(local_broadcast):
+    writer, reader = local_broadcast
     writer.enqueue("first", timeout=0.1)
     writer.enqueue("second", timeout=0.1)
 

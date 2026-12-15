@@ -44,7 +44,8 @@ class _RPCQueue:
         self.queue: queue.Queue[Any] = queue.Queue()
         self.idle = threading.Event()
 
-    def dequeue(self, indefinite):
+    def dequeue(self, indefinite, *, spin):
+        assert spin
         assert indefinite is True
         self.idle.set()
         item = self.queue.get()
@@ -114,7 +115,8 @@ def test_default_worker_rpc_trace():
     trace = []
     calls: Any = iter([("compute", (7,), {}, None), ("compute", (9,), {}, 1)])
 
-    def dequeue(indefinite):
+    def dequeue(indefinite, *, spin):
+        assert spin
         trace.append(("dequeue", indefinite))
         try:
             return next(calls)

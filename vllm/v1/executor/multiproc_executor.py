@@ -674,6 +674,12 @@ class WorkerProcHandle:
         )
 
 
+def _spin_for_rpc(worker: WorkerWrapperBase) -> bool:
+    # Repeated sched_yield competes with solo prefill for the GIL.
+    lane = getattr(worker, "_prefill_lane", None)
+    return lane is None or lane.main_load != 0 or not lane.runtime.has_pending
+
+
 class WorkerProc:
     """Wrapper that runs one Worker in a separate process."""
 
@@ -1228,7 +1234,7 @@ class WorkerProc:
             watchdog = get_watch_dog()
             with watchdog.disable():
                 method, args, kwargs, output_rank = self.rpc_broadcast_mq.dequeue(
-                    indefinite=True
+                    indefinite=True, spin=_spin_for_rpc(self.worker)
                 )
             try:
                 if isinstance(method, str):

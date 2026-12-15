@@ -87,6 +87,11 @@ class LaneRuntime:
         self._thread = threading.Thread(target=self._loop, name=name, daemon=True)
         self._thread.start()
 
+    @property
+    def has_pending(self) -> bool:
+        """Local snapshot for choosing how to wait, not a completion signal."""
+        return self._num_pending > 0
+
     def call(self, fn: Callable[..., Any], *args: Any) -> Any:
         """Run ``fn(*args)`` on the lane thread and return its result.
 

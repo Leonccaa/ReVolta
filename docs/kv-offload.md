@@ -218,6 +218,57 @@ Each page carries a CRC32C of its contents bound to its prefix and the tier iden
 
 Prefixes served from the GPU or CPU also refresh their disk pages, with the start of a prefix kept most recent, so a shared system prompt is not the first page evicted.
 
+## Raw-NVMe tier (`mflashkv`, experimental)
+
+The `mflashkv` secondary tier writes evicted KV-cache and recurrent-state pages directly to a dedicated raw NVMe namespace or LBA slice through [MFlashKV-PLE-sm70](https://github.com/inscora-oss/MFlashKV-PLE-sm70) (an MIT-licensed SM70-through-SM90+ fork of [MiniMax-AI/MFlashKV](https://github.com/MiniMax-AI/MFlashKV)). It bypasses the Linux filesystem and page cache by submitting multi-page NVMe slabs through `mflashkv_target.ko` and `libmflashkv_bridge.so`.
+
+`mflashkv` is an optional, experimental volatile cache for single-node deployments with a spare NVMe drive. It does not persist across engine restarts and does not expand ReVolta's official support matrix.
+
+### 1. Build the bridge and load `mflashkv_target.ko`
+
+Build the local NVMe transport and kernel module from `MFlashKV-PLE-sm70`, then compile `csrc/mflashkv/libmflashkv_bridge.so`:
+
+```bash
+make -C /path/to/MFlashKV-PLE-sm70 target TRANSPORT=local
+make -C /path/to/MFlashKV-PLE-sm70 -j cuda-local ARCH=sm_70 DEPTH=256
+make -C csrc/mflashkv MFLASHKV_ROOT=/path/to/MFlashKV-PLE-sm70
+```
+
+Load `mflashkv_target.ko` for the spare NVMe controller on the host so `/dev/mflashkv_target` exists, and pass `--device /dev/mflashkv_target:/dev/mflashkv_target --cap-add SYS_RAWIO --ulimit memlock=-1` to Docker.
+
+### 2. Configure the tier
+
+Add an `mflashkv` entry to `secondary_tiers` under `TieringOffloadingSpec`:
+
+```json
+{
+  "kv_connector": "OffloadingConnector",
+  "kv_role": "kv_both",
+  "kv_connector_extra_config": {
+    "spec_name": "TieringOffloadingSpec",
+    "cpu_bytes_to_use": 8589934592,
+    "eviction_policy": "lru",
+    "secondary_tiers": [
+      {
+        "type": "mflashkv",
+        "device": "/dev/mflashkv_target",
+        "gpu": 0,
+        "base_qid": 1,
+        "num_queues": 2,
+        "base_lba": 0,
+        "max_size_bytes": 375809638400,
+        "chunk_blocks": 32,
+        "n_read_threads": 4,
+        "n_write_threads": 4,
+        "verify_crc": true
+      }
+    ]
+  }
+}
+```
+
+At startup the scheduler logs `MFlashKV NVMe cold KV tier ready: ...` with the per-group arenas and token capacity. Every key is listed in the [KV offload reference](kv-offload-reference.md#raw-nvme-tier-entry-mflashkv).
+
 ## Host KV (long context)
 
 <a id="active-host-kv-development-configuration"></a>

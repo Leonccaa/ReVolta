@@ -49,6 +49,27 @@ Keys of a `secondary_tiers` entry with `"type": "revolta_fs"`. An unknown key fa
 | `write_warn_bytes_24h` | int | `1000000000000` | ≥ 0; 0 = no warning | Logs a warning at most once an hour when the submitted page bytes of the last 24 hours exceed it; writes continue. Not an SSD wear counter. | 0.2.0 | stable |
 | `state_latest_only` | bool | `false` | | With delayed writes, write only a finished request's newest recurrent state (plus its junction and states other requests resume from). | 0.2.0 | stable |
 
+## Raw-NVMe tier entry (`mflashkv`)
+
+Keys of a `secondary_tiers` entry with `"type": "mflashkv"`. An unknown key fails startup.
+
+| Key | Type | Default | Values | Effect and trade-off | Since | Status |
+| --- | --- | --- | --- | --- | --- | --- |
+| `type` | string | required | `mflashkv` | Selects the raw-NVMe MFlashKV secondary tier. | 0.3.1 | experimental |
+| `max_size_bytes` | int | required | > 0 | Raw-NVMe byte budget across all KV groups; clamped to free device blocks from `base_lba`. | 0.3.1 | experimental |
+| `device` | string | `/dev/mflashkv_target` | path | Character device exposed by `mflashkv_target.ko`. | 0.3.1 | experimental |
+| `gpu` | int | `0` | ≥ 0 | CUDA device index used to host the MFlashKV local I/O queues and 4 MiB staging buffer per queue. | 0.3.1 | experimental |
+| `target_index` | int | `0` | ≥ 0 | Target index registered with `mflashkv_target.ko`. | 0.3.1 | experimental |
+| `base_qid` | int | `1` | ≥ 1 | First NVMe queue ID acquired by the pool (`base_qid .. base_qid + num_queues - 1`). | 0.3.1 | experimental |
+| `num_queues` | int | `2` | ≥ 1 | Number of hardware NVMe I/O queues opened for concurrent reads and writes. | 0.3.1 | experimental |
+| `base_lba` | int | `0` | ≥ 0 | Starting 4 KiB LBA offset on the raw NVMe namespace. Set above another partition if sharing a drive. | 0.3.1 | experimental |
+| `chunk_blocks` | int | `32` | ≥ 1 | NVMe blocks per slab command submitted by the CUDA transport (32 = 128 KiB). | 0.3.1 | experimental |
+| `n_read_threads`, `n_write_threads` | int | `4`, `4` | ≥ 0 each, at least 1 in total | Worker threads for load-priority and store-priority queues. | 0.3.1 | experimental |
+| `verify_crc` | bool | `true` | `true`, `false` | Compute CRC32C on store and verify on load; corrupt pages fail the load and are evicted. | 0.3.1 | experimental |
+| `max_inflight_stores` | int | `256` | ≥ 1 | In-flight store-block cap above which new store jobs are skipped so decode does not stall. | 0.3.1 | experimental |
+| `fua` | bool | `false` | `true`, `false` | Set NVMe Force Unit Access on writes. | 0.3.1 | experimental |
+| `bridge_lib` | string | none | path | Explicit path to `libmflashkv_bridge.so`; defaults to `/usr/local/lib/libmflashkv_bridge.so`, `csrc/mflashkv/libmflashkv_bridge.so`, then dynamic linker lookup. | 0.3.1 | experimental |
+
 ## `host_kv.ssd` keys
 
 Keys of the `host_kv.ssd` object in `kv_connector_extra_config` (Host KV only). With `enabled: true`, unknown keys fail startup.

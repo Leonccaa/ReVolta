@@ -69,3 +69,9 @@ SecondaryTierFactory.register_tier(
     "vllm.v1.kv_offload.tiering.fs.revolta",
     "RevoltaFileSystemTierManager",
 )
+
+SecondaryTierFactory.register_tier(
+    "mflashkv",
+    "vllm.v1.kv_offload.tiering.mflashkv.manager",
+    "MFlashKVTierManager",
+)

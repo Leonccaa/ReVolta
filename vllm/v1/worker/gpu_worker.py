@@ -816,15 +816,21 @@ class Worker(WorkerBase):
                 format_gib(self._prefill_lane.activation_peak),
             )
         if envs.VLLM_SM70_LOG_MEMORY_PEAKS:
+            # The lane's held buffers leave the warm-up residual for its term.
+            lane_held = lane_peak = 0
+            if self._prefill_lane is not None:
+                lane_held = self._lane_held_bytes
+                lane_peak = self._prefill_lane.activation_peak
             logger.info(
                 "Memory budget: requested %s GiB = weights %s + torch peak "
-                "increase %s + non-torch %s + warmup residual %s + graph "
-                "reserve %s + KV %s (GiB)",
+                "increase %s + non-torch %s + warmup residual %s + prefill "
+                "lane %s + graph reserve %s + KV %s (GiB)",
                 format_gib(self.requested_memory),
                 format_gib(profile_result.weights_memory),
                 format_gib(profile_result.torch_peak_increase),
                 format_gib(profile_result.non_torch_increase),
-                format_gib(warmup_torch_residual),
+                format_gib(warmup_torch_residual - lane_held),
+                format_gib(lane_held + lane_peak),
                 format_gib(cudagraph_memory_estimate_applied),
                 format_gib(self.available_kv_cache_memory_bytes),
             )

@@ -11,6 +11,7 @@ from types import SimpleNamespace
 from typing import Any
 
 import pytest
+import regex as re
 import torch
 from transformers import BatchFeature
 
@@ -466,6 +467,7 @@ def test_text_or_non_first_pp_rank_keeps_original_profile(
 
 
 MiB = 1 << 20
+GiB = 1 << 30
 
 
 @pytest.mark.parametrize("encoder_in_lane", [False, True])
@@ -523,7 +525,9 @@ def test_sm70_graph_reserve_takes_decoder_peak_and_kv_the_total(
     activation peak for graph pools; the KV budget still charges the encoder
     profile's larger peak. The main path keeps no encoder memory only while
     the lane runs as the instance's encoder (an ECCPU ec_both instance,
-    ``host_region``); otherwise it profiles its encoder."""
+    ``host_region``); otherwise it profiles its encoder. The budget line
+    shows the lane's buffers and activation peak as one term, and its terms
+    add up to the requested memory."""
     from contextlib import contextmanager
 
     import vllm.v1.lane as lane_module
@@ -542,6 +546,7 @@ def test_sm70_graph_reserve_takes_decoder_peak_and_kv_the_total(
     monkeypatch.setattr(
         gpu_worker.envs, "VLLM_MEMORY_PROFILER_ESTIMATE_CUDAGRAPHS", True
     )
+    monkeypatch.setattr(gpu_worker.envs, "VLLM_SM70_LOG_MEMORY_PEAKS", True)
     monkeypatch.setattr(
         gpu_worker.torch._C, "_accelerator_setAllocatorSettings", lambda _: None
     )
@@ -567,7 +572,16 @@ def test_sm70_graph_reserve_takes_decoder_peak_and_kv_the_total(
         scheduler_config=SimpleNamespace(disable_chunked_mm_input=False),
     )
     lane = SimpleNamespace(activation_peak=1200 * MiB) if lane_running else None
-    monkeypatch.setattr(prefill.PrefillLane, "create", lambda *args: lane)
+    # The lane's buffers stay allocated: warm-up residual, taken from the KV,
+    # beside 100 MiB that the warm-up itself leaves.
+    held = 200 * MiB if lane_running else 0
+    allocated = {"bytes": 100 * MiB}
+
+    def create(*args):
+        allocated["bytes"] += held
+        return lane
+
+    monkeypatch.setattr(prefill.PrefillLane, "create", create)
     worker.use_v2_model_runner = True
     calls = []
 
@@ -588,7 +602,7 @@ def test_sm70_graph_reserve_takes_decoder_peak_and_kv_the_total(
     def profile(snapshot, weights_memory):
         yield SimpleNamespace(
             before_profile=SimpleNamespace(
-                torch_peak=100 * MiB, torch_memory=100 * MiB
+                torch_peak=100 * MiB, torch_memory=200 * MiB + held
             ),
             after_profile=SimpleNamespace(free_memory=9000 * MiB),
             non_torch_increase=0,
@@ -596,7 +610,9 @@ def test_sm70_graph_reserve_takes_decoder_peak_and_kv_the_total(
         )
 
     monkeypatch.setattr(gpu_worker, "memory_profiling", profile)
-    monkeypatch.setattr(torch.accelerator, "memory_allocated", lambda _: 100 * MiB)
+    monkeypatch.setattr(
+        torch.accelerator, "memory_allocated", lambda _: allocated["bytes"]
+    )
     # The decoder peak over the resident 700 MiB encoder cache.
     monkeypatch.setattr(
         gpu_worker.torch.accelerator,
@@ -605,7 +621,7 @@ def test_sm70_graph_reserve_takes_decoder_peak_and_kv_the_total(
     )
     # Without the host region the main path keeps its encoder peak beside
     # the lane's.
-    available = 6200 if in_lane else 5300 if lane_running else 6500
+    available = 5900 if in_lane else 5000 if lane_running else 6400
     assert worker.determine_available_memory() == available * MiB
     assert calls == [False, in_lane]
     assert worker.cudagraph_memory_estimate == 300 * MiB
@@ -614,6 +630,15 @@ def test_sm70_graph_reserve_takes_decoder_peak_and_kv_the_total(
     text = caplog_vllm.text
     assert ("the main path keeps no encoder memory" in text) is in_lane
     assert ("Prefill lane takes" in text) is lane_running
+    budget = re.search(r"Memory budget: requested (.*) GiB = (.*) \(GiB\)", text)
+    assert budget is not None
+    terms = dict(
+        (name, float(value))
+        for name, value in re.findall(r"([a-zA-Z][a-zA-Z -]*?) ([0-9.]+)", budget[2])
+    )
+    assert terms["warmup residual"] == round(100 * MiB / GiB, 2)
+    assert terms["prefill lane"] == round((held + 1200 * MiB * lane_running) / GiB, 2)
+    assert abs(sum(terms.values()) - float(budget[1])) < 0.03
 
 
 HY4 = {"image": 16, "video": 1}

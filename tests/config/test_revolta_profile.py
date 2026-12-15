@@ -3460,6 +3460,8 @@ def test_lane_main_coresident_sms(profile_name, expected, tp, reserve, mode):
         "main_step_tokens": 1760 if profile_name == "flash_next" else 1200,
         "min_prompt_tokens": 3264 if profile_name == "flash_next" else 2144,
     }
+    if profile_name == "flash_next":
+        lane["twin_pipeline"] = True
     if profile_name == "qwen4":
         lane["peer_copy_staging_mib"] = 32
         # Graphs remove kernel launches, which the lane waits on over NVLink.
@@ -3497,7 +3499,9 @@ def test_lane_twin_pipeline_from_the_profile_unless_given(given, profiled):
     assert lane.twin_pipeline is expected
 
 
-def test_no_profile_turns_the_twin_pipeline_on():
+@pytest.mark.parametrize("given", [None, False, True])
+def test_flash_next_turns_the_twin_pipeline_on_unless_given(given):
+    from vllm.config.lane import PrefillLaneConfig
     from vllm.revolta_profiles import RevoltaProfileContext
     from vllm.revolta_profiles.qwen38_flash_next import Qwen38FlashNextProfile
 
@@ -3509,9 +3513,14 @@ def test_no_profile_turns_the_twin_pipeline_on():
             serving=True,
             tensor_parallel_size=4,
         )
-        for profile in (Qwen4_35BA3BProfile, Qwen38FlashNextProfile):
-            lane = profile.prefill_lane_defaults(ctx)
-            assert "twin_pipeline" not in lane
+        assert "twin_pipeline" not in Qwen4_35BA3BProfile.prefill_lane_defaults(ctx)
+        lane = PrefillLaneConfig(twin_pipeline=given)
+        lane.resolve(Qwen38FlashNextProfile.prefill_lane_defaults(ctx))
+        assert lane.twin_pipeline is (True if given is None else given)
+        # The twin's reserve stays the derived default (half the text-only
+        # start-up activation peak per tier), on top of post_kv_reserve_mib.
+        assert lane.twin_reserve_mib is None
+        assert lane.post_kv_reserve_mib == 64
 
 
 def test_sm70_sizing_groups_leave_the_hash_at_defaults():

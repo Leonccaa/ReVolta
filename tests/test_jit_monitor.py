@@ -12,10 +12,20 @@ from vllm.triton_utils import jit_monitor
 
 @pytest.fixture(autouse=True)
 def _reset_monitor():
-    """Reset global monitor state between tests."""
+    """Reset global monitor state and Triton's JIT hooks between tests."""
+    try:
+        from triton import knobs
+    except ImportError:
+        knobs = None
+    if knobs is not None:
+        runtime = knobs.runtime
+        hooks = (runtime.jit_cache_hook, runtime.jit_post_compile_hook)
     jit_monitor._active = False
     yield
     jit_monitor._active = False
+    if knobs is not None:
+        # A second activate() would otherwise wrap the first monitor's hooks.
+        runtime.jit_cache_hook, runtime.jit_post_compile_hook = hooks
 
 
 # ------------------------------------------------------------------
@@ -34,6 +44,18 @@ def _patch_triton_knobs(fake_knobs):
     """Context manager that makes ``from triton import knobs`` return *fake_knobs*."""
     fake_triton = SimpleNamespace(knobs=fake_knobs)
     return mock.patch.dict(sys.modules, {"triton": fake_triton})
+
+
+def _hook_kwargs(name):
+    """The keyword arguments Triton passes to both JIT hooks."""
+    return dict(
+        key=f"{name}_key",
+        repr="r",
+        fn=SimpleNamespace(name=name),
+        compile=lambda: None,
+        is_manual_warmup=False,
+        already_compiled=False,
+    )
 
 
 # ------------------------------------------------------------------
@@ -131,7 +153,7 @@ class TestJitHook:
         hook = fake.runtime.jit_post_compile_hook
         mock_fn = SimpleNamespace(name="variant_kernel")
         with mock.patch.object(jit_monitor.logger, "warning") as m:
-            for key in ("key_one", "key_two"):
+            for key in ("key_one", "key_two", "key_two"):
                 hook(
                     key=key,
                     repr="r",
@@ -149,14 +171,7 @@ class TestJitHook:
         with _patch_triton_knobs(fake):
             jit_monitor.activate()
 
-        kwargs = dict(
-            key="k",
-            repr="r",
-            fn=SimpleNamespace(name="timed_kernel", jit_function=object()),
-            compile=lambda: None,
-            is_manual_warmup=False,
-            already_compiled=False,
-        )
+        kwargs = _hook_kwargs("timed_kernel")
         with (
             mock.patch.object(
                 jit_monitor.time, "perf_counter", side_effect=[10.0, 12.5]
@@ -169,23 +184,49 @@ class TestJitHook:
         msg = m.call_args[0][0] % m.call_args[0][1:]
         assert "timed_kernel took 2.500 s" in msg
 
-    def test_cache_hook_chains_existing_hook(self):
-        existing = mock.MagicMock(return_value=True)
+    @pytest.mark.parametrize("answer", [False, None])
+    def test_existing_cache_hook_that_compiles_keeps_the_timing(self, answer):
+        existing = mock.MagicMock(return_value=answer)
         fake = _make_fake_knobs(cache_hook=existing)
         with _patch_triton_knobs(fake):
             jit_monitor.activate()
 
-        kwargs = dict(
-            key="k",
-            repr="r",
-            fn=SimpleNamespace(name="skipped_kernel", jit_function=object()),
-            compile=lambda: None,
-            is_manual_warmup=False,
-            already_compiled=False,
-        )
-        # The existing hook's answer decides whether Triton compiles.
-        assert fake.runtime.jit_cache_hook(**kwargs) is True
+        kwargs = _hook_kwargs(f"chained_cache_kernel_{answer}")
+        with (
+            mock.patch.object(
+                jit_monitor.time, "perf_counter", side_effect=[1.0, 4.25]
+            ),
+            mock.patch.object(jit_monitor.logger, "warning") as m,
+        ):
+            assert fake.runtime.jit_cache_hook(**kwargs) is answer
+            fake.runtime.jit_post_compile_hook(**kwargs)
+
         existing.assert_called_once()
+        msg = m.call_args[0][0] % m.call_args[0][1:]
+        assert f"chained_cache_kernel_{answer} took 3.250 s" in msg
+
+    def test_skipped_compile_does_not_leak_into_the_next_timing(self):
+        # The existing hook skips the first compile; the next one is timed
+        # from its own start.
+        existing = mock.MagicMock(side_effect=[True, False])
+        fake = _make_fake_knobs(cache_hook=existing)
+        with _patch_triton_knobs(fake):
+            jit_monitor.activate()
+
+        with (
+            mock.patch.object(
+                jit_monitor.time, "perf_counter", side_effect=[1.0, 5.0, 5.5]
+            ),
+            mock.patch.object(jit_monitor.logger, "warning") as m,
+        ):
+            assert fake.runtime.jit_cache_hook(**_hook_kwargs("skipped")) is True
+            kwargs = _hook_kwargs("compiled_after_skip")
+            assert fake.runtime.jit_cache_hook(**kwargs) is False
+            fake.runtime.jit_post_compile_hook(**kwargs)
+
+        m.assert_called_once()
+        msg = m.call_args[0][0] % m.call_args[0][1:]
+        assert "compiled_after_skip took 0.500 s" in msg
 
     def test_hook_chains_existing_hook(self):
         existing = mock.MagicMock(return_value="existing_result")

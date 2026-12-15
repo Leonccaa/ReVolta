@@ -10,11 +10,12 @@ detect and log such events so they can be investigated.
 
 Currently monitors:
 - Triton ``@triton.autotune`` cache misses (via ``knobs.autotuning.print``)
-- Triton ``@triton.jit`` first-time compilations
-  (via ``knobs.runtime.jit_post_compile_hook``)
+- Triton ``@triton.jit`` first-time compilations, timed from
+  ``knobs.runtime.jit_cache_hook`` to ``knobs.runtime.jit_post_compile_hook``
 """
 
 import os
+import threading
 import time
 
 from vllm.logger import init_logger
@@ -89,8 +90,9 @@ def _setup_triton_jit_hook() -> None:
     """Register JIT hooks that warn on compilation with its duration.
 
     Triton calls ``jit_cache_hook`` before compiling a variant that is not in
-    the process's in-memory cache and ``jit_post_compile_hook`` after, so the
-    time between them covers the compile or the on-disk cache load.
+    the process's in-memory cache and ``jit_post_compile_hook`` after, on the
+    same thread. The time between them is the compile, or the load when the
+    variant is in Triton's on-disk cache.
     """
     if not HAS_TRITON:
         return
@@ -98,23 +100,13 @@ def _setup_triton_jit_hook() -> None:
 
     existing_cache_hook = knobs.runtime.jit_cache_hook
     existing_hook = knobs.runtime.jit_post_compile_hook
-    started: dict[tuple[int, str], float] = {}
-
-    def _variant(kwargs) -> tuple[int, str]:
-        return id(getattr(kwargs.get("fn"), "jit_function", None)), str(
-            kwargs.get("key")
-        )
+    local = threading.local()
 
     def _on_jit_cache(**kwargs):
-        variant = _variant(kwargs)
-        started[variant] = time.perf_counter()
+        local.start = time.perf_counter()
         if existing_cache_hook is None:
             return False
-        skip = existing_cache_hook(**kwargs)
-        if skip:
-            # Triton will not compile, so the post-compile hook never runs.
-            started.pop(variant, None)
-        return skip
+        return existing_cache_hook(**kwargs)
 
     def _on_jit_compile(**kwargs):
         # `jit_post_compile_hook` is Triton internal API and its
@@ -124,14 +116,16 @@ def _setup_triton_jit_hook() -> None:
         # pre-existing hook unchanged.
         fn = kwargs.get("fn")
         fn_name = getattr(fn, "name", "<unknown>")
-        start = started.pop(_variant(kwargs), None)
+        start, local.start = getattr(local, "start", None), None
         took = "?" if start is None else f"{time.perf_counter() - start:.3f}"
-        # One line per compiled variant: a kernel that specializes on a
-        # runtime count compiles again for each new value class.
-        logger.warning(
-            "Triton kernel JIT compilation during inference: %s took %s s "
-            "(key %s). This causes a latency spike; consider extending "
-            "warmup to cover this shape/config.",
+        # Warn once per compiled variant, not once per kernel: a kernel that
+        # specializes on a runtime count compiles again for each new value class.
+        # warning_once also keeps it to the node's first rank.
+        logger.warning_once(
+            "Triton kernel JIT compilation during inference: %s took %s s, "
+            "including any load from Triton's disk cache (key %s). This causes "
+            "a latency spike; consider extending warmup to cover this "
+            "shape/config.",
             fn_name,
             took,
             kwargs.get("key"),

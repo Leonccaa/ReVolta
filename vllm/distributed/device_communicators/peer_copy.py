@@ -147,7 +147,7 @@ def _all_reduce_into_new(
     comm: "PeerCopyCommunicator", input_: torch.Tensor
 ) -> torch.Tensor:
     input_ = input_.contiguous()
-    out = torch.empty_like(input_)
+    out = torch.empty_like(input_, memory_format=torch.contiguous_format)
     PeerCopyCommunicator.all_reduce_out(comm, input_, out)
     return out
 
@@ -158,17 +158,20 @@ def _all_gather_into_new(
     if dim < 0:
         dim += input_.dim()
     input_ = input_.contiguous()
-    size = list(input_.shape)
-    size[dim] *= comm.world_size
-    if math.prod(size[:dim]) == 1:
-        out = input_.new_empty(size)
+    world, shape = comm.world_size, list(input_.shape)
+    size = shape[:dim] + [world * shape[dim]] + shape[dim + 1 :]
+    out = input_.new_empty(size)
+    if math.prod(shape[:dim]) == 1:
         PeerCopyCommunicator.all_gather_out(comm, input_, out, dim)
         return out
     # Not in place along ``dim``: gather along dim 0, where the ranks' parts
-    # lie one after another, and reorder here.
-    rows = input_.new_empty((comm.world_size * input_.shape[0],) + input_.shape[1:])
+    # lie one after another, and reorder into ``out`` here.
+    rows = input_.new_empty([world * shape[0]] + shape[1:])
     PeerCopyCommunicator.all_gather_out(comm, input_, rows, 0)
-    return rows.view(comm.world_size, *input_.shape).movedim(0, dim).reshape(size)
+    out.view(shape[:dim] + [world] + shape[dim:]).copy_(
+        rows.view([world] + shape).movedim(0, dim)
+    )
+    return out
 
 
 def _reduce_scatter_into_new(
@@ -177,13 +180,25 @@ def _reduce_scatter_into_new(
     if dim < 0:
         dim += input_.dim()
     PeerCopyCommunicator._check_scatter(comm, input_, dim)
-    moved = input_.movedim(dim, 0).contiguous()
-    out = moved.new_empty((moved.shape[0] // comm.world_size,) + moved.shape[1:])
+    world, shape = comm.world_size, list(input_.shape)
+    out = input_.new_empty(shape[:dim] + [shape[dim] // world] + shape[dim + 1 :])
+    in_place = math.prod(shape[:dim]) == 1
+    # Not in place along ``dim``: scatter along dim 0 and reorder into
+    # ``out`` here.
+    parts = (input_ if in_place else input_.movedim(dim, 0)).contiguous()
     work = None
-    if PeerCopyCommunicator._pairwise(comm, moved.numel() * moved.element_size()):
-        work = torch.empty_like(moved)
-    PeerCopyCommunicator.reduce_scatter_out(comm, moved, out, 0, work=work)
-    return out.movedim(0, dim).contiguous()
+    # Past world 2, the pairwise exchange keeps partial sums between rounds.
+    if world > 2 and PeerCopyCommunicator._pairwise(
+        comm, parts.numel() * parts.element_size()
+    ):
+        work = torch.empty_like(parts, memory_format=torch.contiguous_format)
+    if in_place:
+        PeerCopyCommunicator.reduce_scatter_out(comm, parts, out, dim, work=work)
+        return out
+    rows = parts.new_empty([parts.shape[0] // world] + list(parts.shape[1:]))
+    PeerCopyCommunicator.reduce_scatter_out(comm, parts, rows, 0, work=work)
+    out.copy_(rows.movedim(0, dim))
+    return out
 
 
 # In a pipelined lane job, a collective that returns a new tensor writes into
@@ -1073,6 +1088,7 @@ class PeerCopyCommunicator(DeviceCommunicatorBase):
         input_: torch.Tensor,
         out: torch.Tensor,
         dim: int,
+        *,
         work: torch.Tensor | None = None,
     ) -> None:
         """``reduce_scatter`` along ``dim`` (not negative) written into

@@ -731,6 +731,50 @@ def test_lane_reserve_covers_only_what_profiling_did_not(
     assert shut == ([] if ready else [True])
 
 
+@pytest.mark.parametrize(
+    "kept, ready",
+    [
+        # 64 + 664 MiB of pools fits the 728 MiB set aside.
+        (64, True),
+        # Over the 64 MiB given, under the 728 MiB total: the pools' share is
+        # not free for it.
+        (400, False),
+    ],
+)
+def test_lane_reserve_check_counts_the_restricted_tiers_pools(monkeypatch, kept, ready):
+    from vllm.v1.lane import prefill
+
+    MiB = 1 << 20
+    monkeypatch.setattr(torch.accelerator, "get_memory_info", lambda d: (4096 * MiB, 0))
+    monkeypatch.setattr(torch.accelerator, "memory_reserved", lambda d: 0)
+    monkeypatch.setattr(torch.accelerator, "memory_allocated", lambda d: 0)
+    monkeypatch.setattr(prefill, "_any_rank", lambda flag: flag)
+    monkeypatch.setattr(prefill, "_max_rank", lambda value: value)
+    lane = object.__new__(PrefillLane)
+    lane.tiers = []
+    lane._comm_timer = None
+    lane.main = SimpleNamespace(
+        device=torch.device("cpu"), host_history=None, vllm_config=_lane_on()
+    )
+    lane.tier_pools_mib = 664
+    lane.post_kv_reserve = 64 + lane.tier_pools_mib
+    lane.graphs_mib = 0
+    lane.activation_peak = 664 * MiB
+    lane.main_headroom = 0
+    lane.prebuilt_bytes = 0
+    lane.hang_timeout_s = 0
+    lane.comm_timing = False
+    lane._post_kv_placeholder = torch.empty(1)
+    lane.scope = SimpleNamespace(reserved_bytes=lambda: 0)
+    lane.runtime = SimpleNamespace(
+        call=lambda fn: (kept * MiB, 664 * MiB), serve=lambda: None
+    )
+    shut = []
+    lane.shutdown = lambda: shut.append(True)
+    assert lane.finish_setup() is ready
+    assert shut == ([] if ready else [True])
+
+
 @pytest.mark.parametrize("prebuilt_mib, ready", [(0, False), (200, True)])
 def test_fixed_kv_check_leaves_out_what_was_built_before_the_kv_cache(
     monkeypatch, prebuilt_mib, ready
@@ -851,7 +895,6 @@ def test_restricted_tiers_run_before_the_kv_cache_with_a_given_reserve(
         "LaneRuntime",
         lambda *a, **k: SimpleNamespace(call=lambda fn, *args: fn(*args)),
     )
-    monkeypatch.setattr(prefill, "_max_rank", lambda value: value)
     entered: list[object] = []
 
     @contextlib.contextmanager
@@ -957,7 +1000,6 @@ def test_lane_instance_encoder_peak_holds_no_handover(monkeypatch, jobs):
         lambda *a, **k: SimpleNamespace(call=lambda fn, *args: fn(*args)),
     )
     monkeypatch.setattr(prefill, "lane_takes_multimodal", lambda config: True)
-    monkeypatch.setattr(prefill, "_max_rank", lambda value: value)
     monkeypatch.setattr(torch, "empty", lambda *a, **k: "held")
     monkeypatch.setattr(torch.accelerator, "memory_allocated", lambda d: 0)
     monkeypatch.setattr(torch.cuda, "stream", lambda s: contextlib.nullcontext())

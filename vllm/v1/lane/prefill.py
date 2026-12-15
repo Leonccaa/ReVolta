@@ -1553,10 +1553,9 @@ class PrefillLane:
             # Profiling leaves one tier's activation peak free, but each
             # tier's stream keeps its own caching-allocator pool (a free block
             # only serves the stream it was allocated on): once a restricted
-            # tier has run, both pools stay. Set the others aside too, the
-            # same on every rank.
+            # tier has run, both pools stay. Set the others aside too.
             others = sum(tier_peaks) - max(tier_peaks)
-            self.tier_pools_mib = _max_rank(-(-others >> 20))
+            self.tier_pools_mib = -(-others >> 20)
             post_kv_reserve += self.tier_pools_mib
         if self.twin is not None:
             # A pipelined segment has two forwards in flight on its tier's
@@ -1570,11 +1569,6 @@ class PrefillLane:
             given = main.vllm_config.prefill_lane_config.twin_reserve_mib
             self.twin_reserve_mib = peak_mib // 2 if given is None else given
             post_kv_reserve += self.twin_reserve_mib
-            logger.info(
-                "Prefill lane twin runner: %d MiB set aside for a second "
-                "forward in flight.",
-                self.twin_reserve_mib,
-            )
         # Set aside for the graphs on top of the reserve.
         if graph_sizes:
             # The reserve covers the eager lane; the full tier's graph pool
@@ -1997,18 +1991,18 @@ class PrefillLane:
         # Beyond the activation peak memory profiling already left free.
         peak += self._encoder_overlap
         need = kept + max(0, peak - self.activation_peak)
+        # The restricted tiers' pools and a second forward in flight, set
+        # aside with the rest, hold what neither ``kept`` nor ``peak`` counts:
+        # they are not free for it.
+        held = (self.tier_pools_mib + self.twin_reserve_mib) << 20
         # Each rank compares with its own budget (with a fixed KV cache size
         # it comes from that rank's peak); every rank takes the same decision.
-        if _any_rank(need > budget):
+        if _any_rank(need > budget - held):
             most = _max_rank(need)
-            # What each rank would have to set aside itself (its graphs and
-            # twin reserve come on top), the largest over the ranks.
-            least = _max_rank(
-                -(-need >> 20)
-                - self.graphs_mib
-                - self.twin_reserve_mib
-                - self.tier_pools_mib
-            )
+            # What each rank would have to set aside itself (its graphs, twin
+            # reserve and tiers' pools come on top), the largest over the
+            # ranks.
+            least = _max_rank(-(-need >> 20) - self.graphs_mib)
             _turn_off(
                 self.main.vllm_config.prefill_lane_config,
                 "at least one rank needs more after the KV cache than it set "

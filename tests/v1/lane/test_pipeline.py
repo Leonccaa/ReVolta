@@ -202,33 +202,40 @@ def test_peer_copy_collectives_take_tickets(monkeypatch, fake_cuda):
     assert lp.current_baton(comm) is None
 
 
+@pytest.mark.parametrize("world", [2, 4])
 @pytest.mark.parametrize("method", ["all_gather", "reduce_scatter"])
 @pytest.mark.parametrize(
     "shape, dim",
     [
         ((4, 6), 0),  # rows one after another: written in place
         ((1, 4, 6), -1),  # sizes 1 before dim: in place
-        ((2, 3, 4), -1),  # the copy fallback (e.g. MTP's dim -1 gather)
+        ((2, 3, 4), -1),  # not in place (e.g. MTP's dim -1 gather)
         ((2, 4, 6), 1),
+        # Sizes 1 after dim: the output keeps the plain contiguous strides.
+        ((2, 1), 1),
+        ((4, 1, 3), 1),
+        ((3, 4), 1),
     ],
 )
 def test_a_pipelined_collective_into_a_new_output_matches_the_method(
-    monkeypatch, fake_cuda, method, shape, dim
+    monkeypatch, fake_cuda, world, method, shape, dim
 ):
     # _INTO_NEW: in a pipelined job, all_gather and reduce_scatter write into
-    # an output allocated first; it has the method's shape and values, in
-    # place or through the copy fallback. Rank r of two holds the input + r.
+    # an output allocated first, with the method's shape and values and plain
+    # contiguous strides. What runs on the comm stream gets contiguous rows
+    # and, for a pairwise reduce-scatter past world 2, its scratch: nothing
+    # is allocated there. Rank r holds the input + r.
     from vllm.distributed.device_communicators.peer_copy import PeerCopyCommunicator
 
-    world = 2
-
     def gather_rows(input_, out):
+        assert input_.is_contiguous() and out.is_contiguous()
         for r, row in enumerate(out.view(world, -1)):
             row.copy_(input_.reshape(-1) + r)
 
     works: list[torch.Tensor | None] = []
 
     def reduce_scatter_rows(parts, out, work=None):
+        assert parts.is_contiguous() and out.is_contiguous()
         works.append(work)
         if work is not None:
             assert work.shape == parts.shape
@@ -252,42 +259,28 @@ def test_a_pipelined_collective_into_a_new_output_matches_the_method(
         pytest.skip("not divisible")
     want = getattr(PeerCopyCommunicator, method)(comm, x, dim)
     works.clear()
+
+    # The out variants' fallback (a new tensor on the comm stream) is not
+    # taken.
+    def no_fallback(*args):
+        raise AssertionError("out variant fell back to a new tensor")
+
+    comm.all_gather = comm.reduce_scatter = no_fallback
     scope = ls.RunnerScope(name="lane")
     monkeypatch.setattr(ls._local, "scope", scope, raising=False)
     baton = _baton(comm, alone=True)
     monkeypatch.setattr(lp, "active", True)
     lp.set_baton(baton)
-    # The output, contiguous copies and scratch are allocated before the
-    # collective (on the compute stream), also where the output is not
-    # written in place.
-    allocated_in_collective = []
-    new_empty, empty_like = torch.Tensor.new_empty, torch.empty_like
-    contiguous, reshape = torch.Tensor.contiguous, torch.Tensor.reshape
-
-    def track(fn, copies=False):
-        def tracked(self, *args, **kwargs):
-            result = fn(self, *args, **kwargs)
-            ptr = result.untyped_storage().data_ptr()
-            if not copies or ptr != self.untyped_storage().data_ptr():
-                allocated_in_collective.append(baton.in_collective())
-            return result
-
-        return tracked
-
-    monkeypatch.setattr(torch.Tensor, "new_empty", track(new_empty))
-    monkeypatch.setattr(torch, "empty_like", track(empty_like))
-    monkeypatch.setattr(torch.Tensor, "contiguous", track(contiguous, True))
-    monkeypatch.setattr(torch.Tensor, "reshape", track(reshape, True))
     try:
         with baton.seat(0):
             got = getattr(PeerCopyCommunicator, method)(comm, x, dim)
     finally:
         lp.set_baton(None)
-    assert allocated_in_collective and not any(allocated_in_collective)
     if method == "reduce_scatter":
-        # The pairwise exchange's partial sums too.
-        assert len(works) == 1 and works[0] is not None
+        # The pairwise exchange's partial sums, which world 2 does not keep.
+        assert len(works) == 1 and (works[0] is None) == (world == 2)
     assert got.shape == want.shape
+    assert got.stride() == torch.empty(want.shape).stride()
     torch.testing.assert_close(got, want)
     assert baton._next_ticket == baton._serving >= 1
 

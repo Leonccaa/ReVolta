@@ -6,6 +6,7 @@ Takes the shared Qwen QSA tables in qwen_qsa.py; the speculative tables
 below are this model's alone. Measurement notes sit next to each value.
 """
 
+import os
 from typing import TYPE_CHECKING, Any
 
 from vllm.logger import init_logger
@@ -68,6 +69,7 @@ class Qwen4_35BA3BProfile(RevoltaModelProfile):
         "sm70_qsa_input_batch": True,
         # Long-chunk HC kernels: with the NVFP4 M64 expert prefill, 4K
         # prompt processing went from 5,821 to 6,307 tokens per second.
+        # piecewise_prefill_scope turns it off for the form measured there.
         "sm70_hc_down_fixed_order": True,
         # One resident copy of the replicated HC weights (about 0.65 GiB per
         # GPU less); turn off to reload weights in place.
@@ -521,6 +523,58 @@ class Qwen4_35BA3BProfile(RevoltaModelProfile):
         )
 
     @classmethod
+    def piecewise_prefill_scope(cls, vllm_config: "VllmConfig") -> bool:
+        """Whether steps with prefill rows replay graphs by default.
+
+        With the fixed-order HC down projection on, they run without graph
+        replay, which costs short prompts about 70 ms to the first token (see
+        tests/config/revolta_profiles/INVENTORY.md). Only the measured form
+        leaves the kernel off: NVFP4, MTP3 with a schedule, planar KV, four
+        PCIe V100s, graphs captured at the default sizes, and no more requests
+        than the MTP graph request cap (16 by default).
+        """
+        from vllm import revolta_profile
+        from vllm.config.compilation import CompilationMode, CUDAGraphMode
+        from vllm.config.vllm import _SM70_MTP_CUDAGRAPH_MAX_REQUESTS
+
+        spec = vllm_config.speculative_config
+        mode = vllm_config.compilation_config.cudagraph_mode
+        compile_mode = vllm_config.compilation_config.mode
+        max_graph_reqs = (
+            vllm_config.kernel_config.sm70_mtp_graph_max_requests
+            or _SM70_MTP_CUDAGRAPH_MAX_REQUESTS
+        )
+        # The split MTP default (on) is set after the kernel defaults, so only an
+        # explicit value is visible here.
+        return (
+            not vllm_config.model_config.enforce_eager
+            and bool(int(os.environ.get("VLLM_SM70_MTP_SPLIT_DRAFT_CUDAGRAPHS", "1")))
+            and compile_mode in (None, CompilationMode.VLLM_COMPILE)
+            and vllm_config.scheduler_config.max_num_seqs <= max_graph_reqs
+            and (mode is None or mode.mixed_mode() == CUDAGraphMode.PIECEWISE)
+            and vllm_config.parallel_config.sm70_tp4_topology == "pex_p2p"
+            and spec is not None
+            and spec.method == "mtp"
+            and spec.num_speculative_tokens == 3
+            and spec.num_speculative_tokens_per_batch_size is not None
+            and vllm_config.cache_config.cache_dtype in qwen_qsa.PLANAR_KV_DTYPES
+            and revolta_profile.has_nvfp4_weights(vllm_config.model_config)
+        )
+
+    @classmethod
+    def mtp_prefill_graph_token_sizes(
+        cls, vllm_config: "VllmConfig"
+    ) -> tuple[int, ...]:
+        # With the fixed-order kernel on, steps with prefill rows never replay
+        # a graph. An explicit switch outside the measured form adds nothing.
+        if (
+            vllm_config.kernel_config.sm70_hc_down_fixed_order is False
+            and cls.piecewise_prefill_scope(vllm_config)
+        ):
+            return vllm_config.kernel_config.sm70_graph_sizes.mixed_prefill_token_sizes
+        return ()
+
+    @classmethod
     def kernel_config_defaults(cls, vllm_config: "VllmConfig") -> dict[str, Any]:
         from vllm.config.kernel import Sm70GdnTuningConfig, Sm70PleTuningConfig
 
@@ -532,6 +586,8 @@ class Qwen4_35BA3BProfile(RevoltaModelProfile):
         }
         if cls.has_spec_profile(vllm_config):
             defaults.update(cls.QWEN4_35B_SPEC_KERNEL_DEFAULTS)
+            if cls.piecewise_prefill_scope(vllm_config):
+                defaults["sm70_hc_down_fixed_order"] = False
         return defaults
 
     @classmethod

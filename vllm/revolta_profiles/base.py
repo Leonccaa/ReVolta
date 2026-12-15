@@ -170,6 +170,14 @@ class RevoltaModelProfile:
         return {}
 
     @classmethod
+    def mtp_prefill_graph_token_sizes(
+        cls, vllm_config: "VllmConfig"
+    ) -> tuple[int, ...]:
+        """Token sizes added to the default MTP capture sizes so that steps
+        with prefill rows replay piecewise graphs; none by default."""
+        return ()
+
+    @classmethod
     def apply_late_defaults(
         cls, vllm_config: "VllmConfig", topology_mode: "InterconnectMode | None"
     ) -> bool:

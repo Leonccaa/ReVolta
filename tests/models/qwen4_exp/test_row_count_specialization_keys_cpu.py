@@ -102,6 +102,7 @@ I64 = MockTensor(torch.int64)
 F32 = MockTensor(torch.float32)
 F16 = MockTensor(torch.float16)
 U64 = MockTensor(torch.uint64)
+U8 = MockTensor(torch.uint8)
 
 
 def _pointers(count):
@@ -377,6 +378,26 @@ CURRENT_CASES = CASES | {
             "TEMPORAL_TILES": 16,
             "SPEC_STATE_REPLAY": False,
             "DEFERRED_REPLAY": False,
+        },
+    ),
+    # The overflow passes of a long sixteen-request union: the codes follow the
+    # remaining row groups (#757).
+    (MARKS, "union_tail"): lambda n: (
+        (I32, I32, U8, I32, I32, I32, I32, I32, n + 1, n + 2, 2051),
+        {"KBS": 16, "M": 90335, "WORLD": 2, "RANK": 0, "IL": 1, "MODE": 1},
+    ),
+    (MARKS, "union_selection"): lambda n: (
+        (I32, I32, I32, I32, U8, I32, I32, I32, I32, I32, n, n + 2, 2051, 2051),
+        {
+            "W": 2051,
+            "KBS": 16,
+            "M": 90335,
+            "B": 128,
+            "WORLD": 2,
+            "RANK": 0,
+            "IL": 1,
+            "MODE": 1,
+            "ROW_GROUP": 8,
         },
     ),
     (SEGMENTS, "_segment_scores"): lambda n: (

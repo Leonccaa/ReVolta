@@ -273,10 +273,7 @@ def _launch_build_segments(
 def warmup_build_segments(
     device: torch.device, compress: int, world: int, rank: int
 ) -> None:
-    # The serving logs missed every listed bucket with a replicated index,
-    # but only 8 and 256 with a sharded index.
-    buckets = (4, 8, 16, 32, 64, 128, 256) if world == 1 else (8, 256)
-    for m in buckets:
+    for m in (4, 8, 16, 32, 64, 128, 256):
         requests = torch.arange(2, device=device, dtype=torch.int32).repeat_interleave(
             m // 2
         )

@@ -793,20 +793,10 @@ def test_lane_reserve_check_leaves_out_the_tiers_pools_and_the_twin(
         assert f"post_kv_reserve_mib to at least {least} to" in reasons[0]
 
 
-@pytest.mark.parametrize(
-    "tier_peaks_mib, short",
-    [
-        # The profiled estimate held: the smaller pool fits the 503 MiB.
-        ([664, 503], None),
-        # With attention, at every chunk size (QFN: 664 MiB at runtime).
-        ([664, 664], 161),
-        # The largest pool is the one profiling left free, whichever tier's.
-        ([400, 700], None),
-    ],
-)
-def test_tiers_pools_measured_after_the_kv_cache_are_compared_with_their_share(
-    monkeypatch, tier_peaks_mib, short
-):
+def _lane_after_kv(monkeypatch, reserve_mib, tier_peaks_mib):
+    """A lane at finish_setup: 503 MiB set aside for the restricted tiers'
+    pools beside ``reserve_mib``, a 700 MiB profiled peak, and the post-KV
+    warm-ups' per-tier peaks. Returns it and the warnings it logs."""
     from vllm.v1.lane import prefill
 
     MiB = 1 << 20
@@ -830,7 +820,7 @@ def test_tiers_pools_measured_after_the_kv_cache_are_compared_with_their_share(
     lane.tier_pools_mib = 503
     lane.twin_reserve_mib = 0
     lane.graphs_mib = 0
-    lane.post_kv_reserve = 512 + 503
+    lane.post_kv_reserve = reserve_mib + 503
     lane.activation_peak = 700 * MiB
     lane.main_headroom = 0
     lane.prebuilt_bytes = 0
@@ -843,13 +833,41 @@ def test_tiers_pools_measured_after_the_kv_cache_are_compared_with_their_share(
         call=lambda fn: (0, max(peaks), peaks), serve=lambda: None
     )
     lane.shutdown = lambda: None
+    return lane, warnings
+
+
+@pytest.mark.parametrize(
+    "reserve_mib, tier_peaks_mib, least",
+    [
+        # The profiled estimate held: the smaller pool fits the 503 MiB.
+        (64, [664, 503], None),
+        # With attention, at every chunk size (QFN: 664 MiB at runtime): 161
+        # MiB over, more than the 64 MiB given.
+        (64, [664, 664], 161),
+        # The given reserve covers it.
+        (512, [664, 664], None),
+        # The largest pool is the one profiling left free, whichever tier's.
+        (64, [400, 700], None),
+        # 100 MiB beyond the profiled peak on top of the pools' 161.
+        (200, [800, 664], 261),
+    ],
+)
+def test_tiers_pools_measured_after_the_kv_cache_are_compared_with_the_reserve(
+    monkeypatch, reserve_mib, tier_peaks_mib, least
+):
+    lane, warnings = _lane_after_kv(monkeypatch, reserve_mib, tier_peaks_mib)
     # Said, not enforced: the lane stays on either way.
     assert lane.finish_setup()
-    if short is None:
+    if least is None:
         assert warnings == []
-    else:
-        ((_, pools, got, least),) = warnings
-        assert (pools, got, least) == (503 + short, short, 512 + short)
+        return
+    ((_, pools, share, got),) = warnings
+    # Two tiers: the pool beyond the largest is the smaller one.
+    assert (pools, share, got) == (min(tier_peaks_mib), 503, least)
+    # With the suggested reserve the same start-up says nothing.
+    lane, warnings = _lane_after_kv(monkeypatch, least, tier_peaks_mib)
+    assert lane.finish_setup()
+    assert warnings == []
 
 
 @pytest.mark.parametrize("prebuilt_mib, ready", [(0, False), (200, True)])
@@ -1058,6 +1076,101 @@ def test_restricted_tiers_run_before_the_kv_cache_with_a_given_reserve(
     # Streams that ran stay until the process exits.
     lane._release_restricted_tiers()
     assert released == ([] if ran else [48, 24])
+
+
+@pytest.mark.parametrize(
+    "max_num_seqs, multimodal, given, reserve",
+    [
+        # Three tiers, each reachable: half the 810 MiB peak each.
+        (8, False, None, 1215),
+        # The lane job holds one of two slots: the main path selects the full
+        # tier or the first restricted one only.
+        (2, False, None, 810),
+        (1, False, None, 405),
+        # The twin runs text-only jobs: the encoder's share of the peak is
+        # not set aside for it.
+        (8, True, None, 1215),
+        # A given value as given.
+        (8, False, 100, 100),
+    ],
+)
+def test_twin_reserve_default_covers_the_reachable_tiers_text_only_peak(
+    monkeypatch, max_num_seqs, multimodal, given, reserve
+):
+    import vllm.distributed.device_communicators.peer_copy as peer_copy
+    import vllm.v1.worker.workspace as ws
+    from vllm.v1.lane import prefill
+
+    MiB = 1 << 20
+    monkeypatch.setattr(ws, "WorkspaceManager", lambda *a, **k: None)
+    monkeypatch.setattr(
+        prefill,
+        "LaneRuntime",
+        lambda *a, **k: SimpleNamespace(call=lambda fn, *args: fn(*args)),
+    )
+    monkeypatch.setattr(prefill, "lane_takes_multimodal", lambda config: multimodal)
+    monkeypatch.setattr(prefill, "_twin_off_reason", lambda main, sizes: None)
+
+    class _Twin:
+        def __init__(self, scope, workspace):
+            self.scope = scope
+
+        def call(self, fn, *args):
+            return fn(*args)
+
+    monkeypatch.setattr(prefill, "_TwinThread", _Twin)
+    monkeypatch.setattr(peer_copy, "_own_streams", lambda device, n: ["comm"] * n)
+    monkeypatch.setattr(torch, "empty", lambda *a, **k: "held")
+    monkeypatch.setattr(torch.accelerator, "memory_allocated", lambda d: 0)
+    monkeypatch.setattr(torch.cuda, "stream", lambda s: contextlib.nullcontext())
+    runner = SimpleNamespace(
+        reserve_buffers=lambda n: None,
+        warmup=lambda n, profile: (800 if n == 8192 else 810) * MiB,
+        state_block_size=1072,
+        encoder_peak=lambda: (2000 * MiB, 137 * MiB),
+        model_state=SimpleNamespace(encoder_runner=SimpleNamespace(host_staging=None)),
+        held_encoder_rows=lambda chunk, n: 6000 * n,
+    )
+    monkeypatch.setattr(
+        prefill, "PrefillLaneRunner", lambda main, sizes=(), lender=None: runner
+    )
+    main = SimpleNamespace(
+        device=torch.device("cpu"),
+        supports_mm_inputs=True,
+        model_config=SimpleNamespace(
+            multimodal_config=SimpleNamespace(skip_mm_profiling=False),
+            dtype=torch.float16,
+            get_inputs_embeds_size=lambda: 2048,
+        ),
+        vllm_config=SimpleNamespace(
+            prefill_lane_config=SimpleNamespace(
+                hang_timeout_s=0,
+                comm_timing=False,
+                twin_pipeline=True,
+                twin_reserve_mib=given,
+                post_kv_reserve_mib=64,
+                cuda_graphs=False,
+                multimodal=multimodal,
+                multimodal_max_jobs=1,
+            ),
+            cache_config=SimpleNamespace(kv_cache_memory_bytes=0),
+            scheduler_config=SimpleNamespace(max_num_seqs=max_num_seqs),
+            is_ec_consumer_only=False,
+        ),
+    )
+    tiers = [
+        SimpleNamespace(
+            sms=sms, stream=_FakeStream(), release=lambda: None, new_stream=list
+        )
+        for sms in (80, 48, 24)
+    ]
+
+    lane = PrefillLane(main, tiers, (4096, 8192))
+
+    assert lane.twin is not None
+    # The encoder raises the lane's peak above the text-only 810 MiB.
+    assert (lane.activation_peak > 810 * MiB) is multimodal
+    assert lane.twin_reserve_mib == reserve
 
 
 @pytest.mark.parametrize("jobs", [1, 2])

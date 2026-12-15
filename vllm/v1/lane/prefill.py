@@ -1503,6 +1503,8 @@ class PrefillLane:
                     "cache (runner inputs and state).",
                     format_gib(twin_bytes),
                 )
+        # The twin runs text-only jobs: its reserve leaves the encoder out.
+        text_peak_mib = -(-self.activation_peak >> 20)
         if lane_takes_multimodal(main.vllm_config) and main.supports_mm_inputs:
             mm_config = main.model_config.multimodal_config
             if mm_config is not None and not mm_config.skip_mm_profiling:
@@ -1564,13 +1566,17 @@ class PrefillLane:
             # warm-ups run one forward at a time, so profiling leaves no room
             # for that; set it aside here, so the KV cache is smaller by it
             # rather than the runtime peak larger. The twin runs on every
-            # tier, and each tier's stream keeps its own pool, so half the
-            # peak is set aside per tier. Measured at TP4 under mixed load,
-            # per tier: Qwen3.8 Flash Next 177 and 274 MiB on a 690 MiB
-            # activation peak, Qwen4-35B 289 and 252 MiB on 680 MiB.
+            # tier the main path's load can select, and each tier's stream
+            # keeps its own pool, so half the peak is set aside per tier. The
+            # lane job holds one of the max_num_seqs slots, so the main path
+            # has at most max_num_seqs - 1 requests (_tier). Measured at TP4
+            # under mixed load, per tier: Qwen3.8 Flash Next 177 and 274 MiB
+            # on a 690 MiB activation peak, Qwen4-35B 289 and 252 MiB on 680.
             given = main.vllm_config.prefill_lane_config.twin_reserve_mib
+            max_seqs = main.vllm_config.scheduler_config.max_num_seqs
+            twin_tiers = min(len(tiers), max_seqs)
             self.twin_reserve_mib = (
-                len(tiers) * peak_mib // 2 if given is None else given
+                twin_tiers * text_peak_mib // 2 if given is None else given
             )
             post_kv_reserve += self.twin_reserve_mib
         # Set aside for the graphs on top of the reserve.
@@ -2029,25 +2035,21 @@ class PrefillLane:
         if self.tier_pools_mib:
             # Profiling skips attention and runs the chunk limit only, so the
             # tiers' pools can outgrow tier_pools_mib (Qwen3.8 Flash Next TP4:
-            # 503 MiB set aside, 664 MiB at runtime). Said, not enforced: the
-            # KV cache is already allocated.
-            pools_mib = -(-(sum(tier_peaks) - max(tier_peaks)) >> 20)
-            short = pools_mib - self.tier_pools_mib
-            if short > 0:
-                given = (
-                    self.post_kv_reserve
-                    - self.tier_pools_mib
-                    - self.twin_reserve_mib
-                    - self.graphs_mib
-                )
+            # 503 MiB set aside, 664 MiB at runtime). What the rest of the
+            # reserve leaves over covers the excess, as in the check above.
+            # Said, not enforced: the KV cache is already allocated.
+            pools = sum(tier_peaks) - max(tier_peaks)
+            excess = max(0, pools - (self.tier_pools_mib << 20))
+            if excess and need + excess > budget - held:
                 logger.warning(
-                    "Prefill lane: the restricted tiers' allocator pools took "
-                    "%d MiB after the KV cache, %d MiB more than set aside for "
-                    "them; the main path may run short by that much. Raise "
+                    "Prefill lane: on this rank the restricted tiers' allocator "
+                    "pools took %d MiB after the KV cache, more than the %d MiB "
+                    "set aside for them and what the rest of the reserve leaves "
+                    "over; the main path may run short. Raise "
                     "prefill_lane_config.post_kv_reserve_mib to at least %d.",
-                    pools_mib,
-                    short,
-                    given + short,
+                    -(-pools >> 20),
+                    self.tier_pools_mib,
+                    -(-(need + excess) >> 20) - self.graphs_mib,
                 )
         if store is not None and store.replica_debug is not None:
             self._replica_hashes = {}

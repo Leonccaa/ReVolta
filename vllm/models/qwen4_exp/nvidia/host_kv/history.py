@@ -80,6 +80,9 @@ logger = init_logger(__name__)
 # Row-group size of union windows and the masking of other windows' rows.
 # Module constants only so mutation tests can show the tests depend on them.
 _UNION_ROW_GROUP = 8
+# Launch signatures whose overflow modes are already compiled (see
+# ``_union_scan``); the kernel cache is per process.
+_UNION_MODES_COMPILED: set[tuple[object, ...]] = set()
 _MASK_OTHER_WINDOWS = True
 
 UNION_STAT_NAMES = (
@@ -2091,24 +2094,45 @@ class HostHistoryLayer:
         store, s = self.store, self.store.shape
         geometry = (s.dcp_world_size, s.dcp_rank, s.interleave)
         tail_code, sentinel = num_row_groups + 1, num_row_groups + 2
-        if tails:
-            hk.union_tail[(seq_lens.shape[0],)](
-                block_table, seq_lens, store.ready, req_class, store.wanted,
-                store.wanted_groups, store.wanted_count, scan, tail_code,
-                sentinel, block_table.stride(0), s.kernel_block_tokens,
-                store.max_misses, *geometry, mode, debug=store.debug,
-            )  # fmt: skip
         rows, width = selection.shape
-        if rows == 0:
-            return
-        hk.union_selection[(rows, triton.cdiv(width, 128))](
+        tail_args = (
+            block_table, seq_lens, store.ready, req_class, store.wanted,
+            store.wanted_groups, store.wanted_count, scan, tail_code,
+            sentinel, block_table.stride(0), s.kernel_block_tokens,
+            store.max_misses, *geometry,
+        )  # fmt: skip
+        selection_args = (
             selection, token_to_req, block_table, seq_lens, store.ready,
             req_class, store.wanted, store.wanted_groups, store.wanted_count,
             scan, num_row_groups, sentinel, selection.stride(0),
             block_table.stride(0), width, s.kernel_block_tokens,
-            store.max_misses, 128, *geometry, mode, _UNION_ROW_GROUP,
-            debug=store.debug,
+            store.max_misses, 128, *geometry,
         )  # fmt: skip
+        if mode == hk.UNION_MARK and store.device.type == "cuda" and rows:
+            # Only an overflowing union (many long requests) reaches the other
+            # modes, which warmup never does. Compile them, without launching,
+            # on the first marking pass: same arguments, so the same keys.
+            signature = (
+                store.device, store.debug, width, s.kernel_block_tokens,
+                store.max_misses, *geometry,
+            )  # fmt: skip
+            if signature not in _UNION_MODES_COMPILED:
+                _UNION_MODES_COMPILED.add(signature)
+                for other in (hk.UNION_FIRST, hk.UNION_COUNT, hk.UNION_RESET):
+                    hk.union_tail.warmup(
+                        *tail_args, other, grid=(1,), debug=store.debug
+                    )
+                    hk.union_selection.warmup(
+                        *selection_args, other, _UNION_ROW_GROUP,
+                        grid=(1,), debug=store.debug,
+                    )  # fmt: skip
+        if tails:
+            hk.union_tail[(seq_lens.shape[0],)](*tail_args, mode, debug=store.debug)
+        if rows == 0:
+            return
+        hk.union_selection[(rows, triton.cdiv(width, 128))](
+            *selection_args, mode, _UNION_ROW_GROUP, debug=store.debug
+        )
 
     def _union_clear(self) -> None:
         """Clear the previous fill's marks (a complete Touched list)."""

@@ -676,6 +676,44 @@ def test_overflowing_probe_restores_every_state_bit():
     engine.union_step(_mixed_rows(engine, chunk=6))
 
 
+def test_first_mark_compiles_the_overflow_modes_once(monkeypatch):
+    # Warmup never overflows the union, so the first marking pass compiles
+    # FIRST/COUNT/RESET from its own arguments, which keeps the keys equal.
+    engine = UnionEngine(_shape(rows_per_pass=1, requests=2, blocks=40), seed=2)
+    _history(engine, lengths=(200, 160))
+    _, table, seq_lens, token_to_req, selection, _ = engine.inputs(
+        _mixed_rows(engine, chunk=30)
+    )
+    layer, store = engine.layer, engine.store
+    req_class = torch.ones(seq_lens.shape[0], dtype=torch.int32)
+    scan = torch.zeros(64, dtype=torch.int32)
+    args = (selection, token_to_req, table, seq_lens, req_class, scan)
+    calls = []
+    for name in ("union_tail", "union_selection"):
+        monkeypatch.setattr(
+            getattr(hk, name),
+            "warmup",
+            lambda *a, _name=name, **kw: calls.append((_name, a, kw)),
+            raising=False,
+        )
+    monkeypatch.setattr(history_mod, "_UNION_MODES_COMPILED", set())
+    layer._union_clear()
+    layer._union_scan(hk.UNION_MARK, *args)
+    assert calls == []  # only on CUDA
+    monkeypatch.setattr(store, "device", torch.device("cuda"))
+    for mode in (hk.UNION_MARK, hk.UNION_RESET, hk.UNION_MARK):
+        layer._union_scan(mode, *args)
+    modes: dict[str, list[int]] = {"union_tail": [], "union_selection": []}
+    for name, a, kw in calls:
+        mode = a[-1] if name == "union_tail" else a[-2]
+        modes[name].append(mode)
+        assert kw == {"grid": (1,), "debug": store.debug}
+        assert a[0] is (table if name == "union_tail" else selection)
+    overflow = [hk.UNION_FIRST, hk.UNION_COUNT, hk.UNION_RESET]
+    assert modes == {"union_tail": overflow, "union_selection": overflow}
+    store.wanted_count.zero_()
+
+
 @pytest.mark.parametrize("seed", [1, 2, 3])
 def test_first_reference_counts_equal_brute_force(seed):
     engine = UnionEngine(_shape(rows_per_pass=4, blocks=40), seed=seed)

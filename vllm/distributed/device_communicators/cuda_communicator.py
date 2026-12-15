@@ -2,7 +2,6 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 
-from datetime import timedelta
 from typing import TYPE_CHECKING
 
 import torch
@@ -20,7 +19,7 @@ from vllm.distributed.device_communicators.pynccl_allocator import (
 from vllm.logger import init_logger
 from vllm.platforms import current_platform
 
-from ..utils import StatelessProcessGroup, wait_for_ranks
+from ..utils import StatelessProcessGroup
 from .base_device_communicator import DeviceCommunicatorBase
 
 if TYPE_CHECKING:
@@ -805,6 +804,8 @@ class CudaCommunicator(DeviceCommunicatorBase):
         that fails to unmap or never reaches the barrier keeps its banks
         allocated until the process exits.
         """
+        from vllm.distributed.shutdown import wait_for_peer_release
+
         owners = [
             (name, owner)
             for name in (
@@ -822,28 +823,13 @@ class CudaCommunicator(DeviceCommunicatorBase):
             cleanup.run(name + ".unmap", owner.unmap_peers) for name, owner in owners
         ]
         if not all(unmapped) or not cleanup.run(
-            "peer_banks.barrier", self._peer_banks_barrier
+            "peer_banks.barrier",
+            lambda: wait_for_peer_release(self.cpu_group, self.unique_name, self.ranks),
         ):
             return
         for name, owner in owners:
             if cleanup.run(name + ".free", owner.free_own):
                 setattr(self, name, None)
-
-    def _peer_banks_barrier(self) -> None:
-        # Short, so the ranks that got here leave before the executor's
-        # shutdown budget runs out and they are killed while waiting.
-        timeout = envs.VLLM_SHUTDOWN_BARRIER_TIMEOUT_S
-        missing = wait_for_ranks(self.cpu_group, "peer_banks", timeout)
-        if missing is None:
-            torch.distributed.monitored_barrier(
-                group=self.cpu_group, timeout=timedelta(seconds=60)
-            )
-        elif missing:
-            raise RuntimeError(
-                f"{self.unique_name} ranks {missing} (global "
-                f"{[self.ranks[r] for r in missing]}) did not finish unmapping "
-                f"within {timeout:g} s; every rank keeps its banks until exit"
-            )
 
     def all_gatherv(
         self,

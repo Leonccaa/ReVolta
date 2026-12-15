@@ -11,6 +11,35 @@ from vllm.logger import init_logger
 logger = init_logger(__name__)
 
 
+# How long a rank waits for the others before it frees memory they mapped.
+# Short, so the ranks that got there leave within the executor's shutdown
+# budget (30 s by default) even if one rank never comes.
+PEER_RELEASE_WAIT_S = 10.0
+_peer_release_timed_out = False
+
+
+def wait_for_peer_release(group, label: str, ranks: list[int]) -> None:
+    """Meet ``group`` before this rank frees memory its peers mapped.
+
+    Raises, naming the missing ranks, if they do not all arrive; this rank
+    then keeps that memory until exit. After the first such failure in this
+    process, later groups only check, so a rank stuck elsewhere costs one wait
+    however many groups hold peer-mapped memory.
+    """
+    global _peer_release_timed_out
+    from vllm.distributed.utils import wait_for_ranks
+
+    timeout = 0.001 if _peer_release_timed_out else PEER_RELEASE_WAIT_S
+    missing = wait_for_ranks(group, "peer_release", timeout)
+    if missing:
+        _peer_release_timed_out = True
+        raise RuntimeError(
+            f"{label} ranks {missing} (global {[ranks[r] for r in missing]}) did not "
+            f"finish unmapping within {timeout:g} s; this rank keeps its peer-mapped "
+            "memory until exit"
+        )
+
+
 class ShutdownError(RuntimeError):
     """Cleanup failed; successful stages must not hide failed releases."""
 

@@ -506,44 +506,40 @@ def get_cached_tcp_store_client(host: str, port: int) -> TCPStore:
     return TCPStore(host, port, is_master=False, wait_for_workers=False)
 
 
-_RANK_WAIT_ROUNDS: dict[tuple[int, str], int] = {}
+_RANK_WAIT_ROUNDS: dict[tuple[str, str], int] = {}
 
 
-def wait_for_ranks(
-    group: ProcessGroup, name: str, timeout_s: float
-) -> list[int] | None:
-    """Record this rank at ``name`` and wait up to ``timeout_s`` for the others.
+def wait_for_ranks(group: ProcessGroup, name: str, timeout_s: float) -> list[int]:
+    """Meet the other ranks of ``group`` at ``name``, waiting up to ``timeout_s``.
 
-    Returns the group ranks that did not arrive in time ([] when all did), or
-    None for a group without a c10d store (stateless). Every rank's wait is
-    bounded and every rank can name the missing ones; with monitored_barrier
-    the other ranks wait as long as rank 0 is gone and cannot say who is.
+    Returns [] when the meeting succeeded, else the ranks missing when it
+    failed. Each round has one decision in the group's c10d store, written
+    once: "ok" by the first rank to see every rank arrive, or the missing
+    ranks by the first to time out. Every rank returns that decision, so a
+    rank that arrives after another gave up fails too instead of going on
+    alone. Every rank's wait is bounded and names the missing ranks; with
+    monitored_barrier the others wait as long as rank 0 is away.
     Every rank must call it the same number of times for each ``name``.
     """
+    from torch.distributed import DistStoreError
     from torch.distributed.distributed_c10d import _world
 
-    entry = _world.pg_map.get(group)
-    if entry is None:
-        return None
-    store = entry[1]
+    store = _world.pg_map[group][1]
     rank = group.rank()
-    round_ = _RANK_WAIT_ROUNDS.get((id(group), name), 0)
-    _RANK_WAIT_ROUNDS[(id(group), name)] = round_ + 1
-    keys = [f"wait_for_ranks/{name}/{round_}/{r}" for r in range(group.size())]
+    counter = (group.group_name, name)
+    round_ = _RANK_WAIT_ROUNDS.get(counter, 0)
+    _RANK_WAIT_ROUNDS[counter] = round_ + 1
+    prefix = f"wait_for_ranks/{name}/{round_}/"
+    keys = [prefix + str(r) for r in range(group.size())]
     store.set(keys[rank], b"1")
     try:
         store.wait(keys, timedelta(seconds=timeout_s))
-        return []
-    except Exception:
-        # A timeout, or a store that went away with its host rank.
-        return [r for r, key in enumerate(keys) if r != rank and not _set(store, key)]
-
-
-def _set(store: Store, key: str) -> bool:
-    try:
-        return store.check([key])
-    except Exception:
-        return False
+        proposal = b"ok"
+    except DistStoreError:
+        missing = [r for r, key in enumerate(keys) if not store.check([key])]
+        proposal = ",".join(map(str, missing)).encode() if missing else b"ok"
+    decision = store.compare_set(prefix + "decision", "", proposal)
+    return [] if decision == b"ok" else [int(r) for r in decision.split(b",")]
 
 
 def get_cpu_distributed_timeout_or_none() -> timedelta | None:

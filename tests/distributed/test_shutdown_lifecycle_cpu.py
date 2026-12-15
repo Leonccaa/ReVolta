@@ -718,15 +718,15 @@ def test_peer_banks_are_freed_after_every_rank_unmaps(monkeypatch):
         pynccl_comm=SimpleNamespace(destroy=lambda: order.append("pynccl"))
     )
     comm.cpu_group = "tp.gloo"
+    comm.unique_name, comm.ranks = "tp:0", [0, 1, 2, 3]
     comm.sm70_hc_prefill_peer = _peer_bank_owner("prefill", order)
     comm.sm70_hc_ll = _peer_bank_owner("hc_ll", order)
     comm.sm70_dcp2 = None
     comm.ca_peer_banks = _peer_bank_owner("custom_ar", order)
     monkeypatch.setattr(
-        ps.torch.distributed,
-        "monitored_barrier",
-        lambda group, timeout: order.append("barrier:" + group),
-        raising=False,
+        teardown,
+        "wait_for_peer_release",
+        lambda group, label, ranks: order.append("barrier:" + group),
     )
     comm.destroy()
     assert order == [
@@ -792,13 +792,13 @@ def test_tp2_push_banks_follow_peer_bank_release_order(monkeypatch, mode):
         ar.sm70_tp8_hierarchical_push_buffer_ptrs = None
         ar.long_prefill_output_ptrs = None
 
-    def barrier(*, group, timeout):
+    def barrier(group, label, ranks):
         assert group is cpu_group
         order.append("barrier")
 
     _stub_custom_ar_backends(monkeypatch, order)
     monkeypatch.setattr(custom_all_reduce.CustomAllreduce, "__init__", init_custom_ar)
-    monkeypatch.setattr(torch.distributed, "monitored_barrier", barrier)
+    monkeypatch.setattr(teardown, "wait_for_peer_release", barrier)
 
     for rank in range(2):
         cpu_group.rank.return_value = rank
@@ -838,7 +838,7 @@ def test_custom_ar_tp4_banks_follow_peer_bank_release_order(monkeypatch, failure
         ar.long_prefill_output_ptrs = [40, 41, 42, 43]
         ar.sm70_tp8_hierarchical_push_buffer_ptrs = None
 
-    def barrier(*, group, timeout):
+    def barrier(group, label, ranks):
         assert group is cpu_group
         order.append("barrier")
         if failure == "barrier":
@@ -846,7 +846,7 @@ def test_custom_ar_tp4_banks_follow_peer_bank_release_order(monkeypatch, failure
 
     _stub_custom_ar_backends(monkeypatch, order)
     monkeypatch.setattr(custom_all_reduce.CustomAllreduce, "__init__", init_custom_ar)
-    monkeypatch.setattr(torch.distributed, "monitored_barrier", barrier)
+    monkeypatch.setattr(teardown, "wait_for_peer_release", barrier)
 
     comm = CudaCommunicator(
         cpu_group, unique_name="tp:0", global_ranks=list(range(4)), global_world_size=4
@@ -872,17 +872,16 @@ def test_peer_banks_stay_allocated_when_a_rank_misses_the_barrier(monkeypatch):
     order: list[str] = []
     comm = cuda_communicator()
     comm.cpu_group = "tp.gloo"
+    comm.unique_name, comm.ranks = "tp:0", [0, 1, 2, 3]
     owner = _peer_bank_owner("hc_ll", order)
     comm.sm70_hc_prefill_peer = None
     comm.sm70_hc_ll = owner
     comm.sm70_dcp2 = None
 
-    def barrier(group, timeout):
+    def barrier(group, label, ranks):
         raise RuntimeError("rank 2 did not reach the barrier")
 
-    monkeypatch.setattr(
-        ps.torch.distributed, "monitored_barrier", barrier, raising=False
-    )
+    monkeypatch.setattr(teardown, "wait_for_peer_release", barrier)
     with pytest.raises(RuntimeError, match="did not reach"):
         comm.destroy()
     assert order == ["hc_ll.unmap"]

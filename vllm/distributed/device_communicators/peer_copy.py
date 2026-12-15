@@ -1121,7 +1121,9 @@ class PeerCopyCommunicator(DeviceCommunicatorBase):
     def destroy(self) -> None:
         """Release this rank's staging memory. Collective over the group.
 
-        Every rank must have stopped issuing collectives on the group.
+        Every rank must have stopped issuing collectives on the group. If the
+        others do not all arrive (wait_for_peer_release), CUDA staging this
+        rank exported stays allocated until exit.
         """
         if not (self._registered or self._device_pointers):
             return
@@ -1140,11 +1142,12 @@ class PeerCopyCommunicator(DeviceCommunicatorBase):
             self._registered = 0
         if self._device_pointers:
             from vllm import _custom_ops as ops
+            from vllm.distributed.shutdown import wait_for_peer_release
 
             # CUDA IPC: every importer unmaps before the exporter frees.
             for rank, pointer in enumerate(self._device_pointers):
                 if rank != self.rank:
                     ops.sm70_ring_close_mem_handle(pointer)
-            dist.barrier(group=self.cpu_group)
+            wait_for_peer_release(self.cpu_group, self.unique_name, self.ranks)
             ops.free_shared_buffer(self._device_pointers[self.rank])
             self._device_pointers = []

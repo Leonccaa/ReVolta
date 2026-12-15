@@ -122,21 +122,31 @@ SHARED_GRAPH_NODE_BYTES = 9 * 1024
 GRAPH_POOL_MARGIN = 1.1
 
 
-def _wait_for_ranks(group) -> None:
-    """Fail start-up on this rank if another has not reached the same lane
-    agreement within VLLM_LANE_SETUP_TIMEOUT_S: a rank that failed earlier
-    (e.g. in memory profiling) never comes, and Gloo alone would wait for it
-    for its group timeout (30 minutes by default)."""
-    import vllm.envs as envs
-    from vllm.distributed.utils import wait_for_ranks
+# How long a rank waits at a lane agreement for the others when
+# --cpu-distributed-timeout-seconds is not set. Each agreement follows TP-wide
+# NCCL collectives (memory profiling, graph capture), so healthy ranks arrive
+# close together.
+LANE_SETUP_WAIT_S = 300.0
 
-    timeout = envs.VLLM_LANE_SETUP_TIMEOUT_S
+
+def _wait_for_ranks(group) -> None:
+    """Fail start-up on every rank if one has not reached the same lane
+    agreement in time: a rank that failed earlier (e.g. in memory profiling)
+    never comes, and Gloo alone would wait for it for its group timeout (30
+    minutes by default)."""
+    from vllm.distributed.utils import (
+        get_cpu_distributed_timeout_or_none,
+        wait_for_ranks,
+    )
+
+    configured = get_cpu_distributed_timeout_or_none()
+    timeout = LANE_SETUP_WAIT_S if configured is None else configured.total_seconds()
     missing = wait_for_ranks(group.cpu_group, "prefill_lane_setup", timeout)
     if missing:
         raise RuntimeError(
             f"Prefill lane setup: ranks {missing} did not reach it within "
-            f"{timeout:g} s (see their logs; VLLM_LANE_SETUP_TIMEOUT_S sets "
-            "the wait)"
+            f"{timeout:g} s (see their logs; --cpu-distributed-timeout-seconds "
+            "sets the wait)"
         )
 
 

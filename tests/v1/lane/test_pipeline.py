@@ -3,6 +3,7 @@
 """The baton of pipelined lane jobs (CPU only: fake streams and events)."""
 
 import contextlib
+import math
 import random
 import threading
 import time
@@ -199,6 +200,73 @@ def test_peer_copy_collectives_take_tickets(monkeypatch, fake_cuda):
             PeerCopyCommunicator._check_round(comm)
     lp.set_baton(None)
     assert lp.current_baton(comm) is None
+
+
+@pytest.mark.parametrize("method", ["all_gather", "reduce_scatter"])
+@pytest.mark.parametrize(
+    "shape, dim",
+    [
+        ((4, 6), 0),  # rows one after another: written in place
+        ((1, 4, 6), -1),  # sizes 1 before dim: in place
+        ((2, 3, 4), -1),  # the copy fallback (e.g. MTP's dim -1 gather)
+        ((2, 4, 6), 1),
+    ],
+)
+def test_a_pipelined_collective_into_a_new_output_matches_the_method(
+    monkeypatch, fake_cuda, method, shape, dim
+):
+    # _INTO_NEW: in a pipelined job, all_gather and reduce_scatter write into
+    # an output allocated first; it has the method's shape and values, in
+    # place or through the copy fallback. Rank r of two holds the input + r.
+    from vllm.distributed.device_communicators.peer_copy import PeerCopyCommunicator
+
+    world = 2
+
+    def gather_rows(input_, out):
+        for r, row in enumerate(out.view(world, -1)):
+            row.copy_(input_.reshape(-1) + r)
+
+    def reduce_scatter_rows(parts, out):
+        out.view(-1).copy_(parts[0] * world + sum(range(world)))
+
+    comm = NS(
+        native=False,
+        world_size=world,
+        rank=0,
+        _gather_rows=gather_rows,
+        _reduce_scatter_rows=reduce_scatter_rows,
+        _writes_in_place=PeerCopyCommunicator._writes_in_place,
+    )
+    comm._check_scatter = lambda *a: PeerCopyCommunicator._check_scatter(comm, *a)
+    comm.all_gather = lambda *a: PeerCopyCommunicator.all_gather(comm, *a)
+    comm.reduce_scatter = lambda *a: PeerCopyCommunicator.reduce_scatter(comm, *a)
+    x = torch.arange(math.prod(shape), dtype=torch.float32).reshape(shape)
+    if method == "reduce_scatter" and shape[dim] % world:
+        pytest.skip("not divisible")
+    want = getattr(PeerCopyCommunicator, method)(comm, x, dim)
+    scope = ls.RunnerScope(name="lane")
+    monkeypatch.setattr(ls._local, "scope", scope, raising=False)
+    baton = _baton(comm, alone=True)
+    monkeypatch.setattr(lp, "active", True)
+    lp.set_baton(baton)
+    # The output is allocated before the collective (on the compute stream).
+    allocated_in_collective = []
+    new_empty = torch.Tensor.new_empty
+
+    def tracked(self, *args, **kwargs):
+        allocated_in_collective.append(baton.in_collective())
+        return new_empty(self, *args, **kwargs)
+
+    monkeypatch.setattr(torch.Tensor, "new_empty", tracked)
+    try:
+        with baton.seat(0):
+            got = getattr(PeerCopyCommunicator, method)(comm, x, dim)
+    finally:
+        lp.set_baton(None)
+    assert allocated_in_collective[0] is False
+    assert got.shape == want.shape
+    torch.testing.assert_close(got, want)
+    assert baton._next_ticket == baton._serving >= 1
 
 
 def _rank_job(all_reduce_s: float, all_to_all_s: float) -> list[str]:
@@ -407,6 +475,122 @@ def test_a_restricted_tier_pipeline_stops_when_the_main_path_goes_idle(fake_cuda
         assert (ran, stop, rounds) == ([0, 1, 2], 3, 3)
     ran, stop, _ = _seat_job(load_at=None, tier=1)
     assert (ran, stop) == (list(range(7)), 7)
+
+
+def _ranks_job(
+    load_at: list[int | None], spans: int = 7, tier: int = 0
+) -> list[tuple[list[int], int, list[int]]]:
+    """Both seats of PrefillLane._pipeline_seat on each of len(``load_at``)
+    ranks, each rank with its own baton; rank r's main path changes load
+    (as in _seat_job) when its forward ``load_at[r]`` starts, so the ranks
+    see the change at different times. The load rounds go through one
+    agree_max of all ranks: the k-th call of every rank gets the largest
+    value of the k-th calls. Returns each rank's forwards run, stop and
+    agreed values."""
+    from vllm.distributed.device_communicators.peer_copy import PeerCopyCommunicator
+    from vllm.v1.lane.prefill import PrefillLane
+
+    ranks = len(load_at)
+    cond = threading.Condition()
+    calls = [0] * ranks
+    values: dict[int, dict[int, int]] = {}
+    errors = {}
+    out = []
+
+    def rank_job(rank):
+        comm = NS()
+        baton = _baton(comm)
+        ran: list[int] = []
+        agreed: list[int] = []
+
+        def agree_max(value):
+            PeerCopyCommunicator._check_round(comm)
+            with cond:
+                k = calls[rank]
+                calls[rank] += 1
+                values.setdefault(k, {})[rank] = value
+                cond.notify_all()
+                assert cond.wait_for(lambda: len(values[k]) == ranks, timeout=10), (
+                    f"rank {rank}: round {k} not taken by every rank"
+                )
+                agreed.append(max(values[k].values()))
+                return agreed[-1]
+
+        lane = NS(
+            main_load=tier,
+            _chunk_in_flight=None,
+            _twin_in_flight=None,
+            _agree_max=agree_max,
+            _tier=lambda load: min(load, 1),
+        )
+        spans_ = [(2 * n, 2 * n + 2) for n in range(spans)]
+
+        def run_chunk(new_req, lo, hi, fresh=False):
+            n = lo // 2
+            if n == load_at[rank]:
+                lane.main_load = 1 - tier
+            ran.append(n)
+            for _ in range(2):
+                with baton.collective(torch.zeros(1)):
+                    time.sleep(random.random() * 1e-3)
+
+        job = NS(job_id=0, new_req=NS(num_computed_tokens=0))
+        stop = [spans]
+
+        def seat(s):
+            ls._local.scope = ls.RunnerScope(name=f"rank {rank} seat {s}")
+            runner = NS(model_state=NS(), run_chunk=run_chunk)
+            try:
+                PrefillLane._pipeline_seat(
+                    lane, runner, s, baton, job, spans_, None, stop, tier
+                )
+            except BaseException as e:  # noqa: BLE001
+                errors[rank, s] = e
+            finally:
+                del ls._local.scope
+
+        threads = [threading.Thread(target=seat, args=(s,)) for s in (0, 1)]
+        return threads, (ran, stop, agreed)
+
+    threads = []
+    for rank in range(ranks):
+        rank_threads, result = rank_job(rank)
+        threads += rank_threads
+        out.append(result)
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout=60)
+        assert not t.is_alive(), "pipelined job hung"
+    assert errors == {}, errors
+    return [(sorted(ran), stop[0], agreed) for ran, stop, agreed in out]
+
+
+@pytest.mark.parametrize(
+    "tier, load_at, ran, stop",
+    [
+        # One rank sees load from its forward 2, the other from forward 4:
+        # both stop at the first round after either saw it.
+        (0, [2, 4], [0, 1, 2], 3),
+        (0, [4, 2], [0, 1, 2], 3),
+        # Only one rank sees load: both stop.
+        (0, [None, 1], [0, 1], 2),
+        # On the restricted tier both must see the main path idle: a rank
+        # still loaded keeps both on the tier until it is idle too.
+        (1, [2, 4], [0, 1, 2, 3, 4], 5),
+        (1, [2, None], list(range(7)), 7),
+        (0, [None, None], list(range(7)), 7),
+    ],
+)
+def test_ranks_seeing_the_load_at_different_times_take_the_same_segment(
+    fake_cuda, tier, load_at, ran, stop
+):
+    for _ in range(3):
+        results = _ranks_job(load_at, tier=tier)
+        # The same forwards, stop and agreed load rounds on every rank.
+        assert all(r == results[0] for r in results), results
+        assert results[0][:2] == (ran, stop)
+        assert len(results[0][2]) == min(stop, 6)
 
 
 def test_a_forward_with_fewer_collectives_waits_for_the_one_before(fake_cuda):

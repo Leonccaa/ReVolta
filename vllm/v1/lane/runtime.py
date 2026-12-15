@@ -20,6 +20,7 @@ and queued jobs fail on every rank.
 
 from __future__ import annotations
 
+import os
 import queue
 import threading
 from collections import deque
@@ -277,11 +278,28 @@ class LaneRuntime:
                 )
         # Also after a failure: no lane kernel is still queued once the job
         # is reported.
+        sync_error = None
         if self.stream is not None:
-            self.stream.synchronize()
+            try:
+                self.stream.synchronize()
+            except Exception as e:
+                sync_error = e
         with self._cond:
             self._num_pending -= 1
-            (self._finished if error is None else self._failed).add(job.job_id)
+            failed = error is not None or sync_error is not None
+            (self._failed if failed else self._finished).add(job.job_id)
             self._cond.notify_all()
         if self.on_completion is not None:
             self.on_completion()
+        if sync_error is not None:
+            # A CUDA error that outlives the job (an illegal address: every
+            # later CUDA call fails the same way). The lane thread cannot go
+            # on: exit this worker, as the lane's watchdog does, rather than
+            # leave the engine waiting for jobs no thread runs.
+            logger.critical(
+                "Lane %s: synchronizing after job %d failed: %r. Exiting this worker.",
+                self.scope.name,
+                job.job_id,
+                sync_error,
+            )
+            os._exit(70)

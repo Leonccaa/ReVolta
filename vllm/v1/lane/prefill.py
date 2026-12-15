@@ -1475,7 +1475,7 @@ class PrefillLane:
                     encoder_runner.host_staging = None
                 self.twin.call(self.twin_runner.reserve_buffers, self.full_chunk_limit)
                 # Either runner's warm-up peak. What two forwards in flight
-                # add on top is for post_kv_reserve_mib to cover.
+                # add on top is twin_reserve_mib's.
                 self.activation_peak = max(
                     self.activation_peak,
                     self.twin.call(
@@ -1986,10 +1986,12 @@ class PrefillLane:
                 f"aside. This rank needs {format_gib(need)} GiB beyond its "
                 f"profiled activation peak ({format_gib(kept)} GiB kept, "
                 f"{format_gib(peak)} GiB peak) of {self.post_kv_reserve} MiB set "
-                f"aside, {self.graphs_mib} MiB of it for CUDA graphs; the most "
-                f"on a rank is {format_gib(most)} GiB. Raise "
+                f"aside, {self.graphs_mib} MiB of it for CUDA graphs and "
+                f"{self.twin_reserve_mib} MiB for the twin runner; the most on "
+                f"a rank is {format_gib(most)} GiB. Raise "
                 "prefill_lane_config.post_kv_reserve_mib to at least "
-                f"{-(-most >> 20) - self.graphs_mib} to use the lane",
+                f"{-(-most >> 20) - self.graphs_mib - self.twin_reserve_mib} to "
+                "use the lane",
             )
             self.shutdown()
             return False
@@ -2290,55 +2292,59 @@ class PrefillLane:
         runner, twin, streams = self.runner, self.twin_runner, self.pipeline_streams
         assert twin is not None and self.twin is not None and streams is not None
         spans = [(chunks[a][0], chunks[b - 1][1]) for a, b in zip(ends, ends[1:])]
-        runner.full_tier_mode = None
-        runner.graph_tier = 0
+        # No CUDA graphs: the twin runs only without them (_twin_off_reason).
         # Full tier only: see peer_copy_concurrent_min_kib.
         set_tp_lane_concurrent(tier == 0)
         stream = self.tiers[tier].stream
-        with torch.cuda.stream(stream):
-            # After the job's ready event (on the lane thread's stream), as a
-            # forward that is not pipelined.
-            if stream is not self.scope.stream:
-                stream.wait_stream(self.scope.stream)
-            runner.enter_job(job.job_id, job.host_hot_ids)
-        if runner.host_history is not None:
-            assert twin.host_history is not None
-            twin.host_history.follow(runner.host_history)  # type: ignore[attr-defined]
-        baton = Baton(get_tp_group().device_communicator, stream, streams[tier])
-        # The first forward the segment leaves to the caller.
-        stop = [len(spans)]
-        args = (baton, job, spans, stream, stop, tier)
-        if self._comm_timer is not None:
-            self._comm_timer.paused = True
-        lane_pipeline.active = True
-        mine: BaseException | None = None
         try:
-            other = self.twin.start(self._pipeline_seat, twin, 1, *args)
-            try:
-                self._pipeline_seat(runner, 0, *args)
-            except BaseException as e:
-                mine = e
-            # A failed thread aborted the collectives: the other one returns.
-            theirs = other.exception()
-        finally:
-            lane_pipeline.active = False
+            with torch.cuda.stream(stream):
+                # After the job's ready event (on the lane thread's stream), as a
+                # forward that is not pipelined.
+                if stream is not self.scope.stream:
+                    stream.wait_stream(self.scope.stream)
+                runner.enter_job(job.job_id, job.host_hot_ids)
+            if runner.host_history is not None:
+                assert twin.host_history is not None
+                twin.host_history.follow(runner.host_history)  # type: ignore[attr-defined]
+            baton = Baton(get_tp_group().device_communicator, stream, streams[tier])
+            # The first forward the segment leaves to the caller.
+            stop = [len(spans)]
+            args = (baton, job, spans, stream, stop, tier)
             if self._comm_timer is not None:
-                self._comm_timer.paused = False
-        # The first failure: the other thread's may only follow from it (a
-        # collective it aborted). Unless a group abort (shutdown's, another
-        # rank's) came first and the other thread then failed on its own.
-        error = baton.first_error or mine or theirs
-        if error is not None and is_stop(error):
-            for other_error in (mine, theirs):
-                if other_error is not None and not (
-                    isinstance(other_error, PipelineAborted) or is_stop(other_error)
-                ):
-                    error = other_error
-                    break
-        if error is not None:
+                self._comm_timer.paused = True
+            lane_pipeline.active = True
+            mine: BaseException | None = None
+            try:
+                other = self.twin.start(self._pipeline_seat, twin, 1, *args)
+                try:
+                    self._pipeline_seat(runner, 0, *args)
+                except BaseException as e:
+                    mine = e
+                # A failed thread aborted the collectives: the other one returns.
+                theirs = other.exception()
+            finally:
+                lane_pipeline.active = False
+                if self._comm_timer is not None:
+                    self._comm_timer.paused = False
+            # The first failure: the other thread's may only follow from it (a
+            # collective it aborted). Unless a group abort (shutdown's, another
+            # rank's) came first and the other thread then failed on its own.
+            error = baton.first_error or mine or theirs
+            if error is not None and is_stop(error):
+                for other_error in (mine, theirs):
+                    if other_error is not None and not (
+                        isinstance(other_error, PipelineAborted) or is_stop(other_error)
+                    ):
+                        error = other_error
+                        break
+            if error is not None:
+                raise error
+        except BaseException:
             # No GPU work of the segment in flight once the job is reported
-            # failed: the runtime synchronizes only the full tier's stream,
-            # which a restricted tier's does not wait for.
+            # failed, from its first work on the tier's stream (enter_job)
+            # on: the runtime synchronizes only the full tier's stream, which
+            # a restricted tier's does not wait for. The runners have
+            # returned and the collectives are aborted.
             for s in (stream, streams[tier]):
                 try:
                     s.synchronize()
@@ -2350,7 +2356,7 @@ class PrefillLane:
                         self.tiers[tier].sms,
                         sync_error,
                     )
-            raise error
+            raise
         done = stop[0]
         # For the watchdog, as a forward.
         self._chunk_in_flight = (

@@ -87,30 +87,20 @@ class SmPartition:
     _more: list[Any] = field(default_factory=list, repr=False)
 
     def new_stream(self) -> torch.cuda.Stream:
-        """Another non-blocking stream on the same SMs: in the green context,
-        if any, else on the whole GPU."""
+        """Another non-blocking stream on the same SMs, in the partition's
+        green context (a restricted tier's)."""
+        from cuda.bindings import driver as drv
+
         green, _ = self._handles
-        index = self.stream.device.index
-        if green is None:
-            from cuda.bindings import runtime as cudart
-
-            with torch.accelerator.device_index(index):
-                err, cu_stream = cudart.cudaStreamCreateWithFlags(
-                    cudart.cudaStreamNonBlocking
-                )
-            if err != cudart.cudaError_t.cudaSuccess:
-                raise RuntimeError(f"CUDA runtime error {err}")
-        else:
-            from cuda.bindings import driver as drv
-
-            cu_stream = _check(
-                drv.cuGreenCtxStreamCreate(
-                    green, drv.CUstream_flags.CU_STREAM_NON_BLOCKING, 0
-                )
+        assert green is not None, "only a green context partition"
+        cu_stream = _check(
+            drv.cuGreenCtxStreamCreate(
+                green, drv.CUstream_flags.CU_STREAM_NON_BLOCKING, 0
             )
+        )
         self._more.append(cu_stream)
         return torch.cuda.ExternalStream(
-            int(cu_stream), device=torch.device("cuda", index)
+            int(cu_stream), device=torch.device("cuda", self.stream.device.index)
         )
 
     def release(self) -> None:

@@ -1575,6 +1575,125 @@ def test_a_pipelined_segment_raises_the_first_failure(
     assert [compute[1 - tier].synced, comm[1 - tier].synced] == [0, 0]
 
 
+class _SyncedStream:
+    """A stream that counts its synchronizations (and may fail them)."""
+
+    def __init__(self, fails=False):
+        self.synced = 0
+        self.fails = fails
+
+    def wait_stream(self, other):
+        pass
+
+    def wait_event(self, event):
+        pass
+
+    def synchronize(self):
+        self.synced += 1
+        if self.fails:
+            raise RuntimeError("CUDA error: an illegal memory access")
+
+
+@pytest.mark.parametrize("tier", [0, 1])
+def test_a_segment_that_fails_entering_the_job_is_synchronized_and_reported(
+    monkeypatch, tier
+):
+    # The segment's first work on the tier's stream (enter_job: the Host KV
+    # hot map) fails before the runners start: the tier's streams are
+    # synchronized before the job is reported failed, the lane thread goes
+    # on, and the error is the original one.
+    from vllm.v1.lane import pipeline as lp
+
+    monkeypatch.setattr(ps, "set_tp_lane_concurrent", lambda on: None)
+    monkeypatch.setattr(torch.cuda, "stream", lambda s: contextlib.nullcontext())
+    oom = torch.OutOfMemoryError("hot map block IDs")
+
+    def enter_job(*args):
+        raise oom
+
+    lane = _watchdog_lane(None)
+    lane.runner = SimpleNamespace(
+        enter_job=enter_job, host_history=None, full_tier_mode=None
+    )
+    compute, comm = (
+        [_SyncedStream(), _SyncedStream()],
+        [_SyncedStream(), _SyncedStream()],
+    )
+    lane.twin_runner, lane.pipeline_streams = SimpleNamespace(), comm
+    lane.tiers = [SimpleNamespace(sms=80, stream=compute[0])]
+    lane.tiers.append(SimpleNamespace(sms=48, stream=compute[1]))
+    lane.scope = SimpleNamespace(stream=compute[0])
+    lane.twin = SimpleNamespace(start=lambda *a: pytest.fail("twin started"))
+    job = SimpleNamespace(job_id=3, host_hot_ids=None)
+    seen: dict[str, Any] = {}
+
+    def run():
+        try:
+            lane._pipelined(job, [(0, 4896), (4896, 9792)], [0, 1, 2], tier)
+        except BaseException as e:
+            seen["error"] = e
+            raise
+        yield
+
+    rt = _runtime()
+
+    def completed():
+        seen.setdefault("synced", [compute[tier].synced, comm[tier].synced])
+
+    rt.on_completion = completed
+    rt.submit(3, run)
+    report = _wait_all(rt, 1)
+    alive = rt._thread.is_alive()
+    rt.shutdown()
+    assert report.failed == {3} and alive
+    assert seen["error"] is oom and not lp.active
+    assert seen["synced"] == [1, 1]
+    assert [compute[1 - tier].synced, comm[1 - tier].synced] == [0, 0]
+
+
+@pytest.mark.parametrize("job_fails", [True, False])
+def test_a_cuda_error_that_outlives_a_job_exits_the_worker(
+    monkeypatch, caplog_vllm, job_fails
+):
+    # The runtime's synchronize after a job fails too (an illegal address
+    # stays): the job is reported failed, with its own error logged, and the
+    # worker exits instead of leaving the lane thread gone and jobs waiting.
+    from vllm.v1.lane import runtime as lr
+
+    exits: list[int] = []
+    exited = threading.Event()
+
+    def exit_(code):
+        exits.append(code)
+        exited.set()
+
+    monkeypatch.setattr(lr.os, "_exit", exit_)
+    monkeypatch.setattr(
+        torch.cuda, "Event", lambda: SimpleNamespace(record=lambda: None)
+    )
+    rt = _runtime()
+    rt.stream = _SyncedStream(fails=True)
+    completions = []
+    rt.on_completion = lambda: completions.append(rt._num_pending)
+
+    def run():
+        if job_fails:
+            raise torch.OutOfMemoryError("the job's own")
+        yield from ()
+
+    rt.submit(1, run)
+    # Bounded: before the fix the lane thread died here and nothing reported.
+    report = rt.take_report(wait_s=10.0)
+    assert exited.wait(10)
+    rt.stream = None
+    rt.shutdown()
+    assert report.failed == {1} and not report.finished
+    assert completions == [0] and exits == [70]
+    assert ("the job's own" in caplog_vllm.text) == job_fails
+    assert "Exiting this worker" in caplog_vllm.text
+    assert "illegal memory access" in caplog_vllm.text
+
+
 def test_lane_watchdog_times_each_pipelined_forward_from_its_start(monkeypatch):
     # Forward 0 (lane thread) runs 0-65 s, forward 1 (twin thread) from 65 s.
     # At 125 s the lane thread waits to run forward 2: forward 1 has run 60 s,

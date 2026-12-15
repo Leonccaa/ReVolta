@@ -731,17 +731,28 @@ def test_lane_reserve_covers_only_what_profiling_did_not(
     assert shut == ([] if ready else [True])
 
 
+MiB_ = 1 << 20
+
+
 @pytest.mark.parametrize(
-    "kept, ready",
+    "pools, twin, graphs, kept, least",
     [
         # 64 + 664 MiB of pools fits the 728 MiB set aside.
-        (64, True),
+        (664, 0, 0, 64 * MiB_, None),
         # Over the 64 MiB given, under the 728 MiB total: the pools' share is
         # not free for it.
-        (400, False),
+        (664, 0, 0, 400 * MiB_, 400),
+        # Nor is the twin's reserve: one MiB over the 64 given.
+        (0, 332, 0, 65 * MiB_, 65),
+        # The graphs' share is (they are in ``kept``); the suggestion rounds
+        # the need up and takes the graphs off.
+        (0, 0, 100, 164 * MiB_, None),
+        (0, 0, 100, 164 * MiB_ + 1, 65),
     ],
 )
-def test_lane_reserve_check_counts_the_restricted_tiers_pools(monkeypatch, kept, ready):
+def test_lane_reserve_check_leaves_out_the_tiers_pools_and_the_twin(
+    monkeypatch, pools, twin, graphs, kept, least
+):
     from vllm.v1.lane import prefill
 
     MiB = 1 << 20
@@ -750,15 +761,20 @@ def test_lane_reserve_check_counts_the_restricted_tiers_pools(monkeypatch, kept,
     monkeypatch.setattr(torch.accelerator, "memory_allocated", lambda d: 0)
     monkeypatch.setattr(prefill, "_any_rank", lambda flag: flag)
     monkeypatch.setattr(prefill, "_max_rank", lambda value: value)
+    reasons: list[str] = []
+    monkeypatch.setattr(
+        prefill, "_turn_off", lambda config, reason, fix="": reasons.append(reason)
+    )
     lane = object.__new__(PrefillLane)
     lane.tiers = []
     lane._comm_timer = None
     lane.main = SimpleNamespace(
         device=torch.device("cpu"), host_history=None, vllm_config=_lane_on()
     )
-    lane.tier_pools_mib = 664
-    lane.post_kv_reserve = 64 + lane.tier_pools_mib
-    lane.graphs_mib = 0
+    lane.tier_pools_mib = pools
+    lane.twin_reserve_mib = twin
+    lane.graphs_mib = graphs
+    lane.post_kv_reserve = 64 + pools + twin + graphs
     lane.activation_peak = 664 * MiB
     lane.main_headroom = 0
     lane.prebuilt_bytes = 0
@@ -767,12 +783,14 @@ def test_lane_reserve_check_counts_the_restricted_tiers_pools(monkeypatch, kept,
     lane._post_kv_placeholder = torch.empty(1)
     lane.scope = SimpleNamespace(reserved_bytes=lambda: 0)
     lane.runtime = SimpleNamespace(
-        call=lambda fn: (kept * MiB, 664 * MiB), serve=lambda: None
+        call=lambda fn: (kept, 664 * MiB), serve=lambda: None
     )
     shut = []
     lane.shutdown = lambda: shut.append(True)
-    assert lane.finish_setup() is ready
-    assert shut == ([] if ready else [True])
+    assert lane.finish_setup() is (least is None)
+    assert shut == ([] if least is None else [True])
+    if least is not None:
+        assert f"post_kv_reserve_mib to at least {least} to" in reasons[0]
 
 
 @pytest.mark.parametrize("prebuilt_mib, ready", [(0, False), (200, True)])

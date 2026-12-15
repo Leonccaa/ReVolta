@@ -202,7 +202,7 @@ def test_peer_copy_collectives_take_tickets(monkeypatch, fake_cuda):
     assert lp.current_baton(comm) is None
 
 
-@pytest.mark.parametrize("world", [2, 4])
+@pytest.mark.parametrize("world, pairwise", [(2, True), (4, True), (4, False)])
 @pytest.mark.parametrize("method", ["all_gather", "reduce_scatter"])
 @pytest.mark.parametrize(
     "shape, dim",
@@ -218,7 +218,7 @@ def test_peer_copy_collectives_take_tickets(monkeypatch, fake_cuda):
     ],
 )
 def test_a_pipelined_collective_into_a_new_output_matches_the_method(
-    monkeypatch, fake_cuda, world, method, shape, dim
+    monkeypatch, fake_cuda, world, pairwise, method, shape, dim
 ):
     # _INTO_NEW: in a pipelined job, all_gather and reduce_scatter write into
     # an output allocated first, with the method's shape and values and plain
@@ -245,7 +245,7 @@ def test_a_pipelined_collective_into_a_new_output_matches_the_method(
         native=False,
         world_size=world,
         rank=0,
-        pairwise_min_bytes=0,
+        pairwise_min_bytes=0 if pairwise else -1,
         _gather_rows=gather_rows,
         _reduce_scatter_rows=reduce_scatter_rows,
         _writes_in_place=PeerCopyCommunicator._writes_in_place,
@@ -269,6 +269,15 @@ def test_a_pipelined_collective_into_a_new_output_matches_the_method(
     scope = ls.RunnerScope(name="lane")
     monkeypatch.setattr(ls._local, "scope", scope, raising=False)
     baton = _baton(comm, alone=True)
+    # What the collective hands the baton (record_stream on the comm stream).
+    handed: list[tuple] = []
+    collective = baton.collective
+
+    def recorded(*tensors):
+        handed.append(tensors)
+        return collective(*tensors)
+
+    monkeypatch.setattr(baton, "collective", recorded)
     monkeypatch.setattr(lp, "active", True)
     lp.set_baton(baton)
     try:
@@ -278,11 +287,40 @@ def test_a_pipelined_collective_into_a_new_output_matches_the_method(
         lp.set_baton(None)
     if method == "reduce_scatter":
         # The pairwise exchange's partial sums, which world 2 does not keep.
-        assert len(works) == 1 and (works[0] is None) == (world == 2)
+        assert len(works) == 1
+        assert (works[0] is not None) == (world > 2 and pairwise)
+        if works[0] is not None:
+            # (The rows get a view of it.)
+            ptr = works[0].data_ptr()
+            assert any(t is not None and t.data_ptr() == ptr for t in handed[0])
     assert got.shape == want.shape
     assert got.stride() == torch.empty(want.shape).stride()
     torch.testing.assert_close(got, want)
     assert baton._next_ticket == baton._serving >= 1
+
+
+def test_a_pipelined_all_reduce_into_a_new_output_has_plain_strides(
+    monkeypatch, fake_cuda
+):
+    # An input of sizes 1 with other strides than the plain ones (still
+    # contiguous): the output has the plain strides.
+    from vllm.distributed.device_communicators.peer_copy import PeerCopyCommunicator
+
+    scope = ls.RunnerScope(name="lane")
+    monkeypatch.setattr(ls._local, "scope", scope, raising=False)
+    comm = NS(native=False, _all_reduce_into=lambda x, out: out.copy_(x * 2))
+    baton = _baton(comm, alone=True)
+    monkeypatch.setattr(lp, "active", True)
+    lp.set_baton(baton)
+    x = torch.arange(4.0).reshape(4, 1).t()
+    assert x.is_contiguous() and x.stride() != (4, 1)
+    try:
+        with baton.seat(0):
+            got = PeerCopyCommunicator.all_reduce(comm, x)
+    finally:
+        lp.set_baton(None)
+    assert got.stride() == (4, 1)
+    torch.testing.assert_close(got, x * 2)
 
 
 def _rank_job(all_reduce_s: float, all_to_all_s: float) -> list[str]:

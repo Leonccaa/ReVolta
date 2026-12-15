@@ -241,8 +241,9 @@ def frontend_interconnect_mode(
             pcie_disabled = envs.VLLM_SM70_PCIE_SWITCH_CUSTOM_AR == "0"
             logger.warning_once(
                 "SM70 frontend topology query failed (%s: %s). Using %s "
-                "defaults. On an NVLink system, set CUDA_DEVICE_ORDER=PCI_BUS_ID "
-                "or select the intended GPUs with CUDA_VISIBLE_DEVICES.",
+                "defaults. On hosts with more than four GPUs, set "
+                "CUDA_DEVICE_ORDER=PCI_BUS_ID or select the intended GPUs "
+                "with CUDA_VISIBLE_DEVICES.",
                 type(error).__name__,
                 str(error),
                 "no_p2p" if pcie_disabled else "PCIe (pex_p2p)",

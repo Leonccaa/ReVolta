@@ -31,7 +31,8 @@ def _tp4_nvml_ids(
     if not numeric:
         raise RuntimeError(
             "CUDA device order may differ from PCI bus order on this host, "
-            "placing GPUs from different PCIe switches in the same TP4 group"
+            "placing GPUs from different PCIe switches or NVLink groups "
+            "in the same TP4 group"
         )
 
     from vllm.platforms.cuda_pci import cuda_pci_bus_ids, probe_cuda_pci_bus_ids

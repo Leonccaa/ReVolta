@@ -2336,6 +2336,20 @@ class PrefillLane:
                     error = other_error
                     break
         if error is not None:
+            # No GPU work of the segment in flight once the job is reported
+            # failed: the runtime synchronizes only the full tier's stream,
+            # which a restricted tier's does not wait for.
+            for s in (stream, streams[tier]):
+                try:
+                    s.synchronize()
+                except Exception as sync_error:
+                    logger.warning(
+                        "Prefill lane job %d: synchronizing the %d-SM tier "
+                        "after its failure failed too: %r",
+                        job.job_id,
+                        self.tiers[tier].sms,
+                        sync_error,
+                    )
             raise error
         done = stop[0]
         # For the watchdog, as a forward.

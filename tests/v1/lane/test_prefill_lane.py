@@ -1491,10 +1491,18 @@ _ABORTED = "'tp_lane:0': peer-copy group was aborted"
         (1, ValueError("the forward failed"), RuntimeError("another"), "first"),
         # Shutdown, the other thread woken: the abort is raised.
         (1, PeerCopyError(_ABORTED), PipelineAborted("woken"), "first"),
+        # Either runner out of memory, the other then failing in the aborted
+        # group; and an abort, then an out-of-memory error of its own.
+        (0, torch.OutOfMemoryError("oom"), PeerCopyError(_ABORTED), "first"),
+        (1, torch.OutOfMemoryError("oom"), PipelineAborted("woken"), "first"),
+        (0, PeerCopyError(_ABORTED), torch.OutOfMemoryError("oom"), "then"),
+        (1, PeerCopyError(_ABORTED), torch.OutOfMemoryError("oom"), "then"),
     ],
 )
+@pytest.mark.parametrize("tier", [0, 1])
+@pytest.mark.parametrize("sync_fails", [False, True])
 def test_a_pipelined_segment_raises_the_first_failure(
-    monkeypatch, first, first_error, then, raised
+    monkeypatch, first, first_error, then, raised, tier, sync_fails
 ):
     from concurrent.futures import Future
 
@@ -1509,11 +1517,28 @@ def test_a_pipelined_segment_raises_the_first_failure(
     lane.runner = SimpleNamespace(
         enter_job=lambda *a: None, host_history=None, full_tier_mode=None
     )
-    lane.twin_runner, lane.pipeline_streams = SimpleNamespace(), [object()]
-    lane.tiers = [SimpleNamespace(sms=80, stream=None)]
-    lane.scope = SimpleNamespace(stream=None)
+
+    class Stream:
+        def __init__(self):
+            self.synced = 0
+
+        def wait_stream(self, other):
+            pass
+
+        def synchronize(self):
+            self.synced += 1
+            if sync_fails:
+                raise RuntimeError("CUDA error: an illegal memory access")
+
+    compute, comm = [Stream(), Stream()], [Stream(), Stream()]
+    lane.twin_runner, lane.pipeline_streams = SimpleNamespace(), comm
+    lane.tiers = [SimpleNamespace(sms=80, stream=compute[0])]
+    lane.tiers.append(SimpleNamespace(sms=48, stream=compute[1]))
+    lane.scope = SimpleNamespace(stream=compute[0])
+    seen = []
 
     def seat(runner, s, baton, job, spans, stream, stop, tier):
+        seen.append(stream)
         with baton.seat(s):
             if s == first:
                 raise first_error
@@ -1539,9 +1564,15 @@ def test_a_pipelined_segment_raises_the_first_failure(
     lane.twin = SimpleNamespace(start=start)
     job = SimpleNamespace(job_id=3, host_hot_ids=None)
     with pytest.raises(BaseException) as info:
-        lane._pipelined(job, [(0, 4896), (4896, 9792)], [0, 1, 2], 0)
+        lane._pipelined(job, [(0, 4896), (4896, 9792)], [0, 1, 2], tier)
     assert info.value is (first_error if raised == "first" else then)
     assert not lp.active
+    # Both runners queued on the tier's stream; before the failure is raised
+    # its compute and collective streams are synchronized, the other tier's
+    # left alone (the runtime synchronizes the full tier's).
+    assert seen == [compute[tier]] * 2
+    assert [compute[tier].synced, comm[tier].synced] == [1, 1]
+    assert [compute[1 - tier].synced, comm[1 - tier].synced] == [0, 0]
 
 
 def test_lane_watchdog_times_each_pipelined_forward_from_its_start(monkeypatch):

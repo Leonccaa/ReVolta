@@ -436,6 +436,18 @@ class _CommTimer:
         return out
 
 
+def _lane_registration(new_req: NewRequestData) -> NewRequestData:
+    """The request as the lane runner adds it: with a fixed seed if it has
+    none, on a copy, so the lane thread draws nothing from NumPy's
+    process-wide state (the lane's samples are discarded)."""
+    params = new_req.sampling_params
+    if params is None or params.seed is not None:
+        return new_req
+    params = copy.copy(params)
+    params.seed = 0
+    return replace(new_req, sampling_params=params)
+
+
 class PrefillLaneRunner(GPUModelRunner):
     """Model runner for the prefill lane; runs only on the lane thread."""
 
@@ -869,7 +881,7 @@ class PrefillLaneRunner(GPUModelRunner):
         req_id = new_req.req_id
         out = SchedulerOutput.make_empty()
         if lo == new_req.num_computed_tokens:
-            out.scheduled_new_reqs = [new_req]
+            out.scheduled_new_reqs = [_lane_registration(new_req)]
         else:
             out.scheduled_cached_reqs = CachedRequestData(
                 req_ids=[req_id],

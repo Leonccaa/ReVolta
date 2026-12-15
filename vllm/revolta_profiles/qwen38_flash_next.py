@@ -95,11 +95,13 @@ class Qwen38FlashNextProfile(RevoltaModelProfile):
             "main_step_tokens": 1632 + 16 * 8,
             "min_prompt_tokens": 2 * 1632,
             # Four PCIe V100s, TP4/DCP2 host KV with MTP, max_num_seqs 16: the
-            # twin runner (and its reserve, half the text-only activation peak
-            # per tier: 756 MiB) takes 0.89 GiB of KV cache per GPU; an idle
-            # 32K prompt reached its first token 8.8% sooner and a 124K prompt
-            # beside fifteen requests 13% sooner, with no preemption, OOM or
-            # allocator retry, and the same time per output token.
+            # twin runner (and its 756 MiB reserve) takes 0.89 GiB of KV cache
+            # per GPU. An idle 32K prompt reached its first token 8.8% sooner
+            # and a 124K prompt beside fifteen requests about 14% sooner, with
+            # no preemption, OOM or allocator retry. Under that load the mean
+            # time per output token of each short request stayed about the
+            # same, while the median gap between streamed MTP steps rose by
+            # 10-16% and the largest gap fell.
             "twin_pipeline": True,
         }
 

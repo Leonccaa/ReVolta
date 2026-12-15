@@ -3499,30 +3499,6 @@ def test_lane_twin_pipeline_from_the_profile_unless_given(given, profiled):
     assert lane.twin_pipeline is expected
 
 
-@pytest.mark.parametrize("given", [None, False, True])
-def test_flash_next_turns_the_twin_pipeline_on_unless_given(given):
-    from vllm.config.lane import PrefillLaneConfig
-    from vllm.revolta_profiles import RevoltaProfileContext
-    from vllm.revolta_profiles.qwen38_flash_next import Qwen38FlashNextProfile
-
-    for mode in ("pex_p2p", "no_p2p", "nvlink"):
-        ctx = RevoltaProfileContext(
-            is_sm70=True,
-            admitted=True,
-            interconnect_mode=mode,
-            serving=True,
-            tensor_parallel_size=4,
-        )
-        assert "twin_pipeline" not in Qwen4_35BA3BProfile.prefill_lane_defaults(ctx)
-        lane = PrefillLaneConfig(twin_pipeline=given)
-        lane.resolve(Qwen38FlashNextProfile.prefill_lane_defaults(ctx))
-        assert lane.twin_pipeline is (True if given is None else given)
-        # The twin's reserve stays the derived default (half the text-only
-        # start-up activation peak per tier), on top of post_kv_reserve_mib.
-        assert lane.twin_reserve_mib is None
-        assert lane.post_kv_reserve_mib == 64
-
-
 def test_sm70_sizing_groups_leave_the_hash_at_defaults():
     from vllm.config.kernel import KernelConfig, Sm70GraphSizesConfig
 

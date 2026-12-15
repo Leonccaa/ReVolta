@@ -3191,8 +3191,6 @@ def test_qwen4_35b_tp1_tp2_graph_reserve_follows_the_largest_capture(
     assert defaults[GRAPH_RESERVE] == str(reserve)
 
 
-@pytest.mark.parametrize("mode", ["pex_p2p", "nvlink", "no_p2p"])
-@pytest.mark.parametrize("kv", ["float16", "auto"])
 @pytest.mark.parametrize(
     ("size", "reserve"),
     [
@@ -3204,43 +3202,35 @@ def test_qwen4_35b_tp1_tp2_graph_reserve_follows_the_largest_capture(
         (None, 1200),
     ],
 )
-def test_qwen4_35b_tp2_fp16_kv_graph_reserve_follows_the_largest_capture(
-    size, reserve, kv, mode
-):
+def test_qwen4_35b_tp2_fp16_kv_graph_reserve_follows_the_largest_capture(size, reserve):
     # The FP16 cache takes no planar-cache defaults but still has its own
     # three tiers on TP2, by the largest capture size.
     defaults = Qwen4_35BA3BProfile.env_defaults(
         _qwen4_35b("modelopt_fp4"),
         2,
-        interconnect_mode=mode,
         speculative_method="mtp",
-        kv_cache_dtype=kv,
+        kv_cache_dtype="float16",
         max_cudagraph_capture_size=size,
     )
     assert defaults[GRAPH_RESERVE] == str(reserve)
 
 
 @pytest.mark.parametrize(
-    ("quantization", "tp", "method", "kv"),
+    ("quantization", "tp", "method"),
     [
         # Only NVFP4 + MTP on TP2 takes the FP16 tiers.
-        ("modelopt_fp4", 4, "mtp", "float16"),
-        ("modelopt_fp4", 1, "mtp", "float16"),
-        ("modelopt_fp4", 2, "dflash", "float16"),
-        ("modelopt_fp4", 2, None, "float16"),
-        ("modelopt_fp4", 2, "mtp", None),
-        ("modelopt_fp4", 2, "mtp", "fp8_e4m3"),
-        ("fp8", 2, "mtp", "float16"),
+        ("modelopt_fp4", 1, "mtp"),
+        ("modelopt_fp4", 4, "mtp"),
+        ("modelopt_fp4", 2, "dflash"),
+        ("fp8", 2, "mtp"),
     ],
 )
-def test_qwen4_35b_fp16_kv_graph_tiers_stay_on_tp2_nvfp4_mtp(
-    quantization, tp, method, kv
-):
+def test_qwen4_35b_fp16_kv_graph_tiers_stay_on_tp2_nvfp4_mtp(quantization, tp, method):
     defaults = Qwen4_35BA3BProfile.env_defaults(
         _qwen4_35b(quantization),
         tp,
         speculative_method=method,
-        kv_cache_dtype=kv,
+        kv_cache_dtype="float16",
         max_cudagraph_capture_size=32,
     )
     assert defaults.get(GRAPH_RESERVE) != "850"

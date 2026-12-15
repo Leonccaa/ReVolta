@@ -938,6 +938,8 @@ if TYPE_CHECKING:
     VLLM_TOOL_PARSE_REGEX_TIMEOUT_SECONDS: int = 1
     VLLM_MQ_MAX_CHUNK_BYTES_MB: int = 16
     VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS: int = 300
+    VLLM_SHUTDOWN_BARRIER_TIMEOUT_S: float = 10.0
+    VLLM_LANE_SETUP_TIMEOUT_S: float = 300.0
     VLLM_KV_CACHE_LAYOUT: Literal["NHD", "HND"] | None = None
     VLLM_SSM_CONV_STATE_LAYOUT: Literal["SD", "DS"] | None = None
     VLLM_COMPUTE_NANS_IN_LOGITS: bool = False
@@ -15307,6 +15309,34 @@ environment_variables: dict[str, Callable[[], Any]] = {
         acceleration_paths=(),
         user_visible=True,
     ),
+    "VLLM_SHUTDOWN_BARRIER_TIMEOUT_S": env_var(
+        lambda: float(os.getenv("VLLM_SHUTDOWN_BARRIER_TIMEOUT_S", "10")),
+        description=(
+            "Seconds a worker waits at shutdown for the other ranks before it"
+            " frees the peer-mapped communication buffers. On timeout every"
+            " rank logs the missing ranks and keeps its buffers until exit."
+        ),
+        category="configuration",
+        declared_default="10.0",
+        effective_default="10.0",
+        automatic_conditions=(),
+        acceleration_paths=(),
+        user_visible=True,
+    ),
+    "VLLM_LANE_SETUP_TIMEOUT_S": env_var(
+        lambda: float(os.getenv("VLLM_LANE_SETUP_TIMEOUT_S", "300")),
+        description=(
+            "Seconds a worker waits for the other ranks at each start-up"
+            " agreement of the prefill lane. On timeout start-up fails on the"
+            " waiting ranks, naming the ranks that did not arrive."
+        ),
+        category="configuration",
+        declared_default="300.0",
+        effective_default="300.0",
+        automatic_conditions=(),
+        acceleration_paths=(),
+        user_visible=True,
+    ),
     # KV Cache layout used throughout vllm.
     # Some common values are:
     # - NHD
@@ -19630,6 +19660,8 @@ def compile_factors(speculative_config: Any = None) -> dict[str, object]:
         "VLLM_ENGINE_ITERATION_TIMEOUT_S",
         "VLLM_HTTP_TIMEOUT_KEEP_ALIVE",
         "VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS",
+        "VLLM_SHUTDOWN_BARRIER_TIMEOUT_S",
+        "VLLM_LANE_SETUP_TIMEOUT_S",
         "VLLM_KEEP_ALIVE_ON_ENGINE_DEATH",
         "VLLM_MAX_MEDIA_DOWNLOAD_SIZE_MB",
         "VLLM_MAX_MEDIA_REQUEST_BYTES",

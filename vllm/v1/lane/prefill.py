@@ -122,14 +122,34 @@ SHARED_GRAPH_NODE_BYTES = 9 * 1024
 GRAPH_POOL_MARGIN = 1.1
 
 
+def _wait_for_ranks(group) -> None:
+    """Fail start-up on this rank if another has not reached the same lane
+    agreement within VLLM_LANE_SETUP_TIMEOUT_S: a rank that failed earlier
+    (e.g. in memory profiling) never comes, and Gloo alone would wait for it
+    for its group timeout (30 minutes by default)."""
+    import vllm.envs as envs
+    from vllm.distributed.utils import wait_for_ranks
+
+    timeout = envs.VLLM_LANE_SETUP_TIMEOUT_S
+    missing = wait_for_ranks(group.cpu_group, "prefill_lane_setup", timeout)
+    if missing:
+        raise RuntimeError(
+            f"Prefill lane setup: ranks {missing} did not reach it within "
+            f"{timeout:g} s (see their logs; VLLM_LANE_SETUP_TIMEOUT_S sets "
+            "the wait)"
+        )
+
+
 def _max_rank(value: int) -> int:
     """The largest ``value`` over the ranks. Every rank takes the same lane
     decision, or a lane job would wait on a rank without a lane."""
     from vllm.distributed.parallel_state import get_world_group
 
+    group = get_world_group()
+    _wait_for_ranks(group)
     t = torch.tensor([value], dtype=torch.int64)
     torch.distributed.all_reduce(
-        t, op=torch.distributed.ReduceOp.MAX, group=get_world_group().cpu_group
+        t, op=torch.distributed.ReduceOp.MAX, group=group.cpu_group
     )
     return int(t.item())
 
@@ -146,6 +166,7 @@ def _raise_on_any_rank(failure: str) -> None:
     from vllm.distributed.parallel_state import get_world_group
 
     group = get_world_group()
+    _wait_for_ranks(group)
     failures: list[str] = [""] * group.world_size
     torch.distributed.all_gather_object(failures, failure, group=group.cpu_group)
     if any(failures):

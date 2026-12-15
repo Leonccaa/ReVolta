@@ -506,6 +506,46 @@ def get_cached_tcp_store_client(host: str, port: int) -> TCPStore:
     return TCPStore(host, port, is_master=False, wait_for_workers=False)
 
 
+_RANK_WAIT_ROUNDS: dict[tuple[int, str], int] = {}
+
+
+def wait_for_ranks(
+    group: ProcessGroup, name: str, timeout_s: float
+) -> list[int] | None:
+    """Record this rank at ``name`` and wait up to ``timeout_s`` for the others.
+
+    Returns the group ranks that did not arrive in time ([] when all did), or
+    None for a group without a c10d store (stateless). Every rank's wait is
+    bounded and every rank can name the missing ones; with monitored_barrier
+    the other ranks wait as long as rank 0 is gone and cannot say who is.
+    Every rank must call it the same number of times for each ``name``.
+    """
+    from torch.distributed.distributed_c10d import _world
+
+    entry = _world.pg_map.get(group)
+    if entry is None:
+        return None
+    store = entry[1]
+    rank = group.rank()
+    round_ = _RANK_WAIT_ROUNDS.get((id(group), name), 0)
+    _RANK_WAIT_ROUNDS[(id(group), name)] = round_ + 1
+    keys = [f"wait_for_ranks/{name}/{round_}/{r}" for r in range(group.size())]
+    store.set(keys[rank], b"1")
+    try:
+        store.wait(keys, timedelta(seconds=timeout_s))
+        return []
+    except Exception:
+        # A timeout, or a store that went away with its host rank.
+        return [r for r, key in enumerate(keys) if r != rank and not _set(store, key)]
+
+
+def _set(store: Store, key: str) -> bool:
+    try:
+        return store.check([key])
+    except Exception:
+        return False
+
+
 def get_cpu_distributed_timeout_or_none() -> timedelta | None:
     from vllm.config import get_current_vllm_config_or_none
 

@@ -23,10 +23,10 @@ def _reset_monitor():
 # ------------------------------------------------------------------
 
 
-def _make_fake_knobs(*, autotuning_print=False, jit_hook=None):
+def _make_fake_knobs(*, autotuning_print=False, jit_hook=None, cache_hook=None):
     """Build a minimal fake ``triton.knobs`` namespace."""
     autotuning = SimpleNamespace(print=autotuning_print)
-    runtime = SimpleNamespace(jit_post_compile_hook=jit_hook)
+    runtime = SimpleNamespace(jit_cache_hook=cache_hook, jit_post_compile_hook=jit_hook)
     return SimpleNamespace(autotuning=autotuning, runtime=runtime)
 
 
@@ -131,7 +131,7 @@ class TestJitHook:
         hook = fake.runtime.jit_post_compile_hook
         mock_fn = SimpleNamespace(name="variant_kernel")
         with mock.patch.object(jit_monitor.logger, "warning") as m:
-            for key in ("key_one", "key_two", "key_two"):
+            for key in ("key_one", "key_two"):
                 hook(
                     key=key,
                     repr="r",
@@ -143,6 +143,49 @@ class TestJitHook:
 
         # A second specialization of the same kernel is a second compile.
         assert m.call_count == 2
+
+    def test_hook_reports_compile_time(self):
+        fake = _make_fake_knobs()
+        with _patch_triton_knobs(fake):
+            jit_monitor.activate()
+
+        kwargs = dict(
+            key="k",
+            repr="r",
+            fn=SimpleNamespace(name="timed_kernel", jit_function=object()),
+            compile=lambda: None,
+            is_manual_warmup=False,
+            already_compiled=False,
+        )
+        with (
+            mock.patch.object(
+                jit_monitor.time, "perf_counter", side_effect=[10.0, 12.5]
+            ),
+            mock.patch.object(jit_monitor.logger, "warning") as m,
+        ):
+            assert fake.runtime.jit_cache_hook(**kwargs) is False
+            fake.runtime.jit_post_compile_hook(**kwargs)
+
+        msg = m.call_args[0][0] % m.call_args[0][1:]
+        assert "timed_kernel took 2.500 s" in msg
+
+    def test_cache_hook_chains_existing_hook(self):
+        existing = mock.MagicMock(return_value=True)
+        fake = _make_fake_knobs(cache_hook=existing)
+        with _patch_triton_knobs(fake):
+            jit_monitor.activate()
+
+        kwargs = dict(
+            key="k",
+            repr="r",
+            fn=SimpleNamespace(name="skipped_kernel", jit_function=object()),
+            compile=lambda: None,
+            is_manual_warmup=False,
+            already_compiled=False,
+        )
+        # The existing hook's answer decides whether Triton compiles.
+        assert fake.runtime.jit_cache_hook(**kwargs) is True
+        existing.assert_called_once()
 
     def test_hook_chains_existing_hook(self):
         existing = mock.MagicMock(return_value="existing_result")
@@ -258,4 +301,4 @@ class TestTritonJitHookIntegration:
             _run_add_kernel(1024, block=512)
         w.assert_called()
         msg = w.call_args[0][0] % w.call_args[0][1:]
-        assert "_add_kernel" in msg
+        assert "_add_kernel took" in msg

@@ -206,10 +206,10 @@ class SpinCondition:
             with suppress(zmq.Again):
                 self.write_cancel_socket.send(b"\x00", flags=zmq.NOBLOCK)
 
-    def wait(self, timeout_ms: int | None = None) -> None:
+    def wait(self, timeout_ms: int | None = None, *, spin: bool = True) -> None:
         """Wait for data on the shared memory buffer.
 
-        Yields the scheduler then returns immediately if it has been less than
+        If spinning is allowed, yield and return immediately for the first
         self.busy_loop_s since the last read.
 
         Otherwise, enters idle mode and awaits a socket ping for at most
@@ -218,7 +218,7 @@ class SpinCondition:
         assert self.is_reader, "Only readers can wait"
 
         current_time = time.monotonic()
-        if current_time <= self.last_read + self.busy_loop_s:
+        if spin and current_time <= self.last_read + self.busy_loop_s:
             sched_yield()
         else:
             events = dict(self.poller.poll(timeout=timeout_ms))
@@ -725,6 +725,8 @@ class MessageQueue:
         self,
         timeout: float | None = None,
         indefinite: bool = False,
+        *,
+        spin: bool = True,
     ):
         assert self._is_local_reader, "Only readers can acquire read"
         read_timeout = self.ReadTimeoutWithWarnings(
@@ -739,7 +741,7 @@ class MessageQueue:
                     written_flag = metadata_buffer[0]
                     return not (not written_flag or read_flag)
 
-                if envs.VLLM_USE_SPINLOOP_EXT and not check():
+                if spin and envs.VLLM_USE_SPINLOOP_EXT and not check():
                     spinloop(
                         metadata_buffer[0 : self.local_reader_rank + 1],
                         check,
@@ -754,7 +756,9 @@ class MessageQueue:
                     # for readers, `self.current_idx` is the next block to read
                     # if this block is not ready,
                     # we need to wait until it is written
-                    self._spin_condition.wait(timeout_ms=read_timeout.timeout_ms())
+                    self._spin_condition.wait(
+                        timeout_ms=read_timeout.timeout_ms(), spin=spin
+                    )
 
                     if self.shutting_down:
                         raise RuntimeError("cancelled")
@@ -832,10 +836,12 @@ class MessageQueue:
         self,
         timeout: float | None = None,
         indefinite: bool = False,
+        *,
+        spin: bool = True,
     ):
-        """Read from message queue with optional timeout (in seconds)"""
+        """Read with an optional timeout in seconds. spin applies only to this read."""
         if self._is_local_reader:
-            with self.acquire_read(timeout, indefinite) as buf:
+            with self.acquire_read(timeout, indefinite, spin=spin) as buf:
                 overflow = buf[0] == 1
                 if not overflow:
                     offset = 3

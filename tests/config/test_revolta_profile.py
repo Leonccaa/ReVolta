@@ -656,7 +656,13 @@ def test_qwen4_35b_spec_kernel_defaults_keep_explicit_values():
         return SimpleNamespace(
             kernel_config=KernelConfig(**kernel),
             model_config=_qwen4_35b(),
-            speculative_config=SimpleNamespace(method=method),
+            cache_config=SimpleNamespace(cache_dtype="int8"),
+            speculative_config=SimpleNamespace(
+                method=method,
+                num_speculative_tokens=3,
+                num_speculative_tokens_per_batch_size=None,
+            ),
+            parallel_config=SimpleNamespace(sm70_tp4_topology="pex_p2p"),
         )
 
     def apply(config):
@@ -686,65 +692,84 @@ def test_qwen4_35b_spec_kernel_defaults_keep_explicit_values():
     assert apply(resolved) == values
 
 
-@pytest.mark.parametrize(
-    ("method", "tp", "mode", "quantization", "fixed_order"),
-    [
-        # The form measured: MTP, four PCIe V100s, NVFP4 weights.
-        ("mtp", 4, "pex_p2p", "modelopt_fp4", False),
-        ("mtp", 4, "no_p2p", "modelopt_fp4", False),
-        # Everything else keeps the fixed-order kernel.
-        ("mtp", 4, "nvlink", "modelopt_fp4", True),
-        ("mtp", 4, None, "modelopt_fp4", True),
-        ("mtp", 2, "pex_p2p", "modelopt_fp4", True),
-        ("mtp", 1, "pex_p2p", "modelopt_fp4", True),
-        ("mtp", 4, "pex_p2p", "fp8", True),
-        ("dflash", 4, "pex_p2p", "modelopt_fp4", True),
-    ],
-)
-def test_qwen4_35b_piecewise_prefill_scope(method, tp, mode, quantization, fixed_order):
-    from vllm import revolta_profile
+def _piecewise_scope_config(
+    *,
+    topology="pex_p2p",
+    method="mtp",
+    drafts=3,
+    schedule=((1, 1, 3), (2, 4, 2), (5, 16, 1)),
+    kv="int8",
+    quantization="modelopt_fp4",
+    **kernel,
+):
     from vllm.config.kernel import KernelConfig
 
-    config = SimpleNamespace(
-        kernel_config=KernelConfig(),
+    return SimpleNamespace(
+        kernel_config=KernelConfig(**kernel),
         model_config=_qwen4_35b(quantization),
-        speculative_config=SimpleNamespace(method=method),
-        parallel_config=SimpleNamespace(tensor_parallel_size=tp),
+        cache_config=SimpleNamespace(cache_dtype=kv),
+        speculative_config=SimpleNamespace(
+            method=method,
+            num_speculative_tokens=drafts,
+            num_speculative_tokens_per_batch_size=schedule,
+        ),
+        parallel_config=SimpleNamespace(sm70_tp4_topology=topology),
     )
-    defaults = Qwen4_35BA3BProfile.kernel_config_defaults(config, mode)
-    assert defaults["sm70_hc_down_fixed_order"] is fixed_order
+
+
+@pytest.mark.parametrize(
+    ("changes", "in_scope"),
+    [
+        # The form measured: four PCIe V100s, NVFP4, MTP3 with a schedule and
+        # a planar KV cache.
+        ({}, True),
+        ({"kv": "fp8_per_token_head"}, True),
+        # Everything else keeps the fixed-order kernel.
+        ({"topology": None}, False),
+        ({"topology": "no_p2p"}, False),
+        ({"topology": "nvlink"}, False),
+        ({"drafts": 2}, False),
+        ({"drafts": 4}, False),
+        ({"drafts": 5}, False),
+        ({"schedule": None}, False),
+        ({"kv": "float16"}, False),
+        ({"method": "dflash"}, False),
+        ({"quantization": "fp8"}, False),
+    ],
+)
+def test_qwen4_35b_piecewise_prefill_scope(changes, in_scope):
+    from vllm import revolta_profile
+
+    config = _piecewise_scope_config(**changes)
+    defaults = Qwen4_35BA3BProfile.kernel_config_defaults(config)
+    is_spec = config.speculative_config.method in ("mtp", "dflash")
+    assert defaults.get("sm70_hc_down_fixed_order", None) is (
+        (not in_scope) if is_spec else None
+    )
     values = revolta_profile.apply_kernel_defaults(config.kernel_config, defaults)
-    assert config.kernel_config.sm70_hc_down_fixed_order is fixed_order
     # An off switch is the upstream default, so it is reported as that.
     assert values["sm70_hc_down_fixed_order"]["source"] == (
-        "profile" if fixed_order else "upstream_default"
+        "upstream_default" if in_scope else "profile"
     )
-    # Prefill sizes follow the resolved switch, not the scope.
-    sizes = Qwen4_35BA3BProfile.mtp_prefill_graph_token_sizes(config)
-    expected = () if fixed_order or method != "mtp" else (64, 96, 128, 160, 192, 256)
-    assert sizes == expected
+    expected = (64, 96, 128, 160, 192, 256) if in_scope else ()
+    assert Qwen4_35BA3BProfile.mtp_prefill_graph_token_sizes(config) == expected
 
 
 @pytest.mark.parametrize("explicit", [True, False])
-def test_qwen4_35b_explicit_fixed_order_wins_over_the_scope(explicit):
+@pytest.mark.parametrize("changes", [{}, {"topology": "nvlink"}, {"drafts": 4}])
+def test_qwen4_35b_explicit_fixed_order_and_the_prefill_sizes(explicit, changes):
     from vllm import revolta_profile
-    from vllm.config.kernel import KernelConfig
 
-    config = SimpleNamespace(
-        kernel_config=KernelConfig(sm70_hc_down_fixed_order=explicit),
-        model_config=_qwen4_35b("modelopt_fp4"),
-        speculative_config=SimpleNamespace(method="mtp"),
-        parallel_config=SimpleNamespace(tensor_parallel_size=4),
-    )
+    config = _piecewise_scope_config(sm70_hc_down_fixed_order=explicit, **changes)
     values = revolta_profile.apply_kernel_defaults(
-        config.kernel_config,
-        Qwen4_35BA3BProfile.kernel_config_defaults(config, "pex_p2p"),
+        config.kernel_config, Qwen4_35BA3BProfile.kernel_config_defaults(config)
     )
     assert config.kernel_config.sm70_hc_down_fixed_order is explicit
     assert values["sm70_hc_down_fixed_order"]["source"] == "explicit"
-    # Turning the kernel off by choice also gets the prefill sizes.
+    # The sizes need the switch off and the measured form: an explicit off
+    # outside it adds none.
     assert bool(Qwen4_35BA3BProfile.mtp_prefill_graph_token_sizes(config)) is (
-        not explicit
+        not explicit and not changes
     )
 
 
@@ -3360,24 +3385,46 @@ def test_qwen4_35b_tp2_graph_reserve_through_the_engine_config(
 
 @pytest.mark.skip_global_cleanup
 @pytest.mark.parametrize(
-    ("tp", "kernel_config", "extra", "prefill_sizes", "fixed_order"),
+    ("tp", "topology", "drafts", "kernel_config", "extra", "prefill", "fixed_order"),
     [
-        # NVFP4 MTP on four PCIe GPUs: graphs for steps with prefill rows.
-        (4, None, [], True, False),
+        # NVFP4 MTP3 on four PCIe GPUs: graphs for steps with prefill rows.
+        (4, "pex_p2p", 3, None, [], True, False),
         # An explicit value wins; the sizes follow it.
-        (4, {"sm70_hc_down_fixed_order": True}, [], False, True),
-        (4, {"sm70_hc_down_fixed_order": False}, [], True, False),
+        (4, "pex_p2p", 3, {"sm70_hc_down_fixed_order": True}, [], False, True),
+        (4, "pex_p2p", 3, {"sm70_hc_down_fixed_order": False}, [], True, False),
         # An explicit capture cap builds its own list.
-        (4, None, ["--max-cudagraph-capture-size", "32"], False, False),
-        # Other tensor-parallel sizes keep the fixed-order kernel.
-        (2, None, [], False, True),
+        (4, "pex_p2p", 3, None, ["--max-cudagraph-capture-size", "32"], False, False),
+        # The frontend could not place the GPUs: the old behavior.
+        (4, None, 3, None, [], False, True),
+        # Other forms keep the fixed-order kernel and, when it is turned off
+        # by hand, their own capture sizes.
+        (4, "no_p2p", 3, None, [], False, True),
+        (4, "nvlink", 3, {"sm70_hc_down_fixed_order": False}, [], False, False),
+        (4, "pex_p2p", 4, None, [], False, True),
+        (4, "pex_p2p", 4, {"sm70_hc_down_fixed_order": False}, [], False, False),
+        (2, None, 3, None, [], False, True),
+        (2, None, 3, {"sm70_hc_down_fixed_order": False}, [], False, False),
     ],
 )
 def test_qwen4_35b_mtp_prefill_graph_sizes_through_the_engine_config(
-    profile, monkeypatch, tmp_path, tp, kernel_config, extra, prefill_sizes, fixed_order
+    profile,
+    monkeypatch,
+    tmp_path,
+    tp,
+    topology,
+    drafts,
+    kernel_config,
+    extra,
+    prefill,
+    fixed_order,
+    sm70_serving_resolution,
 ):
+    from copy import deepcopy
+
+    from vllm.config.parallel import ParallelConfig
     from vllm.platforms import current_platform
 
+    monkeypatch.setattr(ParallelConfig, "sm70_tp4_topology", topology)
     monkeypatch.setattr(current_platform, "use_custom_allreduce", lambda: True)
     monkeypatch.setattr(current_platform, "device_count", lambda: tp)
     # The SM70 compile graph path, with the GPU checks stubbed.
@@ -3394,9 +3441,13 @@ def test_qwen4_35b_mtp_prefill_graph_sizes_through_the_engine_config(
         "mtp",
         ["--tensor-parallel-size", str(tp), "--kv-cache-dtype", "int8"]
         + ["--max-num-seqs", "16", "--max-num-batched-tokens", "8192"]
+        + ["--enable-prefix-caching"]
         + (["--kernel-config", json.dumps(kernel_config)] if kernel_config else [])
         + extra,
-        {"num_speculative_tokens": 3},
+        {
+            "num_speculative_tokens": drafts,
+            "num_speculative_tokens_per_batch_size": [[1, 1, 3], [2, 4, 2], [5, 16, 1]],
+        },
         serving=False,
     )
     target = args.create_model_config()
@@ -3415,11 +3466,19 @@ def test_qwen4_35b_mtp_prefill_graph_sizes_through_the_engine_config(
     sizes = config.compilation_config.cudagraph_capture_sizes or []
     assert bool(sizes) is (not extra)
     wanted = {64, 96, 128, 160, 192, 256}
-    assert (wanted <= set(sizes)) is prefill_sizes
-    if prefill_sizes:
-        # The decode sizes stay, the prefill sizes join them.
+    assert (wanted <= set(sizes)) is prefill
+    if prefill:
+        # The decode sizes stay, the prefill sizes join them, and those past
+        # the request cap are marked as serving steps with prefill rows only.
         assert {4, 8, 12, 16} <= set(sizes)
         assert sizes == sorted(set(sizes))
+        assert config.sm70_prefill_only_capture_sizes == (96, 128, 160, 192, 256)
+        # The worker rounds sizes to the verifier width: all of them stay.
+        rounded = deepcopy(config.compilation_config)
+        rounded.adjust_cudagraph_sizes_for_spec_decode(drafts + 1, tp)
+        assert wanted <= set(rounded.cudagraph_capture_sizes)
+    else:
+        assert config.sm70_prefill_only_capture_sizes == ()
 
 
 def test_qwen4_35b_admits_tp1_with_the_tp4_defaults():

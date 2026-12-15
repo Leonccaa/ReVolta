@@ -165,11 +165,7 @@ class RevoltaModelProfile:
         return False
 
     @classmethod
-    def kernel_config_defaults(
-        cls,
-        vllm_config: "VllmConfig",
-        interconnect_mode: "InterconnectMode | None" = None,
-    ) -> dict[str, Any]:
+    def kernel_config_defaults(cls, vllm_config: "VllmConfig") -> dict[str, Any]:
         """Kernel config fields the profile fills when unset."""
         return {}
 

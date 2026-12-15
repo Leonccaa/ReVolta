@@ -1344,6 +1344,11 @@ class VllmConfig:
         default_factory=dict, init=False, repr=False, exclude=True
     )
     """Diagnostic route capabilities, excluded from the computation graph hash."""
+    sm70_prefill_only_capture_sizes: tuple[int, ...] = Field(
+        default=(), init=False, repr=False, exclude=True
+    )
+    """Default capture sizes added for steps with prefill rows only: the worker
+    captures no FULL decode or draft graph at them. Excluded from the hash."""
     is_speculative_draft: bool = Field(default=False, repr=False, exclude=True)
     """Internal proposer config; target release-profile requirements do not apply.
 
@@ -2528,9 +2533,7 @@ class VllmConfig:
                 skinny_moe=qwen_qsa_profile and model_profile.skinny_moe_default(self),
             )
             if qwen_qsa_profile and (
-                kernel_defaults := model_profile.kernel_config_defaults(
-                    self, interconnect_mode
-                )
+                kernel_defaults := model_profile.kernel_config_defaults(self)
             ):
                 config_values.update(
                     apply_kernel_defaults(self.kernel_config, kernel_defaults)
@@ -3098,14 +3101,19 @@ class VllmConfig:
                             )
                             if qwen_qsa_profile:
                                 # Steps with prefill rows replay piecewise
-                                # graphs only at captured sizes.
+                                # graphs only at captured sizes. Sizes beyond
+                                # the request cap serve those steps alone: no
+                                # FULL decode or draft graph is captured there.
+                                prefill_sizes = (
+                                    model_profile.mtp_prefill_graph_token_sizes(self)
+                                )
+                                self.sm70_prefill_only_capture_sizes = tuple(
+                                    size
+                                    for size in prefill_sizes
+                                    if size not in cudagraph_capture_sizes
+                                )
                                 cudagraph_capture_sizes = sorted(
-                                    {
-                                        *cudagraph_capture_sizes,
-                                        *model_profile.mtp_prefill_graph_token_sizes(
-                                            self
-                                        ),
-                                    }
+                                    {*cudagraph_capture_sizes, *prefill_sizes}
                                 )
                             logger.info_once(
                                 "Using split SM70 MTP verifier cudagraph token "

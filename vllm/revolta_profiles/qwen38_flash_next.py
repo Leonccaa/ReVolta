@@ -336,11 +336,7 @@ class Qwen38FlashNextProfile(RevoltaModelProfile):
         return True
 
     @classmethod
-    def kernel_config_defaults(
-        cls,
-        vllm_config: "VllmConfig",
-        interconnect_mode: "InterconnectMode | None" = None,
-    ) -> dict[str, Any]:
+    def kernel_config_defaults(cls, vllm_config: "VllmConfig") -> dict[str, Any]:
         from vllm.config.kernel import Sm70GdnTuningConfig, Sm70PleTuningConfig
 
         defaults: dict[str, Any] = {

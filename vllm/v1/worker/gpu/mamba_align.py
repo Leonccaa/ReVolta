@@ -160,8 +160,21 @@ def preprocess_mamba_align_fused_kernel(
 
 
 # The request count changes every step. Do not specialize on it, or a new count
-# class compiles a new variant during serving.
-@triton.jit(do_not_specialize=["num_reqs"])
+# class compiles a new variant during serving. A prefill lane's deferred
+# precopy passes per-layer slices of the per-state arrays (layer_views), which
+# are not 16-byte aligned unless the layer's first state is: keep their
+# alignment out of the key, or each lane forward compiles another variant.
+@triton.jit(
+    do_not_specialize=["num_reqs"],
+    do_not_specialize_on_alignment=[
+        "state_base_addrs_ptr",
+        "state_block_strides_ptr",
+        "state_elem_sizes_ptr",
+        "state_inner_sizes_ptr",
+        "state_conv_widths_ptr",
+        "state_group_indices_ptr",
+    ],
+)
 def _precopy_mamba_align_kernel(
     state_idx_ptr,
     src_col_ptr,

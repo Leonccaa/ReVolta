@@ -9,20 +9,16 @@ builder can be tested and evolved without changing scheduler semantics.
 
 from __future__ import annotations
 
-import time
 from dataclasses import dataclass
 
 import torch
 
-from vllm.logger import init_logger
 from vllm.v1.spec_decode.ddtree_tree import (
     DDTree,
     DDTreeBuildMode,
     DDTreeNode,
     build_ddtree,
 )
-
-logger = init_logger(__name__)
 
 
 @dataclass(frozen=True)
@@ -202,34 +198,15 @@ def build_ddtree_payloads_from_logits(
     requested_top_k = budget if top_k is None else top_k
     effective_top_k = min(requested_top_k, vocab_size)
 
-    profile_enabled = False
-    profile_t0 = time.perf_counter() if profile_enabled else 0.0
-    profile_stage_t0 = profile_t0
     float_logits = logits.float()
-    float_ms = (
-        (time.perf_counter() - profile_stage_t0) * 1000.0 if profile_enabled else 0.0
-    )
-    profile_stage_t0 = time.perf_counter() if profile_enabled else 0.0
     topk_logits, topk_token_ids = torch.topk(
         float_logits,
         k=effective_top_k,
         dim=-1,
     )
-    topk_launch_ms = (
-        (time.perf_counter() - profile_stage_t0) * 1000.0 if profile_enabled else 0.0
-    )
-    profile_stage_t0 = time.perf_counter() if profile_enabled else 0.0
     log_normalizer = torch.logsumexp(float_logits, dim=-1, keepdim=True)
-    logsumexp_launch_ms = (
-        (time.perf_counter() - profile_stage_t0) * 1000.0 if profile_enabled else 0.0
-    )
-    profile_stage_t0 = time.perf_counter() if profile_enabled else 0.0
     topk_logprobs = topk_logits - log_normalizer
-    logprob_launch_ms = (
-        (time.perf_counter() - profile_stage_t0) * 1000.0 if profile_enabled else 0.0
-    )
 
-    profile_stage_t0 = time.perf_counter() if profile_enabled else 0.0
     topk_token_ids_cpu = (
         topk_token_ids.view(
             batch_size,
@@ -239,10 +216,6 @@ def build_ddtree_payloads_from_logits(
         .detach()
         .cpu()
     )
-    ids_cpu_ms = (
-        (time.perf_counter() - profile_stage_t0) * 1000.0 if profile_enabled else 0.0
-    )
-    profile_stage_t0 = time.perf_counter() if profile_enabled else 0.0
     topk_logprobs_cpu = (
         topk_logprobs.view(
             batch_size,
@@ -252,14 +225,9 @@ def build_ddtree_payloads_from_logits(
         .detach()
         .cpu()
     )
-    logprobs_cpu_ms = (
-        (time.perf_counter() - profile_stage_t0) * 1000.0 if profile_enabled else 0.0
-    )
 
-    profile_stage_t0 = time.perf_counter() if profile_enabled else 0.0
     if flat_draft_token_ids is None:
         flat_draft_token_ids_cpu = topk_token_ids_cpu[:, :, 0]
-        flat_cpu_ms = 0.0
     else:
         if flat_draft_token_ids.shape != (batch_size, num_speculative_tokens):
             raise ValueError(
@@ -267,14 +235,8 @@ def build_ddtree_payloads_from_logits(
                 f"[{batch_size}, {num_speculative_tokens}]"
             )
         flat_draft_token_ids_cpu = flat_draft_token_ids.detach().cpu()
-        flat_cpu_ms = (
-            (time.perf_counter() - profile_stage_t0) * 1000.0
-            if profile_enabled
-            else 0.0
-        )
 
     payloads: list[DDTreeDraftPayload] = []
-    profile_stage_t0 = time.perf_counter() if profile_enabled else 0.0
     topk_token_ids_list = topk_token_ids_cpu.tolist()
     topk_logprobs_list = topk_logprobs_cpu.tolist()
     flat_draft_token_ids_list = flat_draft_token_ids_cpu.tolist()
@@ -323,28 +285,6 @@ def build_ddtree_payloads_from_logits(
                 topk_token_ids_by_depth=topk_token_ids_by_depth,
                 topk_logprobs_by_depth=topk_logprobs_by_depth,
             )
-        )
-
-    if profile_enabled:
-        logger.info(
-            "DFLASH_DDTREE_WORKER_PROFILE payload_detail "
-            "total_ms=%.3f float_ms=%.3f topk_launch_ms=%.3f "
-            "logsumexp_launch_ms=%.3f logprob_launch_ms=%.3f "
-            "ids_cpu_ms=%.3f logprobs_cpu_ms=%.3f flat_cpu_ms=%.3f "
-            "tree_cpu_ms=%.3f batch=%d spec_tokens=%d top_k=%d vocab=%d",
-            (time.perf_counter() - profile_t0) * 1000.0,
-            float_ms,
-            topk_launch_ms,
-            logsumexp_launch_ms,
-            logprob_launch_ms,
-            ids_cpu_ms,
-            logprobs_cpu_ms,
-            flat_cpu_ms,
-            (time.perf_counter() - profile_stage_t0) * 1000.0,
-            batch_size,
-            num_speculative_tokens,
-            effective_top_k,
-            vocab_size,
         )
 
     return tuple(payloads)
@@ -384,9 +324,6 @@ def build_ddtree_payloads_from_topk(
     if effective_top_k < 1:
         raise ValueError("top-k candidate count must be >= 1")
 
-    profile_enabled = False
-    profile_t0 = time.perf_counter() if profile_enabled else 0.0
-    profile_stage_t0 = profile_t0
     topk_token_ids_cpu = (
         topk_token_ids.view(
             batch_size,
@@ -396,10 +333,6 @@ def build_ddtree_payloads_from_topk(
         .detach()
         .cpu()
     )
-    ids_cpu_ms = (
-        (time.perf_counter() - profile_stage_t0) * 1000.0 if profile_enabled else 0.0
-    )
-    profile_stage_t0 = time.perf_counter() if profile_enabled else 0.0
     topk_logprobs_cpu = (
         topk_logprobs.view(
             batch_size,
@@ -409,14 +342,9 @@ def build_ddtree_payloads_from_topk(
         .detach()
         .cpu()
     )
-    logprobs_cpu_ms = (
-        (time.perf_counter() - profile_stage_t0) * 1000.0 if profile_enabled else 0.0
-    )
 
-    profile_stage_t0 = time.perf_counter() if profile_enabled else 0.0
     if flat_draft_token_ids is None:
         flat_draft_token_ids_cpu = topk_token_ids_cpu[:, :, 0]
-        flat_cpu_ms = 0.0
     else:
         if flat_draft_token_ids.shape != (batch_size, num_speculative_tokens):
             raise ValueError(
@@ -424,14 +352,8 @@ def build_ddtree_payloads_from_topk(
                 f"[{batch_size}, {num_speculative_tokens}]"
             )
         flat_draft_token_ids_cpu = flat_draft_token_ids.detach().cpu()
-        flat_cpu_ms = (
-            (time.perf_counter() - profile_stage_t0) * 1000.0
-            if profile_enabled
-            else 0.0
-        )
 
     payloads: list[DDTreeDraftPayload] = []
-    profile_stage_t0 = time.perf_counter() if profile_enabled else 0.0
     topk_token_ids_list = topk_token_ids_cpu.tolist()
     topk_logprobs_list = topk_logprobs_cpu.tolist()
     flat_draft_token_ids_list = flat_draft_token_ids_cpu.tolist()
@@ -480,22 +402,6 @@ def build_ddtree_payloads_from_topk(
                 topk_token_ids_by_depth=topk_token_ids_by_depth,
                 topk_logprobs_by_depth=topk_logprobs_by_depth,
             )
-        )
-
-    if profile_enabled:
-        logger.info(
-            "DFLASH_DDTREE_WORKER_PROFILE payload_topk_detail "
-            "total_ms=%.3f ids_cpu_ms=%.3f logprobs_cpu_ms=%.3f "
-            "flat_cpu_ms=%.3f tree_cpu_ms=%.3f batch=%d spec_tokens=%d "
-            "top_k=%d",
-            (time.perf_counter() - profile_t0) * 1000.0,
-            ids_cpu_ms,
-            logprobs_cpu_ms,
-            flat_cpu_ms,
-            (time.perf_counter() - profile_stage_t0) * 1000.0,
-            batch_size,
-            num_speculative_tokens,
-            effective_top_k,
         )
 
     return tuple(payloads)

@@ -4,7 +4,6 @@
 import functools
 import gc
 import itertools
-import json
 import os
 import threading
 import time
@@ -288,52 +287,6 @@ def _unwrap_pipeline_intermediate_hidden_states(
         ) from exc
 
 
-def _dflash_ddtree_debug_enabled() -> bool:
-    return False
-
-
-def _dflash_ddtree_debug_log(message: str, *args: object) -> None:
-    if _dflash_ddtree_debug_enabled():
-        formatted = message % args if args else message
-        logger.info("DFlash DDTree runner debug: %s", formatted)
-
-
-def _dflash_ddtree_trace_path() -> str | None:
-    return None
-
-
-def _dflash_ddtree_trace_enabled() -> bool:
-    return _dflash_ddtree_trace_path() is not None and is_global_first_rank()
-
-
-def _dflash_ddtree_verify_row_trace_enabled() -> bool:
-    return False
-
-
-def _dflash_ddtree_verify_row_trace_context_limit() -> int:
-    return 128
-
-
-def _dflash_ddtree_trace_event(
-    event: str,
-    payload: Mapping[str, object],
-) -> None:
-    trace_path = _dflash_ddtree_trace_path()
-    if not trace_path or not is_global_first_rank():
-        return
-    record = {
-        "event": event,
-        "pid": os.getpid(),
-        **payload,
-    }
-    try:
-        with open(trace_path, "a", encoding="utf-8") as trace_file:
-            json.dump(record, trace_file, ensure_ascii=True, sort_keys=True)
-            trace_file.write("\n")
-    except OSError:
-        logger.exception("Failed to write DDTree trace event to %s", trace_path)
-
-
 def _count_contiguous_spec_tokens(output_token_ids: torch.Tensor) -> torch.Tensor:
     valid_token_mask = output_token_ids != -1
     token_offsets = torch.arange(
@@ -388,22 +341,6 @@ def _sm70_mtp_profile_interval() -> int:
     return envs.VLLM_SM70_MTP_PROFILE_INTERVAL
 
 
-def _dflash_ddtree_profile_enabled() -> bool:
-    return False
-
-
-def _dflash_ddtree_worker_profile_enabled() -> bool:
-    return False
-
-
-def _dflash_ddtree_metadata_profile_enabled() -> bool:
-    return False
-
-
-def _dflash_ddtree_target_forward_nvtx_enabled() -> bool:
-    return False
-
-
 def _dflash_ddtree_target_forward_profiler_step() -> int:
     raw = os.getenv("VLLM_SM70_SPEC_TARGET_FORWARD_PROFILER_STEP", "0")
     try:
@@ -413,9 +350,7 @@ def _dflash_ddtree_target_forward_profiler_step() -> int:
 
 
 def _sm70_worker_trace_enabled(use_async_scheduling: bool) -> bool:
-    return (
-        envs.VLLM_SM70_ASYNC_CPU_TRACE and use_async_scheduling
-    ) or _dflash_ddtree_worker_profile_enabled()
+    return envs.VLLM_SM70_ASYNC_CPU_TRACE and use_async_scheduling
 
 
 def _maybe_dump_sm70_mtp_step(phase: str, payload: dict[str, object]) -> None:
@@ -1074,13 +1009,7 @@ class DDTreeAcceptedCopyPlan:
 
 
 class DDTreeMambaCopyRecord(TypedDict):
-    kv_cache_gid: int
-    req_idx: int
-    req_id: str
     req_state: CachedRequestState
-    src_slot: int
-    dst_slot: int
-    state_window_start: int
     src_block_idx: int
     dst_block_idx: int
     src_block_id: int
@@ -1122,15 +1051,8 @@ class GPUModelRunner(
         return (
             spec_config is not None
             and self.device.type == "cuda"
-            and (
-                (
-                    spec_config.method in ("mtp", "dflash", "dspark")
-                    and _sm70_mtp_profile_env_enabled()
-                )
-                or (
-                    spec_config.use_dflash_ddtree() and _dflash_ddtree_profile_enabled()
-                )
-            )
+            and spec_config.method in ("mtp", "dflash", "dspark")
+            and _sm70_mtp_profile_env_enabled()
         )
 
     def _sm70_mtp_profile_start(
@@ -1176,10 +1098,7 @@ class GPUModelRunner(
             yield
             return
 
-        nvtx_enabled = bool(
-            _dflash_ddtree_target_forward_nvtx_enabled()
-            or os.getenv("VLLM_SM70_SPEC_TARGET_FORWARD_NVTX", "0") == "1"
-        )
+        nvtx_enabled = os.getenv("VLLM_SM70_SPEC_TARGET_FORWARD_NVTX", "0") == "1"
         profiler_step = _dflash_ddtree_target_forward_profiler_step()
         if not nvtx_enabled and profiler_step <= 0:
             yield
@@ -2741,17 +2660,6 @@ class GPUModelRunner(
         if not self.speculative_config or not self.model_config.is_hybrid:
             return
 
-        profile_enabled = _dflash_ddtree_worker_profile_enabled()
-        profile_t0 = time.perf_counter() if profile_enabled else 0.0
-        profile_count_ms = 0.0
-        profile_selector_ms = 0.0
-        profile_assign_ms = 0.0
-        profile_get_mamba_bufs_ms = 0.0
-        profile_mamba_stage_ms = 0.0
-        profile_mamba_postprocess_ms = 0.0
-        profile_event_ms = 0.0
-        profile_sidecar_cpu = False
-
         # Count only the contiguous accepted prefix. Values after the first -1
         # are rejected/padding slots and may contain stale token ids.
         num_reqs = output_token_ids.size(0)
@@ -2759,7 +2667,6 @@ class GPUModelRunner(
             req_id: (i, self.requests[req_id])
             for i, req_id in enumerate(self.input_batch.req_ids[:num_reqs])
         }
-        profile_count_t0 = time.perf_counter() if profile_enabled else 0.0
         sidecar_values = None
         if (
             ddtree_accepted_node_indices is not None
@@ -2777,83 +2684,33 @@ class GPUModelRunner(
             num_accepted_tokens_cpu, spec_state_slot_selectors_cpu = sidecar_values
             num_accepted_tokens = self.num_accepted_tokens.gpu[:num_reqs]
             spec_state_slot_selectors = self.spec_state_slot_selectors.gpu[:num_reqs]
-            profile_sidecar_cpu = True
         else:
             num_accepted_tokens = _count_contiguous_spec_tokens(output_token_ids)
             spec_state_slot_selectors = num_accepted_tokens
             num_accepted_tokens_cpu = None
             spec_state_slot_selectors_cpu = None
-        if profile_enabled:
-            profile_count_ms = (time.perf_counter() - profile_count_t0) * 1000.0
         if (
             ddtree_accepted_node_indices is not None
             and scheduler_output.scheduled_ddtree_payloads
-            and not profile_sidecar_cpu
+            and sidecar_values is None
+            and not ddtree_mamba_state_compacted
         ):
-            profile_selector_t0 = time.perf_counter() if profile_enabled else 0.0
-            if not ddtree_mamba_state_compacted:
-                spec_state_slot_selectors = (
-                    self._ddtree_state_slot_selectors_from_accepted_nodes(
-                        ddtree_accepted_node_indices,
-                        flat_selectors=num_accepted_tokens,
-                    )
+            spec_state_slot_selectors = (
+                self._ddtree_state_slot_selectors_from_accepted_nodes(
+                    ddtree_accepted_node_indices,
+                    flat_selectors=num_accepted_tokens,
                 )
-            if profile_enabled:
-                profile_selector_ms = (
-                    time.perf_counter() - profile_selector_t0
-                ) * 1000.0
-            debug_enabled = _dflash_ddtree_debug_enabled()
-            trace_enabled = _dflash_ddtree_trace_enabled()
-            if debug_enabled or trace_enabled:
-                num_accepted_tokens_list = num_accepted_tokens.detach().cpu().tolist()
-                spec_state_slot_selectors_list = (
-                    spec_state_slot_selectors.detach().cpu().tolist()
-                )
-                accepted_node_indices_list = (
-                    ddtree_accepted_node_indices.detach().cpu().tolist()
-                )
-                if debug_enabled:
-                    _dflash_ddtree_debug_log(
-                        "hybrid state selectors num_accepted=%s selectors=%s "
-                        "accepted_nodes=%s mamba_state_compacted=%s",
-                        num_accepted_tokens_list,
-                        spec_state_slot_selectors_list,
-                        accepted_node_indices_list,
-                        ddtree_mamba_state_compacted,
-                    )
-                if trace_enabled:
-                    _dflash_ddtree_trace_event(
-                        "runner_state_selectors",
-                        {
-                            "num_accepted_tokens": num_accepted_tokens_list,
-                            "spec_state_slot_selectors": (
-                                spec_state_slot_selectors_list
-                            ),
-                            "accepted_node_indices": accepted_node_indices_list,
-                            "output_token_ids": (
-                                output_token_ids.detach().cpu().tolist()
-                            ),
-                            "mamba_state_compacted": ddtree_mamba_state_compacted,
-                        },
-                    )
-        profile_assign_t0 = time.perf_counter() if profile_enabled else 0.0
-        if not profile_sidecar_cpu:
+            )
+        if sidecar_values is None:
             self.num_accepted_tokens.gpu[:num_reqs] = num_accepted_tokens
             self.spec_state_slot_selectors.gpu[:num_reqs] = spec_state_slot_selectors
-        if profile_enabled:
-            profile_assign_ms = (time.perf_counter() - profile_assign_t0) * 1000.0
 
         if self.cache_config.mamba_cache_mode == "align":
             # Fused GPU postprocess: stage this step's metadata immediately
             # before the kernel. In async scheduling, staging these single
             # buffers in _prepare_inputs lets the next step overwrite them
             # before the previous postprocess kernel consumes them.
-            profile_get_mamba_bufs_t0 = time.perf_counter() if profile_enabled else 0.0
             mamba_bufs = self._get_mamba_bufs()
-            if profile_enabled:
-                profile_get_mamba_bufs_ms = (
-                    time.perf_counter() - profile_get_mamba_bufs_t0
-                ) * 1000.0
             if envs.VLLM_MAMBA_ALIGN_CPU_POSTPROCESS:
                 if num_accepted_tokens_cpu is not None:
                     self.input_batch.num_accepted_tokens_cpu_tensor[:num_reqs].copy_(
@@ -2894,7 +2751,6 @@ class GPUModelRunner(
                     self.input_batch.spec_num_accepted_tokens_cpu_tensor[:num_reqs]
                 )
             else:
-                profile_mamba_stage_t0 = time.perf_counter() if profile_enabled else 0.0
                 assert mamba_bufs.postprocess_align is not None
                 mamba_utils.stage_postprocess_inputs_to_gpu(
                     mamba_bufs.postprocess_align,
@@ -2903,13 +2759,6 @@ class GPUModelRunner(
                     num_reqs,
                     self.requests,
                     self.mamba_state_idx,
-                )
-                if profile_enabled:
-                    profile_mamba_stage_ms = (
-                        time.perf_counter() - profile_mamba_stage_t0
-                    ) * 1000.0
-                profile_mamba_postprocess_t0 = (
-                    time.perf_counter() if profile_enabled else 0.0
                 )
                 mamba_utils.postprocess_mamba_align_gpu(
                     bufs=mamba_bufs,
@@ -2931,18 +2780,10 @@ class GPUModelRunner(
                         else None
                     ),
                 )
-                if profile_enabled:
-                    profile_mamba_postprocess_ms = (
-                        time.perf_counter() - profile_mamba_postprocess_t0
-                    ) * 1000.0
 
             assert self.num_accepted_tokens_event is not None
-            profile_event_t0 = time.perf_counter() if profile_enabled else 0.0
             self.num_accepted_tokens_event.record()
-            if profile_enabled:
-                profile_event_ms = (time.perf_counter() - profile_event_t0) * 1000.0
         else:
-            profile_mamba_stage_t0 = time.perf_counter() if profile_enabled else 0.0
             if num_accepted_tokens_cpu is not None:
                 self.input_batch.num_accepted_tokens_cpu_tensor[:num_reqs].copy_(
                     num_accepted_tokens_cpu
@@ -2958,20 +2799,10 @@ class GPUModelRunner(
                     self.spec_state_slot_selectors.gpu[:num_reqs],
                     non_blocking=True,
                 )
-            if profile_enabled:
-                profile_mamba_stage_ms = (
-                    time.perf_counter() - profile_mamba_stage_t0
-                ) * 1000.0
             assert self.num_accepted_tokens_event is not None
-            profile_event_t0 = time.perf_counter() if profile_enabled else 0.0
             self.num_accepted_tokens_event.record()
-            if profile_enabled:
-                profile_event_ms = (time.perf_counter() - profile_event_t0) * 1000.0
 
             if self.cache_config.mamba_cache_mode == "all":
-                profile_mamba_postprocess_t0 = (
-                    time.perf_counter() if profile_enabled else 0.0
-                )
                 mamba_utils.postprocess_mamba_all(
                     scheduler_output,
                     self.kv_cache_config,
@@ -2981,27 +2812,6 @@ class GPUModelRunner(
                     self.num_spec_tokens,
                     num_reqs,
                 )
-                if profile_enabled:
-                    profile_mamba_postprocess_ms = (
-                        time.perf_counter() - profile_mamba_postprocess_t0
-                    ) * 1000.0
-
-        if profile_enabled:
-            logger.info(
-                "DFLASH_DDTREE_WORKER_PROFILE update_states_inner_split "
-                "total_ms=%.3f count_ms=%.3f selector_ms=%.3f "
-                "assign_ms=%.3f get_mamba_bufs_ms=%.3f mamba_stage_ms=%.3f "
-                "mamba_postprocess_ms=%.3f event_ms=%.3f sidecar_cpu=%d",
-                (time.perf_counter() - profile_t0) * 1000.0,
-                profile_count_ms,
-                profile_selector_ms,
-                profile_assign_ms,
-                profile_get_mamba_bufs_ms,
-                profile_mamba_stage_ms,
-                profile_mamba_postprocess_ms,
-                profile_event_ms,
-                int(profile_sidecar_cpu),
-            )
 
     @staticmethod
     def _ddtree_clamped_accepted_node_indices(
@@ -3101,30 +2911,6 @@ class GPUModelRunner(
         )
         self._ddtree_accepted_rows_cpu_sidecar = None
         self._ddtree_sampled_token_counts_cpu_sidecar = None
-        if _dflash_ddtree_trace_enabled():
-            _dflash_ddtree_trace_event(
-                "sampler_output_clamped",
-                {
-                    "req_ids": list(
-                        self.input_batch.req_ids[: sampled_token_ids.shape[0]]
-                    ),
-                    "valid_sampled_token_counts": (
-                        valid_sampled_token_counts.detach().cpu().tolist()
-                    ),
-                    "max_generated_tokens": max_generated.detach().cpu().tolist(),
-                    "clamped_counts": clamped_counts.detach().cpu().tolist(),
-                    "sampled_token_ids": sampled_token_ids.detach().cpu().tolist(),
-                    "clamped_sampled_token_ids": (
-                        clamped_sampled_token_ids.detach().cpu().tolist()
-                    ),
-                    "accepted_node_indices": (
-                        accepted_node_indices.detach().cpu().tolist()
-                    ),
-                    "clamped_accepted_node_indices": (
-                        clamped_accepted_node_indices.detach().cpu().tolist()
-                    ),
-                },
-            )
         return SamplerOutput(
             sampled_token_ids=clamped_sampled_token_ids,
             logprobs_tensors=sampler_output.logprobs_tensors,
@@ -3793,22 +3579,9 @@ class GPUModelRunner(
             )
         copies = [] if copy_plan is None else copy_plan.kv_local_copies
         if not copies:
-            if _dflash_ddtree_trace_enabled():
-                _dflash_ddtree_trace_event(
-                    "attention_kv_compact",
-                    {
-                        "accepted_node_indices": (
-                            copy_plan.accepted_rows
-                            if copy_plan is not None
-                            else accepted_node_indices.detach().cpu().tolist()
-                        ),
-                        "copies": [],
-                    },
-                )
             return
 
         forward_context = self.compilation_config.static_forward_context
-        trace_records: list[dict[str, object]] = []
         for kv_cache_gid, kv_cache_group in enumerate(
             self.kv_cache_config.kv_cache_groups
         ):
@@ -3882,40 +3655,12 @@ class GPUModelRunner(
                 kv_cache = None if attention is None else attention.kv_cache
                 if not isinstance(kv_cache, torch.Tensor):
                     continue
-                data_ptr = kv_cache.data_ptr()
-                copied_layout = self._copy_attention_kv_slots(
+                self._copy_attention_kv_slots(
                     kv_cache,
                     slot_copy_pairs=slot_copy_pairs,
                     block_size=block_size,
                     slot_copy_tensors=slot_copy_tensors,
                 )
-                for src_local, dst_local, src_slot, dst_slot in slot_copy_pairs:
-                    trace_records.append(
-                        {
-                            "kv_cache_gid": kv_cache_gid,
-                            "layer_name": str(layer_name),
-                            "kv_cache_data_ptr": data_ptr,
-                            "src_local": src_local,
-                            "dst_local": dst_local,
-                            "src_slot": src_slot,
-                            "dst_slot": dst_slot,
-                            "block_size": block_size,
-                            "kv_cache_shape": list(kv_cache.shape),
-                            "copied_layout": copied_layout,
-                        }
-                    )
-        if _dflash_ddtree_trace_enabled():
-            _dflash_ddtree_trace_event(
-                "attention_kv_compact",
-                {
-                    "accepted_node_indices": (
-                        copy_plan.accepted_rows
-                        if copy_plan is not None
-                        else accepted_node_indices.detach().cpu().tolist()
-                    ),
-                    "copies": trace_records,
-                },
-            )
 
     @staticmethod
     def _ddtree_accepted_state_slot_copies(
@@ -3945,20 +3690,6 @@ class GPUModelRunner(
         ):
             return False
         if self.cache_config.mamba_cache_mode == "align":
-            if _dflash_ddtree_trace_enabled():
-                _dflash_ddtree_trace_event(
-                    "mamba_state_compact",
-                    {
-                        "accepted_node_indices": (
-                            copy_plan.accepted_rows
-                            if copy_plan is not None
-                            else accepted_node_indices.detach().cpu().tolist()
-                        ),
-                        "copies": [],
-                        "skipped": [{"reason": "fused_ddtree_postprocess"}],
-                        "mamba_cache_mode": self.cache_config.mamba_cache_mode,
-                    },
-                )
             return False
 
         if copy_plan is None:
@@ -3970,8 +3701,6 @@ class GPUModelRunner(
             return False
 
         forward_context = self.compilation_config.static_forward_context
-        trace_records: list[dict[str, object]] = []
-        skipped_records: list[dict[str, object]] = []
         copied_any = False
         compacted_any = False
         batch_copy_bufs = None
@@ -4016,63 +3745,17 @@ class GPUModelRunner(
                     or src_block_idx >= block_table.shape[1]
                     or dst_block_idx >= block_table.shape[1]
                 ):
-                    skipped_records.append(
-                        {
-                            "kv_cache_gid": kv_cache_gid,
-                            "req_id": req_id,
-                            "src_slot": src_slot,
-                            "dst_slot": dst_slot,
-                            "state_window_start": state_window_start,
-                            "src_block_idx": src_block_idx,
-                            "dst_block_idx": dst_block_idx,
-                            "reason": "block_table_oob",
-                        }
-                    )
                     continue
                 src_block_id = int(block_table[req_idx, src_block_idx])
                 dst_block_id = int(block_table[req_idx, dst_block_idx])
                 if src_block_id == PAD_SLOT_ID or dst_block_id == PAD_SLOT_ID:
-                    skipped_records.append(
-                        {
-                            "kv_cache_gid": kv_cache_gid,
-                            "req_id": req_id,
-                            "src_slot": src_slot,
-                            "dst_slot": dst_slot,
-                            "state_window_start": state_window_start,
-                            "src_block_idx": src_block_idx,
-                            "dst_block_idx": dst_block_idx,
-                            "src_block_id": src_block_id,
-                            "dst_block_id": dst_block_id,
-                            "reason": "pad_block",
-                        }
-                    )
                     continue
                 compacted_any = True
                 if src_block_id == dst_block_id:
-                    trace_records.append(
-                        {
-                            "kv_cache_gid": kv_cache_gid,
-                            "req_id": req_id,
-                            "src_slot": src_slot,
-                            "dst_slot": dst_slot,
-                            "state_window_start": state_window_start,
-                            "src_block_idx": src_block_idx,
-                            "dst_block_idx": dst_block_idx,
-                            "src_block_id": src_block_id,
-                            "dst_block_id": dst_block_id,
-                            "same_block": True,
-                        }
-                    )
                     continue
                 group_records.append(
                     {
-                        "kv_cache_gid": kv_cache_gid,
-                        "req_idx": req_idx,
-                        "req_id": req_id,
                         "req_state": req_state,
-                        "src_slot": src_slot,
-                        "dst_slot": dst_slot,
-                        "state_window_start": state_window_start,
                         "src_block_idx": src_block_idx,
                         "dst_block_idx": dst_block_idx,
                         "src_block_id": src_block_id,
@@ -4105,21 +3788,6 @@ class GPUModelRunner(
                     )
                     copied_entries = batch_copy_bufs.offset - before_offset
                     copied_any = copied_any or copied_entries > 0
-                    trace_records.append(
-                        {
-                            "kv_cache_gid": kv_cache_gid,
-                            "req_id": str(record["req_id"]),
-                            "src_slot": int(record["src_slot"]),
-                            "dst_slot": int(record["dst_slot"]),
-                            "state_window_start": int(record["state_window_start"]),
-                            "src_block_idx": int(record["src_block_idx"]),
-                            "dst_block_idx": int(record["dst_block_idx"]),
-                            "src_block_id": int(record["src_block_id"]),
-                            "dst_block_id": int(record["dst_block_id"]),
-                            "batched": True,
-                            "copied_entries": copied_entries,
-                        }
-                    )
                 continue
 
             for record in group_records:
@@ -4130,7 +3798,7 @@ class GPUModelRunner(
                     kv_caches = None if attention is None else attention.kv_cache
                     if not isinstance(kv_caches, list):
                         continue
-                    for state_idx, state in enumerate(kv_caches):
+                    for state in kv_caches:
                         if (
                             not isinstance(state, torch.Tensor)
                             or src_block_id >= state.shape[0]
@@ -4139,39 +3807,9 @@ class GPUModelRunner(
                             continue
                         state[dst_block_id].copy_(state[src_block_id])
                         copied_any = True
-                        trace_records.append(
-                            {
-                                "kv_cache_gid": kv_cache_gid,
-                                "req_id": str(record["req_id"]),
-                                "layer_name": str(layer_name),
-                                "state_idx": state_idx,
-                                "src_slot": int(record["src_slot"]),
-                                "dst_slot": int(record["dst_slot"]),
-                                "state_window_start": int(record["state_window_start"]),
-                                "src_block_idx": int(record["src_block_idx"]),
-                                "dst_block_idx": int(record["dst_block_idx"]),
-                                "src_block_id": src_block_id,
-                                "dst_block_id": dst_block_id,
-                                "batched": False,
-                            }
-                        )
         if batch_copy_bufs is not None:
             mamba_utils.do_mamba_copy_block(batch_copy_bufs)
 
-        if _dflash_ddtree_trace_enabled():
-            _dflash_ddtree_trace_event(
-                "mamba_state_compact",
-                {
-                    "accepted_node_indices": (
-                        copy_plan.accepted_rows
-                        if copy_plan is not None
-                        else accepted_node_indices.detach().cpu().tolist()
-                    ),
-                    "copies": trace_records,
-                    "skipped": skipped_records,
-                    "mamba_cache_mode": self.cache_config.mamba_cache_mode,
-                },
-            )
         return compacted_any or copied_any
 
     def _compact_ddtree_drafter_context(
@@ -4211,8 +3849,6 @@ class GPUModelRunner(
                 if isinstance(tensor, torch.Tensor)
             )
 
-        copied = 0
-        trace_records: list[dict[str, int]] = []
         for src_local, dst_local in copies:
             for tensor in tensors:
                 if src_local < tensor.shape[0] and dst_local < tensor.shape[0]:
@@ -4259,26 +3895,6 @@ class GPUModelRunner(
                     self.xdrope_positions.cpu[:, dst_local].copy_(
                         self.xdrope_positions.cpu[:, src_local].clone()
                     )
-            trace_records.append({"src_local": src_local, "dst_local": dst_local})
-            copied += 1
-
-        if _dflash_ddtree_trace_enabled():
-            _dflash_ddtree_trace_event(
-                "drafter_context_compact",
-                {
-                    "accepted_node_indices": (
-                        copy_plan.accepted_rows
-                        if copy_plan is not None
-                        else accepted_node_indices.detach().cpu().tolist()
-                    ),
-                    "copies": trace_records,
-                },
-            )
-        _dflash_ddtree_debug_log(
-            "compacted drafter context copies=%d pairs=%s",
-            copied,
-            copies[:8],
-        )
 
     def _update_streaming_request(
         self, req_id: str, new_req_data: NewRequestData
@@ -4736,27 +4352,10 @@ class GPUModelRunner(
         assert total_num_scheduled_tokens > 0
         num_reqs = self.input_batch.num_reqs
         assert num_reqs > 0
-        profile_inputs = _dflash_ddtree_worker_profile_enabled()
-        profile_prepare_t0 = time.perf_counter() if profile_inputs else 0.0
-        profile_parent_ms = 0.0
-        profile_block_commit_ms = 0.0
-        profile_cpu_index_ms = 0.0
-        profile_input_select_ms = 0.0
-        profile_attention_base_ms = 0.0
-        profile_state_sync_ms = 0.0
-        profile_gpu_position_slot_ms = 0.0
-        profile_num_computed_ms = 0.0
-        profile_req_copy_ms = 0.0
-        profile_positions_ms = 0.0
-        profile_slot_mapping_inner_ms = 0.0
-        profile_ddtree_override_ms = 0.0
-        profile_prepare_input_ids_ms = 0.0
-        profile_spec_metadata_ms = 0.0
         self._ddtree_parent_metadata = None
         self._current_positions_cpu_sidecar = None
         self._current_req_indices_cpu_sidecar = None
         spec_config = self.speculative_config
-        profile_stage_t0 = time.perf_counter() if profile_inputs else 0.0
         if (
             spec_config is not None
             and spec_config.use_dflash_ddtree()
@@ -4773,19 +4372,13 @@ class GPUModelRunner(
                 self._ddtree_parent_metadata,
                 num_reqs=num_reqs,
             )
-        if profile_inputs:
-            profile_parent_ms = (time.perf_counter() - profile_stage_t0) * 1000.0
 
         # OPTIMIZATION: Start copying the block table first.
         # This way, we can overlap the copy with the following CPU operations.
-        profile_stage_t0 = time.perf_counter() if profile_inputs else 0.0
         self._commit_block_table_to_gpu(num_reqs)
-        if profile_inputs:
-            profile_block_commit_ms = (time.perf_counter() - profile_stage_t0) * 1000.0
 
         # Get request indices.
         # E.g., [2, 5, 3] -> [0, 0, 1, 1, 1, 1, 1, 2, 2, 2]
-        profile_stage_t0 = time.perf_counter() if profile_inputs else 0.0
         req_indices = np.repeat(self.arange_np[:num_reqs], num_scheduled_tokens)
 
         # cu_num_tokens: [2, 5, 3] -> [2, 7, 10]
@@ -4820,13 +4413,10 @@ class GPUModelRunner(
             positions_np + req_indices * self.input_batch.token_ids_cpu.shape[1]
         )
         token_indices_tensor = torch.from_numpy(token_indices)
-        if profile_inputs:
-            profile_cpu_index_ms = (time.perf_counter() - profile_stage_t0) * 1000.0
 
         # NOTE(woosuk): We use torch.index_select instead of np.take here
         # because torch.index_select is much faster than np.take for large
         # tensors.
-        profile_stage_t0 = time.perf_counter() if profile_inputs else 0.0
         torch.index_select(
             self.input_batch.token_ids_cpu_tensor.flatten(),
             0,
@@ -4881,9 +4471,6 @@ class GPUModelRunner(
                 output_idx += num_sched
 
         # Prepare the attention metadata.
-        if profile_inputs:
-            profile_input_select_ms = (time.perf_counter() - profile_stage_t0) * 1000.0
-        profile_stage_t0 = time.perf_counter() if profile_inputs else 0.0
         self.query_start_loc.np[0] = 0
         self.query_start_loc.np[1 : num_reqs + 1] = cu_num_tokens
         # Note: pad query_start_loc to be non-decreasing, as kernels
@@ -4917,14 +4504,9 @@ class GPUModelRunner(
             self.optimistic_seq_lens_cpu[:num_reqs].numpy() < num_tokens_np
         )
         self._copy_buffer_to_gpu(self.discard_request_mask, num_reqs)
-        if profile_inputs:
-            profile_attention_base_ms = (
-                time.perf_counter() - profile_stage_t0
-            ) * 1000.0
 
         # Sync num_accepted_tokens from CPU (set by
         # _update_states_after_model_execute for hybrid models).
-        profile_stage_t0 = time.perf_counter() if profile_inputs else 0.0
         if self.num_accepted_tokens_event is not None:
             sm70_trace_event_sync(
                 self.num_accepted_tokens_event,
@@ -4949,15 +4531,11 @@ class GPUModelRunner(
                 num_reqs,
                 self.mamba_prev_last_scheduled_idx,
             )
-        if profile_inputs:
-            profile_state_sync_ms = (time.perf_counter() - profile_stage_t0) * 1000.0
 
         # Update num_computed_tokens on GPU. In async spec decode,
         # CPU values are optimistic (all drafts accepted). The kernel
         # corrects on GPU using the previous step's
         # valid_sampled_token_count_gpu. Otherwise, just copy from CPU.
-        profile_stage_t0 = time.perf_counter() if profile_inputs else 0.0
-        profile_inner_t0 = profile_stage_t0
         participating_prev_positions = (
             _async_spec_decode_participating_prev_positions(
                 self.prev_positions.np[:num_reqs],
@@ -4998,10 +4576,7 @@ class GPUModelRunner(
                 self.input_batch.num_computed_tokens_cpu_tensor[:num_reqs],
                 non_blocking=True,
             )
-        if profile_inputs:
-            profile_num_computed_ms = (time.perf_counter() - profile_inner_t0) * 1000.0
 
-        profile_inner_t0 = time.perf_counter() if profile_inputs else 0.0
         self.req_indices.np[:total_num_scheduled_tokens] = req_indices
         self._copy_buffer_to_gpu(self.req_indices, total_num_scheduled_tokens)
         req_indices_gpu = self.req_indices.gpu[:total_num_scheduled_tokens]
@@ -5010,10 +4585,7 @@ class GPUModelRunner(
         self.num_scheduled_tokens.np[:num_reqs] = num_scheduled_tokens
         self._copy_buffer_to_gpu(self.num_scheduled_tokens, num_reqs)
         num_scheduled_tokens_gpu = self.num_scheduled_tokens.gpu[:num_reqs]
-        if profile_inputs:
-            profile_req_copy_ms = (time.perf_counter() - profile_inner_t0) * 1000.0
 
-        profile_inner_t0 = time.perf_counter() if profile_inputs else 0.0
         self.positions[:total_num_scheduled_tokens] = (
             self.num_computed_tokens[req_indices_gpu].to(torch.int64)
             + self.query_pos.gpu[:total_num_scheduled_tokens]
@@ -5022,10 +4594,7 @@ class GPUModelRunner(
             self.num_computed_tokens[:num_reqs] + num_scheduled_tokens_gpu
         )
         self.seq_lens[num_reqs:].fill_(0)
-        if profile_inputs:
-            profile_positions_ms = (time.perf_counter() - profile_inner_t0) * 1000.0
 
-        profile_inner_t0 = time.perf_counter() if profile_inputs else 0.0
         for group_id, kv_cache_group in enumerate(self.kv_cache_config.kv_cache_groups):
             kv_cache_spec = kv_cache_group.kv_cache_spec
             is_circular = isinstance(kv_cache_spec, CircularBufferSpec)
@@ -5046,39 +4615,21 @@ class GPUModelRunner(
                 self.query_start_loc.gpu[: num_reqs + 1],
                 self.positions[:total_num_scheduled_tokens],
             )
-        if profile_inputs:
-            profile_slot_mapping_inner_ms = (
-                time.perf_counter() - profile_inner_t0
-            ) * 1000.0
 
-        profile_inner_t0 = time.perf_counter() if profile_inputs else 0.0
         self._apply_ddtree_position_overrides(
             scheduler_output,
             num_reqs,
             num_scheduled_tokens,
             cu_num_tokens,
         )
-        if profile_inputs:
-            profile_ddtree_override_ms = (
-                time.perf_counter() - profile_inner_t0
-            ) * 1000.0
-        if profile_inputs:
-            profile_gpu_position_slot_ms = (
-                time.perf_counter() - profile_stage_t0
-            ) * 1000.0
 
         # Copy the tensors to the GPU.
-        profile_stage_t0 = time.perf_counter() if profile_inputs else 0.0
         self._prepare_input_ids(
             scheduler_output,
             num_reqs,
             total_num_scheduled_tokens,
             cu_num_tokens,
         )
-        if profile_inputs:
-            profile_prepare_input_ids_ms = (
-                time.perf_counter() - profile_stage_t0
-            ) * 1000.0
 
         if self.uses_mrope:
             # Only relevant for models using M-RoPE (e.g, Qwen2-VL)
@@ -5100,7 +4651,6 @@ class GPUModelRunner(
             target.gpu[:, :total_num_scheduled_tokens] += drift
 
         use_spec_decode = len(scheduler_output.scheduled_spec_decode_tokens) > 0
-        profile_stage_t0 = time.perf_counter() if profile_inputs else 0.0
         if not use_spec_decode:
             # NOTE(woosuk): Due to chunked prefills, the batch may contain
             # partial requests. While we should not sample any token
@@ -5144,8 +4694,6 @@ class GPUModelRunner(
             self.num_decode_draft_tokens.np[:num_reqs] = num_decode_draft_tokens
             self.num_decode_draft_tokens.np[num_reqs:].fill(-1)
             self._copy_buffer_to_gpu(self.num_decode_draft_tokens)
-        if profile_inputs:
-            profile_spec_metadata_ms = (time.perf_counter() - profile_stage_t0) * 1000.0
 
         # Hot-Swap lora model
         if self.lora_config:
@@ -5155,37 +4703,6 @@ class GPUModelRunner(
             )
             self.set_active_loras(
                 self.input_batch, num_scheduled_tokens, num_sampled_tokens
-            )
-        if profile_inputs:
-            logger.info(
-                "DFLASH_DDTREE_WORKER_PROFILE prepare_inputs_split "
-                "total_ms=%.3f parent_ms=%.3f block_commit_ms=%.3f "
-                "cpu_index_ms=%.3f input_select_ms=%.3f "
-                "attention_base_ms=%.3f state_sync_ms=%.3f "
-                "gpu_position_slot_ms=%.3f prepare_input_ids_ms=%.3f "
-                "spec_metadata_ms=%.3f num_computed_ms=%.3f "
-                "req_copy_ms=%.3f positions_ms=%.3f "
-                "slot_mapping_inner_ms=%.3f ddtree_override_ms=%.3f "
-                "num_reqs=%d scheduled_tokens=%d spec=%s ddtree=%s",
-                (time.perf_counter() - profile_prepare_t0) * 1000.0,
-                profile_parent_ms,
-                profile_block_commit_ms,
-                profile_cpu_index_ms,
-                profile_input_select_ms,
-                profile_attention_base_ms,
-                profile_state_sync_ms,
-                profile_gpu_position_slot_ms,
-                profile_prepare_input_ids_ms,
-                profile_spec_metadata_ms,
-                profile_num_computed_ms,
-                profile_req_copy_ms,
-                profile_positions_ms,
-                profile_slot_mapping_inner_ms,
-                profile_ddtree_override_ms,
-                num_reqs,
-                total_num_scheduled_tokens,
-                use_spec_decode,
-                self._ddtree_parent_metadata is not None,
             )
 
         return (
@@ -5490,12 +5007,7 @@ class GPUModelRunner(
                     ),
                 )
 
-            metadata_profile = _dflash_ddtree_metadata_profile_enabled()
-            metadata_profile_t0 = time.perf_counter() if metadata_profile else 0.0
-            metadata_profile_stage = "build"
-            metadata_profile_cached = False
             if for_cudagraph_capture:
-                metadata_profile_stage = "capture"
                 attn_metadata_i = builder.build_for_cudagraph_capture(
                     common_attn_metadata
                 )
@@ -5508,8 +5020,6 @@ class GPUModelRunner(
                 cache_key in cached_attn_metadata
                 and builder.supports_update_block_table
             ):
-                metadata_profile_stage = "update_block_table"
-                metadata_profile_cached = True
                 attn_metadata_i = builder.update_block_table(
                     cached_attn_metadata[cache_key],
                     common_attn_metadata.block_table_tensor,
@@ -5523,26 +5033,6 @@ class GPUModelRunner(
                 )
                 if builder.supports_update_block_table:
                     cached_attn_metadata[cache_key] = attn_metadata_i
-            if metadata_profile and is_global_first_rank():
-                logger.info(
-                    "DFLASH_DDTREE_METADATA_PROFILE builder=%s stage=%s "
-                    "kv_cache_gid=%d attn_gid=%d ubid=%s elapsed_ms=%.3f "
-                    "cached=%s spec=%s ddtree=%s num_tokens=%d "
-                    "num_actual_tokens=%d max_query_len=%d num_reqs=%d",
-                    type(builder).__name__,
-                    metadata_profile_stage,
-                    kv_cache_gid,
-                    attn_gid,
-                    ubid,
-                    (time.perf_counter() - metadata_profile_t0) * 1000.0,
-                    metadata_profile_cached,
-                    use_spec_decode,
-                    ddtree_parent_metadata is not None,
-                    num_tokens,
-                    common_attn_metadata.num_actual_tokens,
-                    common_attn_metadata.max_query_len,
-                    common_attn_metadata.num_reqs,
-                )
 
             if ubid is None:
                 assert isinstance(attn_metadata, dict)
@@ -6986,8 +6476,6 @@ class GPUModelRunner(
             or not scheduler_output.scheduled_ddtree_payloads
         ):
             return False
-        if _dflash_ddtree_trace_path() is not None or _dflash_ddtree_debug_enabled():
-            return False
         if scheduler_output.has_structured_output_requests:
             return False
         if not self.sm70_greedy_token_fastpath:
@@ -7169,27 +6657,7 @@ class GPUModelRunner(
                 scheduler_output, spec_decode_metadata
             )
         ):
-            ddtree_profile_enabled = _dflash_ddtree_worker_profile_enabled()
-            top_tokens_t0 = time.perf_counter() if ddtree_profile_enabled else 0.0
-            top_tokens_start_event = None
-            top_tokens_end_event = None
-            if ddtree_profile_enabled and sample_hidden_states.is_cuda:
-                top_tokens_start_event = torch.cuda.Event(enable_timing=True)
-                top_tokens_end_event = torch.cuda.Event(enable_timing=True)
-                stream = torch.cuda.current_stream(sample_hidden_states.device)
-                top_tokens_start_event.record(stream)
             top_tokens = self.model.get_top_tokens(sample_hidden_states)
-            if top_tokens_end_event is not None:
-                top_tokens_end_event.record(
-                    torch.cuda.current_stream(sample_hidden_states.device)
-                )
-            top_tokens_enqueue_ms = (
-                (time.perf_counter() - top_tokens_t0) * 1000.0
-                if ddtree_profile_enabled
-                else 0.0
-            )
-            sampler_t0 = time.perf_counter() if ddtree_profile_enabled else 0.0
-            sampler_kind = "cpu"
             ddtree_result = None
             ddtree_sampler_output = None
             if logits_indices is not None and self._ddtree_parent_metadata is not None:
@@ -7201,8 +6669,6 @@ class GPUModelRunner(
                         num_draft_tokens=spec_decode_metadata.num_draft_tokens,
                     )
                 )
-                if ddtree_sampler_output is not None:
-                    sampler_kind = "gpu"
             if ddtree_sampler_output is None:
                 ddtree_result = greedy_sample_ddtree_payloads_from_top_tokens(
                     req_ids=self.input_batch.req_ids[: self.input_batch.num_reqs],
@@ -7213,43 +6679,8 @@ class GPUModelRunner(
                 if ddtree_result is not None:
                     ddtree_sampler_output = ddtree_result.sampler_output
                     self._cache_ddtree_accepted_rows_cpu(ddtree_result)
-            if ddtree_profile_enabled:
-                top_tokens_cuda_ms = -1.0
-                if (
-                    top_tokens_start_event is not None
-                    and top_tokens_end_event is not None
-                ):
-                    try:
-                        if top_tokens_end_event.query():
-                            top_tokens_cuda_ms = top_tokens_start_event.elapsed_time(
-                                top_tokens_end_event
-                            )
-                    except RuntimeError:
-                        top_tokens_cuda_ms = -1.0
-                logger.info(
-                    "DFLASH_DDTREE_WORKER_PROFILE top_token_path "
-                    "top_tokens_enqueue_ms=%.3f top_tokens_cuda_ms=%.3f "
-                    "sampler_wall_ms=%.3f sampler_kind=%s "
-                    "rows=%d reqs=%d device=%s dtype=%s",
-                    top_tokens_enqueue_ms,
-                    top_tokens_cuda_ms,
-                    (time.perf_counter() - sampler_t0) * 1000.0,
-                    sampler_kind,
-                    int(top_tokens.shape[0]),
-                    self.input_batch.num_reqs,
-                    top_tokens.device,
-                    top_tokens.dtype,
-                )
             if ddtree_sampler_output is not None:
                 return ddtree_sampler_output
-            _dflash_ddtree_debug_log(
-                "greedy top-token sampler returned None reqs=%d token_rows=%d "
-                "num_draft_tokens=%s payloads=%d",
-                self.input_batch.num_reqs,
-                top_tokens.shape[0],
-                list(spec_decode_metadata.num_draft_tokens),
-                len(ddtree_payloads),
-            )
 
         if (
             ddtree_stochastic_candidate
@@ -7262,18 +6693,10 @@ class GPUModelRunner(
             sampling_metadata = self.input_batch.sampling_metadata
             top_k_width = self._ddtree_stochastic_topk_width(sampling_metadata)
             assert top_k_width is not None
-            ddtree_profile_enabled = _dflash_ddtree_worker_profile_enabled()
-            topk_t0 = time.perf_counter() if ddtree_profile_enabled else 0.0
             topk_token_ids, topk_logits = self.model.get_topk_tokens_and_logits(
                 sample_hidden_states,
                 top_k_width,
             )
-            topk_ms = (
-                (time.perf_counter() - topk_t0) * 1000.0
-                if ddtree_profile_enabled
-                else 0.0
-            )
-            sampler_t0 = time.perf_counter() if ddtree_profile_enabled else 0.0
             ddtree_result = stochastic_sample_ddtree_payloads_from_topk(
                 req_ids=self.input_batch.req_ids[: self.input_batch.num_reqs],
                 payload_by_req_id=ddtree_payloads,
@@ -7286,169 +6709,15 @@ class GPUModelRunner(
                 generators=sampling_metadata.generators,
                 top_k_cpu=sampling_metadata.top_k_cpu,
             )
-            if ddtree_profile_enabled:
-                logger.info(
-                    "DFLASH_DDTREE_WORKER_PROFILE stochastic_topk_path "
-                    "topk_wall_ms=%.3f sampler_wall_ms=%.3f rows=%d "
-                    "top_k_width=%d reqs=%d device=%s dtype=%s",
-                    topk_ms,
-                    (time.perf_counter() - sampler_t0) * 1000.0,
-                    int(topk_logits.shape[0]),
-                    int(topk_logits.shape[1]),
-                    self.input_batch.num_reqs,
-                    topk_logits.device,
-                    topk_logits.dtype,
-                )
             if ddtree_result is not None:
                 self._cache_ddtree_accepted_rows_cpu(ddtree_result)
-                if _dflash_ddtree_debug_enabled():
-                    first_result = (
-                        ddtree_result.verification_results[0]
-                        if ddtree_result.verification_results
-                        else None
-                    )
-                    _dflash_ddtree_debug_log(
-                        "stochastic top-k sampler used reqs=%d "
-                        "first_accepted=%s first_output=%s",
-                        len(ddtree_result.verification_results),
-                        None
-                        if first_result is None
-                        else first_result.accepted_node_indices,
-                        None if first_result is None else first_result.output_token_ids,
-                    )
                 return ddtree_result.sampler_output
-            _dflash_ddtree_debug_log(
-                "stochastic top-k sampler returned None reqs=%d rows=%d "
-                "top_k_width=%d num_draft_tokens=%s payloads=%d",
-                self.input_batch.num_reqs,
-                topk_logits.shape[0],
-                top_k_width,
-                list(spec_decode_metadata.num_draft_tokens),
-                len(ddtree_payloads),
-            )
 
         if logits is None:
             logits = self.model.compute_logits(sample_hidden_states)
         assert logits is not None
 
         if ddtree_greedy_candidate and spec_decode_metadata is not None:
-            if _dflash_ddtree_trace_path() is not None:
-                trace_payload: dict[str, object] = {
-                    "req_ids": list(
-                        self.input_batch.req_ids[: self.input_batch.num_reqs]
-                    ),
-                    "num_draft_tokens": list(spec_decode_metadata.num_draft_tokens),
-                    "query_start_loc": (
-                        self.query_start_loc.gpu[: self.input_batch.num_reqs + 1]
-                        .detach()
-                        .cpu()
-                        .tolist()
-                    ),
-                    "seq_lens": (
-                        self.seq_lens[: self.input_batch.num_reqs]
-                        .detach()
-                        .cpu()
-                        .tolist()
-                    ),
-                    "num_computed_tokens": (
-                        self.num_computed_tokens[: self.input_batch.num_reqs]
-                        .detach()
-                        .cpu()
-                        .tolist()
-                    ),
-                    "scheduled_spec_decode_tokens": {
-                        req_id: list(tokens)
-                        for req_id, tokens in (
-                            scheduler_output.scheduled_spec_decode_tokens.items()
-                        )
-                    },
-                }
-                row_trace_enabled = _dflash_ddtree_verify_row_trace_enabled()
-                if row_trace_enabled:
-                    context_limit = _dflash_ddtree_verify_row_trace_context_limit()
-                    context_rows: list[dict[str, object]] = []
-                    req_ids = self.input_batch.req_ids[: self.input_batch.num_reqs]
-                    for req_idx, req_id in enumerate(req_ids):
-                        token_count = int(self.input_batch.num_tokens_no_spec[req_idx])
-                        if context_limit < 0:
-                            tail_start = 0
-                        elif context_limit == 0:
-                            tail_start = token_count
-                        else:
-                            tail_start = max(0, token_count - context_limit)
-                        token_tail = self.input_batch.token_ids_cpu[
-                            req_idx,
-                            tail_start:token_count,
-                        ].tolist()
-                        context_rows.append(
-                            {
-                                "req_id": req_id,
-                                "req_idx": req_idx,
-                                "num_tokens_no_spec": token_count,
-                                "token_ids_tail_start": tail_start,
-                                "token_ids_tail": token_tail,
-                                "context_is_full": tail_start == 0,
-                            }
-                        )
-                    trace_payload["verify_row_trace_context_limit"] = context_limit
-                    trace_payload["context_token_ids_by_req"] = context_rows
-                    trace_payload["verify_row_trace_note"] = (
-                        "For offline recompute, use each request context plus the "
-                        "sampler_verify verifier_rows[path_token_ids]. Row 0 is "
-                        "the root verifier row."
-                    )
-                if logits_indices is not None:
-                    compact_input_ids = (
-                        self.input_ids.gpu[logits_indices].detach().cpu().tolist()
-                    )
-                    compact_positions = (
-                        self.positions[logits_indices].detach().cpu().tolist()
-                    )
-                    trace_payload["logits_indices"] = (
-                        logits_indices.detach().cpu().tolist()
-                    )
-                    trace_payload["compact_input_ids"] = compact_input_ids
-                    trace_payload["compact_positions"] = compact_positions
-                    if self.uses_mrope:
-                        trace_payload["compact_mrope_positions"] = (
-                            self.mrope_positions.gpu[:, logits_indices]
-                            .detach()
-                            .cpu()
-                            .tolist()
-                        )
-                    if row_trace_enabled:
-                        compact_mrope_positions = trace_payload.get(
-                            "compact_mrope_positions"
-                        )
-                        compact_rows_by_req: list[dict[str, object]] = []
-                        row_offset = 0
-                        for req_idx, (req_id, draft_len) in enumerate(
-                            zip(
-                                self.input_batch.req_ids[: self.input_batch.num_reqs],
-                                spec_decode_metadata.num_draft_tokens,
-                                strict=True,
-                            )
-                        ):
-                            row_count = int(draft_len) + 1
-                            row_end = row_offset + row_count
-                            row_trace: dict[str, object] = {
-                                "req_id": req_id,
-                                "req_idx": req_idx,
-                                "row_offset": row_offset,
-                                "row_count": row_count,
-                                "row_input_ids": compact_input_ids[row_offset:row_end],
-                                "row_positions": compact_positions[row_offset:row_end],
-                            }
-                            if isinstance(compact_mrope_positions, list):
-                                row_trace["row_mrope_positions"] = [
-                                    dim_positions[row_offset:row_end]
-                                    for dim_positions in compact_mrope_positions
-                                    if isinstance(dim_positions, list)
-                                ]
-                            compact_rows_by_req.append(row_trace)
-                            row_offset = row_end
-                        trace_payload["compact_rows_by_req"] = compact_rows_by_req
-                _dflash_ddtree_trace_event("ddtree_sample_inputs", trace_payload)
             ddtree_result = greedy_sample_ddtree_payloads(
                 req_ids=self.input_batch.req_ids[: self.input_batch.num_reqs],
                 payload_by_req_id=ddtree_payloads,
@@ -7457,29 +6726,7 @@ class GPUModelRunner(
             )
             if ddtree_result is not None:
                 self._cache_ddtree_accepted_rows_cpu(ddtree_result)
-                if _dflash_ddtree_debug_enabled():
-                    first_result = (
-                        ddtree_result.verification_results[0]
-                        if ddtree_result.verification_results
-                        else None
-                    )
-                    _dflash_ddtree_debug_log(
-                        "greedy sampler used reqs=%d first_accepted=%s first_output=%s",
-                        len(ddtree_result.verification_results),
-                        None
-                        if first_result is None
-                        else first_result.accepted_node_indices,
-                        None if first_result is None else first_result.output_token_ids,
-                    )
                 return ddtree_result.sampler_output
-            _dflash_ddtree_debug_log(
-                "greedy sampler returned None reqs=%d logits_rows=%d "
-                "num_draft_tokens=%s payloads=%d",
-                self.input_batch.num_reqs,
-                logits.shape[0],
-                list(spec_decode_metadata.num_draft_tokens),
-                len(ddtree_payloads),
-            )
             raise RuntimeError(
                 "DDTree greedy sampler could not match scheduled tree "
                 "payloads to verifier rows."
@@ -7498,49 +6745,12 @@ class GPUModelRunner(
             )
             if ddtree_result is not None:
                 self._cache_ddtree_accepted_rows_cpu(ddtree_result)
-                if _dflash_ddtree_debug_enabled():
-                    first_result = (
-                        ddtree_result.verification_results[0]
-                        if ddtree_result.verification_results
-                        else None
-                    )
-                    _dflash_ddtree_debug_log(
-                        "stochastic sampler used reqs=%d first_accepted=%s "
-                        "first_output=%s",
-                        len(ddtree_result.verification_results),
-                        None
-                        if first_result is None
-                        else first_result.accepted_node_indices,
-                        None if first_result is None else first_result.output_token_ids,
-                    )
                 return ddtree_result.sampler_output
-            _dflash_ddtree_debug_log(
-                "stochastic sampler returned None reqs=%d logits_rows=%d "
-                "num_draft_tokens=%s payloads=%d",
-                self.input_batch.num_reqs,
-                logits.shape[0],
-                list(spec_decode_metadata.num_draft_tokens),
-                len(ddtree_payloads),
-            )
             raise RuntimeError(
                 "DDTree stochastic sampler could not match scheduled tree "
                 "payloads to verifier rows."
             )
         elif ddtree_tree_candidate:
-            _dflash_ddtree_debug_log(
-                "DDTree sampler unsupported all_greedy=%s max_logprobs=%s "
-                "logprob_token_ids=%s no_penalties=%s allowed_mask=%s "
-                "bad_words=%s logitsprocs_non_argmax=%d "
-                "logitsprocs_argmax=%d",
-                sampling_metadata.all_greedy,
-                sampling_metadata.max_num_logprobs,
-                bool(sampling_metadata.logprob_token_ids),
-                sampling_metadata.no_penalties,
-                sampling_metadata.allowed_token_ids_mask is not None,
-                bool(sampling_metadata.bad_words_token_ids),
-                len(sampling_metadata.logitsprocs.non_argmax_invariant),
-                len(sampling_metadata.logitsprocs.argmax_invariant),
-            )
             raise RuntimeError(
                 "dflash_ddtree supports stochastic sampling only for "
                 "temperature/top_p/top_k/seed requests without logprobs, "
@@ -8961,11 +8171,6 @@ class GPUModelRunner(
         trace_logits_ms = 0.0
         trace_sample_ms = 0.0
         trace_state_update_ms = 0.0
-        trace_ddtree_validate_ms = 0.0
-        trace_ddtree_attn_compact_ms = 0.0
-        trace_ddtree_mamba_compact_ms = 0.0
-        trace_update_states_inner_ms = 0.0
-        trace_ddtree_drafter_context_ms = 0.0
         trace_draft_ms = 0.0
         trace_bookkeeping_ms = 0.0
         trace_finalize_ms = 0.0
@@ -9073,7 +8278,6 @@ class GPUModelRunner(
         mtp_state_update_wall_start = (
             time.perf_counter() if mtp_profile_ctx is not None else 0.0
         )
-        trace_ddtree_validate_t0 = time.perf_counter() if trace_log else 0.0
         mtp_state_update_validate_start = (
             time.perf_counter() if mtp_profile_ctx is not None else 0.0
         )
@@ -9087,11 +8291,6 @@ class GPUModelRunner(
             "state_update_validate_cpu",
             mtp_state_update_validate_start,
         )
-        if trace_log:
-            trace_ddtree_validate_ms = (
-                time.perf_counter() - trace_ddtree_validate_t0
-            ) * 1000.0
-        trace_ddtree_attn_compact_t0 = time.perf_counter() if trace_log else 0.0
         mtp_state_update_attn_compact_start = (
             time.perf_counter() if mtp_profile_ctx is not None else 0.0
         )
@@ -9106,11 +8305,6 @@ class GPUModelRunner(
             "state_update_attn_compact_cpu",
             mtp_state_update_attn_compact_start,
         )
-        if trace_log:
-            trace_ddtree_attn_compact_ms = (
-                time.perf_counter() - trace_ddtree_attn_compact_t0
-            ) * 1000.0
-        trace_ddtree_mamba_compact_t0 = time.perf_counter() if trace_log else 0.0
         mtp_state_update_mamba_compact_start = (
             time.perf_counter() if mtp_profile_ctx is not None else 0.0
         )
@@ -9124,11 +8318,6 @@ class GPUModelRunner(
             "state_update_mamba_compact_cpu",
             mtp_state_update_mamba_compact_start,
         )
-        if trace_log:
-            trace_ddtree_mamba_compact_ms = (
-                time.perf_counter() - trace_ddtree_mamba_compact_t0
-            ) * 1000.0
-        trace_update_states_inner_t0 = time.perf_counter() if trace_log else 0.0
         mtp_state_update_input_batch_start = (
             time.perf_counter() if mtp_profile_ctx is not None else 0.0
         )
@@ -9143,11 +8332,6 @@ class GPUModelRunner(
             "state_update_input_batch_cpu",
             mtp_state_update_input_batch_start,
         )
-        if trace_log:
-            trace_update_states_inner_ms = (
-                time.perf_counter() - trace_update_states_inner_t0
-            ) * 1000.0
-        trace_ddtree_drafter_context_t0 = time.perf_counter() if trace_log else 0.0
         mtp_state_update_drafter_context_start = (
             time.perf_counter() if mtp_profile_ctx is not None else 0.0
         )
@@ -9163,10 +8347,6 @@ class GPUModelRunner(
             "state_update_drafter_context_cpu",
             mtp_state_update_drafter_context_start,
         )
-        if trace_log:
-            trace_ddtree_drafter_context_ms = (
-                time.perf_counter() - trace_ddtree_drafter_context_t0
-            ) * 1000.0
         self._sm70_mtp_profile_add_cpu_ms(
             mtp_profile_ctx, "state_update_wall_cpu", mtp_state_update_wall_start
         )
@@ -9200,19 +8380,6 @@ class GPUModelRunner(
             trace_state_update_ms = (
                 time.perf_counter() - trace_state_update_t0
             ) * 1000.0
-            if _dflash_ddtree_worker_profile_enabled():
-                logger.info(
-                    "DFLASH_DDTREE_WORKER_PROFILE state_update_split "
-                    "total_ms=%.3f validate_ms=%.3f "
-                    "attn_compact_ms=%.3f mamba_compact_ms=%.3f "
-                    "update_states_ms=%.3f drafter_context_ms=%.3f",
-                    trace_state_update_ms,
-                    trace_ddtree_validate_ms,
-                    trace_ddtree_attn_compact_ms,
-                    trace_ddtree_mamba_compact_ms,
-                    trace_update_states_inner_ms,
-                    trace_ddtree_drafter_context_ms,
-                )
 
         def propose_draft_token_ids(sampled_token_ids):
             nonlocal trace_draft_ms
@@ -9745,14 +8912,6 @@ class GPUModelRunner(
 
     def take_draft_token_ids(self) -> DraftTokenIds | None:
         if not self.num_spec_tokens or not self._draft_token_req_ids:
-            _dflash_ddtree_debug_log(
-                "take draft none num_spec=%s req_ids=%s payloads=%s",
-                self.num_spec_tokens,
-                len(self._draft_token_req_ids)
-                if self._draft_token_req_ids is not None
-                else None,
-                self._dflash_ddtree_payloads is not None,
-            )
             return None
         draft_token_ids, req_ids = self._get_draft_token_ids_cpu()
         ddtree_payloads = None
@@ -9762,17 +8921,6 @@ class GPUModelRunner(
                 payloads[idx] if idx < len(payloads) else None
                 for idx in range(len(req_ids))
             ]
-        _dflash_ddtree_debug_log(
-            "take draft reqs=%d rows=%d payload_tuple=%s payload_rows=%s",
-            len(req_ids),
-            len(draft_token_ids),
-            len(self._dflash_ddtree_payloads)
-            if self._dflash_ddtree_payloads is not None
-            else None,
-            sum(payload is not None for payload in ddtree_payloads)
-            if ddtree_payloads is not None
-            else None,
-        )
         return DraftTokenIds(req_ids, draft_token_ids, ddtree_payloads)
 
     def take_dflash_ddtree_payloads(
@@ -10264,23 +9412,6 @@ class GPUModelRunner(
                     self._dspark_verification_lengths = verification_lengths
             if hasattr(self.drafter, "take_last_ddtree_payloads"):
                 self._dflash_ddtree_payloads = self.drafter.take_last_ddtree_payloads()
-                first_payload = (
-                    self._dflash_ddtree_payloads[0]
-                    if self._dflash_ddtree_payloads
-                    else None
-                )
-                _dflash_ddtree_debug_log(
-                    "proposal payloads=%s first_flat=%s first_tree=%s",
-                    len(self._dflash_ddtree_payloads)
-                    if self._dflash_ddtree_payloads is not None
-                    else None,
-                    len(first_payload.flat_draft_token_ids)
-                    if first_payload is not None
-                    else None,
-                    len(first_payload.tree_token_ids)
-                    if first_payload is not None
-                    else None,
-                )
 
         return draft_token_ids
 

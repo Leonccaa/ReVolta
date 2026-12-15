@@ -2,8 +2,6 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import dataclasses
 import itertools
-import json
-import os
 from collections.abc import Callable, Iterator
 from typing import Any
 
@@ -29,33 +27,6 @@ from vllm.v1.worker.lora_model_runner_mixin import GPUInputBatch
 
 logger = init_logger(__name__)
 _DEBUG_MAMBA_ALIGN = envs.VLLM_MAMBA_ALIGN_DEBUG
-
-
-def _ddtree_trace_path() -> str | None:
-    return None
-
-
-def _trace_tensor(value: torch.Tensor | None) -> object:
-    if value is None:
-        return None
-    return value.detach().cpu().tolist()
-
-
-def _write_ddtree_trace_event(event: str, payload: dict[str, object]) -> None:
-    trace_path = _ddtree_trace_path()
-    if not trace_path:
-        return
-    record = {
-        "event": event,
-        "pid": os.getpid(),
-        **payload,
-    }
-    try:
-        with open(trace_path, "a", encoding="utf-8") as trace_file:
-            json.dump(record, trace_file, ensure_ascii=True, sort_keys=True)
-            trace_file.write("\n")
-    except OSError:
-        logger.exception("Failed to write DDTree trace event to %s", trace_path)
 
 
 def _debug_mamba_align(event: str, **kwargs: Any) -> None:
@@ -1240,41 +1211,6 @@ def postprocess_mamba_align_gpu(
         num_draft_tokens_gpu=ctx.num_draft_tokens_buf.gpu,
         ddtree_accepted_node_indices=ddtree_accepted_node_indices,
     )
-    if _ddtree_trace_path():
-        _write_ddtree_trace_event(
-            "mamba_postprocess_gpu",
-            {
-                "num_reqs": num_reqs,
-                "block_size": ctx.block_size,
-                "num_accepted_tokens_in": _trace_tensor(
-                    num_accepted_tokens_gpu[:num_reqs]
-                ),
-                "spec_state_slot_selectors_in": _trace_tensor(
-                    spec_state_slot_selectors_gpu[:num_reqs]
-                ),
-                "num_accepted_tokens_out": _trace_tensor(
-                    ctx.num_accepted_tokens_out[:num_reqs]
-                ),
-                "spec_state_slot_selectors_out": _trace_tensor(
-                    ctx.spec_state_slot_selectors_out[:num_reqs]
-                ),
-                "mamba_state_idx": _trace_tensor(
-                    ctx.mamba_state_idx_buf.gpu[:num_reqs]
-                ),
-                "num_scheduled_tokens": _trace_tensor(
-                    ctx.num_scheduled_tokens_buf.gpu[:num_reqs]
-                ),
-                "num_computed_tokens": _trace_tensor(
-                    ctx.num_computed_tokens_buf.gpu[:num_reqs]
-                ),
-                "num_draft_tokens": _trace_tensor(
-                    ctx.num_draft_tokens_buf.gpu[:num_reqs]
-                ),
-                "ddtree_accepted_node_indices": _trace_tensor(
-                    ddtree_accepted_node_indices
-                ),
-            },
-        )
 
     # ``num_accepted_tokens_out`` is pre-initialized from
     # ``num_accepted_tokens_gpu``; the kernel only overwrites entries to 1

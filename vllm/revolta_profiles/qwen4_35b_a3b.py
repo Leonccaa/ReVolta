@@ -6,6 +6,7 @@ Takes the shared Qwen QSA tables in qwen_qsa.py; the speculative tables
 below are this model's alone. Measurement notes sit next to each value.
 """
 
+import os
 from typing import TYPE_CHECKING, Any
 
 from vllm.logger import init_logger
@@ -525,17 +526,11 @@ class Qwen4_35BA3BProfile(RevoltaModelProfile):
     def piecewise_prefill_scope(cls, vllm_config: "VllmConfig") -> bool:
         """Whether steps with prefill rows replay graphs by default.
 
-        With the fixed-order HC down projection on, a step with prefill rows
-        runs without graph replay, so a short prompt pays eager launch cost:
-        about 160 ms to the first token at 32 to 256 prompt tokens. With it
-        off and capture sizes extended to 256 tokens that took 85 to 88 ms,
-        and 4096 and 16384 token prompts were not slower. Greedy outputs can
-        differ, since the kernels round differently. Only this form was
-        measured: NVFP4 weights, MTP3 with its per-batch-size schedule and a
-        planar KV cache on four PCIe V100s with the topology the frontend
-        detected, serving no more requests than the MTP graph request cap
-        (the extra sizes then add no FULL decode or draft graph) with piecewise
-        graphs for mixed steps. Everything else keeps the fixed-order kernel.
+        With the fixed-order HC down projection on, they run without graph
+        replay: about 160 ms to the first token at 32 to 256 prompt tokens, 85
+        to 88 ms with it off and sizes to 256. Only the measured form (NVFP4,
+        MTP3 with a schedule, planar KV, four PCIe V100s, graphs captured at
+        the default sizes with at most 16 requests) leaves the kernel off.
         """
         from vllm import revolta_profile
         from vllm.config.compilation import CUDAGraphMode
@@ -547,8 +542,12 @@ class Qwen4_35BA3BProfile(RevoltaModelProfile):
             vllm_config.kernel_config.sm70_mtp_graph_max_requests
             or _SM70_MTP_CUDAGRAPH_MAX_REQUESTS
         )
+        # The split MTP default is set after the kernel defaults, so only an
+        # explicit 0 is visible here.
         return (
-            vllm_config.scheduler_config.max_num_seqs <= max_graph_reqs
+            not vllm_config.model_config.enforce_eager
+            and os.environ.get("VLLM_SM70_MTP_SPLIT_DRAFT_CUDAGRAPHS") != "0"
+            and vllm_config.scheduler_config.max_num_seqs <= max_graph_reqs
             and (mode is None or mode.mixed_mode() == CUDAGraphMode.PIECEWISE)
             and vllm_config.parallel_config.sm70_tp4_topology == "pex_p2p"
             and spec is not None

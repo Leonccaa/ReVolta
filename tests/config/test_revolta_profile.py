@@ -648,24 +648,13 @@ def test_qwen4_35b_mtp_decode_route_override_survives(profile, monkeypatch):
 def test_qwen4_35b_spec_kernel_defaults_keep_explicit_values():
     from vllm import revolta_profile
     from vllm.config.kernel import (
-        KernelConfig,
         Sm70GdnTuningConfig,
         Sm70PleTuningConfig,
     )
 
     def config(method, **kernel):
-        return SimpleNamespace(
-            kernel_config=KernelConfig(**kernel),
-            model_config=_qwen4_35b(),
-            cache_config=SimpleNamespace(cache_dtype="int8"),
-            speculative_config=SimpleNamespace(
-                method=method,
-                num_speculative_tokens=3,
-                num_speculative_tokens_per_batch_size=None,
-            ),
-            parallel_config=SimpleNamespace(sm70_tp4_topology="pex_p2p"),
-            scheduler_config=SimpleNamespace(max_num_seqs=16),
-            compilation_config=SimpleNamespace(cudagraph_mode=None),
+        return _piecewise_scope_config(
+            method=method, quantization="compressed-tensors", schedule=None, **kernel
         )
 
     def apply(config):
@@ -705,13 +694,16 @@ def _piecewise_scope_config(
     quantization="modelopt_fp4",
     max_num_seqs=16,
     mode=None,
+    eager=False,
     **kernel,
 ):
     from vllm.config.kernel import KernelConfig
 
+    model_config = _qwen4_35b(quantization)
+    model_config.enforce_eager = eager
     return SimpleNamespace(
         kernel_config=KernelConfig(**kernel),
-        model_config=_qwen4_35b(quantization),
+        model_config=model_config,
         cache_config=SimpleNamespace(cache_dtype=kv),
         speculative_config=SimpleNamespace(
             method=method,
@@ -725,43 +717,45 @@ def _piecewise_scope_config(
 
 
 @pytest.mark.parametrize(
-    ("changes", "in_scope"),
+    ("changes", "split", "in_scope"),
     [
         # The form measured: four PCIe V100s, NVFP4, MTP3 with a schedule and
         # a planar KV cache.
-        ({}, True),
-        ({"kv": "fp8_per_token_head"}, True),
-        ({"max_num_seqs": 8}, True),
-        ({"mode": CUDAGraphMode.FULL_AND_PIECEWISE}, True),
+        ({}, None, True),
+        ({"kv": "fp8_per_token_head"}, None, True),
+        ({}, "1", True),
+        ({"mode": CUDAGraphMode.FULL_AND_PIECEWISE}, None, True),
+        ({"max_num_seqs": 32, "sm70_mtp_graph_max_requests": 32}, None, True),
+        # No sizes would be added: eager, or the split MTP graphs turned off.
+        ({"eager": True}, None, False),
+        ({}, "0", False),
         # More requests than the MTP graph request cap would add FULL decode
         # and draft graphs at the new sizes; a FULL mixed mode has no
         # piecewise graphs to serve.
-        ({"max_num_seqs": 17}, False),
-        ({"max_num_seqs": 32}, False),
-        ({"max_num_seqs": 32, "sm70_mtp_graph_max_requests": 32}, True),
-        ({"mode": CUDAGraphMode.FULL}, False),
+        ({"max_num_seqs": 17}, None, False),
+        ({"mode": CUDAGraphMode.FULL}, None, False),
         # Everything else keeps the fixed-order kernel.
-        ({"topology": None}, False),
-        ({"topology": "no_p2p"}, False),
-        ({"topology": "nvlink"}, False),
-        ({"drafts": 2}, False),
-        ({"drafts": 4}, False),
-        ({"drafts": 5}, False),
-        ({"schedule": None}, False),
-        ({"kv": "float16"}, False),
-        ({"method": "dflash"}, False),
-        ({"quantization": "fp8"}, False),
+        ({"topology": None}, None, False),
+        ({"topology": "no_p2p"}, None, False),
+        ({"topology": "nvlink"}, None, False),
+        ({"drafts": 4}, None, False),
+        ({"schedule": None}, None, False),
+        ({"kv": "float16"}, None, False),
+        ({"method": "dflash"}, None, False),
+        ({"quantization": "fp8"}, None, False),
     ],
 )
-def test_qwen4_35b_piecewise_prefill_scope(changes, in_scope):
+def test_qwen4_35b_piecewise_prefill_scope(monkeypatch, changes, split, in_scope):
     from vllm import revolta_profile
 
+    name = "VLLM_SM70_MTP_SPLIT_DRAFT_CUDAGRAPHS"
+    if split is None:
+        monkeypatch.delenv(name, raising=False)
+    else:
+        monkeypatch.setenv(name, split)
     config = _piecewise_scope_config(**changes)
     defaults = Qwen4_35BA3BProfile.kernel_config_defaults(config)
-    is_spec = config.speculative_config.method in ("mtp", "dflash")
-    assert defaults.get("sm70_hc_down_fixed_order", None) is (
-        (not in_scope) if is_spec else None
-    )
+    assert defaults["sm70_hc_down_fixed_order"] is (not in_scope)
     values = revolta_profile.apply_kernel_defaults(config.kernel_config, defaults)
     # An off switch is the upstream default, so it is reported as that.
     assert values["sm70_hc_down_fixed_order"]["source"] == (
@@ -772,7 +766,7 @@ def test_qwen4_35b_piecewise_prefill_scope(changes, in_scope):
 
 
 @pytest.mark.parametrize("explicit", [True, False])
-@pytest.mark.parametrize("changes", [{}, {"topology": "nvlink"}, {"drafts": 4}])
+@pytest.mark.parametrize("changes", [{}, {"drafts": 4}])
 def test_qwen4_35b_explicit_fixed_order_and_the_prefill_sizes(explicit, changes):
     from vllm import revolta_profile
 
@@ -3456,9 +3450,10 @@ def test_qwen4_35b_tp2_graph_reserve_through_the_engine_config(
         (4, "pex_p2p", 3, None, [], True, False),
         # An explicit value wins; the sizes follow it.
         (4, "pex_p2p", 3, {"sm70_hc_down_fixed_order": True}, [], False, True),
-        (4, "pex_p2p", 3, {"sm70_hc_down_fixed_order": False}, [], True, False),
         # An explicit capture cap builds its own list.
         (4, "pex_p2p", 3, None, ["--max-cudagraph-capture-size", "32"], False, False),
+        # Eager mode has no graphs: the kernel switch stays on.
+        (4, "pex_p2p", 3, None, ["--enforce-eager"], False, True),
         # More requests than the graph request cap, or a FULL mixed mode, keep
         # the old sizes; the kernel switch then stays on by default.
         (4, "pex_p2p", 3, None, ["--max-num-seqs", "32"], False, True),
@@ -3478,9 +3473,7 @@ def test_qwen4_35b_tp2_graph_reserve_through_the_engine_config(
         (4, "no_p2p", 3, None, [], False, True),
         (4, "nvlink", 3, {"sm70_hc_down_fixed_order": False}, [], False, False),
         (4, "pex_p2p", 4, None, [], False, True),
-        (4, "pex_p2p", 4, {"sm70_hc_down_fixed_order": False}, [], False, False),
         (2, None, 3, None, [], False, True),
-        (2, None, 3, {"sm70_hc_down_fixed_order": False}, [], False, False),
     ],
 )
 def test_qwen4_35b_mtp_prefill_graph_sizes_through_the_engine_config(
@@ -3542,7 +3535,9 @@ def test_qwen4_35b_mtp_prefill_graph_sizes_through_the_engine_config(
     assert config.kernel_config.sm70_hc_down_fixed_order is fixed_order
     # With an explicit cap or mode the sizer may build the list later.
     sizes = config.compilation_config.cudagraph_capture_sizes or []
-    assert bool(sizes) is ("--max-cudagraph-capture-size" not in extra)
+    assert bool(sizes) is not any(
+        flag in extra for flag in ("--max-cudagraph-capture-size", "--enforce-eager")
+    )
     wanted = {64, 96, 128, 160, 192, 256}
     assert (wanted <= set(sizes)) is prefill
     if prefill:

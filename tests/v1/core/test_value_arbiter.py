@@ -583,6 +583,7 @@ def test_real_engine_queue_feedback_deadline(depth, drop_last):
         batch_queue=deque(maxlen=depth),
         batch_queue_size=depth,
         _sm70_async_cpu_trace_step=0,
+        _lane_can_wait=None,
         is_ec_consumer=True,
         is_pooling_model=False,
         scheduler=SimpleNamespace(

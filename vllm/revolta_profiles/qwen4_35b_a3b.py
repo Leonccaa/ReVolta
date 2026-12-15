@@ -527,26 +527,29 @@ class Qwen4_35BA3BProfile(RevoltaModelProfile):
         """Whether steps with prefill rows replay graphs by default.
 
         With the fixed-order HC down projection on, they run without graph
-        replay: about 160 ms to the first token at 32 to 256 prompt tokens, 85
-        to 88 ms with it off and sizes to 256. Only the measured form (NVFP4,
-        MTP3 with a schedule, planar KV, four PCIe V100s, graphs captured at
-        the default sizes with at most 16 requests) leaves the kernel off.
+        replay, which costs short prompts about 70 ms to the first token (see
+        tests/config/revolta_profiles/INVENTORY.md). Only the measured form
+        leaves the kernel off: NVFP4, MTP3 with a schedule, planar KV, four
+        PCIe V100s, graphs captured at the default sizes, and no more requests
+        than the MTP graph request cap (16 by default).
         """
         from vllm import revolta_profile
-        from vllm.config.compilation import CUDAGraphMode
+        from vllm.config.compilation import CompilationMode, CUDAGraphMode
         from vllm.config.vllm import _SM70_MTP_CUDAGRAPH_MAX_REQUESTS
 
         spec = vllm_config.speculative_config
         mode = vllm_config.compilation_config.cudagraph_mode
+        compile_mode = vllm_config.compilation_config.mode
         max_graph_reqs = (
             vllm_config.kernel_config.sm70_mtp_graph_max_requests
             or _SM70_MTP_CUDAGRAPH_MAX_REQUESTS
         )
-        # The split MTP default is set after the kernel defaults, so only an
-        # explicit 0 is visible here.
+        # The split MTP default (on) is set after the kernel defaults, so only an
+        # explicit value is visible here.
         return (
             not vllm_config.model_config.enforce_eager
-            and os.environ.get("VLLM_SM70_MTP_SPLIT_DRAFT_CUDAGRAPHS") != "0"
+            and bool(int(os.environ.get("VLLM_SM70_MTP_SPLIT_DRAFT_CUDAGRAPHS", "1")))
+            and compile_mode in (None, CompilationMode.VLLM_COMPILE)
             and vllm_config.scheduler_config.max_num_seqs <= max_graph_reqs
             and (mode is None or mode.mixed_mode() == CUDAGraphMode.PIECEWISE)
             and vllm_config.parallel_config.sm70_tp4_topology == "pex_p2p"

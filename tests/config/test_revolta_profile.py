@@ -16,7 +16,7 @@ import pytest
 import torch
 
 from vllm import envs
-from vllm.config.compilation import CUDAGraphMode
+from vllm.config.compilation import CompilationMode, CUDAGraphMode
 from vllm.config.kernel import Sm70QsaTuningConfig
 from vllm.revolta_profiles import qwen_qsa
 from vllm.revolta_profiles.qwen4_35b_a3b import Qwen4_35BA3BProfile
@@ -694,6 +694,7 @@ def _piecewise_scope_config(
     quantization="modelopt_fp4",
     max_num_seqs=16,
     mode=None,
+    compile_mode=None,
     eager=False,
     **kernel,
 ):
@@ -712,7 +713,7 @@ def _piecewise_scope_config(
         ),
         parallel_config=SimpleNamespace(sm70_tp4_topology=topology),
         scheduler_config=SimpleNamespace(max_num_seqs=max_num_seqs),
-        compilation_config=SimpleNamespace(cudagraph_mode=mode),
+        compilation_config=SimpleNamespace(cudagraph_mode=mode, mode=compile_mode),
     )
 
 
@@ -729,6 +730,9 @@ def _piecewise_scope_config(
         # No sizes would be added: eager, or the split MTP graphs turned off.
         ({"eager": True}, None, False),
         ({}, "0", False),
+        ({}, "00", False),
+        ({"compile_mode": CompilationMode.NONE}, None, False),
+        ({"compile_mode": CompilationMode.VLLM_COMPILE}, None, True),
         # More requests than the MTP graph request cap would add FULL decode
         # and draft graphs at the new sizes; a FULL mixed mode has no
         # piecewise graphs to serve.
@@ -3454,6 +3458,7 @@ def test_qwen4_35b_tp2_graph_reserve_through_the_engine_config(
         (4, "pex_p2p", 3, None, ["--max-cudagraph-capture-size", "32"], False, False),
         # Eager mode has no graphs: the kernel switch stays on.
         (4, "pex_p2p", 3, None, ["--enforce-eager"], False, True),
+        (4, "pex_p2p", 3, None, ["--compilation-config", '{"mode": 0}'], False, True),
         # More requests than the graph request cap, or a FULL mixed mode, keep
         # the old sizes; the kernel switch then stays on by default.
         (4, "pex_p2p", 3, None, ["--max-num-seqs", "32"], False, True),

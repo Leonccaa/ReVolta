@@ -16,6 +16,7 @@ import pytest
 import torch
 
 from vllm import envs
+from vllm.config.compilation import CUDAGraphMode
 from vllm.config.kernel import Sm70QsaTuningConfig
 from vllm.revolta_profiles import qwen_qsa
 from vllm.revolta_profiles.qwen4_35b_a3b import Qwen4_35BA3BProfile
@@ -663,6 +664,8 @@ def test_qwen4_35b_spec_kernel_defaults_keep_explicit_values():
                 num_speculative_tokens_per_batch_size=None,
             ),
             parallel_config=SimpleNamespace(sm70_tp4_topology="pex_p2p"),
+            scheduler_config=SimpleNamespace(max_num_seqs=16),
+            compilation_config=SimpleNamespace(cudagraph_mode=None),
         )
 
     def apply(config):
@@ -700,6 +703,8 @@ def _piecewise_scope_config(
     schedule=((1, 1, 3), (2, 4, 2), (5, 16, 1)),
     kv="int8",
     quantization="modelopt_fp4",
+    max_num_seqs=16,
+    mode=None,
     **kernel,
 ):
     from vllm.config.kernel import KernelConfig
@@ -714,6 +719,8 @@ def _piecewise_scope_config(
             num_speculative_tokens_per_batch_size=schedule,
         ),
         parallel_config=SimpleNamespace(sm70_tp4_topology=topology),
+        scheduler_config=SimpleNamespace(max_num_seqs=max_num_seqs),
+        compilation_config=SimpleNamespace(cudagraph_mode=mode),
     )
 
 
@@ -724,6 +731,15 @@ def _piecewise_scope_config(
         # a planar KV cache.
         ({}, True),
         ({"kv": "fp8_per_token_head"}, True),
+        ({"max_num_seqs": 8}, True),
+        ({"mode": CUDAGraphMode.FULL_AND_PIECEWISE}, True),
+        # More requests than the MTP graph request cap would add FULL decode
+        # and draft graphs at the new sizes; a FULL mixed mode has no
+        # piecewise graphs to serve.
+        ({"max_num_seqs": 17}, False),
+        ({"max_num_seqs": 32}, False),
+        ({"max_num_seqs": 32, "sm70_mtp_graph_max_requests": 32}, True),
+        ({"mode": CUDAGraphMode.FULL}, False),
         # Everything else keeps the fixed-order kernel.
         ({"topology": None}, False),
         ({"topology": "no_p2p"}, False),
@@ -3394,6 +3410,18 @@ def test_qwen4_35b_tp2_graph_reserve_through_the_engine_config(
         (4, "pex_p2p", 3, {"sm70_hc_down_fixed_order": False}, [], True, False),
         # An explicit capture cap builds its own list.
         (4, "pex_p2p", 3, None, ["--max-cudagraph-capture-size", "32"], False, False),
+        # More requests than the graph request cap, or a FULL mixed mode, keep
+        # the old sizes; the kernel switch then stays on by default.
+        (4, "pex_p2p", 3, None, ["--max-num-seqs", "32"], False, True),
+        (
+            4,
+            "pex_p2p",
+            3,
+            None,
+            ["--compilation-config", '{"cudagraph_mode": "FULL"}'],
+            False,
+            True,
+        ),
         # The frontend could not place the GPUs: the old behavior.
         (4, None, 3, None, [], False, True),
         # Other forms keep the fixed-order kernel and, when it is turned off
@@ -3440,7 +3468,8 @@ def test_qwen4_35b_mtp_prefill_graph_sizes_through_the_engine_config(
         tmp_path,
         "mtp",
         ["--tensor-parallel-size", str(tp), "--kv-cache-dtype", "int8"]
-        + ["--max-num-seqs", "16", "--max-num-batched-tokens", "8192"]
+        + ["--max-num-batched-tokens", "8192"]
+        + ([] if "--max-num-seqs" in extra else ["--max-num-seqs", "16"])
         + ["--enable-prefix-caching"]
         + (["--kernel-config", json.dumps(kernel_config)] if kernel_config else [])
         + extra,
@@ -3462,23 +3491,19 @@ def test_qwen4_35b_mtp_prefill_graph_sizes_through_the_engine_config(
     config = args.create_engine_config(usage_context=context)
     assert config.parallel_config.tensor_parallel_size == tp
     assert config.kernel_config.sm70_hc_down_fixed_order is fixed_order
-    # With an explicit cap the generic sizer builds the list later.
+    # With an explicit cap or mode the sizer may build the list later.
     sizes = config.compilation_config.cudagraph_capture_sizes or []
-    assert bool(sizes) is (not extra)
+    assert bool(sizes) is ("--max-cudagraph-capture-size" not in extra)
     wanted = {64, 96, 128, 160, 192, 256}
     assert (wanted <= set(sizes)) is prefill
     if prefill:
-        # The decode sizes stay, the prefill sizes join them, and those past
-        # the request cap are marked as serving steps with prefill rows only.
+        # The decode sizes stay and the prefill sizes join them.
         assert {4, 8, 12, 16} <= set(sizes)
         assert sizes == sorted(set(sizes))
-        assert config.sm70_prefill_only_capture_sizes == (96, 128, 160, 192, 256)
         # The worker rounds sizes to the verifier width: all of them stay.
         rounded = deepcopy(config.compilation_config)
         rounded.adjust_cudagraph_sizes_for_spec_decode(drafts + 1, tp)
         assert wanted <= set(rounded.cudagraph_capture_sizes)
-    else:
-        assert config.sm70_prefill_only_capture_sizes == ()
 
 
 def test_qwen4_35b_admits_tp1_with_the_tp4_defaults():

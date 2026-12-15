@@ -154,11 +154,6 @@ def _use_split_sm70_mtp_cudagraphs(vllm_config: VllmConfig) -> bool:
     )
 
 
-def _prefill_only_capture_sizes(vllm_config: VllmConfig) -> frozenset[int]:
-    """Capture sizes that serve steps with prefill rows only (no decode graph)."""
-    return frozenset(getattr(vllm_config, "sm70_prefill_only_capture_sizes", ()))
-
-
 def _split_sm70_mtp_manager_capture_sizes(
     vllm_config: VllmConfig,
     decode_query_len: int,
@@ -166,8 +161,6 @@ def _split_sm70_mtp_manager_capture_sizes(
     capture_sizes = sorted(vllm_config.compilation_config.cudagraph_capture_sizes or [])
     if decode_query_len != 1:
         return capture_sizes
-    prefill_only = _prefill_only_capture_sizes(vllm_config)
-    capture_sizes = [size for size in capture_sizes if size not in prefill_only]
 
     speculative_config = vllm_config.speculative_config
     assert speculative_config is not None
@@ -414,16 +407,11 @@ class CudaGraphManager:
 
         descs_by_token_count = defaultdict(list)
         descs_by_mode = defaultdict(list)
-        prefill_only = _prefill_only_capture_sizes(self.vllm_config)
 
         for num_tokens in capture_sizes:
             # Capture uniform decode specfifc graphs if required
             #  (i.e. separate decode routine)
-            if (
-                separate_decode_routine
-                and decode_mode
-                and num_tokens not in prefill_only
-            ):
+            if separate_decode_routine and decode_mode:
                 for query_len in self.decode_query_lens:
                     if (
                         query_len <= num_tokens <= self.max_num_reqs * query_len

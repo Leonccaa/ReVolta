@@ -237,17 +237,18 @@ def frontend_interconnect_mode(
         try:
             decision = _select_sm70_interconnect(device_ids, disable_custom_all_reduce)
         except Exception as error:
+            # A failed NVLink probe cannot override an explicit PCIe opt-out.
+            pcie_disabled = envs.VLLM_SM70_PCIE_SWITCH_CUSTOM_AR == "0"
             logger.warning_once(
-                "SM70 frontend topology query failed (%s: %s). Keeping PCIe "
-                "defaults. Set CUDA_DEVICE_ORDER=PCI_BUS_ID and check "
-                "CUDA_VISIBLE_DEVICES.",
+                "SM70 frontend topology query failed (%s: %s). Using %s "
+                "defaults. On hosts with more than four GPUs, set "
+                "CUDA_DEVICE_ORDER=PCI_BUS_ID or select the intended GPUs "
+                "with CUDA_VISIBLE_DEVICES.",
                 type(error).__name__,
                 str(error),
+                "no_p2p" if pcie_disabled else "PCIe (pex_p2p)",
             )
-            # A failed NVLink probe cannot override an explicit PCIe opt-out.
-            if envs.VLLM_SM70_PCIE_SWITCH_CUSTOM_AR == "0":
-                return "no_p2p"
-            return "pex_p2p"
+            return "no_p2p" if pcie_disabled else "pex_p2p"
         if decision.mode == "nvlink":
             return "nvlink"
         logger.warning_once(

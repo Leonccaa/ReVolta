@@ -207,6 +207,8 @@ def test_numeric_subset_probe_failure(
     numeric_subset.assert_not_called()
     assert ("TimeoutExpired" if timeout else "cuInit failed") in caplog.text
     assert "CUDA_DEVICE_ORDER=PCI_BUS_ID" in caplog.text
+    fallback = "PCIe (pex_p2p)" if expected == "pex_p2p" else expected
+    assert f"Using {fallback} defaults" in caplog.text
 
 
 def test_frontend_known_devices_skip_probe(numeric_subset, topology, monkeypatch):

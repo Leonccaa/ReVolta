@@ -3436,6 +3436,35 @@ def test_lane_cuda_graphs_on_over_nvlink_unless_given(mode, given):
     assert lane.cuda_graphs is (mode == "nvlink" if given is None else given)
 
 
+@pytest.mark.parametrize("given", [None, False, True])
+@pytest.mark.parametrize("profiled", [None, True])
+def test_lane_twin_pipeline_from_the_profile_unless_given(given, profiled):
+    from vllm.config.lane import PrefillLaneConfig
+
+    lane = PrefillLaneConfig(twin_pipeline=given)
+    defaults = {} if profiled is None else {"twin_pipeline": True}
+    lane.resolve(defaults)
+    expected = bool(profiled) if given is None else given
+    assert lane.twin_pipeline is expected
+
+
+def test_no_profile_turns_the_twin_pipeline_on():
+    from vllm.revolta_profiles import RevoltaProfileContext
+    from vllm.revolta_profiles.qwen38_flash_next import Qwen38FlashNextProfile
+
+    for mode in ("pex_p2p", "no_p2p", "nvlink"):
+        ctx = RevoltaProfileContext(
+            is_sm70=True,
+            admitted=True,
+            interconnect_mode=mode,
+            serving=True,
+            tensor_parallel_size=4,
+        )
+        for profile in (Qwen4_35BA3BProfile, Qwen38FlashNextProfile):
+            lane = profile.prefill_lane_defaults(ctx)
+            assert "twin_pipeline" not in lane
+
+
 def test_sm70_sizing_groups_leave_the_hash_at_defaults():
     from vllm.config.kernel import KernelConfig, Sm70GraphSizesConfig
 

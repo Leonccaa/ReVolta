@@ -35,6 +35,18 @@ from vllm.logger import init_logger
 from vllm.v1.lane.jobs import LaneReport
 from vllm.v1.lane.scope import RunnerScope, lane_scope
 
+# What a peer-copy error says when shutdown stopped the job (see _end).
+_STOPS = ("was aborted", "stopped before receiving job")
+
+
+def is_stop(error: BaseException) -> bool:
+    """``error`` is what a lane job gets when shutdown stops it: the lane's
+    group aborted or the lane stopped before the job. Other peer-copy errors
+    (a timeout, a native error on an aborted group) are errors. Whether this
+    rank is shutting down is the caller's to check."""
+    return isinstance(error, PeerCopyError) and any(s in str(error) for s in _STOPS)
+
+
 logger = init_logger(__name__)
 
 __all__ = ["LaneRuntime"]
@@ -46,6 +58,27 @@ class _Job:
     run: Callable[[], Generator[None, None, None]]
     ready: torch.cuda.Event | None
     steps: Generator[None, None, None] | None = None
+
+
+def run_in_scope(
+    scope: RunnerScope, workspace_manager: Any, body: Callable[[], None]
+) -> None:
+    """A lane thread's ``body``: on its stream's device, in its scope."""
+    if scope.stream is not None:
+        torch.accelerator.set_device_index(scope.stream.device)
+    with (
+        lane_scope(scope, workspace_manager=workspace_manager),
+        torch.inference_mode(),
+    ):
+        body()
+
+
+def run_call(fut: Future[Any], fn: Callable[..., Any], args: tuple[Any, ...]) -> None:
+    """Run a call handed to a lane thread; its result or error goes to ``fut``."""
+    try:
+        fut.set_result(fn(*args))
+    except BaseException as e:  # noqa: BLE001
+        fut.set_exception(e)
 
 
 class LaneRuntime:
@@ -148,14 +181,7 @@ class LaneRuntime:
         self._thread.join()
 
     def _loop(self) -> None:
-        stream = self.stream
-        if stream is not None:
-            torch.accelerator.set_device_index(stream.device)
-        with (
-            lane_scope(self.scope, workspace_manager=self._workspace_manager),
-            torch.inference_mode(),
-        ):
-            self._serve_jobs()
+        run_in_scope(self.scope, self._workspace_manager, self._serve_jobs)
 
     def _take(self, item: tuple[Any, ...] | None, jobs: deque[_Job]) -> None:
         """Handle one queue item; None closes the queue."""
@@ -163,11 +189,7 @@ class LaneRuntime:
             self._closed = True
             return
         if item[0] == "call":
-            _, fut, fn, args = item
-            try:
-                fut.set_result(fn(*args))
-            except BaseException as e:  # noqa: BLE001
-                fut.set_exception(e)
+            run_call(*item[1:])
         else:
             _, job_id, run, ready = item
             jobs.append(_Job(job_id, run, ready))
@@ -239,12 +261,7 @@ class LaneRuntime:
             if job.steps is not None:
                 # Runs the job's cleanup (its request leaves the runner).
                 job.steps.close()
-            # A peer-copy timeout stays an error even while stopping.
-            if (
-                self._stopping
-                and isinstance(error, PeerCopyError)
-                and "timed out" not in str(error)
-            ):
+            if self._stopping and is_stop(error):
                 logger.info(
                     "Lane %s: job %d stopped by shutdown (%s)",
                     self.scope.name,

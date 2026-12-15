@@ -93,3 +93,14 @@ def test_lane_keeps_a_seed_the_request_gives():
     a.sampling_params.seed = 1234
     rank.lane.run_chunk(a, 0, 8)
     assert rank.seed("lane") == 1234
+
+
+def test_fresh_lane_registration_draws_nothing():
+    # prefill_lane_config.twin_pipeline: after the other runner's forward,
+    # the lane runner adds the request anew.
+    rank = _Rank()
+    before = rank.np_state
+    rank.run(rank.lane.run_chunk, _new_req("lane"), 4896, 9792, True)
+    assert rank.seed("lane") == 0
+    assert rank.np_state[2] == before[2]
+    assert np.array_equal(rank.np_state[1], before[1])

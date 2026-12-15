@@ -3,6 +3,7 @@
 """Prefill lane: chunk planning, SM tiers, the lane thread, start-up checks."""
 
 import contextlib
+import logging
 import threading
 import time
 import weakref
@@ -23,6 +24,7 @@ from vllm.v1.lane.jobs import (
     next_chunk_end,
     plan_chunks,
 )
+from vllm.v1.lane.pipeline import PipelineAborted
 from vllm.v1.lane.prefill import (
     PrefillLane,
     PrefillLaneRunner,
@@ -246,18 +248,46 @@ def test_jobs_stopped_by_shutdown_are_not_errors(caplog_vllm):
     def timed_out():
         raise PeerCopyError("'tp_lane:0': peer-copy group timed out after 60s")
 
+    def queue_stopped():
+        raise PeerCopyError("lane test_lane stopped before receiving job 9")
+
+    def native():
+        # A native error re-raised on an aborted group.
+        raise PeerCopyError("'tp_lane:0': CUDA error: out of memory")
+
     rt.submit(1, _whole(running))
     rt.submit(2, _whole(broken))
     rt.submit(3, _whole(timed_out))
     assert started.wait(10)
+    rt.submit(4, _whole(queue_stopped))
+    rt.submit(5, _whole(native))
     rt.shutdown(stop_jobs=stopped.set)
-    assert rt.take_report().failed == {1, 2, 3}
-    assert "job 1 stopped by shutdown" in caplog_vllm.text
-    assert "job 1 failed" not in caplog_vllm.text
+    assert rt.take_report().failed == {1, 2, 3, 4, 5}
+    for job in (1, 4):
+        assert f"job {job} stopped by shutdown" in caplog_vllm.text
+        assert f"job {job} failed" not in caplog_vllm.text
     # Not an abort: still an error, with its traceback.
     assert "job 2 failed" in caplog_vllm.text
     assert "not an abort" in caplog_vllm.text
     assert "job 3 failed" in caplog_vllm.text
+    assert "job 5 failed" in caplog_vllm.text
+
+
+def test_a_group_abort_outside_shutdown_is_an_error(caplog_vllm):
+    # Another rank's failure aborts the lane's group: not this rank's
+    # shutdown, so the job failed.
+    rt = _runtime()
+
+    def aborted():
+        raise PeerCopyError("'tp_lane:0': peer-copy group was aborted")
+
+    rt.submit(1, _whole(aborted))
+    report = _wait_all(rt, 1)
+    rt.shutdown()
+    assert report.failed == {1}
+    failed = [r for r in caplog_vllm.records if "job 1 failed" in r.getMessage()]
+    assert failed and all(r.levelno == logging.ERROR for r in failed)
+    assert "stopped by shutdown" not in caplog_vllm.text
 
 
 def test_call_is_refused_once_serving():
@@ -372,11 +402,15 @@ class _FakeStream:
         pass
 
 
-def _tier_lane(monkeypatch, loads, end=20000, fail_at=None):
+def _tier_lane(monkeypatch, loads, end=20000, fail_at=None, twin_log=None):
     """A lane with a full-GPU tier and one 48-SM tier whose fake runner
     records each forward. ``loads[k]`` is the main-path load seen before
     forward k. With ``fail_at``, that forward raises; returns the ERROR
-    lines logged."""
+    lines logged. With ``twin_log``, a twin runner (twin_pipeline) runs the
+    full tier's segments (a fake _pipelined: the first one stops after its
+    first forward, the main path having load); each segment appends
+    ("pipelined", its chunk ends), each forward (runner, fresh) and each
+    request removal ("removed", runner)."""
     tiers = [
         SimpleNamespace(sms=80, stream=_FakeStream()),
         SimpleNamespace(sms=48, stream=_FakeStream()),
@@ -401,13 +435,20 @@ def _tier_lane(monkeypatch, loads, end=20000, fail_at=None):
     for tier in tiers:
         tier.stream.synchronize = lambda sms=tier.sms: completed.append(sms)
 
-    def run_chunk(new_req, lo, hi):
+    def run_chunk(new_req, lo, hi, fresh=False, who="main"):
         assert completed == [sms for _, _, sms in forwards]
         if len(forwards) == fail_at:
             raise RuntimeError("boom")
+        if twin_log is not None:
+            twin_log.append((who, fresh))
         forwards.append((lo, hi, current[-1]))
         concurrent_at_forward.append(concurrent[-1])
         lane.main_load = loads[min(len(forwards), len(loads) - 1)]
+
+    def removed(who):
+        if twin_log is not None:
+            twin_log.append(("removed", who))
+        return True
 
     lane.runner = SimpleNamespace(
         host_history=None,
@@ -416,12 +457,26 @@ def _tier_lane(monkeypatch, loads, end=20000, fail_at=None):
         run_chunk=run_chunk,
         enter_job=lambda job_id, hot_ids: None,
         end_job=lambda job_id: None,
-        _remove_request=lambda req_id: True,
+        _remove_request=lambda req_id: removed("main"),
         hold_encoder_outputs=lambda job: frees.append("hold"),
         load_encoder_outputs=lambda job_id, hi: frees.append(("load", hi)),
         save_encoder_outputs=lambda job_id: None,
         free_encoder_outputs=lambda job_id, before=None: frees.append(before),
     )
+
+    if twin_log is not None:
+        lane.twin_runner = SimpleNamespace(
+            _remove_request=lambda req_id: removed("twin"),
+        )
+
+        def pipelined(job, chunks, ends):
+            twin_log.append(("pipelined", ends))
+            if len(twin_log) == 1:
+                lane.main_load = 1
+                return 1
+            return len(ends) - 1
+
+        lane._pipelined = pipelined
 
     @contextlib.contextmanager
     def on(stream):
@@ -437,6 +492,7 @@ def _tier_lane(monkeypatch, loads, end=20000, fail_at=None):
             num_computed_tokens=0,
             prompt_token_ids=[0] * (end + 1),
             prefill_token_ids=None,
+            mm_features=None,
         ),
         end=end,
     )
@@ -458,7 +514,8 @@ def _tier_lane(monkeypatch, loads, end=20000, fail_at=None):
         return errors
     # One step per forward: the runtime takes turns between jobs.
     steps = sum(1 for _ in lane._run_job(job))
-    assert steps == len(forwards) - 1
+    segments = sum(1 for e in twin_log or () if e[0] == "pipelined")
+    assert steps == len(forwards) - 1 + segments
     # Peers are read concurrently on the full tier only, switched before
     # each forward.
     assert concurrent_at_forward == [sms == 80 for _, _, sms in forwards]
@@ -491,6 +548,45 @@ def test_chunks_follow_the_tier_chosen_before_each_one(monkeypatch):
         (10240, 18432, 80),
         (18432, 20000, 80),
     ]
+
+
+def test_twin_pipeline_segments_take_turns_with_the_lane_runner(monkeypatch):
+    # On the full tier the job's forwards go in pipelined segments, split
+    # as the lane runner alone splits them; with main-path load the lane
+    # runner goes on alone, coming in anew after the pipelined forwards, and
+    # a single forward left on the full tier needs no twin. Both runners
+    # forget the request.
+    from vllm.v1.lane import prefill
+
+    lines: list[str] = []
+    monkeypatch.setattr(prefill.logger, "info", lambda msg, *a: lines.append(msg % a))
+    log: list = []
+    forwards = _tier_lane(monkeypatch, [0, 1, 0, 0], twin_log=log)
+    assert log == [
+        ("pipelined", [0, 4, 8, 10]),
+        ("main", True),
+        ("main", False),
+        ("main", False),
+        ("removed", "twin"),
+        ("removed", "main"),
+    ]
+    assert forwards == [(8192, 10240, 48), (10240, 12288, 48), (12288, 20000, 80)]
+    assert lines[-1].endswith(
+        ", 1 forwards pipelined with the twin runner (1 stopped by main-path load)."
+    )
+
+
+def test_pipelined_segments_split_as_the_lane_runner_alone():
+    from vllm.v1.lane.jobs import PIPELINE_SEGMENT
+
+    lane = object.__new__(PrefillLane)
+    lane.full_chunk_limit = 4896
+    # A 30K prompt in state blocks of 1632, the last one short.
+    chunks = [(1632 * k, 1632 * k + 1632) for k in range(18)] + [(29376, 30000)]
+    assert PIPELINE_SEGMENT == 4
+    assert lane._pipeline_segment(chunks, 0) == [0, 3, 6, 9, 12]
+    assert lane._pipeline_segment(chunks, 12) == [12, 15, 18, 19]
+    assert lane._pipeline_segment(chunks, 18) == [18, 19]  # one forward
 
 
 def test_failed_chunk_names_rank_job_chunk_and_tier(monkeypatch):
@@ -782,6 +878,7 @@ def test_restricted_tiers_run_before_the_kv_cache_with_a_given_reserve(
             prefill_lane_config=SimpleNamespace(
                 hang_timeout_s=0,
                 comm_timing=False,
+                twin_pipeline=False,
                 post_kv_reserve_mib=reserve,
                 cuda_graphs=False,
                 multimodal=False,
@@ -867,6 +964,7 @@ def test_lane_instance_encoder_peak_holds_no_handover(monkeypatch, jobs):
             prefill_lane_config=SimpleNamespace(
                 hang_timeout_s=0,
                 comm_timing=False,
+                twin_pipeline=False,
                 post_kv_reserve_mib=64,
                 cuda_graphs=False,
                 multimodal=True,
@@ -1332,6 +1430,144 @@ def test_lane_watchdog_exits_on_a_hung_chunk(monkeypatch):
     assert e.value.args == (70,)
 
 
+def test_lane_watchdog_watches_the_twin_threads_forward(monkeypatch):
+    # A pipelined segment has a forward on each lane thread: the one that
+    # started first is the one the watchdog times.
+    import time
+
+    from vllm.v1.lane import prefill
+
+    def exit_(code):
+        raise _Exited(code)
+
+    monkeypatch.setattr(prefill.os, "_exit", exit_)
+    monkeypatch.setattr(prefill.faulthandler, "dump_traceback", lambda **kw: None)
+    lines: list[str] = []
+    monkeypatch.setattr(
+        prefill.logger, "critical", lambda msg, *a: lines.append(msg % a)
+    )
+    lane = _watchdog_lane((time.monotonic(), 3, 4096, 6144, 0, 0))
+    lane._twin_in_flight = (time.monotonic() - 10.0, 3, 6144, 8192, 0, 0)
+    with pytest.raises(_Exited):
+        lane._watch_hangs(0.04)
+    assert "chunk [6144, 8192)" in lines[0]
+
+
+_ABORTED = "'tp_lane:0': peer-copy group was aborted"
+
+
+@pytest.mark.parametrize(
+    "first, first_error, then, raised",
+    [
+        # The twin's forward fails and aborts the lane's collectives; the lane
+        # thread, inside a collective, then fails with the aborted group's
+        # error: the segment raises the twin's error.
+        (1, ValueError("the forward failed"), PeerCopyError(_ABORTED), "first"),
+        # The other way round; the twin, waiting for the baton, is woken.
+        (0, ValueError("the forward failed"), PipelineAborted("woken"), "first"),
+        # Shutdown aborts the group under the twin's collective, then the lane
+        # thread's own forward fails: its error is the one to report.
+        (1, PeerCopyError(_ABORTED), RuntimeError("CUDA out of memory"), "then"),
+        (0, PeerCopyError(_ABORTED), RuntimeError("CUDA out of memory"), "then"),
+        # Two errors of their own: the first is kept.
+        (1, ValueError("the forward failed"), RuntimeError("another"), "first"),
+        # Shutdown, the other thread woken: the abort is raised.
+        (1, PeerCopyError(_ABORTED), PipelineAborted("woken"), "first"),
+    ],
+)
+def test_a_pipelined_segment_raises_the_first_failure(
+    monkeypatch, first, first_error, then, raised
+):
+    from concurrent.futures import Future
+
+    from vllm.v1.lane import pipeline as lp
+
+    monkeypatch.setattr(
+        ps, "get_tp_group", lambda: SimpleNamespace(device_communicator=None)
+    )
+    monkeypatch.setattr(ps, "set_tp_lane_concurrent", lambda on: None)
+    monkeypatch.setattr(torch.cuda, "stream", lambda s: contextlib.nullcontext())
+    lane = _watchdog_lane(None)
+    lane.runner = SimpleNamespace(
+        enter_job=lambda *a: None, host_history=None, full_tier_mode=None
+    )
+    lane.twin_runner, lane.pipeline_stream = SimpleNamespace(), object()
+    lane.tiers = [SimpleNamespace(sms=80, stream=None)]
+
+    def seat(runner, s, baton, job, spans, stream, stop):
+        with baton.seat(s):
+            if s == first:
+                raise first_error
+            deadline = time.monotonic() + 10
+            while baton.first_error is None:
+                assert time.monotonic() < deadline
+                time.sleep(1e-3)
+            raise then
+
+    def start(fn, *args):
+        fut: Future = Future()
+
+        def run():
+            try:
+                fut.set_result(fn(*args))
+            except BaseException as e:  # noqa: BLE001
+                fut.set_exception(e)
+
+        threading.Thread(target=run).start()
+        return fut
+
+    lane._pipeline_seat = seat
+    lane.twin = SimpleNamespace(start=start)
+    job = SimpleNamespace(job_id=3, host_hot_ids=None)
+    with pytest.raises(BaseException) as info:
+        lane._pipelined(job, [(0, 4896), (4896, 9792)], [0, 1, 2])
+    assert info.value is (first_error if raised == "first" else then)
+    assert not lp.active
+
+
+def test_lane_watchdog_times_each_pipelined_forward_from_its_start(monkeypatch):
+    # Forward 0 (lane thread) runs 0-65 s, forward 1 (twin thread) from 65 s.
+    # At 125 s the lane thread waits to run forward 2: forward 1 has run 60 s,
+    # under a 120 s limit, and forward 0's record is gone.
+    import contextlib
+
+    from vllm.v1.lane import prefill
+
+    clock = [0.0]
+    monkeypatch.setattr(prefill.time, "monotonic", lambda: clock[0])
+    exits: list[int] = []
+    monkeypatch.setattr(prefill.os, "_exit", exits.append)
+    monkeypatch.setattr(prefill.faulthandler, "dump_traceback", lambda **kw: None)
+    lane = _watchdog_lane(None)
+    lane.main_load = 0
+    lane._agree_max = lambda value: value
+
+    def acquire(n):
+        if n == 2:
+            clock[0] = 125.0
+            lane._twin_in_flight = (65.0, 3, 4896, 9792, 0, 0)
+            waits = iter([False, True])
+            lane._watchdog_stop = SimpleNamespace(wait=lambda t: next(waits))
+            lane._watch_hangs(120.0)
+
+    baton = SimpleNamespace(
+        seat=lambda seat: contextlib.nullcontext(),
+        acquire=acquire,
+        round=contextlib.nullcontext,
+        end_chunk=lambda n: None,
+    )
+
+    def run_chunk(new_req, lo, hi, fresh):
+        clock[0] += 65.0
+
+    runner = SimpleNamespace(model_state=SimpleNamespace(), run_chunk=run_chunk)
+    job = SimpleNamespace(job_id=3, new_req=SimpleNamespace(num_computed_tokens=0))
+    spans = [(0, 4896), (4896, 9792), (9792, 14688)]
+    lane._pipeline_seat(runner, 0, baton, job, spans, None, [3])
+    assert exits == []
+    assert lane._chunk_in_flight is None
+
+
 def test_lane_watchdog_leaves_running_chunks_alone(monkeypatch):
     import threading
     import time
@@ -1354,6 +1590,86 @@ def test_lane_watchdog_leaves_running_chunks_alone(monkeypatch):
 
 
 # -- start-up checks --------------------------------------------------------
+
+
+def _layer(holds: bool, spec: bool = True):
+    from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
+
+    class Layer(torch.nn.Module, AttentionLayerBase):
+        lane_enter_layer = holds
+
+        def get_attn_backend(self):
+            raise NotImplementedError
+
+        def get_kv_cache_spec(self, vllm_config):
+            return object() if spec else None
+
+    return Layer()
+
+
+def _qsa_layer():
+    """A Qwen4Exp QSA layer's module tree, of the real classes: the layer, its
+    indexer and the indexer's two caches (attention layers with a KV spec)."""
+    from vllm.models.qwen4_exp.common.qsa_cache import (
+        QSACompressedKeyCache,
+        QSAKeyStateCache,
+    )
+    from vllm.models.qwen4_exp.nvidia.indexer_qsa import QSAIndexer
+    from vllm.models.qwen4_exp.nvidia.qsa import Qwen4ExpQSAAttention
+
+    def bare(cls):
+        module = object.__new__(cls)
+        torch.nn.Module.__init__(module)
+        return module
+
+    layer, indexer = bare(Qwen4ExpQSAAttention), bare(QSAIndexer)
+    indexer.raw_key_cache = bare(QSAKeyStateCache)
+    indexer.compressed_key_cache = bare(QSACompressedKeyCache)
+    layer.indexer = indexer
+    return layer
+
+
+@pytest.mark.parametrize(
+    "case, reason",
+    [
+        ("supported", None),
+        ("qsa", None),
+        ("graphs", "the lane captures CUDA graphs"),
+        ("reserved_sms", "main_reserved_sms"),
+        ("nccl", "the lane's TP collectives are not peer-copy ones"),
+        ("other_attention", "Layer layers do not hold a pipelined forward back"),
+    ],
+)
+def test_twin_off_reasons(monkeypatch, case, reason):
+    from vllm.distributed.device_communicators.peer_copy import (
+        PeerCopyCommunicator,
+    )
+    from vllm.v1.lane import prefill
+
+    comm = object() if case == "nccl" else object.__new__(PeerCopyCommunicator)
+    monkeypatch.setattr(
+        ps, "get_tp_group", lambda: SimpleNamespace(device_communicator=comm)
+    )
+    # Layers without a KV cache (an encoder's) do not count.
+    layers = [_qsa_layer() if case == "qsa" else _layer(True)]
+    layers.append(_layer(False, spec=False))
+    if case == "other_attention":
+        layers.append(_layer(False))
+    model = torch.nn.ModuleList(layers)
+    main = SimpleNamespace(
+        vllm_config=SimpleNamespace(
+            prefill_lane_config=SimpleNamespace(
+                main_reserved_sms=2 if case == "reserved_sms" else 0
+            ),
+            cache_config=SimpleNamespace(kv_cache_memory_bytes=None),
+            kernel_config=SimpleNamespace(
+                long_context_kv=SimpleNamespace(enabled=False)
+            ),
+        ),
+        get_model=lambda: model,
+    )
+    got = prefill._twin_off_reason(main, [4896] if case == "graphs" else [])
+    assert got == reason or (reason and got.startswith(reason))
 
 
 def _fake_main(model, enabled=True, by_default=True):
@@ -2330,9 +2646,10 @@ def test_jobs_take_turns_one_forward_at_a_time():
     assert [k for name, k in log if name == "long"] == list(range(6))
 
 
-def _two_ranks(aborted=None):
+def _two_ranks(aborted=None, on_agree=None):
     """Two lanes whose ``agree_max`` is a MAX over both, like the lane's
-    group; it raises once ``aborted`` is set, as after a peer-copy abort."""
+    group; it raises once ``aborted`` is set, as after a peer-copy abort.
+    ``on_agree(rank, value)`` is called with each rank's result."""
     agreed: dict[int, list[int]] = {}
     lock = threading.Condition()
     calls = [0, 0]
@@ -2351,7 +2668,10 @@ def _two_ranks(aborted=None):
                         raise PeerCopyError("'tp_lane:0': peer-copy group was aborted")
                     lock.wait(0.05)
                 lock.notify_all()
-                return max(agreed[k])
+                value = max(agreed[k])
+            if on_agree is not None:
+                on_agree(rank, value)
+            return value
 
         return agree_max
 
@@ -2455,11 +2775,16 @@ def test_shutdown_fails_the_running_and_queued_jobs_on_every_rank():
     assert not queued_ran
 
 
-def test_a_rank_that_stops_before_receiving_the_voted_job_exits():
+def test_a_rank_that_stops_before_receiving_the_voted_job_exits(caplog_vllm):
     # Rank 0 has received job 2 and the ranks agreed on it, but rank 1's worker
     # shuts down before job 2 is submitted there: rank 1 must not wait for it.
-    aborted = threading.Event()
-    runtimes = _two_ranks(aborted)
+    aborted, voted = threading.Event(), threading.Event()
+
+    def on_agree(rank, value):
+        if rank == 1 and value == 2:
+            voted.set()
+
+    runtimes = _two_ranks(aborted, on_agree)
     go = threading.Event()
 
     def two_forwards():
@@ -2470,15 +2795,20 @@ def test_a_rank_that_stops_before_receiving_the_voted_job_exits():
         rt.submit(1, two_forwards)
     runtimes[0].submit(2, _whole(lambda: None))
     go.set()
-    deadline = time.monotonic() + 10
-    while runtimes[1]._received != 1 or not runtimes[1]._queue.empty():
-        assert time.monotonic() < deadline
-        time.sleep(0.01)
+    # Rank 1 has job 1 and the ranks' vote for job 2.
+    assert voted.wait(10)
     runtimes[1].shutdown(stop_jobs=aborted.set)
     runtimes[0].shutdown(stop_jobs=aborted.set)
     for rt in runtimes:
         assert not rt._thread.is_alive()
     assert runtimes[1].take_report().failed == {1}
+    # Rank 1's job 1 was stopped by its shutdown, not failed.
+    stops = [
+        r
+        for r in caplog_vllm.records
+        if "stopped before receiving job 2" in r.getMessage()
+    ]
+    assert stops and all(r.levelno == logging.INFO for r in stops)
     report = runtimes[0].take_report()
     assert report.failed | report.finished == {1, 2} and 1 in report.failed
 

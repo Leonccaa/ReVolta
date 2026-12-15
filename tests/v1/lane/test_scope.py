@@ -156,3 +156,39 @@ def test_lane_support_registry():
         assert reserved == [4096]
     finally:
         ls._LANE_SUPPORT.pop(Base)
+
+
+def test_twin_scope_borrows_the_lenders_buffers_not_its_state(tp_groups):
+    # prefill_lane_config.twin_pipeline: the twin runner uses the lane
+    # runner's scratch (never live in both at once) but keeps its own state
+    # and the buffers a forward keeps across a collective.
+    owner = Owner()
+    persistent = torch.zeros(8, 3)
+    lane = ls.RunnerScope(name="prefill_lane", max_tokens=4)
+    twin = ls.RunnerScope(name="prefill_lane_twin", max_tokens=4, lender=lane)
+
+    def run(scope, fn):
+        def body():
+            with ls.lane_scope(scope, workspace_manager=_lane_ws()):
+                return fn()
+
+        return _in_thread(body)
+
+    a = run(lane, lambda: ls.scoped_buffer(owner, "buf", persistent, per_token=True))
+    b = run(twin, lambda: ls.scoped_buffer(owner, "buf", persistent, per_token=True))
+    # Made for the lender when the twin asks first.
+    c = run(twin, lambda: ls.scoped_buffer(owner, "other", persistent))
+    assert a is b and a.shape == (4, 3)
+    assert c is lane.buffers[(id(owner), "other")]
+    assert twin.buffers == {} and twin.reserved_bytes() == 0
+    assert lane.reserved_bytes() == 96 + 48
+    kept = lambda: ls.scoped_buffer(  # noqa: E731
+        owner, "kept", persistent, per_token=True, across_collectives=True
+    )
+    d, e = run(lane, kept), run(twin, kept)
+    assert d is not e and twin.reserved_bytes() == 48
+    run(twin, lambda: ls.scoped_set(owner, "flag", True))
+    assert run(lane, lambda: ls.scoped_get(owner, "flag")) is None
+    lane.freeze()
+    with pytest.raises(RuntimeError, match="no reserved buffer 'new'"):
+        run(twin, lambda: ls.scoped_buffer(owner, "new", persistent))

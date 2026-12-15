@@ -1064,6 +1064,11 @@ def _current_tp_rank() -> int:
 
 class _QSAStateCache(nn.Module, AttentionLayerBase):
     supports_dcp = False
+    # Read and written in the owning QSA layer's _run_qsa, after it has
+    # called vllm.v1.lane.pipeline.enter_layer, and by the MTP layer's KV-only
+    # prefill (forward_kv_only), which needs no hook: the MTP layer is not in
+    # the main model's tree, and the MTP tail keeps the baton to its end.
+    lane_enter_layer = True
 
     def __init__(
         self,

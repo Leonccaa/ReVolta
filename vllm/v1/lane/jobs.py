@@ -132,6 +132,13 @@ def next_chunk_end(chunks: list[tuple[int, int]], i: int, limit: int) -> int:
     return j
 
 
+# Forwards of a pipelined segment (prefill_lane_config.twin_pipeline): the
+# runtime takes turns between jobs after each segment. The same on every
+# rank, so the ranks need not agree where a segment ends. Two forwards in
+# flight need at least two; each segment ends with one forward alone.
+PIPELINE_SEGMENT = 4
+
+
 @dataclass
 class LaneJob:
     """Prefill tokens [new_req.num_computed_tokens, end) of one request."""

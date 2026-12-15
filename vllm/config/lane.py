@@ -37,6 +37,7 @@ _BUILTIN_DEFAULTS = {
     "cuda_graphs": False,
     "graph_sm_tiers": [],
     "peer_copy_staging_mib": 64,
+    "twin_pipeline": False,
 }
 
 
@@ -176,6 +177,30 @@ class PrefillLaneConfig:
     """Debug: time the lane's collective calls (wall time inside them and the
     CPU time between consecutive ones) and add the totals to each lane job's
     log line. Two clock reads per collective."""
+
+    twin_pipeline: bool | None = None
+    """A second lane runner, on a second lane thread with a scope of its own,
+    overlaps the forwards of a text-only lane job on the full tier: one
+    queues compute while the other's TP collective runs on a stream of its
+    own, in the same order on every rank (vllm.v1.lane.pipeline). The
+    forwards are split as the lane runner alone splits them and run in
+    segments of 4; the lane takes turns between jobs after each segment.
+    Before each later forward of a segment the ranks agree on the main
+    path's load; with load, the lane runner runs the rest a forward at a
+    time on the tier the load takes. A configuration it does not support is
+    logged at start-up and turns it off.
+
+    A forward must not reach a layer before the forward ahead of it has
+    passed it: the QSA, gated delta net and PLE layers hold it back there
+    (vllm.v1.lane.pipeline.enter_layer). A model with other attention or
+    recurrent layers (such as Qwen3NextAttention) needs the hook added first.
+
+    The second runner has its own copy of the lane buffers that are live
+    across a collective, and the comm stream keeps a caching-allocator pool
+    of its own (collective outputs and scratch): about 0.6 GiB per GPU at
+    4896-token forwards on four PCIe V100s (TP4). A profile that turns this
+    on covers both in ``post_kv_reserve_mib``. None: the model profile's
+    value, else off."""
 
     cuda_graphs: bool | None = None
     """Capture the full-GPU tier's chunks as CUDA graphs, one per stretch between

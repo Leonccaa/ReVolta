@@ -1034,8 +1034,7 @@ class HostHistoryStore(_RunnerState):
         if self.lane_view is not None:
             # The lane thread has exited: drop its views of the host pages
             # before the mapping closes.
-            self.lane_view.layers.clear()
-            self.lane_view.host = self.lane_view.host_device = None
+            self.lane_view.close()
             self.lane_view = None
         self.layers.clear()
         self.layer_index.clear()
@@ -1321,6 +1320,11 @@ class HostHistoryRunnerView(_RunnerState):
             HostHistoryLayer(self, layer.index, layer.name, layer.host_slot)
             for layer in store.layers
         ]
+
+    def close(self) -> None:
+        """Release the host mapping exports after this runner has stopped."""
+        self.layers.clear()
+        self.host = self.host_device = None
 
     def init_replica_debug(self, full_chunk_limit: int) -> None:
         from .replica_debug import ReplicaWriteDebug

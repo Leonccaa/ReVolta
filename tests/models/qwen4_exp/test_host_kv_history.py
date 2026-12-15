@@ -641,6 +641,49 @@ def test_planar_write_gather_tail_and_recycle(rank):
     _planar_history_roundtrip("cpu", rank)
 
 
+def test_lane_shutdown_releases_twin_host_mapping():
+    from threading import Event
+    from types import SimpleNamespace
+    from uuid import uuid4
+
+    from vllm.v1.kv_offload.host.region import HostRegionLayout, HostRegionOwner
+    from vllm.v1.lane.prefill import PrefillLane
+
+    shape = _shape(blocks=6, requests=1)
+    layout = HostRegionLayout(
+        uuid4().hex, 8, 1, shape.num_layers * shape.page_size_bytes(KBS), ()
+    )
+    owner = HostRegionOwner(layout)
+    try:
+        store = HostHistoryStore(
+            shape, ["l0", "l1"], device="cpu", region_layout=layout, rank=0
+        )
+        store.lane_view = lane_view = HostHistoryRunnerView(store, shape.max_write_rows)
+        # A stopped twin may still be kept alive by its runner or layer cycle.
+        twin_view = lane_view.twin(store)
+        mapping = store.region.mmap_obj
+        lane = object.__new__(PrefillLane)
+        lane.runtime = SimpleNamespace(shutdown=lambda **kw: None)
+        lane.scope = SimpleNamespace(state={})
+        lane.tiers = []
+        lane._watchdog_stop = Event()
+        lane._switch_interval_before = None
+        lane.runner = SimpleNamespace(
+            host_history=lane_view, _hc_sp_enabled=False, graph_compilation=None
+        )
+
+        def stop_twin():
+            assert twin_view.host is not None
+
+        lane.twin = SimpleNamespace(stop=stop_twin, scope=SimpleNamespace(state={}))
+        lane.twin_runner = SimpleNamespace(host_history=twin_view)
+        lane.shutdown()
+        store.close()
+        assert mapping.closed
+    finally:
+        owner.cleanup()
+
+
 def test_half_row_staged_uva_and_gather():
     _planar_history_roundtrip("cpu", rank=3, replicas=2)
 

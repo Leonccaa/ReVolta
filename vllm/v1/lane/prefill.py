@@ -1350,10 +1350,12 @@ class PrefillLane:
     restricted_graph_sizes: tuple[int, ...] = ()
     shared_pool: torch.cuda.MemPool | None = None
     # prefill_lane_config.twin_pipeline: the second lane thread and runner,
-    # and the stream of the TP collectives of pipelined jobs.
+    # and per tier the stream of the TP collectives of pipelined jobs.
     twin: _TwinThread | None = None
     twin_runner: PrefillLaneRunner | None = None
-    pipeline_stream: torch.cuda.Stream | None = None
+    pipeline_streams: list[torch.cuda.Stream] | None = None
+    # Set aside for a second forward in flight (MiB): see the twin's setup.
+    twin_reserve_mib = 0
     # The twin thread's forward in flight (_pipeline_seat), as
     # _chunk_in_flight is the lane thread's.
     _twin_in_flight: tuple[float, int, int, int, int, int] | None = None
@@ -1377,8 +1379,9 @@ class PrefillLane:
         )
         # Largest chunk on a restricted tier and on the full tier.
         self.chunk_limit, self.full_chunk_limit = chunk_limits
-        # Requests in the main path's latest step. Written by the worker's
-        # main thread at each step head, read by the lane thread.
+        # Requests on the main path (running, decodes included) at its latest
+        # step. Written by the worker's main thread at each step head, read
+        # by the lane threads.
         self.main_load = 0
         # The lane runs eager, so its workspace may grow during the warm-ups,
         # without the device-wide sync of releasing the old buffer.
@@ -1479,13 +1482,18 @@ class PrefillLane:
                         self.twin_runner.warmup, self.full_chunk_limit, True
                     ),
                 )
-                # A stream of its own: torch.cuda.Stream comes round-robin
-                # from a pool the whole process shares (round() waits for it).
+                # Per tier, a comm stream of its own: torch.cuda.Stream comes
+                # round-robin from a pool the whole process shares (round()
+                # waits for it). A restricted tier's is in its green context,
+                # so the collectives stay off the main path's SMs.
                 from vllm.distributed.device_communicators.peer_copy import (
                     _own_streams,
                 )
 
-                (self.pipeline_stream,) = _own_streams(main.device, 1)
+                (full_comm,) = _own_streams(main.device, 1)
+                self.pipeline_streams = [full_comm] + [
+                    tier.new_stream() for tier in tiers[1:]
+                ]
                 twin_bytes = (
                     torch.accelerator.memory_allocated(main.device) - twin_before
                 )
@@ -1539,6 +1547,23 @@ class PrefillLane:
             if reserve is not None and self.tiers_ran_before_kv
             else max(reserve or 0, estimate)
         )
+        if self.twin is not None:
+            # A pipelined segment has two forwards in flight on its tier's
+            # stream: the second one's transients come on top of the first
+            # one's in that stream's pool, which keeps them cached. The
+            # warm-ups run one forward at a time, so profiling leaves no room
+            # for that; set it aside here, so the KV cache is smaller by it
+            # rather than the runtime peak larger. Measured on the full tier
+            # (Qwen3.8 Flash Next and Qwen4-35B, TP4): 70-244 MiB above the
+            # serial pool, against an activation peak of 0.61-0.66 GiB.
+            given = main.vllm_config.prefill_lane_config.twin_reserve_mib
+            self.twin_reserve_mib = peak_mib // 2 if given is None else given
+            post_kv_reserve += self.twin_reserve_mib
+            logger.info(
+                "Prefill lane twin runner: %d MiB set aside for a second "
+                "forward in flight.",
+                self.twin_reserve_mib,
+            )
         # Set aside for the graphs on top of the reserve.
         if graph_sizes:
             # The reserve covers the eager lane; the full tier's graph pool
@@ -2050,13 +2075,14 @@ class PrefillLane:
         assert stream is not None
         used = [[0, 0.0] for _ in self.tiers]
         i = 0
-        # prefill_lane_config.twin_pipeline: a text-only job's forwards on
-        # the full tier overlap on the twin runner (_pipelined).
+        # prefill_lane_config.twin_pipeline: a text-only job's forwards
+        # overlap on the twin runner (_pipelined), on the tier of each
+        # segment.
         twin = self.twin_runner
         if twin is not None and new_req.mm_features:
             twin = None
-        # The pipelined forwards; the segments the main path's load stopped;
-        # the chunk after the last pipelined forward.
+        # The pipelined forwards; the segments a change of tier stopped; the
+        # chunk after the last pipelined forward.
         piped = 0
         piped_stops = 0
         piped_end = -1
@@ -2067,18 +2093,20 @@ class PrefillLane:
             while i < len(chunks):
                 # Tier 0 is the full tier, then the restricted tiers from the
                 # largest down: n requests on the main path take the n-th.
-                tier = min(self._agree_max(self.main_load), len(self.tiers) - 1)
-                if twin is not None and tier == 0:
-                    segment = self._pipeline_segment(chunks, i)
+                tier = self._tier(self._agree_max(self.main_load))
+                limit = self.full_chunk_limit if tier == 0 else self.chunk_limit
+                if twin is not None:
+                    segment = self._pipeline_segment(chunks, i, limit)
                     if len(segment) > 2:  # two forwards or more
                         where = (
                             f"the pipelined forwards of chunks {i + 1}-"
-                            f"{segment[-1]} of {len(chunks)}"
+                            f"{segment[-1]} of {len(chunks)} on the "
+                            f"{self.tiers[tier].sms}-SM tier"
                         )
                         start = time.perf_counter()
-                        done = self._pipelined(job, chunks, segment)
-                        used[0][1] += time.perf_counter() - start
-                        used[0][0] += done
+                        done = self._pipelined(job, chunks, segment, tier)
+                        used[tier][1] += time.perf_counter() - start
+                        used[tier][0] += done
                         piped += done
                         piped_stops += done < len(segment) - 1
                         i = piped_end = segment[done]
@@ -2086,7 +2114,6 @@ class PrefillLane:
                             where = f"after chunk {i} of {len(chunks)}"
                             yield
                         continue
-                limit = self.full_chunk_limit if tier == 0 else self.chunk_limit
                 j = next_chunk_end(chunks, i, limit)
                 runner.graph_tier = (
                     tier
@@ -2219,49 +2246,68 @@ class PrefillLane:
             ),
             (
                 f", {piped} forwards pipelined with the twin runner"
-                + (f" ({piped_stops} stopped by main-path load)" if piped_stops else "")
+                + (
+                    f" ({piped_stops} stopped by a change of tier)"
+                    if piped_stops
+                    else ""
+                )
             )
             if piped
             else "",
             self._comm_timer.take(piped) if self._comm_timer is not None else "",
         )
 
-    def _pipeline_segment(self, chunks: list[tuple[int, int]], i: int) -> list[int]:
+    def _tier(self, load: int) -> int:
+        """The tier for the main path's load (agreed by the ranks): the full
+        tier without requests on the main path, then with n requests the
+        n-th restricted tier, or the smallest."""
+        return min(load, len(self.tiers) - 1)
+
+    def _pipeline_segment(
+        self, chunks: list[tuple[int, int]], i: int, limit: int
+    ) -> list[int]:
         """The chunk ends of the next pipelined segment from chunk ``i``: up
-        to PIPELINE_SEGMENT forwards on the full tier, split as the lane runner
-        alone splits them (so a pipelined job's outputs are those of the lane
-        runner alone). The runtime takes turns between jobs after each
-        segment, as after each forward of a job that is not pipelined."""
+        to PIPELINE_SEGMENT forwards of up to ``limit`` tokens (the tier's),
+        split as the lane runner alone splits them (so a pipelined job's
+        outputs are those of the lane runner alone). The runtime takes turns
+        between jobs after each segment, as after each forward of a job that
+        is not pipelined."""
         ends = [i]
         while ends[-1] < len(chunks) and len(ends) <= PIPELINE_SEGMENT:
-            ends.append(next_chunk_end(chunks, ends[-1], self.full_chunk_limit))
+            ends.append(next_chunk_end(chunks, ends[-1], limit))
         return ends
 
     def _pipelined(
-        self, job: LaneJob, chunks: list[tuple[int, int]], ends: list[int]
+        self, job: LaneJob, chunks: list[tuple[int, int]], ends: list[int], tier: int
     ) -> int:
         """prefill_lane_config.twin_pipeline: run the forwards of chunks
-        [ends[k], ends[k + 1]) on the full tier, the lane runner's and the
-        twin's overlapping (vllm.v1.lane.pipeline). Before each later forward
-        the ranks agree on the main path's load: with load, the segment stops
-        there. Returns the number of forwards run."""
+        [ends[k], ends[k + 1]) on ``tier``, the lane runner's and the twin's
+        overlapping (vllm.v1.lane.pipeline). Before each later forward the
+        ranks agree on the main path's load: when it gives another tier, the
+        segment stops there. Returns the number of forwards run."""
         from vllm.distributed.parallel_state import get_tp_group, set_tp_lane_concurrent
 
-        runner, twin, comm_stream = self.runner, self.twin_runner, self.pipeline_stream
-        assert twin is not None and self.twin is not None and comm_stream is not None
+        runner, twin, streams = self.runner, self.twin_runner, self.pipeline_streams
+        assert twin is not None and self.twin is not None and streams is not None
         spans = [(chunks[a][0], chunks[b - 1][1]) for a, b in zip(ends, ends[1:])]
         runner.full_tier_mode = None
-        set_tp_lane_concurrent(True)
-        stream = self.tiers[0].stream
+        runner.graph_tier = 0
+        # Full tier only: see peer_copy_concurrent_min_kib.
+        set_tp_lane_concurrent(tier == 0)
+        stream = self.tiers[tier].stream
         with torch.cuda.stream(stream):
+            # After the job's ready event (on the lane thread's stream), as a
+            # forward that is not pipelined.
+            if stream is not self.scope.stream:
+                stream.wait_stream(self.scope.stream)
             runner.enter_job(job.job_id, job.host_hot_ids)
         if runner.host_history is not None:
             assert twin.host_history is not None
             twin.host_history.follow(runner.host_history)  # type: ignore[attr-defined]
-        baton = Baton(get_tp_group().device_communicator, stream, comm_stream)
+        baton = Baton(get_tp_group().device_communicator, stream, streams[tier])
         # The first forward the segment leaves to the caller.
         stop = [len(spans)]
-        args = (baton, job, spans, stream, stop)
+        args = (baton, job, spans, stream, stop, tier)
         if self._comm_timer is not None:
             self._comm_timer.paused = True
         lane_pipeline.active = True
@@ -2298,7 +2344,7 @@ class PrefillLane:
             job.job_id,
             spans[0][0],
             spans[done - 1][1],
-            0,
+            tier,
             self.main_load,
         )
         try:
@@ -2316,12 +2362,14 @@ class PrefillLane:
         spans: list[tuple[int, int]],
         stream: torch.cuda.Stream,
         stop: list[int],
+        tier: int,
     ) -> None:
         """On either lane thread: its forwards of a pipelined segment (seat
         0's the even ones) on ``stream``, each with the baton, up to ``stop[0]``.
-        Before each later forward, the main path's load agreed with the
-        other ranks (a ticketed round): with load, that forward becomes the
-        stop of both seats."""
+        Before each later forward, as the seat starts queuing it, the main
+        path's load agreed with the other ranks (a ticketed round): when it
+        gives a tier other than ``tier``, that forward becomes the stop of
+        both seats."""
         from vllm.distributed.parallel_state import abort_tp_lane_collectives
 
         # The watchdog's record of this seat's forward in flight.
@@ -2341,13 +2389,13 @@ class PrefillLane:
                     setattr(
                         self,
                         slot,
-                        (time.monotonic(), job.job_id, lo, hi, 0, self.main_load),
+                        (time.monotonic(), job.job_id, lo, hi, tier, self.main_load),
                     )
                     try:
                         if n > 0:
                             with baton.round():
                                 load = self._agree_max(self.main_load)
-                            if load:
+                            if self._tier(load) != tier:
                                 stop[0] = n
                                 break
                         # The other runner may have run the forward before.
@@ -2557,7 +2605,7 @@ class PrefillLane:
             self.twin.stop()
             self.twin.scope.state.clear()
         self.twin = self.twin_runner = None
-        self.pipeline_stream = None
+        self.pipeline_streams = None
         self._watchdog_stop.set()
         if self._switch_interval_before is not None:
             sys.setswitchinterval(self._switch_interval_before)

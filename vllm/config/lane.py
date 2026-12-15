@@ -38,6 +38,8 @@ _BUILTIN_DEFAULTS = {
     "graph_sm_tiers": [],
     "peer_copy_staging_mib": 64,
     "twin_pipeline": False,
+    # None: half the start-up activation peak.
+    "twin_reserve_mib": None,
 }
 
 
@@ -180,27 +182,37 @@ class PrefillLaneConfig:
 
     twin_pipeline: bool | None = None
     """A second lane runner, on a second lane thread with a scope of its own,
-    overlaps the forwards of a text-only lane job on the full tier: one
-    queues compute while the other's TP collective runs on a stream of its
-    own, in the same order on every rank (vllm.v1.lane.pipeline). The
-    forwards are split as the lane runner alone splits them and run in
-    segments of 4; the lane takes turns between jobs after each segment.
-    Before each later forward of a segment the ranks agree on the main
-    path's load; with load, the lane runner runs the rest a forward at a
-    time on the tier the load takes. A configuration it does not support is
-    logged at start-up and turns it off.
+    overlaps the forwards of a text-only lane job: one queues compute while
+    the other's TP collective runs on a stream of its own, in the same order
+    on every rank (vllm.v1.lane.pipeline). The forwards are split as the
+    lane runner alone splits them and run in segments of up to 4 on one
+    tier; the lane takes turns between jobs after each segment. Before each
+    later forward of a segment the ranks agree on the main path's load; when
+    it gives another tier, the segment stops there and the next one starts
+    on that tier. A job of one forward runs it on the lane runner alone. A
+    configuration it does not support is logged at start-up and turns it
+    off.
 
     A forward must not reach a layer before the forward ahead of it has
     passed it: the QSA, gated delta net and PLE layers hold it back there
     (vllm.v1.lane.pipeline.enter_layer). A model with other attention or
     recurrent layers (such as Qwen3NextAttention) needs the hook added first.
 
+    The pipelining runs on whichever tier the main path's load gives: on the
+    full tier with no request on the main path, on a restricted tier (which
+    leaves the main path its SMs) with some.
+
     The second runner has its own copy of the lane buffers that are live
-    across a collective, and the comm stream keeps a caching-allocator pool
-    of its own (collective outputs and scratch): about 0.6 GiB per GPU at
-    4896-token forwards on four PCIe V100s (TP4). A profile that turns this
-    on covers both in ``post_kv_reserve_mib``. None: the model profile's
-    value, else off."""
+    across a collective (counted by memory profiling), and two forwards in
+    flight peak above one: see ``twin_reserve_mib``. The collectives write
+    into outputs allocated on the compute stream, so the comm stream keeps
+    no pool of its own. None: the model profile's value, else off."""
+
+    twin_reserve_mib: int | None = Field(default=None, ge=0)
+    """With ``twin_pipeline``: GPU memory set aside before the KV cache is
+    sized for the second forward in flight of a pipelined segment, on top of
+    ``post_kv_reserve_mib`` (taken from the KV cache). None takes the model
+    profile's value, else half the start-up activation peak."""
 
     cuda_graphs: bool | None = None
     """Capture the full-GPU tier's chunks as CUDA graphs, one per stretch between

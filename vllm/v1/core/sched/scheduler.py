@@ -2088,7 +2088,11 @@ class Scheduler(SchedulerInterface):
         )
         if self.lane is not None:
             scheduler_output.lane_jobs = self.lane.take_jobs()
-            # The worker samples main_load on submission, including zero.
+            # The worker samples main_load on submission, including zero. A
+            # step that schedules none of the running requests (one still
+            # in flight, say) leaves them load: the lane's tier follows the
+            # requests the main path has, not one step's batch.
+            scheduler_output.num_main_requests = len(self.running)
             self.lane.main_idle = not num_scheduled_tokens
 
         # NOTE(Kuntai): this function is designed for multiple purposes:

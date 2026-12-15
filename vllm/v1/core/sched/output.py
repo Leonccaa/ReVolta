@@ -277,6 +277,9 @@ class SchedulerOutput:
 
     # Prefill lane jobs issued in this step, in issue order (vllm.v1.lane).
     lane_jobs: list[LaneJob] = field(default_factory=list)
+    # With the prefill lane: the requests on the main path (running, decodes
+    # included) after this step's scheduling, also when it schedules none.
+    num_main_requests: int = 0
 
     @classmethod
     def make_empty(cls) -> "SchedulerOutput":

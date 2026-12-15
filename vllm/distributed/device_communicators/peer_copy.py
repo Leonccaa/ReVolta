@@ -143,12 +143,59 @@ def _not_capturing() -> None:
         )
 
 
+def _all_reduce_into_new(
+    comm: "PeerCopyCommunicator", input_: torch.Tensor
+) -> torch.Tensor:
+    out = torch.empty_like(input_, memory_format=torch.contiguous_format)
+    PeerCopyCommunicator.all_reduce_out(comm, input_, out)
+    return out
+
+
+def _all_gather_into_new(
+    comm: "PeerCopyCommunicator", input_: torch.Tensor, dim: int = -1
+) -> torch.Tensor:
+    if dim < 0:
+        dim += input_.dim()
+    size = list(input_.shape)
+    size[dim] *= comm.world_size
+    out = input_.new_empty(size)
+    PeerCopyCommunicator.all_gather_out(comm, input_, out, dim)
+    return out
+
+
+def _reduce_scatter_into_new(
+    comm: "PeerCopyCommunicator", input_: torch.Tensor, dim: int = -1
+) -> torch.Tensor:
+    if dim < 0:
+        dim += input_.dim()
+    PeerCopyCommunicator._check_scatter(comm, input_, dim)
+    size = list(input_.shape)
+    size[dim] //= comm.world_size
+    out = input_.new_empty(size)
+    PeerCopyCommunicator.reduce_scatter_out(comm, input_, out, dim)
+    return out
+
+
+# In a pipelined lane job, a collective that returns a new tensor writes into
+# one allocated first on the compute stream (the caller's), through its out
+# variant. Allocated on the comm stream, outputs would return to a
+# caching-allocator pool of that stream's own when the compute stream frees
+# them, which nothing else could reuse (262 MiB a GPU at 4896-token forwards).
+_INTO_NEW: dict[str, Callable[..., torch.Tensor]] = {
+    "all_reduce": _all_reduce_into_new,
+    "all_gather": _all_gather_into_new,
+    "reduce_scatter": _reduce_scatter_into_new,
+}
+
+
 def _collective(outputs: int = 0) -> Callable[[Any], Any]:
     """For a collective method whose first ``1 + outputs`` arguments are its
     tensors: in a pipelined lane job (vllm.v1.lane.pipeline), the run on the
     comm stream in ticket order."""
 
     def wrap(method: Any) -> Any:
+        into_new = _INTO_NEW.get(method.__name__)
+
         @functools.wraps(method)
         def run(self: "PeerCopyCommunicator", *args: Any, **kwargs: Any) -> Any:
             _not_capturing()
@@ -157,6 +204,8 @@ def _collective(outputs: int = 0) -> Callable[[Any], Any]:
             baton = lane_pipeline.current_baton(self)
             if baton is None:
                 return method(self, *args, **kwargs)
+            if into_new is not None and not baton.in_collective():
+                return into_new(self, *args, **kwargs)
             with baton.collective(*args[: 1 + outputs]):
                 result = method(self, *args, **kwargs)
             if isinstance(result, torch.Tensor) and result.is_cuda:

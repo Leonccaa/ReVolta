@@ -402,15 +402,23 @@ class _FakeStream:
         pass
 
 
-def _tier_lane(monkeypatch, loads, end=20000, fail_at=None, twin_log=None):
+def _tier_lane(
+    monkeypatch,
+    loads,
+    end=20000,
+    fail_at=None,
+    twin_log=None,
+    twin_runs=(),
+    twin_loads=(),
+):
     """A lane with a full-GPU tier and one 48-SM tier whose fake runner
     records each forward. ``loads[k]`` is the main-path load seen before
     forward k. With ``fail_at``, that forward raises; returns the ERROR
     lines logged. With ``twin_log``, a twin runner (twin_pipeline) runs the
-    full tier's segments (a fake _pipelined: the first one stops after its
-    first forward, the main path having load); each segment appends
-    ("pipelined", its chunk ends), each forward (runner, fresh) and each
-    request removal ("removed", runner)."""
+    segments (a fake _pipelined that runs ``twin_runs[k]`` forwards of the
+    k-th segment, then sets the main-path load to ``twin_loads[k]``); each
+    segment appends ("pipelined", its chunk ends, its tier), each forward
+    (runner, fresh) and each request removal ("removed", runner)."""
     tiers = [
         SimpleNamespace(sms=80, stream=_FakeStream()),
         SimpleNamespace(sms=48, stream=_FakeStream()),
@@ -469,12 +477,11 @@ def _tier_lane(monkeypatch, loads, end=20000, fail_at=None, twin_log=None):
             _remove_request=lambda req_id: removed("twin"),
         )
 
-        def pipelined(job, chunks, ends):
-            twin_log.append(("pipelined", ends))
-            if len(twin_log) == 1:
-                lane.main_load = 1
-                return 1
-            return len(ends) - 1
+        def pipelined(job, chunks, ends, tier):
+            k = sum(1 for e in twin_log if e[0] == "pipelined")
+            twin_log.append(("pipelined", ends, tier))
+            lane.main_load = twin_loads[k]
+            return twin_runs[k]
 
         lane._pipelined = pipelined
 
@@ -550,43 +557,54 @@ def test_chunks_follow_the_tier_chosen_before_each_one(monkeypatch):
     ]
 
 
-def test_twin_pipeline_segments_take_turns_with_the_lane_runner(monkeypatch):
-    # On the full tier the job's forwards go in pipelined segments, split
-    # as the lane runner alone splits them; with main-path load the lane
-    # runner goes on alone, coming in anew after the pipelined forwards, and
-    # a single forward left on the full tier needs no twin. Both runners
-    # forget the request.
+def test_twin_pipeline_segments_follow_the_tier_of_the_main_paths_load(monkeypatch):
+    # The job's forwards go in pipelined segments on the tier the load
+    # gives, split as the lane runner alone splits them on that tier: the
+    # full tier's segment stops when the main path gets a request, the next
+    # one runs on the 48-SM tier, and when the main path is idle again the
+    # single forward left on the full tier runs on the lane runner alone,
+    # coming in anew after the pipelined forwards. Both runners forget the
+    # request.
     from vllm.v1.lane import prefill
 
     lines: list[str] = []
     monkeypatch.setattr(prefill.logger, "info", lambda msg, *a: lines.append(msg % a))
     log: list = []
-    forwards = _tier_lane(monkeypatch, [0, 1, 0, 0], twin_log=log)
+    forwards = _tier_lane(
+        monkeypatch, [0], twin_log=log, twin_runs=(1, 4), twin_loads=(1, 0)
+    )
     assert log == [
-        ("pipelined", [0, 4, 8, 10]),
+        ("pipelined", [0, 4, 8, 10], 0),
+        ("pipelined", [4, 5, 6, 7, 8], 1),
         ("main", True),
-        ("main", False),
-        ("main", False),
         ("removed", "twin"),
         ("removed", "main"),
     ]
-    assert forwards == [(8192, 10240, 48), (10240, 12288, 48), (12288, 20000, 80)]
+    assert forwards == [(16384, 20000, 80)]
     assert lines[-1].endswith(
-        ", 1 forwards pipelined with the twin runner (1 stopped by main-path load)."
+        ", 5 forwards pipelined with the twin runner (1 stopped by a change of tier)."
     )
+
+
+def test_a_single_forward_job_runs_on_the_lane_runner_alone(monkeypatch):
+    log: list = []
+    forwards = _tier_lane(monkeypatch, [0], end=8000, twin_log=log)
+    assert log == [("main", False), ("removed", "twin"), ("removed", "main")]
+    assert forwards == [(0, 8000, 80)]
 
 
 def test_pipelined_segments_split_as_the_lane_runner_alone():
     from vllm.v1.lane.jobs import PIPELINE_SEGMENT
 
     lane = object.__new__(PrefillLane)
-    lane.full_chunk_limit = 4896
     # A 30K prompt in state blocks of 1632, the last one short.
     chunks = [(1632 * k, 1632 * k + 1632) for k in range(18)] + [(29376, 30000)]
     assert PIPELINE_SEGMENT == 4
-    assert lane._pipeline_segment(chunks, 0) == [0, 3, 6, 9, 12]
-    assert lane._pipeline_segment(chunks, 12) == [12, 15, 18, 19]
-    assert lane._pipeline_segment(chunks, 18) == [18, 19]  # one forward
+    assert lane._pipeline_segment(chunks, 0, 4896) == [0, 3, 6, 9, 12]
+    assert lane._pipeline_segment(chunks, 12, 4896) == [12, 15, 18, 19]
+    assert lane._pipeline_segment(chunks, 18, 4896) == [18, 19]  # one forward
+    # A restricted tier's smaller forwards.
+    assert lane._pipeline_segment(chunks, 0, 3264) == [0, 2, 4, 6, 8]
 
 
 def test_failed_chunk_names_rank_job_chunk_and_tier(monkeypatch):
@@ -1491,10 +1509,11 @@ def test_a_pipelined_segment_raises_the_first_failure(
     lane.runner = SimpleNamespace(
         enter_job=lambda *a: None, host_history=None, full_tier_mode=None
     )
-    lane.twin_runner, lane.pipeline_stream = SimpleNamespace(), object()
+    lane.twin_runner, lane.pipeline_streams = SimpleNamespace(), [object()]
     lane.tiers = [SimpleNamespace(sms=80, stream=None)]
+    lane.scope = SimpleNamespace(stream=None)
 
-    def seat(runner, s, baton, job, spans, stream, stop):
+    def seat(runner, s, baton, job, spans, stream, stop, tier):
         with baton.seat(s):
             if s == first:
                 raise first_error
@@ -1520,7 +1539,7 @@ def test_a_pipelined_segment_raises_the_first_failure(
     lane.twin = SimpleNamespace(start=start)
     job = SimpleNamespace(job_id=3, host_hot_ids=None)
     with pytest.raises(BaseException) as info:
-        lane._pipelined(job, [(0, 4896), (4896, 9792)], [0, 1, 2])
+        lane._pipelined(job, [(0, 4896), (4896, 9792)], [0, 1, 2], 0)
     assert info.value is (first_error if raised == "first" else then)
     assert not lp.active
 
@@ -1539,6 +1558,7 @@ def test_lane_watchdog_times_each_pipelined_forward_from_its_start(monkeypatch):
     monkeypatch.setattr(prefill.os, "_exit", exits.append)
     monkeypatch.setattr(prefill.faulthandler, "dump_traceback", lambda **kw: None)
     lane = _watchdog_lane(None)
+    lane.tiers = [SimpleNamespace(sms=80), SimpleNamespace(sms=48)]
     lane.main_load = 0
     lane._agree_max = lambda value: value
 
@@ -1563,7 +1583,7 @@ def test_lane_watchdog_times_each_pipelined_forward_from_its_start(monkeypatch):
     runner = SimpleNamespace(model_state=SimpleNamespace(), run_chunk=run_chunk)
     job = SimpleNamespace(job_id=3, new_req=SimpleNamespace(num_computed_tokens=0))
     spans = [(0, 4896), (4896, 9792), (9792, 14688)]
-    lane._pipeline_seat(runner, 0, baton, job, spans, None, [3])
+    lane._pipeline_seat(runner, 0, baton, job, spans, None, [3], 0)
     assert exits == []
     assert lane._chunk_in_flight is None
 

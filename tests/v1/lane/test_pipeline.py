@@ -172,10 +172,21 @@ def test_peer_copy_collectives_take_tickets(monkeypatch, fake_cuda):
     baton = _baton(comm, alone=True)
     monkeypatch.setattr(lp, "active", True)
     lp.set_baton(baton)
+    # The output is allocated on the caller's (compute) stream, before the
+    # collective, which writes into it on the comm stream.
+    allocated_in_collective = []
+    empty_like = torch.empty_like
+
+    def tracked(*args, **kwargs):
+        allocated_in_collective.append(baton.in_collective())
+        return empty_like(*args, **kwargs)
+
+    monkeypatch.setattr(torch, "empty_like", tracked)
     with baton.seat(0):
         out = PeerCopyCommunicator.all_reduce(comm, torch.ones(4))
         torch.testing.assert_close(out, torch.full((4,), 2.0))
         assert baton._next_ticket == baton._serving == 1
+        assert allocated_in_collective == [False]
         # Another group's collectives (DCP) are not the baton's.
         PeerCopyCommunicator.all_reduce(
             NS(native=False, _all_reduce_into=lambda x, out: out.copy_(x)),
@@ -285,6 +296,7 @@ def test_a_native_round_outside_the_tickets_raises(monkeypatch, fake_cuda):
 def _seat_job(
     load_at: int | None,
     spans: int = 7,
+    tier: int = 0,
     sizes: list[int] | None = None,
     events: list | None = None,
     layers: int = 1,
@@ -292,8 +304,9 @@ def _seat_job(
 ) -> tuple[list[int], int, int]:
     """Both seats of PrefillLane._pipeline_seat over ``spans`` forwards (of
     ``sizes``, two by default: a forward's collectives per layer, over
-    ``layers`` layers); the main path gets load when forward ``load_at``
-    starts. Returns the forwards run, the stop and the load rounds taken;
+    ``layers`` layers) on ``tier`` of two; the main path gets load (or,
+    on the restricted tier, goes idle) when forward ``load_at`` starts.
+    Returns the forwards run, the stop and the load rounds taken;
     ``events`` gets each forward's start and end, when it queues each layer
     ("layer", forward, layer), past the layer's enter_layer, and when the
     layer's last collective returned ("done", forward, layer). With
@@ -314,10 +327,11 @@ def _seat_job(
         return value
 
     lane = NS(
-        main_load=0,
+        main_load=tier,
         _chunk_in_flight=None,
         _twin_in_flight=None,
         _agree_max=agree_max,
+        _tier=lambda load: min(load, 1),
     )
     sizes = sizes or [2] * spans
     bounds = [0]
@@ -330,7 +344,7 @@ def _seat_job(
         n = bounds.index(lo)
         assert fresh == (n > 0)
         if n == load_at:
-            lane.main_load = 1
+            lane.main_load = 1 - tier
         ran.append(n)
         log.append(("start", n))
         for layer in range(layers):
@@ -351,7 +365,9 @@ def _seat_job(
         ls._local.scope = ls.RunnerScope(name=f"seat {s}")
         runner = NS(model_state=NS(), run_chunk=run_chunk)
         try:
-            PrefillLane._pipeline_seat(lane, runner, s, baton, job, spans_, None, stop)
+            PrefillLane._pipeline_seat(
+                lane, runner, s, baton, job, spans_, None, stop, tier
+            )
         except BaseException as e:  # noqa: BLE001
             errors[s] = e
         finally:
@@ -381,6 +397,16 @@ def test_the_pipeline_stops_when_the_main_path_gets_load(fake_cuda):
     # No load: every forward pipelined, one ticketed round before each later one.
     ran, stop, rounds = _seat_job(load_at=None)
     assert (ran, stop, rounds) == (list(range(7)), 7, 6)
+
+
+def test_a_restricted_tier_pipeline_stops_when_the_main_path_goes_idle(fake_cuda):
+    # With load the segment runs on the restricted tier; the main path idle
+    # from forward 2 on gives the full tier to forward 3 and on.
+    for _ in range(5):
+        ran, stop, rounds = _seat_job(load_at=2, tier=1)
+        assert (ran, stop, rounds) == ([0, 1, 2], 3, 3)
+    ran, stop, _ = _seat_job(load_at=None, tier=1)
+    assert (ran, stop) == (list(range(7)), 7)
 
 
 def test_a_forward_with_fewer_collectives_waits_for_the_one_before(fake_cuda):

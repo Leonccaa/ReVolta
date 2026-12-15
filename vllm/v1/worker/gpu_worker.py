@@ -1362,7 +1362,10 @@ class Worker(WorkerBase):
         begin_worker_activity(self)
         if self._prefill_lane is not None:
             # The lane picks the SM tier of its next chunk from this.
-            self._prefill_lane.main_load = len(scheduler_output.num_scheduled_tokens)
+            self._prefill_lane.main_load = max(
+                len(scheduler_output.num_scheduled_tokens),
+                scheduler_output.num_main_requests,
+            )
         # ensure any previous non-blocking PP sends are complete
         if self._pp_send_work:
             for handle in self._pp_send_work:

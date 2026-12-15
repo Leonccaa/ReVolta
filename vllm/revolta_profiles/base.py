@@ -165,9 +165,21 @@ class RevoltaModelProfile:
         return False
 
     @classmethod
-    def kernel_config_defaults(cls, vllm_config: "VllmConfig") -> dict[str, Any]:
+    def kernel_config_defaults(
+        cls,
+        vllm_config: "VllmConfig",
+        interconnect_mode: "InterconnectMode | None" = None,
+    ) -> dict[str, Any]:
         """Kernel config fields the profile fills when unset."""
         return {}
+
+    @classmethod
+    def mtp_prefill_graph_token_sizes(
+        cls, vllm_config: "VllmConfig"
+    ) -> tuple[int, ...]:
+        """Token sizes added to the default MTP capture sizes so that steps
+        with prefill rows replay piecewise graphs; none by default."""
+        return ()
 
     @classmethod
     def apply_late_defaults(

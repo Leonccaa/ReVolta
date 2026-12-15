@@ -2528,7 +2528,9 @@ class VllmConfig:
                 skinny_moe=qwen_qsa_profile and model_profile.skinny_moe_default(self),
             )
             if qwen_qsa_profile and (
-                kernel_defaults := model_profile.kernel_config_defaults(self)
+                kernel_defaults := model_profile.kernel_config_defaults(
+                    self, interconnect_mode
+                )
             ):
                 config_values.update(
                     apply_kernel_defaults(self.kernel_config, kernel_defaults)
@@ -3094,6 +3096,17 @@ class VllmConfig:
                                 self.kernel_config.sm70_mtp_graph_max_requests,
                                 graph_sizes=self.kernel_config.sm70_graph_sizes,
                             )
+                            if qwen_qsa_profile:
+                                # Steps with prefill rows replay piecewise
+                                # graphs only at captured sizes.
+                                cudagraph_capture_sizes = sorted(
+                                    {
+                                        *cudagraph_capture_sizes,
+                                        *model_profile.mtp_prefill_graph_token_sizes(
+                                            self
+                                        ),
+                                    }
+                                )
                             logger.info_once(
                                 "Using split SM70 MTP verifier cudagraph token "
                                 "shapes %s for Flash-V100 compile graph.",

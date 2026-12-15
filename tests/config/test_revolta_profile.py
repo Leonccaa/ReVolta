@@ -686,6 +686,68 @@ def test_qwen4_35b_spec_kernel_defaults_keep_explicit_values():
     assert apply(resolved) == values
 
 
+@pytest.mark.parametrize(
+    ("method", "tp", "mode", "quantization", "fixed_order"),
+    [
+        # The form measured: MTP, four PCIe V100s, NVFP4 weights.
+        ("mtp", 4, "pex_p2p", "modelopt_fp4", False),
+        ("mtp", 4, "no_p2p", "modelopt_fp4", False),
+        # Everything else keeps the fixed-order kernel.
+        ("mtp", 4, "nvlink", "modelopt_fp4", True),
+        ("mtp", 4, None, "modelopt_fp4", True),
+        ("mtp", 2, "pex_p2p", "modelopt_fp4", True),
+        ("mtp", 1, "pex_p2p", "modelopt_fp4", True),
+        ("mtp", 4, "pex_p2p", "fp8", True),
+        ("dflash", 4, "pex_p2p", "modelopt_fp4", True),
+    ],
+)
+def test_qwen4_35b_piecewise_prefill_scope(method, tp, mode, quantization, fixed_order):
+    from vllm import revolta_profile
+    from vllm.config.kernel import KernelConfig
+
+    config = SimpleNamespace(
+        kernel_config=KernelConfig(),
+        model_config=_qwen4_35b(quantization),
+        speculative_config=SimpleNamespace(method=method),
+        parallel_config=SimpleNamespace(tensor_parallel_size=tp),
+    )
+    defaults = Qwen4_35BA3BProfile.kernel_config_defaults(config, mode)
+    assert defaults["sm70_hc_down_fixed_order"] is fixed_order
+    values = revolta_profile.apply_kernel_defaults(config.kernel_config, defaults)
+    assert config.kernel_config.sm70_hc_down_fixed_order is fixed_order
+    # An off switch is the upstream default, so it is reported as that.
+    assert values["sm70_hc_down_fixed_order"]["source"] == (
+        "profile" if fixed_order else "upstream_default"
+    )
+    # Prefill sizes follow the resolved switch, not the scope.
+    sizes = Qwen4_35BA3BProfile.mtp_prefill_graph_token_sizes(config)
+    expected = () if fixed_order or method != "mtp" else (64, 96, 128, 160, 192, 256)
+    assert sizes == expected
+
+
+@pytest.mark.parametrize("explicit", [True, False])
+def test_qwen4_35b_explicit_fixed_order_wins_over_the_scope(explicit):
+    from vllm import revolta_profile
+    from vllm.config.kernel import KernelConfig
+
+    config = SimpleNamespace(
+        kernel_config=KernelConfig(sm70_hc_down_fixed_order=explicit),
+        model_config=_qwen4_35b("modelopt_fp4"),
+        speculative_config=SimpleNamespace(method="mtp"),
+        parallel_config=SimpleNamespace(tensor_parallel_size=4),
+    )
+    values = revolta_profile.apply_kernel_defaults(
+        config.kernel_config,
+        Qwen4_35BA3BProfile.kernel_config_defaults(config, "pex_p2p"),
+    )
+    assert config.kernel_config.sm70_hc_down_fixed_order is explicit
+    assert values["sm70_hc_down_fixed_order"]["source"] == "explicit"
+    # Turning the kernel off by choice also gets the prefill sizes.
+    assert bool(Qwen4_35BA3BProfile.mtp_prefill_graph_token_sizes(config)) is (
+        not explicit
+    )
+
+
 PROFILE_KERNEL_FIELDS = (
     "sm70_hc_ll_async",
     "sm70_sparse_target_sampling",
@@ -3294,6 +3356,70 @@ def test_qwen4_35b_tp2_graph_reserve_through_the_engine_config(
         assert config.speculative_config.num_speculative_tokens_per_batch_size != (
             qwen_qsa.NVLINK_MTP_SCHEDULE
         )
+
+
+@pytest.mark.skip_global_cleanup
+@pytest.mark.parametrize(
+    ("tp", "kernel_config", "extra", "prefill_sizes", "fixed_order"),
+    [
+        # NVFP4 MTP on four PCIe GPUs: graphs for steps with prefill rows.
+        (4, None, [], True, False),
+        # An explicit value wins; the sizes follow it.
+        (4, {"sm70_hc_down_fixed_order": True}, [], False, True),
+        (4, {"sm70_hc_down_fixed_order": False}, [], True, False),
+        # An explicit capture cap builds its own list.
+        (4, None, ["--max-cudagraph-capture-size", "32"], False, False),
+        # Other tensor-parallel sizes keep the fixed-order kernel.
+        (2, None, [], False, True),
+    ],
+)
+def test_qwen4_35b_mtp_prefill_graph_sizes_through_the_engine_config(
+    profile, monkeypatch, tmp_path, tp, kernel_config, extra, prefill_sizes, fixed_order
+):
+    from vllm.platforms import current_platform
+
+    monkeypatch.setattr(current_platform, "use_custom_allreduce", lambda: True)
+    monkeypatch.setattr(current_platform, "device_count", lambda: tp)
+    # The SM70 compile graph path, with the GPU checks stubbed.
+    monkeypatch.setattr(current_platform, "check_and_update_config", lambda _: None)
+    monkeypatch.setattr(
+        current_platform,
+        "is_device_capability",
+        lambda capability, device_id=0: capability == (7, 0),
+    )
+    args, context = hybrid_serving_args(
+        profile,
+        monkeypatch,
+        tmp_path,
+        "mtp",
+        ["--tensor-parallel-size", str(tp), "--kv-cache-dtype", "int8"]
+        + ["--max-num-seqs", "16", "--max-num-batched-tokens", "8192"]
+        + (["--kernel-config", json.dumps(kernel_config)] if kernel_config else [])
+        + extra,
+        {"num_speculative_tokens": 3},
+        serving=False,
+    )
+    target = args.create_model_config()
+    target.model_arch_config.architectures = ["Qwen4MoeForConditionalGeneration"]
+    target.quantization = "modelopt_fp4"
+    target.hf_config.quantization_config = {
+        "quant_method": "modelopt",
+        "quant_algo": "NVFP4",
+        "group_size": 16,
+    }
+    target.hf_text_config.update(dict(Qwen4_35BA3BProfile.GDN_SHAPE))
+    config = args.create_engine_config(usage_context=context)
+    assert config.parallel_config.tensor_parallel_size == tp
+    assert config.kernel_config.sm70_hc_down_fixed_order is fixed_order
+    # With an explicit cap the generic sizer builds the list later.
+    sizes = config.compilation_config.cudagraph_capture_sizes or []
+    assert bool(sizes) is (not extra)
+    wanted = {64, 96, 128, 160, 192, 256}
+    assert (wanted <= set(sizes)) is prefill_sizes
+    if prefill_sizes:
+        # The decode sizes stay, the prefill sizes join them.
+        assert {4, 8, 12, 16} <= set(sizes)
+        assert sizes == sorted(set(sizes))
 
 
 def test_qwen4_35b_admits_tp1_with_the_tp4_defaults():

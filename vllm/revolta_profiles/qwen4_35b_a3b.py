@@ -68,6 +68,7 @@ class Qwen4_35BA3BProfile(RevoltaModelProfile):
         "sm70_qsa_input_batch": True,
         # Long-chunk HC kernels: with the NVFP4 M64 expert prefill, 4K
         # prompt processing went from 5,821 to 6,307 tokens per second.
+        # kernel_config_defaults turns it off for the form measured below.
         "sm70_hc_down_fixed_order": True,
         # One resident copy of the replicated HC weights (about 0.65 GiB per
         # GPU less); turn off to reload weights in place.
@@ -499,7 +500,53 @@ class Qwen4_35BA3BProfile(RevoltaModelProfile):
         )
 
     @classmethod
-    def kernel_config_defaults(cls, vllm_config: "VllmConfig") -> dict[str, Any]:
+    def piecewise_prefill_default(
+        cls,
+        vllm_config: "VllmConfig",
+        interconnect_mode: "InterconnectMode | None",
+    ) -> bool:
+        """Whether the fixed-order HC down projection is off by default.
+
+        With it on, a step with prefill rows runs without graph replay, so a
+        short prompt pays eager launch cost: about 160 ms to the first token
+        at 32 to 256 prompt tokens on four PCIe V100s with NVFP4 weights and
+        MTP3. With it off and capture sizes extended to 256 tokens that took
+        85 to 88 ms, and 4096 and 16384 token prompts were not slower. Greedy
+        outputs can differ, since the kernels round differently. Only this
+        form was measured; DFlash2, other tensor-parallel sizes (whose graph
+        reserve tiers assume capture sizes up to 16 tokens), FP8 weights and
+        NVLink keep the fixed-order kernel.
+        """
+        from vllm import revolta_profile
+
+        spec = vllm_config.speculative_config
+        return (
+            spec is not None
+            and spec.method == "mtp"
+            and interconnect_mode in ("pex_p2p", "no_p2p")
+            and vllm_config.parallel_config.tensor_parallel_size == 4
+            and revolta_profile.has_nvfp4_weights(vllm_config.model_config)
+        )
+
+    @classmethod
+    def mtp_prefill_graph_token_sizes(
+        cls, vllm_config: "VllmConfig"
+    ) -> tuple[int, ...]:
+        # Only with the fixed-order kernel off, by default or by choice:
+        # with it on, steps with prefill rows never replay a graph.
+        if (
+            cls.has_spec_profile(vllm_config)
+            and vllm_config.kernel_config.sm70_hc_down_fixed_order is False
+        ):
+            return vllm_config.kernel_config.sm70_graph_sizes.mixed_prefill_token_sizes
+        return ()
+
+    @classmethod
+    def kernel_config_defaults(
+        cls,
+        vllm_config: "VllmConfig",
+        interconnect_mode: "InterconnectMode | None" = None,
+    ) -> dict[str, Any]:
         from vllm.config.kernel import Sm70GdnTuningConfig, Sm70PleTuningConfig
 
         defaults: dict[str, Any] = {
@@ -510,6 +557,8 @@ class Qwen4_35BA3BProfile(RevoltaModelProfile):
         }
         if cls.has_spec_profile(vllm_config):
             defaults.update(cls.QWEN4_35B_SPEC_KERNEL_DEFAULTS)
+            if cls.piecewise_prefill_default(vllm_config, interconnect_mode):
+                defaults["sm70_hc_down_fixed_order"] = False
         return defaults
 
     @classmethod

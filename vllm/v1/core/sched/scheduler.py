@@ -524,11 +524,7 @@ class Scheduler(SchedulerInterface):
         )
         if self.lane is not None:
             self.lane.retention_interval = self.mamba_state_retention_interval
-            if (
-                self.mamba_state_retention_interval is not None
-                and self.cache_config.enable_prefix_caching
-            ):
-                self.lane.replay_boundaries = coordinator.get_replay_boundaries
+            self.lane.replay_boundaries = coordinator.get_replay_boundaries
             if self.mamba_state_retention_interval:
                 logger.info(
                     "Prefill lane: prompts that cross a "

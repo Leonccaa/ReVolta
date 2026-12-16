@@ -430,6 +430,7 @@ def test_host_kv_first_jobs_pages_hit_while_the_second_runs():
     assert lookup(twin)[1] == boundary
 
 
+@pytest.mark.parametrize("interval", [0, None], ids=["sparse", "dense"])
 @pytest.mark.parametrize(
     "draft_block, length, expected_hit",
     [
@@ -440,7 +441,7 @@ def test_host_kv_first_jobs_pages_hit_while_the_second_runs():
         (16, 3329, 3312),
     ],
 )
-def test_dflash_lane_replay_on_resend(draft_block, length, expected_hit):
+def test_dflash_lane_replay_on_resend(draft_block, length, expected_hit, interval):
     """Only the drafter drops a block. Keep the state its lookup needs."""
     from tests.v1.core.test_mamba_sparse_retention import dflash2_groups
     from tests.v1.core.test_scheduler_kv_capacity import make_config
@@ -456,6 +457,7 @@ def test_dflash_lane_replay_on_resend(draft_block, length, expected_hit):
 
     config = make_config(dcp=1, speculative_tokens=7)
     config.speculative_config.method = "dflash"
+    config.cache_config.prefix_cache_retention_interval = interval
     config.prefill_lane_config = PrefillLaneConfig(enabled=True, min_prompt_tokens=1000)
     config.prefill_lane_config.resolve({})
     groups = dflash2_groups(drafter_block=draft_block, state_block=1104)

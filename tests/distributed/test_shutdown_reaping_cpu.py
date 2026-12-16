@@ -735,6 +735,7 @@ def test_engine_terminal_flush_precedes_deferred_reaping(clock, monkeypatch, com
     ]
     core = EngineCoreProc.__new__(EngineCoreProc)
     core.model_executor = executor
+    core.scheduler = SimpleNamespace(host_region=None)
     order = []
 
     def shutdown():

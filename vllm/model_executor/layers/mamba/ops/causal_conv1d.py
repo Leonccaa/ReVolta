@@ -742,9 +742,10 @@ def causal_conv1d_fn(
     return out.to(original_x_dtype)
 
 
-# The batch changes every step. Do not specialize on it, or a new batch class
-# compiles a new variant during serving.
-@triton.jit(do_not_specialize=["batch"])
+# The batch and the verifier output's row count change every step. Do not
+# specialize on them, or a new batch or row count compiles a new variant during
+# serving.
+@triton.jit(do_not_specialize=["batch", "core_rows", "core_rows_per_seq"])
 def _causal_conv1d_update_kernel(
     # Pointers to matrices
     x_ptr,  # (batch, dim, seqlen)
@@ -760,6 +761,8 @@ def _causal_conv1d_update_kernel(
     core_out_ptr,
     # Matrix dimensions
     batch: int,
+    core_rows,
+    core_rows_per_seq,
     dim: tl.constexpr,
     seqlen: tl.constexpr,
     state_len: tl.constexpr,
@@ -789,10 +792,8 @@ def _causal_conv1d_update_kernel(
     NP2_STATELEN: tl.constexpr,
     USE_PAD_SLOT: tl.constexpr,
     BLOCK_N: tl.constexpr,
-    CORE_ROWS: tl.constexpr,
+    HAS_CORE: tl.constexpr,
     CORE_WIDTH: tl.constexpr,
-    CORE_ROWS_PER_SEQ: tl.constexpr,
-    CORE_BLOCK_ROWS: tl.constexpr,
 ):
     # ruff: noqa: E501
     idx_seq = tl.program_id(0)
@@ -802,17 +803,17 @@ def _causal_conv1d_update_kernel(
     # [BLOCK_N,] elements along the feature-dimension (channel)
     idx_feats = tl.program_id(1) * BLOCK_N + tl.arange(0, BLOCK_N)
 
-    if CORE_ROWS:
+    if HAS_CORE:
         # 1Cat #904/#924: initialize even the rows skipped by PAD/empty requests.
         # Partition the allocation by launch capacity, independent of live cu.
-        local_row = tl.arange(0, CORE_BLOCK_ROWS)
-        row = idx_seq * CORE_ROWS_PER_SEQ + local_row
-        tl.store(
-            core_out_ptr + row[:, None] * CORE_WIDTH + idx_feats[None, :],
-            0,
-            ((local_row < CORE_ROWS_PER_SEQ) & (row < CORE_ROWS))[:, None]
-            & (idx_feats < CORE_WIDTH)[None, :],
-        )
+        first_row = idx_seq * core_rows_per_seq
+        for local_row in range(0, core_rows_per_seq):
+            row = first_row + local_row
+            tl.store(
+                core_out_ptr + row * CORE_WIDTH + idx_feats,
+                0,
+                (row < core_rows) & (idx_feats < CORE_WIDTH),
+            )
 
     if IS_APC_ENABLED:
         # Get the state from the initial_state_idx
@@ -1233,6 +1234,8 @@ def causal_conv1d_update(
         zero_core_out,
         # Matrix dimensions
         batch,
+        core_rows,
+        core_rows_per_seq,
         dim,
         seqlen,
         state_len,
@@ -1262,10 +1265,8 @@ def causal_conv1d_update(
         NP2_STATELEN=np2_statelen,
         USE_PAD_SLOT=pad_slot_id is not None,
         BLOCK_N=256,
-        CORE_ROWS=core_rows,
+        HAS_CORE=bool(core_rows),
         CORE_WIDTH=core_width,
-        CORE_ROWS_PER_SEQ=core_rows_per_seq,
-        CORE_BLOCK_ROWS=triton.next_power_of_2(core_rows_per_seq) if core_rows else 0,
     )
     if unsqueeze:
         out = out.squeeze(-1)

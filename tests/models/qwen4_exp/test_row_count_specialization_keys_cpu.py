@@ -57,9 +57,9 @@ def _module(rel):
     return importlib.import_module(rel.removesuffix(".py").replace("/", "."))
 
 
-def baseline_kernel(rel, name):
+def baseline_kernel(rel, name, baseline=BASELINE):
     """Load the original definition without executing its historical imports."""
-    ref = f"{BASELINE}:{rel}"
+    ref = f"{baseline}:{rel}"
     source = subprocess.check_output(["git", "show", ref], cwd=ROOT, text=True)
     definition = next(
         node
@@ -604,3 +604,103 @@ def test_precopy_key_ignores_per_layer_slice_alignment():
         _OffsetTensor(torch.int32),
     )
     assert key(sliced) == key(whole)
+
+
+# Eager (PIECEWISE) decode steps call these two kernels with the step's row
+# count. Both used to take it as a constexpr, so each new count compiled a new
+# variant while serving; graph capture and warmup could not cover them all.
+PIECEWISE_BASELINE = "668412e870"
+ROUTER = "vllm/model_executor/layers/fused_moe/router/fused_topk_router.py"
+CONV = "vllm/model_executor/layers/mamba/ops/causal_conv1d.py"
+ROUTER_META = {
+    "E": 512,
+    "K": 10,
+    "BLOCK_E": 512,
+    "PACKED_HALF_KEY": True,
+    "SELECT_TOP16": False,
+}
+
+
+def _conv_kwargs(batch):
+    # A fused verifier step: query length 4 plus padded output rows.
+    rows = 4 * batch + 2
+    return {
+        "x_ptr": F16,
+        "w_ptr": F16,
+        "bias_ptr": None,
+        "conv_state_ptr": F16,
+        "conv_state_indices_ptr": I32,
+        "num_accepted_tokens_ptr": I32,
+        "query_start_loc_ptr": I32,
+        "block_idx_last_scheduled_token": None,
+        "initial_state_idx": None,
+        "o_ptr": F16,
+        "core_out_ptr": F16,
+        "batch": batch,
+        "dim": 8192,
+        "seqlen": 4,
+        "state_len": 6,
+        "num_cache_lines": 129,
+        "stride_x_seq": 0,
+        "stride_x_dim": 1,
+        "stride_x_token": 12288,
+        "stride_w_dim": 4,
+        "stride_w_width": 1,
+        "stride_conv_state_seq": 65536,
+        "stride_conv_state_dim": 1,
+        "stride_conv_state_tok": 8192,
+        "stride_state_indices": 5,
+        "stride_o_seq": 0,
+        "stride_o_dim": 1,
+        "stride_o_token": 12288,
+        "pad_slot_id": -1,
+        "HAS_BIAS": False,
+        "KERNEL_WIDTH": 4,
+        "SILU_ACTIVATION": True,
+        "IS_VARLEN": True,
+        "IS_APC_ENABLED": False,
+        "IS_SPEC_DECODING": True,
+        "NP2_STATELEN": 8,
+        "USE_PAD_SLOT": True,
+        "BLOCK_N": 256,
+        "CORE_WIDTH": 4096,
+    }, rows
+
+
+def _conv_current(batch):
+    kwargs, rows = _conv_kwargs(batch)
+    kwargs.update(
+        core_rows=rows, core_rows_per_seq=triton.cdiv(rows, batch), HAS_CORE=True
+    )
+    return (), kwargs
+
+
+def _conv_baseline(batch):
+    kwargs, rows = _conv_kwargs(batch)
+    per_seq = triton.cdiv(rows, batch)
+    kwargs.update(
+        CORE_ROWS=rows,
+        CORE_ROWS_PER_SEQ=per_seq,
+        CORE_BLOCK_ROWS=triton.next_power_of_2(per_seq),
+    )
+    return (), kwargs
+
+
+PIECEWISE = {
+    (ROUTER, "_sm70_qwen38_router_topk_kernel"): (
+        lambda n: ((F16, F32, I32, I32, n), ROUTER_META),
+        lambda n: ((F16, F32, I32, I32), {**ROUTER_META, "M": n}),
+    ),
+    (CONV, "_causal_conv1d_update_kernel"): (_conv_current, _conv_baseline),
+}
+
+
+@pytest.mark.parametrize("target", sorted(PIECEWISE))
+def test_piecewise_row_count_keeps_one_key(target):
+    rel, name = target
+    current, before = PIECEWISE[target]
+    assert len(keys(getattr(_module(rel), name), current)) == 1
+    previous = keys(
+        baseline_kernel(rel, name, PIECEWISE_BASELINE), before, (1, 2, 14, 15, 16)
+    )
+    assert len(previous) > 1, f"{name}: {PIECEWISE_BASELINE} already had one key"

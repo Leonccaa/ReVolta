@@ -22,15 +22,18 @@ from vllm.triton_utils import tl, triton
 logger = init_logger(__name__)
 
 
-@triton.jit
+# M (the token count) only sets the source-row stride of
+# token_expert_indices. Keep it a plain runtime argument, or every new batch
+# size compiles a new variant while serving (eager PIECEWISE steps).
+@triton.jit(do_not_specialize=["M"])
 def _sm70_qwen38_router_topk_kernel(
     gating_ptr,
     topk_weights_ptr,
     topk_ids_ptr,
     token_expert_indices_ptr,
+    M,
     E: tl.constexpr,
     K: tl.constexpr,
-    M: tl.constexpr,
     BLOCK_E: tl.constexpr,
     PACKED_HALF_KEY: tl.constexpr = False,
     SELECT_TOP16: tl.constexpr = False,
@@ -128,9 +131,9 @@ def _sm70_qwen38_router_topk(
         topk_weights,
         topk_ids,
         token_expert_indices,
+        num_tokens,
         E=experts,
         K=top_k,
-        M=num_tokens,
         BLOCK_E=experts,
         PACKED_HALF_KEY=(
             gating_output.dtype == torch.float16 and 1 <= num_tokens <= 16

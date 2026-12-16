@@ -347,15 +347,29 @@ def test_process_exit_releases_host_region_after_retirement_receipt(
         reader.close()
         writer.close()
 
-    steps = _steps(events)
-    expected = ["worker-released(nlink=0)", "reap"] if multiproc else []
-    assert steps[-3 - len(expected) :] == [
-        "step=dist-env-cleanup",
-        *expected,
-        "release",
-        "step=host-kv-release",
-    ]
-    assert steps.count("release") == 1
+    if multiproc:
+        # The executor stops before the receipt; the workers exit in the reap.
+        expected = [
+            "step=scheduler-shutdown",
+            "executor-stop",
+            "step=model-executor-shutdown",
+            "step=dist-env-cleanup",
+            "worker-released(nlink=0)",
+            "reap",
+            "release",
+            "step=host-kv-release",
+        ]
+    else:
+        # The in-process worker releases its mapping in the executor stop.
+        expected = [
+            "step=scheduler-shutdown",
+            "worker-released(nlink=0)",
+            "step=model-executor-shutdown",
+            "step=dist-env-cleanup",
+            "release",
+            "step=host-kv-release",
+        ]
+    assert _steps(events) == expected
     assert scheduler.host_region is None
     assert mapping.closed
 

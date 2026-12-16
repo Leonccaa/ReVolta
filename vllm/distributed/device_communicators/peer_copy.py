@@ -26,6 +26,11 @@ the slot of round ``k`` is free again by the time round ``k + 2`` writes it.
 
 A payload larger than the staging slot is sent in several rounds.
 
+With ``hmx8_min_bytes``, large float16 payloads of 2 or 4 ranks cross the
+link as H-MX8 packets (csrc/sm70_hmx8_ce_allreduce.cuh), about half the
+bytes, through the same rounds: a rank packs into its staging slot and
+unpacks a copy of its peer's. Those results are approximate.
+
 The CPU round trip makes this unsuitable for code that is captured into CUDA
 graphs. One communicator must be driven by one thread at a time.
 """
@@ -300,6 +305,8 @@ class PeerCopyCommunicator(DeviceCommunicatorBase):
         pairwise_min_bytes: int | None = None,
         concurrent_min_bytes: int | None = None,
         staging: str = "device",
+        hmx8_min_bytes: int | None = None,
+        hmx8_bits: int = 8,
     ) -> None:
         super().__init__(cpu_group, device, device_group, unique_name)
         world = self.world_size
@@ -326,6 +333,14 @@ class PeerCopyCommunicator(DeviceCommunicatorBase):
         self.concurrent_min_bytes = (
             -1 if concurrent_min_bytes is None else concurrent_min_bytes
         )
+        # From this size on (the whole tensor, as for the thresholds above),
+        # all-reduce, all-gather and reduce-scatter send float16 as H-MX8
+        # packets, in the pairwise rounds: lossy, and about half the bytes
+        # on the link. Native path, CUDA, 2 or 4 ranks, per-rank parts of
+        # whole 64-element blocks; other calls are exact as before. Negative:
+        # never.
+        self.hmx8_min_bytes = -1 if hmx8_min_bytes is None else hmx8_min_bytes
+        self.hmx8_bits = hmx8_bits
         # world - 2 copy streams for reading the peers at the same time; the
         # native path gets their handles. They only ever carry copies.
         self._side_streams = (
@@ -356,6 +371,17 @@ class PeerCopyCommunicator(DeviceCommunicatorBase):
         # thread then gives up the GIL once, not once per copy and per wait.
         # What follows in Python is the same protocol, and the reference.
         self.native = hasattr(torch.ops._C, "peer_copy_all_reduce")
+        # Host-mapped slots are read through the host, which the packed
+        # rounds do not do: they stay on the exact copies.
+        if self.hmx8_min_bytes >= 0 and not (
+            self.native and on_cuda and not self.host_staging
+        ):
+            logger.warning(
+                "Peer-copy H-MX8 packets need the native path on CUDA with device "
+                "staging; %s stays exact.",
+                unique_name or "group",
+            )
+            self.hmx8_min_bytes = -1
         self._semaphores = [
             ctypes.c_void_p(base + _SEMAPHORES_AT + rank * _SEMAPHORE_BYTES)
             for rank in range(world)
@@ -390,12 +416,15 @@ class PeerCopyCommunicator(DeviceCommunicatorBase):
             ]
         logger.info(
             "Peer-copy collectives enabled for %s (%d ranks, 2 x %d MiB %s staging "
-            "per rank, %s path).",
+            "per rank, %s path, H-MX8 packets %s).",
             unique_name or "group",
             world,
             self.capacity >> 20,
             "host" if self.host_staging else "device",
             "native" if self.native else "Python",
+            f"from {self.hmx8_min_bytes} bytes, {self.hmx8_bits} bits"
+            if self.hmx8_min_bytes >= 0
+            else "off",
         )
 
     def _register_host_staging(self) -> list[torch.Tensor]:
@@ -886,6 +915,8 @@ class PeerCopyCommunicator(DeviceCommunicatorBase):
                 self.one_step_bytes,
                 self.pairwise_min_bytes,
                 self.concurrent_min_bytes,
+                self.hmx8_min_bytes,
+                self.hmx8_bits,
                 self._staging,
                 self._side_stream_handles,
                 input_,
@@ -904,6 +935,8 @@ class PeerCopyCommunicator(DeviceCommunicatorBase):
                 self.one_step_bytes,
                 self.pairwise_min_bytes,
                 self.concurrent_min_bytes,
+                self.hmx8_min_bytes,
+                self.hmx8_bits,
                 self._staging,
                 self._side_stream_handles,
                 input_,
@@ -944,6 +977,8 @@ class PeerCopyCommunicator(DeviceCommunicatorBase):
                 torch.ops._C.peer_copy_all_gather,
                 self.pairwise_min_bytes,
                 self.concurrent_min_bytes,
+                self.hmx8_min_bytes,
+                self.hmx8_bits,
                 self._staging,
                 self._side_stream_handles,
                 input_,
@@ -969,6 +1004,8 @@ class PeerCopyCommunicator(DeviceCommunicatorBase):
                 torch.ops._C.peer_copy_all_gather_out,
                 self.pairwise_min_bytes,
                 self.concurrent_min_bytes,
+                self.hmx8_min_bytes,
+                self.hmx8_bits,
                 self._staging,
                 self._side_stream_handles,
                 input_,
@@ -1072,6 +1109,8 @@ class PeerCopyCommunicator(DeviceCommunicatorBase):
                 torch.ops._C.peer_copy_reduce_scatter,
                 self.pairwise_min_bytes,
                 self.concurrent_min_bytes,
+                self.hmx8_min_bytes,
+                self.hmx8_bits,
                 self._staging,
                 self._side_stream_handles,
                 input_,
@@ -1105,6 +1144,8 @@ class PeerCopyCommunicator(DeviceCommunicatorBase):
                 torch.ops._C.peer_copy_reduce_scatter_out,
                 self.pairwise_min_bytes,
                 self.concurrent_min_bytes,
+                self.hmx8_min_bytes,
+                self.hmx8_bits,
                 self._staging,
                 self._side_stream_handles,
                 input_,

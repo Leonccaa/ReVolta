@@ -22,7 +22,8 @@ int64_t sm70_hmx8_ce_buffer_size() {
 }
 
 fptr_t init_sm70_hmx8_ce(const std::vector<int64_t>& fake_ipc_ptrs,
-                         int64_t rank, const std::vector<int64_t>& pix_order) {
+                         int64_t rank, const std::vector<int64_t>& pix_order,
+                         int64_t bits) {
 #if defined(USE_ROCM)
   TORCH_CHECK(false, "SM70 H-MX8-CE all-reduce is unavailable on ROCm");
 #else
@@ -37,7 +38,7 @@ fptr_t init_sm70_hmx8_ce(const std::vector<int64_t>& fake_ipc_ptrs,
     order.push_back(static_cast<int>(r));
   }
   auto* comm = new vllm::sm70_hmx8_ce::Sm70Hmx8CeAllreduce(
-      ptrs, static_cast<int>(rank), order);
+      ptrs, static_cast<int>(rank), order, static_cast<int>(bits));
   return reinterpret_cast<fptr_t>(comm);
 #endif
 }
@@ -69,6 +70,65 @@ void sm70_hmx8_ce_all_reduce(fptr_t handle, torch::Tensor& inp,
   auto* comm =
       reinterpret_cast<vllm::sm70_hmx8_ce::Sm70Hmx8CeAllreduce*>(handle);
   comm->all_reduce_fp16(stream, reinterpret_cast<const half*>(inp.data_ptr()),
+                        reinterpret_cast<half*>(out.data_ptr()),
+                        static_cast<size_t>(inp.numel()));
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
+#endif
+}
+
+#if !defined(USE_ROCM)
+namespace {
+
+// Shared checks of the reduce-scatter and all-gather entry points. `whole`
+// holds world_size parts of `part`'s size, one per rank, one after another.
+vllm::sm70_hmx8_ce::Sm70Hmx8CeAllreduce* check_sm70_hmx8_ce_parts(
+    fptr_t handle, const torch::Tensor& whole, const torch::Tensor& part) {
+  TORCH_CHECK(handle != 0, "Invalid SM70 H-MX8-CE handle");
+  auto* comm =
+      reinterpret_cast<vllm::sm70_hmx8_ce::Sm70Hmx8CeAllreduce*>(handle);
+  TORCH_CHECK(whole.scalar_type() == at::ScalarType::Half &&
+                  part.scalar_type() == at::ScalarType::Half,
+              "SM70 H-MX8-CE supports float16 only");
+  TORCH_CHECK(whole.is_contiguous() && part.is_contiguous(),
+              "SM70 H-MX8-CE requires contiguous tensors");
+  TORCH_CHECK(whole.numel() == part.numel() * comm->world_size_,
+              "SM70 H-MX8-CE needs one equal part per rank");
+  TORCH_CHECK(part.numel() % vllm::sm70_hmx8_ce::kBlockElems == 0,
+              "SM70 H-MX8-CE requires each rank's part divisible by 64");
+  TORCH_CHECK(reinterpret_cast<uintptr_t>(whole.data_ptr()) % 4 == 0 &&
+                  reinterpret_cast<uintptr_t>(part.data_ptr()) % 4 == 0,
+              "SM70 H-MX8-CE requires 4-byte aligned FP16 pointers");
+  return comm;
+}
+
+}  // namespace
+#endif
+
+void sm70_hmx8_ce_reduce_scatter(fptr_t handle, torch::Tensor& inp,
+                                 torch::Tensor& out) {
+#if defined(USE_ROCM)
+  TORCH_CHECK(false, "SM70 H-MX8-CE reduce-scatter is unavailable on ROCm");
+#else
+  const at::cuda::OptionalCUDAGuard device_guard(device_of(inp));
+  auto stream = c10::cuda::getCurrentCUDAStream().stream();
+  auto* comm = check_sm70_hmx8_ce_parts(handle, inp, out);
+  comm->reduce_scatter_fp16(stream,
+                            reinterpret_cast<const half*>(inp.data_ptr()),
+                            reinterpret_cast<half*>(out.data_ptr()),
+                            static_cast<size_t>(out.numel()));
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
+#endif
+}
+
+void sm70_hmx8_ce_all_gather(fptr_t handle, torch::Tensor& inp,
+                             torch::Tensor& out) {
+#if defined(USE_ROCM)
+  TORCH_CHECK(false, "SM70 H-MX8-CE all-gather is unavailable on ROCm");
+#else
+  const at::cuda::OptionalCUDAGuard device_guard(device_of(inp));
+  auto stream = c10::cuda::getCurrentCUDAStream().stream();
+  auto* comm = check_sm70_hmx8_ce_parts(handle, out, inp);
+  comm->all_gather_fp16(stream, reinterpret_cast<const half*>(inp.data_ptr()),
                         reinterpret_cast<half*>(out.data_ptr()),
                         static_cast<size_t>(inp.numel()));
   C10_CUDA_KERNEL_LAUNCH_CHECK();

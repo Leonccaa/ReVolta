@@ -95,8 +95,10 @@ def _peer_release_rank(rank, port, results, release):
     results.put((rank, times))
 
 
-def _store_rank(rank, port, stuck, results, release):
+def _store_rank(rank, port, stuck, teardown_s, results, release):
     import torch.distributed as dist
+    from torch.distributed import DistNetworkError
+    from torch.distributed.distributed_c10d import _world
 
     from vllm.distributed import shutdown
 
@@ -105,12 +107,22 @@ def _store_rank(rank, port, stuck, results, release):
         dist.new_group([0, 1], backend="gloo"),
         dist.new_group([2, 3], backend="gloo"),
     ]
-    shutdown.PEER_RELEASE_WAIT_S = 5.0 if stuck is None else TIMEOUT_S
+    shutdown.PEER_RELEASE_WAIT_S = (
+        5.0 if stuck is None and not teardown_s else TIMEOUT_S
+    )
     if rank == stuck:
-        # Stuck elsewhere until rank 0 gave up and exited.
+        # Stuck elsewhere until rank 0 gave up and exited: wait until the
+        # store it hosted is gone.
         release.wait(30)
-        time.sleep(1.0)
-    elif rank >= 2 and stuck is None:
+        store = _world.pg_map[dist.group.WORLD][1]
+        deadline = time.monotonic() + 30
+        while time.monotonic() < deadline:
+            try:
+                store.check(["peer_release_done/0"])
+            except DistNetworkError:
+                break
+            time.sleep(0.05)
+    elif rank >= 2 and stuck is None and not teardown_s:
         # The second pair releases after rank 0 is done with its own pair.
         time.sleep(0.5)
     errors = []
@@ -118,13 +130,20 @@ def _store_rank(rank, port, stuck, results, release):
         lambda: shutdown.wait_for_peer_release(
             pairs[rank // 2], "dcp", [[0, 1], [2, 3]][rank // 2]
         ),
+        shutdown.mark_peer_release_done,
+        # The rest of a rank's teardown (torch groups), slow on ranks 1-3.
+        lambda: time.sleep(teardown_s if rank else 0),
         shutdown.release_peer_store,
     ):
         try:
             action()
         except Exception as e:
-            errors.append(f"{type(e).__name__}: {e}")
-    results.put((rank, errors))
+            cause = e.__cause__
+            errors.append(
+                f"{type(e).__name__}: {e}"
+                + (f" <- {type(cause).__name__}" if cause is not None else "")
+            )
+    results.put((rank, errors, shutdown._peer_release_used))
 
 
 def _run(target, world, extra, collect, release_after=None):
@@ -189,24 +208,35 @@ def test_later_peer_releases_only_check_after_a_timeout():
 def test_rank_0_keeps_the_store_until_every_pair_released():
     # Rank 0 hosts the store; ranks 2 and 3 still meet after rank 0 finished
     # its own pair.
-    reports = _run(_store_rank, 4, (None,), 4)
-    assert reports == {rank: ([],) for rank in range(4)}
+    reports = _run(_store_rank, 4, (None, 0), 4)
+    assert reports == {rank: ([], False) for rank in range(4)}
+
+
+def test_rank_0_does_not_wait_for_teardown_after_the_last_meeting():
+    # Every meeting succeeds; the other ranks' later teardown outlasts the
+    # wait. They told rank 0 after their last meeting, so it reports nothing.
+    reports = _run(_store_rank, 4, (None, 2 * TIMEOUT_S), 4)
+    assert reports == {rank: ([], False) for rank in range(4)}
 
 
 def test_a_rank_released_after_rank_0_exited_keeps_its_memory():
-    reports = _run(_store_rank, 4, (2,), 4, release_after=0)
-    (errors,) = reports[0]
+    reports = _run(_store_rank, 4, (2, 0), 4, release_after=0)
+    errors, _ = reports[0]
     assert len(errors) == 1 and errors[0].startswith("RuntimeError: Global ranks [")
     assert "2" in errors[0].split("[")[1].split("]")[0]
-    assert reports[1] == ([],)
-    (errors,) = reports[3]
+    assert reports[1] == ([], False)
+    errors, _ = reports[3]
     assert errors == [
         "RuntimeError: dcp ranks [0] (global [2]) did not finish unmapping within "
         "1 s; this rank keeps its peer-mapped memory until exit"
     ]
-    (errors,) = reports[2]
-    assert len(errors) == 1 and errors[0].startswith("RuntimeError: ")
-    assert "keeps its peer-mapped memory until exit" in errors[0]
+    # Rank 2 meets only after rank 0 exited: the store is gone.
+    errors, _ = reports[2]
+    assert errors == [
+        "RuntimeError: dcp: lost the store hosted by global rank 0 (rank 0 may "
+        "have exited); this rank keeps its peer-mapped memory until exit "
+        "<- DistNetworkError"
+    ]
 
 
 def test_lane_setup_waits_for_the_timeout_of_the_config_given_to_create(

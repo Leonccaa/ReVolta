@@ -86,10 +86,11 @@ def test_worker_releases_cached_graphs_before_all_groups(monkeypatch, wrappers, 
     )
     worker.worker = SimpleNamespace(shutdown=lambda: order.append("runner.retired"))
     worker.shutdown()
+    # Model groups: every custom communicator, then the torch groups.
     expected = ["rpc", "response", "runner.retired"]
-    expected += [
-        name + suffix for name in names for suffix in (".custom", ".nccl", ".gloo")
-    ]
+    expected += [name + ".custom" for name in names[:-1]]
+    expected += [name + suffix for name in names[:-1] for suffix in (".nccl", ".gloo")]
+    expected += ["world.custom", "world.nccl", "world.gloo"]
     assert order == expected + ["default"]
     assert not cached_wrapper.concrete_cudagraph_entries
     assert not cached_wrapper.semantic_variant_graph_pools
@@ -143,8 +144,8 @@ def test_real_tp4_dcp2_initialization_has_the_same_teardown_order(monkeypatch, r
         "ep": [[0, 1, 2, 3]],
     }
     ps.destroy_model_parallel()
-    assert order == [
-        name + suffix for name in names[:-1] for suffix in (".custom", ".nccl", ".gloo")
+    assert order == [name + ".custom" for name in names[:-1]] + [
+        name + suffix for name in names[:-1] for suffix in (".nccl", ".gloo")
     ]
 
 
@@ -434,7 +435,7 @@ def test_pynccl_abort_error_and_retry_are_not_success(monkeypatch):
 def test_cleanup_errors_do_not_skip_later_groups_or_world(monkeypatch, wrappers):
     order: list[str] = []
 
-    def fail():
+    def fail(**parts):
         order.append("tp.failed")
         raise RuntimeError("injected close failure")
 
@@ -470,11 +471,9 @@ def test_partial_group_inventory_cleanup(monkeypatch, present):
         ps.torch.distributed, "destroy_process_group", lambda pg: order.append(pg.label)
     )
     ps.destroy_model_parallel()
-    assert order == [
-        n.lower() + suffix
-        for n in ("TP", "DCP", "EP")
-        if n in present
-        for suffix in (".custom", ".nccl", ".gloo")
+    present = [n.lower() for n in ("TP", "DCP", "EP") if n in present]
+    assert order == [n + ".custom" for n in present] + [
+        n + suffix for n in present for suffix in (".nccl", ".gloo")
     ]
 
 

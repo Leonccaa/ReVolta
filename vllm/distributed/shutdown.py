@@ -2,7 +2,6 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Observable, exception-isolated cleanup stages."""
 
-import contextlib
 import time
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
@@ -13,8 +12,9 @@ logger = init_logger(__name__)
 
 
 # How long a rank waits for the others before it frees memory they mapped.
-# Short, so the ranks that got there leave within the executor's shutdown
-# budget (30 s by default) even if one rank never comes.
+# Short, so the ranks that got there can leave within a shutdown budget of
+# tens of seconds (--shutdown-timeout; the CLI default is 0) even if one rank
+# never comes.
 PEER_RELEASE_WAIT_S = 10.0
 _peer_release_used = False
 _peer_release_timed_out = False
@@ -39,13 +39,12 @@ def wait_for_peer_release(group, label: str, ranks: list[int]) -> None:
         missing = wait_for_ranks(
             group, "peer_release", 0.001 if checked_only else PEER_RELEASE_WAIT_S
         )
-    except DistNetworkError:
+    except DistNetworkError as error:
         _peer_release_timed_out = True
         raise RuntimeError(
-            f"{label}: the store host (global rank 0) has already exited after "
-            "giving up on this rank; this rank keeps its peer-mapped memory "
-            "until exit"
-        ) from None
+            f"{label}: lost the store hosted by global rank 0 (rank 0 may have "
+            "exited); this rank keeps its peer-mapped memory until exit"
+        ) from error
     if not missing:
         return
     _peer_release_timed_out = True
@@ -60,33 +59,50 @@ def wait_for_peer_release(group, label: str, ranks: list[int]) -> None:
     )
 
 
+def mark_peer_release_done() -> None:
+    """Tell global rank 0 that this rank is done with its store.
+
+    Global rank 0 hosts the c10d store the peer-release meetings use. Call
+    once this rank's last meeting is over, before the slower teardown of its
+    process groups. A no-op on rank 0 and in a process that held no meeting.
+    """
+    import torch.distributed as dist
+    from torch.distributed import DistNetworkError
+    from torch.distributed.distributed_c10d import _world
+
+    if not _peer_release_used or not dist.is_initialized() or dist.get_rank() == 0:
+        return
+    store = _world.pg_map[dist.group.WORLD][1]
+    try:
+        store.set(f"peer_release_done/{dist.get_rank()}", b"1")
+    except DistNetworkError as error:
+        # Rank 0 gave up on this rank and exited; nothing left to tell.
+        logger.warning("Could not tell global rank 0 the store is done: %s", error)
+
+
 def release_peer_store() -> None:
     """Keep the store alive until every rank is done with it.
 
-    Global rank 0 hosts the c10d store the peer-release meetings use, and a
-    rank can still be meeting another group when rank 0 is done with its own
-    groups. Call after the last meeting, before destroying the default group:
-    the other ranks report that they are done, and rank 0 waits for them as
-    long as a meeting would. A no-op in a process that held no meeting.
+    A rank can still be meeting another group when global rank 0 is done with
+    its own groups. Call before destroying the default group: rank 0 waits for
+    every other rank's mark_peer_release_done as long as a meeting would. Every
+    rank then forgets its meetings. A no-op in a process that held no meeting.
     """
+    global _peer_release_used, _peer_release_timed_out
     if not _peer_release_used:
         return
     from datetime import timedelta
 
     import torch.distributed as dist
-    from torch.distributed import DistNetworkError, DistStoreError
+    from torch.distributed import DistStoreError
     from torch.distributed.distributed_c10d import _world
 
-    group = dist.group.WORLD
-    store = _world.pg_map[group][1]
-    rank = group.rank()
-    keys = [f"peer_release_done/{r}" for r in range(1, group.size())]
-    if rank:
-        # Rank 0 gone: it gave up on this rank and the store with it.
-        with contextlib.suppress(DistNetworkError):
-            store.set(keys[rank - 1], b"1")
-        return
     timeout = 0.001 if _peer_release_timed_out else PEER_RELEASE_WAIT_S
+    _peer_release_used = _peer_release_timed_out = False
+    if dist.get_rank():
+        return
+    store = _world.pg_map[dist.group.WORLD][1]
+    keys = [f"peer_release_done/{r}" for r in range(1, dist.get_world_size())]
     try:
         store.wait(keys, timedelta(seconds=timeout))
     except DistStoreError:

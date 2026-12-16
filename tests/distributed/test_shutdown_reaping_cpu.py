@@ -601,8 +601,13 @@ def test_worker_five_second_cleanup_retires_without_term():
         assert events.poll(1)
         names = ("TP", "DCP", "PCP", "PP", "DP", "EP", "EPLB", "WORLD")
         assert events.recv() == ["response", "runner"] + [
-            name + suffix for name in names for suffix in (".custom", ".device", ".cpu")
-        ] + ["default"]
+            name + ".custom" for name in names[:-1]
+        ] + [name + suffix for name in names[:-1] for suffix in (".device", ".cpu")] + [
+            "WORLD.custom",
+            "WORLD.device",
+            "WORLD.cpu",
+            "default",
+        ]
         release.set()
         proc.join(3)
         assert proc.exitcode == 0

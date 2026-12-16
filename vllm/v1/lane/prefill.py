@@ -129,21 +129,16 @@ GRAPH_POOL_MARGIN = 1.1
 LANE_SETUP_WAIT_S = 300.0
 
 
-def _setup_wait_s(vllm_config: VllmConfig) -> float:
-    """How long a lane agreement waits: --cpu-distributed-timeout-seconds,
-    else LANE_SETUP_WAIT_S."""
-    configured = vllm_config.parallel_config.cpu_distributed_timeout_seconds
-    return LANE_SETUP_WAIT_S if configured is None else float(configured)
-
-
 def _wait_for_ranks(group, vllm_config: VllmConfig) -> None:
     """Fail start-up on every rank if one has not reached the same lane
     agreement in time: a rank that failed earlier (e.g. in memory profiling)
     never comes, and Gloo alone would wait for it for its group timeout (30
-    minutes by default)."""
+    minutes by default). The wait is --cpu-distributed-timeout-seconds, else
+    LANE_SETUP_WAIT_S."""
     from vllm.distributed.utils import wait_for_ranks
 
-    timeout_s = _setup_wait_s(vllm_config)
+    configured = vllm_config.parallel_config.cpu_distributed_timeout_seconds
+    timeout_s = LANE_SETUP_WAIT_S if configured is None else float(configured)
     missing = wait_for_ranks(group.cpu_group, "prefill_lane_setup", timeout_s)
     if missing:
         raise RuntimeError(

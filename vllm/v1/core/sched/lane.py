@@ -211,6 +211,7 @@ class PrefillLaneScheduler:
         # (prefix_cache_retention_interval; set by the scheduler). The lane
         # keeps a state only at its end, so it ends a job at the first one.
         self.retention_interval: int | None = None
+        self.replay_boundaries: Callable[[Request, int], tuple[int, ...]] | None = None
         # Requests back from a prefill job the lane ended at a state boundary
         # and not yet admitted again: they may take the lane again from there.
         self.returned: set[str] = set()
@@ -279,13 +280,16 @@ class PrefillLaneScheduler:
         if request.sampling_params.prompt_logprobs is not None:
             return self._main_path(request, "prompt logprobs")
         if self.mamba_align:
-            # The normal path checkpoints the state at the shared prefix and
-            # at each retention interval; the lane only leaves the state at its
-            # end. The job ends at the first such boundary (not a block before
-            # it with a drafter: that is only for the prompt's end); the rest
-            # takes the lane again (returned).
+            # The lane only leaves state at a job's end. Stop at the first
+            # checkpoint the main path keeps, then admit the rest again.
             block_size = self.mamba_state_block_size
             stops = []
+            # A drafter group can rewind the prefix lookup even when
+            # use_eagle is false. Its page may be smaller than a state block.
+            if self.replay_boundaries is not None:
+                for boundary in self.replay_boundaries(request, block_size):
+                    if num_computed_tokens < boundary < end:
+                        stops.append((boundary, "replay boundary"))
             junction = request.shared_prefix_boundary // block_size * block_size
             if num_computed_tokens < junction < end:
                 stops.append((junction, "shared prefix boundary"))

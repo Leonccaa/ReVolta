@@ -20,7 +20,9 @@ if TYPE_CHECKING:
     VLLM_SM70_DEBUG: set[str] = set()
     VLLM_SM70_E4M3_LONG_ATTENTION: str | None = None
     VLLM_SM70_HMX8_CE_ALLREDUCE: bool = False
+    VLLM_SM70_HMX8_CE_LANE: bool = True
     VLLM_SM70_HMX8_CE_MIN_BYTES: int = 512 * 1024
+    VLLM_SM70_HMX8_CE_SCATTER: bool = True
     VLLM_CPU_CI_ENV: str | None = None
     VLLM_CPU_SIM_MULTI_NUMA: str | None = None
     VLLM_CUTLASS_SRC_DIR: str | None = None
@@ -7789,6 +7791,23 @@ environment_variables: dict[str, Callable[[], Any]] = {
         acceleration_paths=("SM70 collectives",),
         user_visible=False,
     ),
+    "VLLM_SM70_HMX8_CE_LANE": env_var(
+        lambda: bool(int(os.getenv("VLLM_SM70_HMX8_CE_LANE", "1"))),
+        description=(
+            "Send the prefill lane's large FP16 peer-copy collectives as SM70 "
+            "H-MX8-CE packets as well (set 0 to keep the lane's collectives "
+            "exact)."
+        ),
+        category="experimental",
+        declared_default="True",
+        effective_default="True",
+        automatic_conditions=(
+            "Active when SM70 H-MX8-CE is enabled (VLLM_SM70_HMX8_CE_ALLREDUCE=1) "
+            "and the lane's peer-copy collectives pair ranks up (PCIe).",
+        ),
+        acceleration_paths=("SM70 collectives",),
+        user_visible=False,
+    ),
     "VLLM_SM70_HMX8_CE_MIN_BYTES": env_var(
         lambda: int(os.getenv("VLLM_SM70_HMX8_CE_MIN_BYTES", str(512 * 1024))),
         description=(
@@ -7799,6 +7818,22 @@ environment_variables: dict[str, Callable[[], Any]] = {
         declared_default="524288",
         effective_default="524288",
         automatic_conditions=(),
+        acceleration_paths=("SM70 collectives",),
+        user_visible=False,
+    ),
+    "VLLM_SM70_HMX8_CE_SCATTER": env_var(
+        lambda: bool(int(os.getenv("VLLM_SM70_HMX8_CE_SCATTER", "1"))),
+        description=(
+            "Route eager FP16 sequence-parallel reduce-scatter and all-gather "
+            "of the TP group through SM70 H-MX8-CE as well (set 0 to keep "
+            "them on NCCL and compress all-reduce only)."
+        ),
+        category="experimental",
+        declared_default="True",
+        effective_default="True",
+        automatic_conditions=(
+            "Active when SM70 H-MX8-CE is enabled (VLLM_SM70_HMX8_CE_ALLREDUCE=1).",
+        ),
         acceleration_paths=("SM70 collectives",),
         user_visible=False,
     ),
@@ -19559,7 +19594,9 @@ def compile_factors(speculative_config: Any = None) -> dict[str, object]:
         # Routes eager all-reduce payloads only; payloads issued during graph
         # capture keep the other backends, so no compiled graph changes.
         "VLLM_SM70_HMX8_CE_ALLREDUCE",
+        "VLLM_SM70_HMX8_CE_LANE",
         "VLLM_SM70_HMX8_CE_MIN_BYTES",
+        "VLLM_SM70_HMX8_CE_SCATTER",
         # Scheduler/KV planning only; never changes compiled code.
         "VLLM_SM70_HOST_KV_STATIC_HOT_POOL",
         # Runtime branches inside opaque QSA ops; no traced graph change.

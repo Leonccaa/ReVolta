@@ -29,6 +29,11 @@ def _init_gloo(rank: int, world_size: int, rendezvous: str) -> None:
     )
 
 
+def _sqnr_db(actual: torch.Tensor, exact: torch.Tensor) -> float:
+    noise = (actual.double() - exact).pow(2).sum().item()
+    return 10 * math.log10(exact.pow(2).sum().item() / noise)
+
+
 def _all_reduce_worker(rank: int, world_size: int, rendezvous: str) -> None:
     from vllm.distributed.device_communicators.sm70_hmx8_ce import (
         Sm70Hmx8CeCommunicator,
@@ -59,14 +64,41 @@ def _all_reduce_worker(rank: int, world_size: int, rendezvous: str) -> None:
                 assert torch.equal(
                     other.view(torch.int16), outputs[0].view(torch.int16)
                 ), f"ranks disagree on {numel} elements"
-            noise = (outputs[0].double() - exact).pow(2).sum().item()
-            sqnr = 10 * math.log10(exact.pow(2).sum().item() / noise)
+            sqnr = _sqnr_db(outputs[0], exact)
             assert sqnr >= _MIN_SQNR_DB, f"{sqnr:.1f} dB on {numel} elements"
 
-        assert not comm.should_use(x.float())
-        assert not comm.should_use(x[:-32])
-        comm.min_bytes = 2 * numel + 1
-        assert not comm.should_use(x)
+        # Sequence-parallel prefill: reduce-scatter, then all-gather of the
+        # result. The last shape is a full 8192-token chunk, which takes more
+        # than one round.
+        for rows in (32, 1024, 2048):
+            torch.manual_seed(7000 + rows + rank)
+            x = torch.randn(world_size * rows, 2560, device=device).mul_(0.1).half()
+            assert comm.should_use_reduce_scatter(x, 0)
+            inputs = [
+                torch.empty(x.shape, dtype=torch.float16) for _ in range(world_size)
+            ]
+            dist.all_gather(inputs, x.cpu())
+            exact = torch.stack(inputs).double().sum(0)
+
+            reduced = comm.reduce_scatter(x)
+            assert comm.should_use_all_gather(reduced, 0)
+            gathered = comm.all_gather(reduced)
+            torch.accelerator.synchronize()
+            own = exact[rank * rows : (rank + 1) * rows]
+            assert _sqnr_db(reduced.cpu(), own) >= _MIN_SQNR_DB
+            outputs = [torch.empty_like(inputs[0]) for _ in range(world_size)]
+            dist.all_gather(outputs, gathered.cpu())
+            for other in outputs[1:]:
+                assert torch.equal(
+                    other.view(torch.int16), outputs[0].view(torch.int16)
+                ), f"ranks disagree on {rows} gathered rows"
+            assert _sqnr_db(outputs[0], exact) >= _MIN_SQNR_DB
+
+        flat = x.flatten()
+        assert not comm.should_use(flat.float())
+        assert not comm.should_use(flat[:-32])
+        comm.min_bytes = 2 * flat.numel() + 1
+        assert not comm.should_use(flat)
         dist.barrier()
     finally:
         comm.unmap_peers()

@@ -48,8 +48,9 @@ MockTensor = jit.MockTensor
 assert triton is not None
 
 # Row counts that span the three specialization classes: equal to one,
-# divisible by 16 and neither.
-COUNTS = (1, 2, 3, 15, 16, 17, 33)
+# divisible by 16 and neither. 14 makes n + 2 (the union sentinel) a multiple
+# of 16.
+COUNTS = (1, 2, 3, 14, 15, 16, 17, 33)
 
 
 def _module(rel):
@@ -73,12 +74,12 @@ def baseline_kernel(rel, name):
     return namespace[name]
 
 
-def keys(kernel, build):
+def keys(kernel, build, counts=COUNTS):
     binder = jit.create_function_from_signature(
         inspect.signature(kernel.fn), kernel.params, BACKEND
     )
     found = set()
-    for count in COUNTS:
+    for count in counts:
         _, specialization, _ = binder(*build(count)[0], **build(count)[1])
         found.add(repr(specialization))
     return found
@@ -439,6 +440,14 @@ def test_row_count_does_not_change_the_specialization_key(target):
     candidate = getattr(_module(rel), name)
     found = keys(candidate, build)
     assert len(found) == 1, f"{name} still recompiles per row count: {found}"
+
+
+@pytest.mark.parametrize("name", ["union_tail", "union_selection"])
+def test_union_overflow_keys_match_the_first_mark(name):
+    # The first marking pass, with no row groups left (0), compiles the
+    # overflow modes that later passes run with the remaining row groups.
+    build = CURRENT_CASES[(MARKS, name)]
+    assert len(keys(getattr(_module(MARKS), name), build, (0, *COUNTS))) == 1
 
 
 @pytest.mark.parametrize("target", sorted(CASES))

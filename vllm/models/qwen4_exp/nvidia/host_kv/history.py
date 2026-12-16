@@ -80,9 +80,6 @@ logger = init_logger(__name__)
 # Row-group size of union windows and the masking of other windows' rows.
 # Module constants only so mutation tests can show the tests depend on them.
 _UNION_ROW_GROUP = 8
-# Launch signatures whose overflow modes are already compiled (see
-# ``_union_scan``); the kernel cache is per process.
-_UNION_MODES_COMPILED: set[tuple[object, ...]] = set()
 _MASK_OTHER_WINDOWS = True
 
 UNION_STAT_NAMES = (
@@ -766,6 +763,9 @@ class HostHistoryStore(_RunnerState):
             raise ValueError("CPU host history fixtures require TRITON_INTERPRET=1")
         self.shape, self.device, self.debug = shape, device, debug
         self.replica_debug: ReplicaWriteDebug | None = None
+        # (width, table stride, selection stride) of the marking passes whose
+        # union overflow modes are compiled (see _union_scan).
+        self.union_modes_compiled: set[tuple[int, int, int]] = set()
         # Long-context host KV decode fast path; read once per process, like
         # the interpreter gates around this store.
         self.decode_fast = envs.VLLM_SM70_HOST_DECODE_FAST
@@ -1285,6 +1285,7 @@ class HostHistoryRunnerView(_RunnerState):
         self.shape = replace(store.shape, max_write_rows=max_write_rows)
         self.device, self.debug = store.device, store.debug
         self.decode_fast = store.decode_fast
+        self.union_modes_compiled = store.union_modes_compiled
         self.host, self.host_device, self.hot = store.host, store.host_device, store.hot
         self.page_of, self.page_of_cpu = store.page_of, store.page_of_cpu
         self.ready = store.ready
@@ -2108,16 +2109,14 @@ class HostHistoryLayer:
             block_table.stride(0), width, s.kernel_block_tokens,
             store.max_misses, 128, *geometry,
         )  # fmt: skip
-        if mode == hk.UNION_MARK and store.device.type == "cuda" and rows:
+        if mode == hk.UNION_MARK and store.device.type == "cuda":
             # Only an overflowing union (many long requests) reaches the other
             # modes, which warmup never does. Compile them, without launching,
             # on the first marking pass: same arguments, so the same keys.
-            signature = (
-                store.device, store.debug, width, s.kernel_block_tokens,
-                store.max_misses, *geometry,
-            )  # fmt: skip
-            if signature not in _UNION_MODES_COMPILED:
-                _UNION_MODES_COMPILED.add(signature)
+            # The other specialized arguments are fixed per store.
+            signature = (width, block_table.stride(0), selection.stride(0))
+            if signature not in store.union_modes_compiled:
+                store.union_modes_compiled.add(signature)
                 for other in (hk.UNION_FIRST, hk.UNION_COUNT, hk.UNION_RESET):
                     hk.union_tail.warmup(
                         *tail_args, other, grid=(1,), debug=store.debug
@@ -2128,8 +2127,6 @@ class HostHistoryLayer:
                     )  # fmt: skip
         if tails:
             hk.union_tail[(seq_lens.shape[0],)](*tail_args, mode, debug=store.debug)
-        if rows == 0:
-            return
         hk.union_selection[(rows, triton.cdiv(width, 128))](
             *selection_args, mode, _UNION_ROW_GROUP, debug=store.debug
         )

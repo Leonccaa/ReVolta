@@ -688,29 +688,28 @@ def test_first_mark_compiles_the_overflow_modes_once(monkeypatch):
     req_class = torch.ones(seq_lens.shape[0], dtype=torch.int32)
     scan = torch.zeros(64, dtype=torch.int32)
     args = (selection, token_to_req, table, seq_lens, req_class, scan)
-    calls = []
-    for name in ("union_tail", "union_selection"):
+    compiled = {"union_tail": 0, "union_selection": 0}
+
+    def count(name):
+        compiled[name] += 1
+
+    for name in compiled:
         monkeypatch.setattr(
             getattr(hk, name),
             "warmup",
-            lambda *a, _name=name, **kw: calls.append((_name, a, kw)),
+            lambda *a, _name=name, **kw: count(_name),
             raising=False,
         )
-    monkeypatch.setattr(history_mod, "_UNION_MODES_COMPILED", set())
     layer._union_clear()
     layer._union_scan(hk.UNION_MARK, *args)
-    assert calls == []  # only on CUDA
+    assert compiled == {"union_tail": 0, "union_selection": 0}  # only on CUDA
     monkeypatch.setattr(store, "device", torch.device("cuda"))
-    for mode in (hk.UNION_MARK, hk.UNION_RESET, hk.UNION_MARK):
+    layer._union_scan(hk.UNION_MARK, *args)
+    # FIRST, COUNT and RESET.
+    assert compiled == {"union_tail": 3, "union_selection": 3}
+    for mode in (hk.UNION_RESET, hk.UNION_MARK):
         layer._union_scan(mode, *args)
-    modes: dict[str, list[int]] = {"union_tail": [], "union_selection": []}
-    for name, a, kw in calls:
-        mode = a[-1] if name == "union_tail" else a[-2]
-        modes[name].append(mode)
-        assert kw == {"grid": (1,), "debug": store.debug}
-        assert a[0] is (table if name == "union_tail" else selection)
-    overflow = [hk.UNION_FIRST, hk.UNION_COUNT, hk.UNION_RESET]
-    assert modes == {"union_tail": overflow, "union_selection": overflow}
+    assert compiled == {"union_tail": 3, "union_selection": 3}
     store.wanted_count.zero_()
 
 

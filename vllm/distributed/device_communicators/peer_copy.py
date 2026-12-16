@@ -11,9 +11,9 @@ device at once.
 Here the ranks meet on the CPU instead. Every collective is built from one
 primitive:
 
-1. publish: copy the payload into this rank's staging buffer, which every
+1. publish: write the payload into this rank's staging buffer, which every
    peer has mapped;
-2. confirm: once that copy has finished on this device, store the round
+2. confirm: once that write has finished on this device, store the round
    number in a host shared-memory page and sleep, on the CPU and without the
    GIL, until every rank has stored it;
 3. pull: read the slices this rank needs straight out of the peers' buffers.
@@ -187,9 +187,11 @@ def _reduce_scatter_into_new(
     # ``out`` here.
     parts = (input_ if in_place else input_.movedim(dim, 0)).contiguous()
     work = None
-    # Past world 2, the pairwise exchange keeps partial sums between rounds.
-    if world > 2 and PeerCopyCommunicator._pairwise(
-        comm, parts.numel() * parts.element_size()
+    # Four device ranks keep the partial sums in the second round's slot.
+    if (
+        world > 2
+        and not (world == 4 and comm._device_staging)
+        and PeerCopyCommunicator._pairwise(comm, parts.numel() * parts.element_size())
     ):
         work = torch.empty_like(parts, memory_format=torch.contiguous_format)
     if in_place:
@@ -342,8 +344,11 @@ class PeerCopyCommunicator(DeviceCommunicatorBase):
         self._registered = 0
 
         on_cuda = self.device.type == "cuda"
-        in_file = not on_cuda or self.host_staging
-        host_bytes = _HEADER_BYTES + (world * 2 * self.capacity if in_file else 0)
+        # Mapped host slots also appear as CUDA tensors to the native ops.
+        self._device_staging = on_cuda and not self.host_staging
+        host_bytes = _HEADER_BYTES + (
+            0 if self._device_staging else world * 2 * self.capacity
+        )
         self._shm = self._map_shared_file(host_bytes)
         # Per rank: its round counter, then its two agree_max() values. Last:
         # the abort flag.
@@ -609,6 +614,10 @@ class PeerCopyCommunicator(DeviceCommunicatorBase):
         offset = (self._round % 2) * self.capacity
         slot = self._slot(self.rank, offset, payload.numel(), payload.dtype)
         slot.view(payload.shape).copy_(payload)
+        self._finish_exchange(payload)
+        return offset
+
+    def _finish_exchange(self, payload: torch.Tensor) -> None:
         self._mark(payload)
         # Covers this publish and the pulls of the previous round.
         # They depend on this device only, so the wait needs no timeout.
@@ -617,7 +626,6 @@ class PeerCopyCommunicator(DeviceCommunicatorBase):
                 event.synchronize()
         self._pending.clear()
         self._confirm()
-        return offset
 
     def _pieces(self, numel: int, element_bytes: int) -> list[tuple[int, int]]:
         """Split ``numel`` elements into ranges that fit one slot."""
@@ -836,6 +844,30 @@ class PeerCopyCommunicator(DeviceCommunicatorBase):
                     ).view(count, hi - lo)
                 )
                 mine = source[keep::step, lo:hi]
+                if world == 4 and self._device_staging:
+                    # The first confirmation frees the opposite slot for both
+                    # rows of this parity. Publish their sums on the same stream.
+                    next_offset = self.capacity - offset
+                    n = hi - lo
+                    partial = self._slot(
+                        self.rank, next_offset, 2 * n, parts.dtype
+                    ).view(2, n)
+                    self._sum(
+                        partial, [theirs, mine] if self.rank & 1 else [mine, theirs]
+                    )
+                    self._round += 1
+                    self._finish_exchange(partial)
+
+                    row = self.rank >> 1
+                    mine = partial[row]
+                    theirs = self._slot(
+                        self.rank ^ 2,
+                        next_offset + row * n * parts.element_size(),
+                        n,
+                        parts.dtype,
+                    )
+                    self._sum(out[lo:hi], [theirs, mine] if row else [mine, theirs])
+                    break
                 if step >= world:
                     target = out[lo:hi].view(1, -1)
                 else:
@@ -1076,6 +1108,7 @@ class PeerCopyCommunicator(DeviceCommunicatorBase):
                 self._side_stream_handles,
                 input_,
                 dim,
+                self._device_staging,
             )
         moved = input_.movedim(dim, 0).contiguous()
         out = moved.new_empty((moved.shape[0] // world,) + moved.shape[1:])
@@ -1110,6 +1143,7 @@ class PeerCopyCommunicator(DeviceCommunicatorBase):
                 input_,
                 out,
                 work,
+                self._device_staging,
             )
             return
         self._reduce_scatter_rows(

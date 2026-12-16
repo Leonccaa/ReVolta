@@ -186,6 +186,20 @@ torch::Tensor slot(const Group& g, int64_t rank, int64_t offset, int64_t numel,
       .view(like.scalar_type());
 }
 
+// Both copied payloads and sums written directly into a slot must finish
+// locally before all ranks can confirm the round.
+void finish_exchange(const Group& g, int64_t round, Clock::time_point start) {
+  mark(g);
+  wait_local(g);
+  g.stats()->local_ns += ns_since(start);
+  {
+    // Counted also when the round times out or is aborted.
+    const AddElapsed peer{g.stats()->peer_ns};
+    confirm(g, round);
+  }
+  g.stats()->rounds += 1;
+}
+
 // Publish `payload` (at most one slot) and return the slot offset. On return
 // every rank's payload of this round is readable at that offset.
 int64_t exchange(const Group& g, const torch::Tensor& payload) {
@@ -202,15 +216,7 @@ int64_t exchange(const Group& g, const torch::Tensor& payload) {
   slot(g, g.rank, offset, payload.numel(), payload)
       .view(payload.sizes())
       .copy_(payload);
-  mark(g);
-  wait_local(g);
-  g.stats()->local_ns += ns_since(start);
-  {
-    // Counted also when the round times out or is aborted.
-    const AddElapsed peer{g.stats()->peer_ns};
-    confirm(g, round);
-  }
-  g.stats()->rounds += 1;
+  finish_exchange(g, round, start);
   return offset;
 }
 
@@ -591,7 +597,8 @@ void all_to_all(int64_t header, int64_t rank, double timeout_s,
 // others to rank r ^ d. The rounds and sums are those of reduce_pairwise, so
 // the result is bitwise this rank's share of the pairwise all-reduce.
 void reduce_scatter_pairwise(const Group& g, const torch::Tensor& parts,
-                             torch::Tensor out, torch::Tensor work) {
+                             torch::Tensor out, torch::Tensor work,
+                             bool device_staging) {
   const int64_t world = g.world();
   const int64_t itemsize = static_cast<int64_t>(parts.element_size());
   // Partial sums of the rounds before the last; the last writes `out`. The
@@ -612,6 +619,26 @@ void reduce_scatter_pairwise(const Group& g, const torch::Tensor& parts,
                   .view({count, hi - lo});
           torch::Tensor mine =
               source.slice(0, keep, world, step).narrow(1, lo, hi - lo);
+          if (world == 4 && device_staging) {
+            // All ranks finished pulling from the other slot before confirming
+            // this round. Publish both partial rows there on the same stream.
+            const auto start = Clock::now();
+            const int64_t next = g.capacity - offset;
+            const int64_t n = hi - lo;
+            auto partial = slot(g, g.rank, next, 2 * n, parts).view({2, n});
+            if (g.rank & 1) std::swap(mine, theirs);
+            at::add_out(partial, mine, theirs);
+            finish_exchange(g, load(g.seq() + g.rank) + 1, start);
+
+            // Rows are packed by parity. Bit 1 picks our row in both slots.
+            const int64_t row = g.rank >> 1;
+            mine = partial.select(0, row);
+            theirs = slot(g, g.rank ^ 2, next + row * n * itemsize, n, parts);
+            if (g.rank & 2) std::swap(mine, theirs);
+            auto result = out.narrow(0, lo, n);
+            at::add_out(result, mine, theirs);
+            return;
+          }
           torch::Tensor target;
           if (step >= world) {
             target = out.narrow(0, lo, hi - lo).view({1, hi - lo});
@@ -630,10 +657,11 @@ void reduce_scatter_pairwise(const Group& g, const torch::Tensor& parts,
 // Row p of `parts` (contiguous, `world` rows) is meant for rank p; `out`
 // (contiguous, one row long) gets the sum over ranks of this rank's row.
 void reduce_scatter_rows(const Group& g, const torch::Tensor& parts,
-                         torch::Tensor out, torch::Tensor work = {}) {
+                         torch::Tensor out, bool device_staging,
+                         torch::Tensor work = {}) {
   out = out.view({-1});
   if (g.pairwise(parts.numel() * static_cast<int64_t>(parts.element_size()))) {
-    reduce_scatter_pairwise(g, parts, out, work);
+    reduce_scatter_pairwise(g, parts, out, work, device_staging);
   } else {
     exchange_parts(
         g, parts,
@@ -651,7 +679,8 @@ torch::Tensor reduce_scatter(int64_t header, int64_t rank, double timeout_s,
                              int64_t concurrent_min_bytes,
                              std::vector<torch::Tensor> staging,
                              std::vector<int64_t> side_streams,
-                             torch::Tensor input, int64_t dim) {
+                             torch::Tensor input, int64_t dim,
+                             bool device_staging) {
   const Group g{reinterpret_cast<char*>(header),
                 rank,
                 timeout_s,
@@ -667,7 +696,7 @@ torch::Tensor reduce_scatter(int64_t header, int64_t rank, double timeout_s,
   std::vector<int64_t> shape = moved.sizes().vec();
   shape[0] /= world;
   torch::Tensor out = at::empty(shape, moved.options());
-  reduce_scatter_rows(g, moved.view({world, -1}), out);
+  reduce_scatter_rows(g, moved.view({world, -1}), out, device_staging);
   return out.movedim(0, dim).contiguous();
 }
 
@@ -680,7 +709,8 @@ void reduce_scatter_out(int64_t header, int64_t rank, double timeout_s,
                         int64_t concurrent_min_bytes,
                         std::vector<torch::Tensor> staging,
                         std::vector<int64_t> side_streams, torch::Tensor input,
-                        torch::Tensor out, std::optional<torch::Tensor> work) {
+                        torch::Tensor out, std::optional<torch::Tensor> work,
+                        bool device_staging) {
   const Group g{reinterpret_cast<char*>(header),
                 rank,
                 timeout_s,
@@ -699,7 +729,7 @@ void reduce_scatter_out(int64_t header, int64_t rank, double timeout_s,
     check_out(input, *work, input.numel());
     rows = work->view({world, -1});
   }
-  reduce_scatter_rows(g, parts, out, rows);
+  reduce_scatter_rows(g, parts, out, device_staging, rows);
 }
 
 // Wait for this rank's queued work on staging memory and drop its event.
@@ -748,13 +778,13 @@ TORCH_LIBRARY_FRAGMENT(_C, m) {
       "peer_copy_reduce_scatter(int header, int rank, float timeout_s, "
       "int capacity, int pairwise_min_bytes, int concurrent_min_bytes, "
       "Tensor[] staging, int[] side_streams, Tensor input, "
-      "int dim) -> Tensor",
+      "int dim, bool device_staging=False) -> Tensor",
       &reduce_scatter);
   m.def(
       "peer_copy_reduce_scatter_out(int header, int rank, float timeout_s, "
       "int capacity, int pairwise_min_bytes, int concurrent_min_bytes, "
       "Tensor[] staging, int[] side_streams, Tensor input, "
-      "Tensor(a!) out, Tensor(b!)? work=None) -> ()",
+      "Tensor(a!) out, Tensor(b!)? work=None, bool device_staging=False) -> ()",
       &reduce_scatter_out);
   m.def("peer_copy_close(int header, int rank) -> ()", &close_group);
 }

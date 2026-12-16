@@ -202,7 +202,10 @@ def test_peer_copy_collectives_take_tickets(monkeypatch, fake_cuda):
     assert lp.current_baton(comm) is None
 
 
-@pytest.mark.parametrize("world, pairwise", [(2, True), (4, True), (4, False)])
+@pytest.mark.parametrize(
+    "world, pairwise, device_staging",
+    [(2, True, True), (4, True, True), (4, True, False), (4, False, True)],
+)
 @pytest.mark.parametrize("method", ["all_gather", "reduce_scatter"])
 @pytest.mark.parametrize(
     "shape, dim",
@@ -218,13 +221,12 @@ def test_peer_copy_collectives_take_tickets(monkeypatch, fake_cuda):
     ],
 )
 def test_a_pipelined_collective_into_a_new_output_matches_the_method(
-    monkeypatch, fake_cuda, world, pairwise, method, shape, dim
+    monkeypatch, fake_cuda, world, pairwise, device_staging, method, shape, dim
 ):
     # _INTO_NEW: in a pipelined job, all_gather and reduce_scatter write into
     # an output allocated first, with the method's shape and values and plain
     # contiguous strides. What runs on the comm stream gets contiguous rows
-    # and, for a pairwise reduce-scatter past world 2, its scratch: nothing
-    # is allocated there. Rank r holds the input + r.
+    # and any required scratch. Rank r holds the input + r.
     from vllm.distributed.device_communicators.peer_copy import PeerCopyCommunicator
 
     def gather_rows(input_, out):
@@ -246,6 +248,7 @@ def test_a_pipelined_collective_into_a_new_output_matches_the_method(
         world_size=world,
         rank=0,
         pairwise_min_bytes=0 if pairwise else -1,
+        _device_staging=device_staging,
         _gather_rows=gather_rows,
         _reduce_scatter_rows=reduce_scatter_rows,
         _writes_in_place=PeerCopyCommunicator._writes_in_place,
@@ -286,9 +289,11 @@ def test_a_pipelined_collective_into_a_new_output_matches_the_method(
     finally:
         lp.set_baton(None)
     if method == "reduce_scatter":
-        # The pairwise exchange's partial sums, which world 2 does not keep.
+        # Only the four-rank host case here needs separate partial sums.
         assert len(works) == 1
-        assert (works[0] is not None) == (world > 2 and pairwise)
+        assert (works[0] is not None) == (
+            world == 4 and pairwise and not device_staging
+        )
         if works[0] is not None:
             # (The rows get a view of it.)
             ptr = works[0].data_ptr()

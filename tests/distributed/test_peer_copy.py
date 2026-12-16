@@ -207,6 +207,37 @@ def test_collectives_match_direct_computation(
     )
 
 
+def _packed_partial_worker(comm: PeerCopyCommunicator) -> None:
+    # Exercise the device slot layout on CPU shared memory. A 64-byte slot
+    # holds two rows of 8 floats, so the final piece has a different stride.
+    comm._device_staging = True
+    rank = comm.rank
+    inputs = [_payload(r, (4, 19), torch.float32) for r in range(4)]
+    expected = _expected_sum(comm, inputs)[rank]
+    work = torch.full_like(inputs[rank], float("nan"))
+    for start in (0, 1):
+        if start:
+            comm.agree_max(0)  # switch the starting slot
+        before = int(comm._seq[rank])
+        if start:
+            out = torch.empty_like(expected)
+            comm.reduce_scatter_out(inputs[rank], out, 0, work=work)
+            assert work.isnan().all()
+        else:
+            out = comm.reduce_scatter(inputs[rank], 0).view(-1)
+        assert torch.equal(out, expected)
+        assert comm._seq[rank] == before + 6
+        packed = comm._slot(rank, start * comm.capacity, 6, torch.float32)
+        lower = rank & 2
+        partial = inputs[lower] + inputs[lower + 1]
+        assert torch.equal(packed.view(2, 3), partial[rank & 1 :: 2, -3:])
+    comm.destroy()
+
+
+def test_pairwise_reduce_scatter_publishes_both_partial_rows():
+    _run(_packed_partial_worker, 4, capacity_bytes=64, pairwise_min_bytes=0)
+
+
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
 @pytest.mark.parametrize(
     ("one_step_bytes", "pairwise_min_bytes", "concurrent_min_bytes"),

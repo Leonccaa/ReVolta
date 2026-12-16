@@ -40,7 +40,7 @@ def revolta_profile_context(
     *,
     disable_custom_all_reduce: bool,
     serving: bool,
-    device_ids: tuple[int, ...] = (),
+    topology_mode: "InterconnectMode | None" = None,
     decode_context_parallel_size: int = 1,
 ) -> RevoltaProfileContext:
     import torch
@@ -60,10 +60,10 @@ def revolta_profile_context(
             and revolta_profile.has_qsa_capability(model_config)
             and getattr(model_config, "dtype", None) == torch.float16
         ),
-        interconnect_mode=revolta_profile.frontend_interconnect_mode(
+        interconnect_mode=topology_mode
+        or revolta_profile.frontend_interconnect_mode(
             tensor_parallel_size=tensor_parallel_size,
             disable_custom_all_reduce=disable_custom_all_reduce,
-            device_ids=device_ids,
         ),
         serving=serving,
         tensor_parallel_size=tensor_parallel_size,
@@ -147,6 +147,11 @@ class RevoltaModelProfile:
         return False
 
     @classmethod
+    def lane_graph_node_bytes(cls, model_config: Any) -> int:
+        """Estimated bytes outside the pool per full-tier graph node on V100."""
+        return 4900
+
+    @classmethod
     def prefill_lane_defaults(cls, ctx: RevoltaProfileContext) -> dict[str, Any]:
         """PrefillLaneConfig fields the profile fills when unset, by
         ctx.interconnect_mode (min_prompt_tokens, sm_tiers,
@@ -156,13 +161,25 @@ class RevoltaModelProfile:
         return {}
 
     @classmethod
+    def skinny_prefill_default(cls, vllm_config: "VllmConfig") -> bool:
+        return False
+
+    @classmethod
     def kernel_config_defaults(cls, vllm_config: "VllmConfig") -> dict[str, Any]:
         """Kernel config fields the profile fills when unset."""
         return {}
 
     @classmethod
+    def mtp_prefill_graph_token_sizes(
+        cls, vllm_config: "VllmConfig"
+    ) -> tuple[int, ...]:
+        """Token sizes added to the default MTP capture sizes so that steps
+        with prefill rows replay piecewise graphs; none by default."""
+        return ()
+
+    @classmethod
     def apply_late_defaults(
-        cls, vllm_config: "VllmConfig", device_ids: tuple[int, ...]
+        cls, vllm_config: "VllmConfig", topology_mode: "InterconnectMode | None"
     ) -> bool:
         """Once the KV connector is known; reports whether it applied."""
         return False

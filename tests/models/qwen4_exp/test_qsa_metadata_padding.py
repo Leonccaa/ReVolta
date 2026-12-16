@@ -207,7 +207,8 @@ def test_qsa_dummy_batch_suppresses_replicated_selector_writes(
         num_actual_tokens=4,
         num_reqs=1,
         max_query_len=4,
-        max_seq_len=11,
+        max_seq_len=16,
+        seq_lens_cpu_upper_bound=torch.tensor([11], dtype=torch.int32),
         query_start_loc=starts,
         query_start_loc_cpu=starts,
         seq_lens=torch.tensor([11], dtype=torch.int32),
@@ -218,6 +219,15 @@ def test_qsa_dummy_batch_suppresses_replicated_selector_writes(
     dummy = builder.build(0, replace(common, is_dummy_batch=True))
     assert normal_slots.tolist() == [23, -1, 24, -1]
     assert dummy.slot_mapping.tolist() == [-1, -1, -1, -1]
+    assert dummy.max_seq_len == 11
+
+    monkeypatch.setattr(qsa_cache, "in_lane", lambda: True)
+    assert builder.build(0, common).max_seq_len == 11
+    warmup = builder.build(0, replace(common, is_dummy_batch=True))
+    assert warmup.max_seq_len == 16
+    assert warmup.seq_lens is common.seq_lens
+    assert warmup.seq_lens_cpu_upper_bound is common.seq_lens_cpu_upper_bound
+    assert warmup.slot_mapping.tolist() == [-1, -1, -1, -1]
 
 
 @pytest.mark.parametrize("backend", ["torch", "triton"])
@@ -361,6 +371,52 @@ def _side_spec(block_size: int):
         compress_ratio=4,
         dcp_sharded=False,
     )
+
+
+def test_qsa_lane_raw_bound_keeps_prefix_and_compressed_dummy_keeps_service_limit(
+    monkeypatch,
+):
+    monkeypatch.setattr(qsa_cache, "in_lane", lambda: True)
+    monkeypatch.setattr(torch_utils, "PIN_MEMORY", False)
+    starts = torch.tensor([0, 16], dtype=torch.int32)
+    common = CommonAttentionMetadata(
+        num_actual_tokens=16,
+        num_reqs=1,
+        max_query_len=16,
+        max_seq_len=131072,
+        query_start_loc=starts,
+        query_start_loc_cpu=starts,
+        seq_lens=torch.tensor([32768], dtype=torch.int32),
+        seq_lens_cpu_upper_bound=torch.tensor([32768], dtype=torch.int32),
+        slot_mapping=torch.arange(32752, 32768, dtype=torch.int64),
+        block_table_tensor=torch.arange(2048, dtype=torch.int32).unsqueeze(0),
+    )
+    config = SimpleNamespace(
+        parallel_config=SimpleNamespace(decode_context_parallel_size=1),
+        scheduler_config=SimpleNamespace(max_num_batched_tokens=16, max_num_seqs=1),
+    )
+    spec = replace(_side_spec(16), compress_ratio=1)
+    builder = qsa_cache.QSAMetadataBuilder(spec, ["raw"], config, starts.device, 2048)
+    real = builder.build(0, common)
+    assert real.max_seq_len == 32768
+    assert real.logical_positions.tolist() == list(range(32752, 32768))
+
+    selector = qsa_cache.QSAMetadataBuilder(
+        _side_spec(16), ["compressed"], config, starts.device, 2048
+    )
+    dummy_lengths = torch.tensor([16], dtype=torch.int32)
+    dummy = selector.build(
+        0,
+        replace(
+            common,
+            is_dummy_batch=True,
+            seq_lens=dummy_lengths,
+            seq_lens_cpu_upper_bound=dummy_lengths,
+        ),
+    )
+    assert dummy.max_seq_len == 131072
+    assert dummy.seq_lens.tolist() == [16]
+    assert dummy.slot_mapping.tolist() == [-1] * 16
 
 
 def _dcp2_selector_builder(buffer_width: int) -> qsa_cache.QSAMetadataBuilder:

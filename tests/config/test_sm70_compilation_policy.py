@@ -99,9 +99,10 @@ def policy_module():
         "_should_disable_legacy_sm70_graph_profiler",
         "_sm70_tight_vram",
     }
+    qsa = ast.parse((ROOT / "vllm/revolta_profiles/qwen_qsa.py").read_text())
     helpers = [
         node
-        for node in tree.body
+        for node in (*tree.body, *qsa.body)
         if (isinstance(node, ast.FunctionDef) and node.name in helper_names)
         or (
             isinstance(node, ast.Assign)

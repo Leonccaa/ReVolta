@@ -86,10 +86,11 @@ def test_worker_releases_cached_graphs_before_all_groups(monkeypatch, wrappers, 
     )
     worker.worker = SimpleNamespace(shutdown=lambda: order.append("runner.retired"))
     worker.shutdown()
+    # Model groups: every custom communicator, then the torch groups.
     expected = ["rpc", "response", "runner.retired"]
-    expected += [
-        name + suffix for name in names for suffix in (".custom", ".nccl", ".gloo")
-    ]
+    expected += [name + ".custom" for name in names[:-1]]
+    expected += [name + suffix for name in names[:-1] for suffix in (".nccl", ".gloo")]
+    expected += ["world.custom", "world.nccl", "world.gloo"]
     assert order == expected + ["default"]
     assert not cached_wrapper.concrete_cudagraph_entries
     assert not cached_wrapper.semantic_variant_graph_pools
@@ -143,8 +144,8 @@ def test_real_tp4_dcp2_initialization_has_the_same_teardown_order(monkeypatch, r
         "ep": [[0, 1, 2, 3]],
     }
     ps.destroy_model_parallel()
-    assert order == [
-        name + suffix for name in names[:-1] for suffix in (".custom", ".nccl", ".gloo")
+    assert order == [name + ".custom" for name in names[:-1]] + [
+        name + suffix for name in names[:-1] for suffix in (".nccl", ".gloo")
     ]
 
 
@@ -434,7 +435,7 @@ def test_pynccl_abort_error_and_retry_are_not_success(monkeypatch):
 def test_cleanup_errors_do_not_skip_later_groups_or_world(monkeypatch, wrappers):
     order: list[str] = []
 
-    def fail():
+    def fail(**parts):
         order.append("tp.failed")
         raise RuntimeError("injected close failure")
 
@@ -456,6 +457,37 @@ def test_cleanup_errors_do_not_skip_later_groups_or_world(monkeypatch, wrappers)
     assert order[0] == "tp.failed" and order[-1] == "default"
 
 
+def test_stateless_groups_release_in_both_phases(monkeypatch):
+    # Elastic EP makes DP, EP and EPLB stateless coordinators.
+    from vllm.distributed import stateless_coordinator as sc
+
+    order: list[str] = []
+    monkeypatch.setattr(
+        sc,
+        "stateless_destroy_torch_distributed_process_group",
+        lambda pg: order.append(pg.label),
+    )
+    monkeypatch.setattr(
+        ps.torch.distributed, "destroy_process_group", lambda pg: order.append(pg.label)
+    )
+    monkeypatch.setattr(ps, "context_isolated", lambda: False)
+    for name in ("TP", "DCP", "PCP", "PP", "DP", "EP", "EPLB"):
+        group = coordinator(name.lower(), order)
+        if name in ("DP", "EP"):
+            stateless = sc.StatelessGroupCoordinator.__new__(
+                sc.StatelessGroupCoordinator
+            )
+            stateless.__dict__.update(group.__dict__)
+            group = stateless
+        monkeypatch.setattr(ps, "_" + name, group)
+    ps.destroy_model_parallel()
+    names = ("tp", "dcp", "pcp", "pp", "dp", "ep", "eplb")
+    assert order == [n + ".custom" for n in names] + [
+        n + suffix for n in names for suffix in (".nccl", ".gloo")
+    ]
+    assert all(getattr(ps, "_" + n.upper()) is None for n in names)
+
+
 @pytest.mark.parametrize("present", [(), ("TP",), ("TP", "DCP"), ("EP",)])
 def test_partial_group_inventory_cleanup(monkeypatch, present):
     order: list[str] = []
@@ -470,11 +502,9 @@ def test_partial_group_inventory_cleanup(monkeypatch, present):
         ps.torch.distributed, "destroy_process_group", lambda pg: order.append(pg.label)
     )
     ps.destroy_model_parallel()
-    assert order == [
-        n.lower() + suffix
-        for n in ("TP", "DCP", "EP")
-        if n in present
-        for suffix in (".custom", ".nccl", ".gloo")
+    present = [n.lower() for n in ("TP", "DCP", "EP") if n in present]
+    assert order == [n + ".custom" for n in present] + [
+        n + suffix for n in present for suffix in (".nccl", ".gloo")
     ]
 
 
@@ -718,15 +748,15 @@ def test_peer_banks_are_freed_after_every_rank_unmaps(monkeypatch):
         pynccl_comm=SimpleNamespace(destroy=lambda: order.append("pynccl"))
     )
     comm.cpu_group = "tp.gloo"
+    comm.unique_name, comm.ranks = "tp:0", [0, 1, 2, 3]
     comm.sm70_hc_prefill_peer = _peer_bank_owner("prefill", order)
     comm.sm70_hc_ll = _peer_bank_owner("hc_ll", order)
     comm.sm70_dcp2 = None
     comm.ca_peer_banks = _peer_bank_owner("custom_ar", order)
     monkeypatch.setattr(
-        ps.torch.distributed,
-        "monitored_barrier",
-        lambda group, timeout: order.append("barrier:" + group),
-        raising=False,
+        teardown,
+        "wait_for_peer_release",
+        lambda group, label, ranks: order.append("barrier:" + group),
     )
     comm.destroy()
     assert order == [
@@ -792,13 +822,13 @@ def test_tp2_push_banks_follow_peer_bank_release_order(monkeypatch, mode):
         ar.sm70_tp8_hierarchical_push_buffer_ptrs = None
         ar.long_prefill_output_ptrs = None
 
-    def barrier(*, group, timeout):
+    def barrier(group, label, ranks):
         assert group is cpu_group
         order.append("barrier")
 
     _stub_custom_ar_backends(monkeypatch, order)
     monkeypatch.setattr(custom_all_reduce.CustomAllreduce, "__init__", init_custom_ar)
-    monkeypatch.setattr(torch.distributed, "monitored_barrier", barrier)
+    monkeypatch.setattr(teardown, "wait_for_peer_release", barrier)
 
     for rank in range(2):
         cpu_group.rank.return_value = rank
@@ -838,7 +868,7 @@ def test_custom_ar_tp4_banks_follow_peer_bank_release_order(monkeypatch, failure
         ar.long_prefill_output_ptrs = [40, 41, 42, 43]
         ar.sm70_tp8_hierarchical_push_buffer_ptrs = None
 
-    def barrier(*, group, timeout):
+    def barrier(group, label, ranks):
         assert group is cpu_group
         order.append("barrier")
         if failure == "barrier":
@@ -846,7 +876,7 @@ def test_custom_ar_tp4_banks_follow_peer_bank_release_order(monkeypatch, failure
 
     _stub_custom_ar_backends(monkeypatch, order)
     monkeypatch.setattr(custom_all_reduce.CustomAllreduce, "__init__", init_custom_ar)
-    monkeypatch.setattr(torch.distributed, "monitored_barrier", barrier)
+    monkeypatch.setattr(teardown, "wait_for_peer_release", barrier)
 
     comm = CudaCommunicator(
         cpu_group, unique_name="tp:0", global_ranks=list(range(4)), global_world_size=4
@@ -872,17 +902,16 @@ def test_peer_banks_stay_allocated_when_a_rank_misses_the_barrier(monkeypatch):
     order: list[str] = []
     comm = cuda_communicator()
     comm.cpu_group = "tp.gloo"
+    comm.unique_name, comm.ranks = "tp:0", [0, 1, 2, 3]
     owner = _peer_bank_owner("hc_ll", order)
     comm.sm70_hc_prefill_peer = None
     comm.sm70_hc_ll = owner
     comm.sm70_dcp2 = None
 
-    def barrier(group, timeout):
+    def barrier(group, label, ranks):
         raise RuntimeError("rank 2 did not reach the barrier")
 
-    monkeypatch.setattr(
-        ps.torch.distributed, "monitored_barrier", barrier, raising=False
-    )
+    monkeypatch.setattr(teardown, "wait_for_peer_release", barrier)
     with pytest.raises(RuntimeError, match="did not reach"):
         comm.destroy()
     assert order == ["hc_ll.unmap"]

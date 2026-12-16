@@ -3,6 +3,7 @@
 """CPU checks of when the multi-request QSA scorer is used (no GPU, no launch)."""
 
 from types import SimpleNamespace as NS
+from unittest.mock import MagicMock
 
 import pytest
 import torch
@@ -11,12 +12,32 @@ import vllm.envs as envs
 from vllm.config import KernelConfig
 from vllm.forward_context import set_forward_context
 from vllm.models.qwen4_exp.nvidia import indexer_qsa
-from vllm.models.qwen4_exp.nvidia.ops import qsa, qsa_shared_key
+from vllm.models.qwen4_exp.nvidia.ops import qsa, qsa_request_segments, qsa_shared_key
 from vllm.models.qwen4_exp.nvidia.ops.qsa_request_segments import (
     request_segments_unsupported,
 )
 
 pytestmark = pytest.mark.skip_global_cleanup
+
+
+@pytest.mark.parametrize("world,rank", [(1, 0), (4, 0), (4, 1), (4, 2), (4, 3)])
+def test_warmup_covers_segment_builder_buckets(monkeypatch, world, rank):
+    kernel = MagicMock()
+    monkeypatch.setattr(qsa_request_segments, "_build_segments", kernel)
+    qsa_request_segments.warmup_build_segments(
+        torch.device("cpu"), compress=4, world=world, rank=rank
+    )
+
+    assert [call.kwargs for call in kernel[(1,)].call_args_list] == [
+        {
+            "MAX_ROWS": 4,
+            "BLOCK_M": bucket,
+            "INDEX_DCP_WORLD": world,
+            "INDEX_DCP_RANK": rank,
+            "num_warps": 4,
+        }
+        for bucket in (4, 8, 16, 32, 64, 128, 256)
+    ]
 
 
 def batch(requests=4, rows_per_request=4, pages=8, page_size=416):

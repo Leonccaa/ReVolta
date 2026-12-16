@@ -28,6 +28,7 @@ from vllm.models.qwen4_exp.config import QSA_INDEX_DCP_SHARD_TOPK
 from vllm.models.qwen4_exp.nvidia.ops.sm70_qsa_tuning import sm70_qsa_tuning
 from vllm.platforms import current_platform
 from vllm.triton_utils import HAS_TRITON, tl, triton
+from vllm.v1.attention.kv_cache_view import KVCacheView
 from vllm.v1.attention.kv_codecs import (
     FP8_E4M3_PER_TOKEN_HEAD,
     FP16,
@@ -45,6 +46,7 @@ logger = init_logger(__name__)
 
 QSA_GPU_HISTORY_MAX_ROWS = 64
 QSA_GPU_HISTORY_MAX_WIDTH = 4096
+QSA_PREFILL_PAGE4_MAX_PAGES = 8192
 
 _LOGITS_WORKSPACE_BYTES = 128 * 1024 * 1024
 _TOPK_WORKSPACE_BYTES = 1024 * 1024
@@ -1757,7 +1759,7 @@ def _qsa_mqa_cublas_tiles(
             BLOCK_N=256,
             num_warps=4,
         )
-        del keys, key_valid
+        del scores, keys, key_valid
     return logits, visible
 
 
@@ -2292,6 +2294,7 @@ def qsa_select_paged_tokens(
                     **shard_kwargs,
                 )
             logits, visible_blocks = scores
+            del scores
         else:
             logits, visible_blocks = qsa_mqa_paged(
                 q[row_slice],
@@ -2323,6 +2326,7 @@ def qsa_select_paged_tokens(
                 out[row_slice],
                 _SM70_QSA_MTP_TOPK,
             )
+            del logits, visible_blocks
             logger.info_once("Using SM70 QSA compact Top-512 with token expansion.")
             continue
         use_cooperative_topk = (
@@ -2390,6 +2394,8 @@ def qsa_select_paged_tokens(
                 row_keys=(token_to_req[row_slice], query_positions[row_slice]),
                 owner_merge=owner_merge,
             )
+        # Drop this row chunk before allocating the next score matrix.
+        del logits, visible_blocks
         if not tp_step:
             expand_qsa_block_indices_cuda(
                 blocks,
@@ -2899,7 +2905,9 @@ def qsa_gpu_history(
     gate = gate.view_as(q) if gate is not None else None
     tail = (indices, table, requests, positions, lengths, out, gate, partial, state)
     native = torch.ops.vllm_sm70_qsa_device
-    if k.dtype == torch.int8:
+    if k.dtype == torch.uint8:
+        native.run_gpu_kv_nvfp4(q, k, v, k_scale_cache, v_scale_cache, *tail)
+    elif k.dtype == torch.int8:
         native.run_gpu_kv_int8(q, k, v, k_scale_cache, v_scale_cache, *tail)
     else:
         native.run_gpu_kv_fp16(q, k, v, *tail)
@@ -3302,6 +3310,70 @@ def qsa_prefill_page4_workspace(rows: int, max_pages: int) -> list[torch.Tensor]
     )
 
 
+def has_qsa_prefill_page4_int8_op() -> bool:
+    return hasattr(
+        torch.ops.vllm_sm70_fn_prefill, "qsa_sparse_page4_fwd_d256_int8_sm70"
+    )
+
+
+def _qsa_prefill_page4_int8_shape_supported(
+    q,
+    k,
+    v,
+    indices,
+    table,
+    requests,
+    positions,
+    lengths,
+    out,
+    sk,
+    sv,
+) -> bool:
+    # This reader has its own INT8 contract; do not widen XQA eligibility.
+    from .qsa_int8 import validate_planes
+
+    try:
+        validate_planes(q, k, v, sk, sv)
+    except ValueError:
+        return False
+    return (
+        q.shape[1:] == (4, 256)
+        and k.shape[1] in (4, 16, 32)
+        and k.shape[2:] == (1, 256)
+        and sk.stride() == sv.stride()
+        and sk.stride(0) >= k.shape[1]
+        and sk.stride(1) == 1
+        and sk.stride(2) > 0
+        and k.shape[0] * (1 << (k.shape[1] // 4 - 1).bit_length()) < 2**31
+        and k.data_ptr() % 8 == v.data_ptr() % 8 == 0
+        and out.shape == q.shape
+        and out.dtype == q.dtype
+        and out.device == q.device
+        and q.device
+        == indices.device
+        == table.device
+        == requests.device
+        == positions.device
+        == lengths.device
+        and indices.shape == (q.shape[0], 2051)
+        and indices.dtype == torch.int32
+        and indices.stride(1) == 1
+        and table.ndim == 2
+        and table.shape[0] == 1
+        and table.dtype == torch.int32
+        and table.stride(1) == 1
+        and requests.shape == (q.shape[0],)
+        and requests.dtype == torch.int32
+        and requests.stride(0) == 1
+        and positions.shape == (q.shape[0],)
+        and positions.dtype == torch.int64
+        and positions.stride(0) == 1
+        and lengths.shape == (1,)
+        and lengths.dtype == torch.int32
+        and lengths.stride(0) == 1
+    )
+
+
 def qsa_sparse_prefill_sm70_page4(
     q: torch.Tensor,
     k_cache: torch.Tensor,
@@ -3314,16 +3386,23 @@ def qsa_sparse_prefill_sm70_page4(
     out: torch.Tensor,
     output_gate: torch.Tensor | None,
     max_seq_len: int,
+    *,
+    k_scale_cache: torch.Tensor | None = None,
+    v_scale_cache: torch.Tensor | None = None,
 ) -> int:
     """Write complete Q16 groups; the caller handles any remaining rows."""
     rows = q.shape[0] // 16 * 16
     if (
         rows == 0
         or q.shape[1:] != (4, 256)
-        or k_cache.dtype != torch.float16
         or not q.is_contiguous()
         or not out.is_contiguous()
-        or not _qsa_xqa_page4_shape_supported(
+        or max_seq_len <= 0
+        or torch.cuda.is_current_stream_capturing()
+    ):
+        return 0
+    if k_cache.dtype == torch.int8:
+        if not _qsa_prefill_page4_int8_shape_supported(
             q,
             k_cache,
             v_cache,
@@ -3332,15 +3411,27 @@ def qsa_sparse_prefill_sm70_page4(
             token_to_req,
             query_positions,
             sequence_lengths,
-        )
-        or torch.cuda.is_current_stream_capturing()
+            out,
+            k_scale_cache,
+            v_scale_cache,
+        ):
+            return 0
+    elif k_cache.dtype != torch.float16 or not _qsa_xqa_page4_shape_supported(
+        q,
+        k_cache,
+        v_cache,
+        logical_indices,
+        block_table,
+        token_to_req,
+        query_positions,
+        sequence_lengths,
     ):
         return 0
 
     # Each group can contain up to 16 requests. The hash planner drops
     # entries when its table fills, so bound the union using live lengths.
     max_pages = triton.cdiv(max_seq_len, 4) * min(sequence_lengths.numel(), 16)
-    if max_pages > 8192:
+    if max_pages > QSA_PREFILL_PAGE4_MAX_PAGES:
         return 0
     use_small_hash = max_pages <= 3584
     pages, masks, lengths = qsa_prefill_page4_workspace(rows, max_pages)
@@ -3359,15 +3450,61 @@ def qsa_sparse_prefill_sm70_page4(
         16,
         use_small_hash,
     )
-    native.qsa_sparse_page4_fwd_d256_sm70(
-        out[:rows], q[:rows], k_cache, v_cache, pages, masks, lengths, 256**-0.5
-    )
+    if k_cache.dtype == torch.int8:
+        native.qsa_sparse_page4_fwd_d256_int8_sm70(
+            out[:rows],
+            q[:rows],
+            k_cache,
+            v_cache,
+            k_scale_cache,
+            v_scale_cache,
+            pages,
+            masks,
+            lengths,
+            256**-0.5,
+        )
+    else:
+        native.qsa_sparse_page4_fwd_d256_sm70(
+            out[:rows], q[:rows], k_cache, v_cache, pages, masks, lengths, 256**-0.5
+        )
     if output_gate is not None:
         _qsa_output_gate(out[:rows], output_gate[:rows].view_as(out[:rows]))
     logger.info_once(
         "Using native SM70 QSA page4 prefill (G=4, Q_GROUP=16, hash planner)."
     )
     return rows
+
+
+def warmup_qsa_prefill_page4_int8(device: torch.device) -> None:
+    """Prime both Q16 planners and the reader on the current lane stream."""
+    # One private KV page and one query group keep the warmup independent of
+    # the request block table, dummy metadata and the shared model KV cache.
+    view = KVCacheView.bind(
+        torch.zeros((1, 2, 16, 1, 260), dtype=torch.int8, device=device), INT8, 256
+    )
+    q = torch.zeros((16, 4, 256), dtype=torch.float16, device=device)
+    out = torch.empty_like(q)
+    selected = torch.full((16, 2051), -1, dtype=torch.int32, device=device)
+    selected[:, :4] = torch.arange(4, dtype=torch.int32, device=device)
+    table = torch.zeros((1, 1), dtype=torch.int32, device=device)
+    requests = torch.zeros(16, dtype=torch.int32, device=device)
+    positions = torch.arange(16, dtype=torch.int64, device=device)
+    lengths = torch.full((1,), 16, dtype=torch.int32, device=device)
+    for bound in (16, 4 * QSA_PREFILL_PAGE4_MAX_PAGES):
+        qsa_sparse_prefill_sm70_page4(
+            q,
+            view.key,
+            view.value,
+            selected,
+            table,
+            requests,
+            positions,
+            lengths,
+            out,
+            q,
+            bound,
+            **view.scale_kwargs,
+        )
 
 
 def _qsa_grouped_page4_scratch(
@@ -3636,12 +3773,15 @@ def reserve_qsa_prefill_workspaces(
     local_width: int | None = None,
     width: int = 2051,
     tuning: Sm70QsaTuningConfig | None = None,
+    unflagged_rows: int,
 ) -> None:
     """Create the current stream's workspaces the native readers take for a
     batch of up to ``rows`` query rows of ``heads`` heads: those of
     ``qsa_sparse_paged_attention`` or, with ``dcp``, of
     ``qsa_dcp_sparse_paged_attention_sm70_grouped_page4`` (the gathered
-    heads; ``local_width`` and ``width`` as it is given them)."""
+    heads; ``local_width`` and ``width`` as it is given them).
+    ``unflagged_rows``: the largest batch read without the prefill flag or
+    inside a capture (a decode step, a captured size)."""
     codec = resolve_kv_codec(kv_cache_dtype)
     if codec not in _QSA_INT8_CODECS:
         _reserve_fp16_grouped_page4(
@@ -3651,7 +3791,9 @@ def reserve_qsa_prefill_workspaces(
     from .qsa_int8 import reserve_dcp_grouped, reserve_sparse_attention
 
     if dcp:
-        reserve_dcp_grouped(rows, heads, out_dtype, device)
+        reserve_dcp_grouped(
+            rows, heads, out_dtype, device, codec=codec, unflagged_rows=unflagged_rows
+        )
     else:
         reserve_sparse_attention(rows, heads, out_dtype, device, codec=codec)
 
@@ -4152,6 +4294,22 @@ def qsa_e4m3_capability_reason(dtype: torch.dtype) -> str | None:
     return "requires FP16 activations, or native BF16 tensor cores"
 
 
+def nvfp4_plan_workspace(rows: int, group_heads: int) -> list[torch.Tensor]:
+    """Use the runner's stream-local scratch, also reserved before graph capture."""
+    from vllm.v1.worker.workspace import current_workspace_manager
+
+    q_group = 16 if group_heads == 4 else 8
+    groups = (rows + q_group - 1) // q_group
+    # Up to 512 pages per row plus three tail tokens. An overflowed
+    # remapped partial page can emit one mask per valid tail token.
+    shape = (groups, q_group * 515)
+    return current_workspace_manager().get_simultaneous(
+        (shape, torch.int32),
+        (shape, torch.int64 if q_group == 16 else torch.uint32),
+        ((groups,), torch.int32),
+    )
+
+
 def qsa_sparse_paged_attention(
     q: torch.Tensor,
     k_cache: torch.Tensor,
@@ -4170,6 +4328,7 @@ def qsa_sparse_paged_attention(
     k_scale_cache: torch.Tensor | None = None,
     v_scale_cache: torch.Tensor | None = None,
     compacted_indices: bool = False,
+    single_row_requests: bool = False,
 ) -> torch.Tensor:
     """Run sparse GQA, optionally returning base-2 LSE for a cross-rank merge.
 
@@ -4198,6 +4357,7 @@ def qsa_sparse_paged_attention(
             lse,
             codec=codec,
             compacted_indices=compacted_indices,
+            single_row_requests=single_row_requests,
         )
 
     if not q.is_cuda or not HAS_TRITON:
@@ -4212,7 +4372,8 @@ def qsa_sparse_paged_attention(
         raise ValueError("QSA sparse attention cache and block table must be nonempty")
     if logical_indices.shape[1] <= 0:
         raise ValueError("QSA sparse attention requires a positive selection width")
-    if q.shape[2] != k_cache.shape[3] or q.shape[1] % k_cache.shape[2]:
+    k_head_dim = k_cache.shape[3] * (2 if kv_cache_dtype == "nvfp4" else 1)
+    if q.shape[2] != k_head_dim or q.shape[1] % k_cache.shape[2]:
         raise ValueError("QSA sparse attention requires valid grouped-query heads")
     head_dim = q.shape[2]
     assert head_dim >= 16 and (head_dim & (head_dim - 1)) == 0
@@ -4226,6 +4387,9 @@ def qsa_sparse_paged_attention(
             raise ValueError("QSA E4M3 K/V scales must be finite")
         if k_scale <= 0.0 or v_scale <= 0.0:
             raise ValueError("QSA E4M3 K/V scales must be positive")
+    elif kv_cache_dtype == "nvfp4":
+        if k_cache.dtype != torch.uint8 or v_cache.dtype != torch.uint8:
+            raise ValueError("QSA NVFP4 K/V caches must use uint8 storage")
     else:
         if kv_cache_dtype not in ("auto", "float16", "bfloat16"):
             raise ValueError(f"Unsupported QSA K/V cache dtype: {kv_cache_dtype}")
@@ -4265,6 +4429,80 @@ def qsa_sparse_paged_attention(
         if output_gate_view.stride(2) != 1:
             raise ValueError("QSA output gate must be contiguous in head dimension")
     if not q.shape[0]:
+        return out
+
+    if kv_cache_dtype == "nvfp4":
+        if (
+            lse is not None
+            or query_positions is None
+            or sequence_lengths is None
+            or logical_indices.shape[1] > 2052
+        ):
+            # The generic reader would treat 128 packed bytes as 256 values.
+            raise NotImplementedError("NVFP4 requires the SM70 D256 page4 reader")
+        if k_scale_cache is None or v_scale_cache is None:
+            raise ValueError("QSA NVFP4 planar K/V caches require group scale views")
+        group_heads = q.shape[1] // k_cache.shape[2]
+        q_group = 16 if group_heads == 4 else 8
+        m_orig = q.shape[0]
+        pad_m = ((m_orig + q_group - 1) // q_group) * q_group
+        q = q.contiguous()
+        q_in = (
+            q
+            if pad_m == m_orig
+            else torch.nn.functional.pad(q, (0, 0, 0, 0, 0, pad_m - m_orig))
+        )
+        idx_in = (
+            logical_indices
+            if pad_m == m_orig
+            else torch.nn.functional.pad(
+                logical_indices, (0, 0, 0, pad_m - m_orig), value=-1
+            )
+        )
+        req_in = (
+            token_to_req
+            if pad_m == m_orig
+            else torch.nn.functional.pad(token_to_req, (0, pad_m - m_orig), value=0)
+        )
+        pos_in = (
+            query_positions
+            if pad_m == m_orig
+            else torch.nn.functional.pad(query_positions, (0, pad_m - m_orig), value=0)
+        )
+        out_buf = (
+            out if pad_m == m_orig and out.is_contiguous() else torch.empty_like(q_in)
+        )
+        pages, masks, g_lens = nvfp4_plan_workspace(pad_m, group_heads)
+        torch.ops.vllm_sm70_fn_prefill.qsa_sparse_page4_plan_sm70(
+            idx_in,
+            block_table,
+            req_in,
+            pos_in,
+            sequence_lengths,
+            pages,
+            masks,
+            g_lens,
+            int(k_cache.shape[1]),
+            int(k_cache.shape[0]),
+            int(q_group),
+            False,
+        )
+        torch.ops.vllm_sm70_fn_prefill.qsa_sparse_page4_fwd_d256_nvfp4_sm70(
+            out_buf,
+            q_in,
+            k_cache,
+            v_cache,
+            k_scale_cache,
+            v_scale_cache,
+            pages,
+            masks,
+            g_lens,
+            float(q.shape[2] ** -0.5),
+        )
+        if out_buf is not out:
+            out.copy_(out_buf[:m_orig])
+        if output_gate_view is not None:
+            _qsa_output_gate(out, output_gate_view)
         return out
 
     if lse is None and _use_sm70_qsa_xqa_page4(

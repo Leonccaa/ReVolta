@@ -48,8 +48,9 @@ MockTensor = jit.MockTensor
 assert triton is not None
 
 # Row counts that span the three specialization classes: equal to one,
-# divisible by 16 and neither.
-COUNTS = (1, 2, 3, 15, 16, 17, 33)
+# divisible by 16 and neither. 14 makes n + 2 (the union sentinel) a multiple
+# of 16.
+COUNTS = (1, 2, 3, 14, 15, 16, 17, 33)
 
 
 def _module(rel):
@@ -73,12 +74,12 @@ def baseline_kernel(rel, name):
     return namespace[name]
 
 
-def keys(kernel, build):
+def keys(kernel, build, counts=COUNTS):
     binder = jit.create_function_from_signature(
         inspect.signature(kernel.fn), kernel.params, BACKEND
     )
     found = set()
-    for count in COUNTS:
+    for count in counts:
         _, specialization, _ = binder(*build(count)[0], **build(count)[1])
         found.add(repr(specialization))
     return found
@@ -102,6 +103,7 @@ I64 = MockTensor(torch.int64)
 F32 = MockTensor(torch.float32)
 F16 = MockTensor(torch.float16)
 U64 = MockTensor(torch.uint64)
+U8 = MockTensor(torch.uint8)
 
 
 def _pointers(count):
@@ -352,6 +354,61 @@ def rejection_with_reasoning_mask(n):
     return (*args[:-1], None, args[-1]), kwargs
 
 
+ROUTER = "vllm/model_executor/layers/fused_moe/router/fused_topk_router.py"
+CONV = "vllm/model_executor/layers/mamba/ops/causal_conv1d.py"
+
+
+def conv_update_args(n):
+    # Eager (PIECEWISE) decode steps call the fused verifier conv update with
+    # the step's batch and output row counts. Each count spans the three
+    # integer classes, so a count that Triton specializes changes the key. The
+    # values need not form a consistent launch: only the key is computed.
+    return (), {
+        "x_ptr": F16,
+        "w_ptr": F16,
+        "bias_ptr": None,
+        "conv_state_ptr": F16,
+        "conv_state_indices_ptr": I32,
+        "num_accepted_tokens_ptr": I32,
+        "query_start_loc_ptr": I32,
+        "block_idx_last_scheduled_token": None,
+        "initial_state_idx": None,
+        "o_ptr": F16,
+        "core_out_ptr": F16,
+        "batch": n,
+        "core_rows": n,
+        "core_rows_per_seq": n,
+        "dim": 8192,
+        "seqlen": 4,
+        "state_len": 6,
+        "num_cache_lines": 129,
+        "stride_x_seq": 0,
+        "stride_x_dim": 1,
+        "stride_x_token": 12288,
+        "stride_w_dim": 4,
+        "stride_w_width": 1,
+        "stride_conv_state_seq": 65536,
+        "stride_conv_state_dim": 1,
+        "stride_conv_state_tok": 8192,
+        "stride_state_indices": 5,
+        "stride_o_seq": 0,
+        "stride_o_dim": 1,
+        "stride_o_token": 12288,
+        "pad_slot_id": -1,
+        "HAS_BIAS": False,
+        "KERNEL_WIDTH": 4,
+        "SILU_ACTIVATION": True,
+        "IS_VARLEN": True,
+        "IS_APC_ENABLED": False,
+        "IS_SPEC_DECODING": True,
+        "NP2_STATELEN": 8,
+        "USE_PAD_SLOT": True,
+        "BLOCK_N": 256,
+        "HAS_CORE": True,
+        "CORE_WIDTH": 4096,
+    }
+
+
 CURRENT_CASES = CASES | {
     REJECTION_CASE: rejection_with_reasoning_mask,
     # These two kernels were fixed after the original comparison was added.
@@ -377,6 +434,26 @@ CURRENT_CASES = CASES | {
             "TEMPORAL_TILES": 16,
             "SPEC_STATE_REPLAY": False,
             "DEFERRED_REPLAY": False,
+        },
+    ),
+    # The overflow passes of a long sixteen-request union: the codes follow the
+    # remaining row groups (#757).
+    (MARKS, "union_tail"): lambda n: (
+        (I32, I32, U8, I32, I32, I32, I32, I32, n + 1, n + 2, 2051),
+        {"KBS": 16, "M": 90335, "WORLD": 2, "RANK": 0, "IL": 1, "MODE": 1},
+    ),
+    (MARKS, "union_selection"): lambda n: (
+        (I32, I32, I32, I32, U8, I32, I32, I32, I32, I32, n, n + 2, 2051, 2051),
+        {
+            "W": 2051,
+            "KBS": 16,
+            "M": 90335,
+            "B": 128,
+            "WORLD": 2,
+            "RANK": 0,
+            "IL": 1,
+            "MODE": 1,
+            "ROW_GROUP": 8,
         },
     ),
     (SEGMENTS, "_segment_scores"): lambda n: (
@@ -408,6 +485,18 @@ CURRENT_CASES = CASES | {
             "STAGES": 2,
         },
     ),
+    # The router top-k of eager (PIECEWISE) decode steps: M is the token count.
+    (ROUTER, "_sm70_qwen38_router_topk_kernel"): lambda n: (
+        (F16, F32, I32, I32, n),
+        {
+            "E": 512,
+            "K": 10,
+            "BLOCK_E": 512,
+            "PACKED_HALF_KEY": True,
+            "SELECT_TOP16": False,
+        },
+    ),
+    (CONV, "_causal_conv1d_update_kernel"): conv_update_args,
 }
 
 
@@ -418,6 +507,14 @@ def test_row_count_does_not_change_the_specialization_key(target):
     candidate = getattr(_module(rel), name)
     found = keys(candidate, build)
     assert len(found) == 1, f"{name} still recompiles per row count: {found}"
+
+
+@pytest.mark.parametrize("name", ["union_tail", "union_selection"])
+def test_union_overflow_keys_match_the_first_mark(name):
+    # The first marking pass, with no row groups left (0), compiles the
+    # overflow modes that later passes run with the remaining row groups.
+    build = CURRENT_CASES[(MARKS, name)]
+    assert len(keys(getattr(_module(MARKS), name), build, (0, *COUNTS))) == 1
 
 
 @pytest.mark.parametrize("target", sorted(CASES))
@@ -518,11 +615,49 @@ def test_kernels_without_a_batch_shape_argument_stay_that_way(target):
         assert not param.name.startswith(("rows", "batch_", "len_")), param.name
 
 
-def test_conv1d_update_does_not_specialize_on_the_batch():
-    # The DFlash2 GDN replay path reaches this kernel with batch 1 and with
-    # larger batches; each class used to compile a new variant while serving.
-    from vllm.model_executor.layers.mamba.ops import causal_conv1d
+def test_vision_position_embedding_key_is_independent_of_grid_size():
+    from vllm.model_executor.models.qwen3_vl import _bilinear_pos_embed_kernel
 
-    kernel = causal_conv1d._causal_conv1d_update_kernel
-    flags = {p.name: p.do_not_specialize for p in kernel.params}
-    assert flags["batch"]
+    def build(n):
+        # Vary each dimension across the multiple-of-16 boundary while
+        # keeping both divisible by the spatial merge size.
+        h, w = 2 * n, 2 * (n + 1)
+        return (F16, F16, h, w, 47 / (h - 1), 47 / (w - 1), 48, 2, 1152, 2048), {}
+
+    assert len(keys(_bilinear_pos_embed_kernel, build)) == 1
+
+
+class _OffsetTensor:
+    """A slice that starts 4 bytes past a 16-byte boundary."""
+
+    def __init__(self, dtype):
+        self.dtype = dtype
+
+    @staticmethod
+    def data_ptr():
+        return 4
+
+
+def test_precopy_key_ignores_per_layer_slice_alignment():
+    # A prefill lane's deferred precopy passes per-layer slices of the
+    # per-state arrays (layer_views); warmup passes the whole arrays.
+    kernel = _module(MAMBA_ALIGN)._precopy_mamba_align_kernel
+    binder = jit.create_function_from_signature(
+        inspect.signature(kernel.fn), kernel.params, BACKEND
+    )
+    meta = {"COPY_BLOCK_SIZE": 1024, "TEMPORAL_TILES": 16, "SPEC_STATE_REPLAY": True}
+
+    def key(per_state):
+        args = (I32, I32, I32, I64, 8, *per_state, I32, I32, None, 3)
+        return repr(binder(*args, **meta)[1])
+
+    whole = (I64, I64, MockTensor(torch.int32), I64, I32, I32)
+    sliced = (
+        _OffsetTensor(torch.int64),
+        _OffsetTensor(torch.int64),
+        _OffsetTensor(torch.int32),
+        _OffsetTensor(torch.int64),
+        _OffsetTensor(torch.int32),
+        _OffsetTensor(torch.int32),
+    )
+    assert key(sliced) == key(whole)

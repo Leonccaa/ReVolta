@@ -3,10 +3,8 @@
 """Backend for GatedDeltaNet attention."""
 
 import functools
-import json
 import os
 import shutil
-import time
 from dataclasses import dataclass
 from typing import Literal
 
@@ -139,14 +137,6 @@ def _get_ddtree_gdn_fast_common_buffers(
     )
     _GDN_DDTREE_FAST_COMMON_BUFFERS[key] = buffers
     return buffers
-
-
-def _ddtree_trace_path() -> str | None:
-    return None
-
-
-def _dflash_ddtree_metadata_profile_enabled() -> bool:
-    return False
 
 
 def _dflash_ddtree_gdn_fast_build_enabled() -> bool:
@@ -305,29 +295,6 @@ def _ddtree_gdn_fast_metadata_kernel(
 
         q_tail_mask = row_offsets < batch_size
         tl.store(spec_query_start_loc + 1 + row_offsets, query_len, mask=q_tail_mask)
-
-
-def _trace_tensor(value: torch.Tensor | None) -> object:
-    if value is None:
-        return None
-    return value.detach().cpu().tolist()
-
-
-def _write_ddtree_trace_event(event: str, payload: dict[str, object]) -> None:
-    trace_path = _ddtree_trace_path()
-    if not trace_path:
-        return
-    record = {
-        "event": event,
-        "pid": os.getpid(),
-        **payload,
-    }
-    try:
-        with open(trace_path, "a", encoding="utf-8") as trace_file:
-            json.dump(record, trace_file, ensure_ascii=True, sort_keys=True)
-            trace_file.write("\n")
-    except OSError:
-        logger.exception("Failed to write DDTree trace event to %s", trace_path)
 
 
 @functools.cache
@@ -1008,8 +975,6 @@ class GDNAttentionMetadataBuilder(AttentionMetadataBuilder[GDNAttentionMetadata]
         ddtree_num_tree_tokens_cpu: torch.Tensor | None,
         for_cudagraph_capture: bool,
         fast_build_epoch: int | None,
-        metadata_profile: bool,
-        metadata_profile_t0: float,
     ) -> GDNAttentionMetadata | None:
         if (
             for_cudagraph_capture
@@ -1143,7 +1108,6 @@ class GDNAttentionMetadataBuilder(AttentionMetadataBuilder[GDNAttentionMetadata]
                 or not common_tail_initialized
             )
 
-        profile_graph_buffers_t0 = time.perf_counter() if metadata_profile else 0.0
         spec_state_indices_tensor = self.spec_state_indices_tensor[:batch_size]
         spec_sequence_masks_source = (
             common_buffers.spec_sequence_masks
@@ -1268,13 +1232,6 @@ class GDNAttentionMetadataBuilder(AttentionMetadataBuilder[GDNAttentionMetadata]
             common_buffers.initialized_key = static_key
             common_buffers.updated_epoch = fast_build_epoch
 
-        profile_graph_buffers_ms = 0.0
-        if metadata_profile:
-            profile_graph_buffers_ms = (
-                time.perf_counter() - profile_graph_buffers_t0
-            ) * 1000.0
-
-        profile_register_t0 = time.perf_counter() if metadata_profile else 0.0
         metadata_key = (
             static_key,
             int(ddtree_parent_ids.data_ptr()),
@@ -1325,29 +1282,6 @@ class GDNAttentionMetadataBuilder(AttentionMetadataBuilder[GDNAttentionMetadata]
                 self._ddtree_fast_metadata = attn_metadata
         else:
             attn_metadata = cached_metadata
-        profile_register_ms = 0.0
-        if metadata_profile:
-            profile_register_ms = (time.perf_counter() - profile_register_t0) * 1000.0
-            logger.info(
-                "DFLASH_DDTREE_METADATA_PROFILE gdn_build_fast total_ms=%.3f "
-                "graph_buffers_ms=%.3f register_ms=%.3f tail_cached=%s "
-                "common_cached=%s common_updated=%s cache_hit=%s "
-                "num_spec_decodes=%d num_spec_decode_tokens=%d "
-                "num_actual_tokens=%d full_graph=%s ddtree=%s layers=%d",
-                (time.perf_counter() - metadata_profile_t0) * 1000.0,
-                profile_graph_buffers_ms,
-                profile_register_ms,
-                tail_initialized,
-                common_tail_initialized,
-                update_common,
-                cached_metadata is not None,
-                1,
-                query_len,
-                m.num_actual_tokens,
-                self.use_full_cuda_graph,
-                True,
-                len(self.layer_names),
-            )
 
         return attn_metadata
 
@@ -1368,11 +1302,6 @@ class GDNAttentionMetadataBuilder(AttentionMetadataBuilder[GDNAttentionMetadata]
         for_cudagraph_capture: bool = False,
         fast_build: bool = False,
     ) -> GDNAttentionMetadata:
-        metadata_profile = _dflash_ddtree_metadata_profile_enabled()
-        metadata_profile_t0 = time.perf_counter() if metadata_profile else 0.0
-        profile_state_contract_ms = 0.0
-        profile_graph_buffers_ms = 0.0
-        profile_register_ms = 0.0
         m = common_attn_metadata
 
         query_start_loc = m.query_start_loc
@@ -1419,8 +1348,6 @@ class GDNAttentionMetadataBuilder(AttentionMetadataBuilder[GDNAttentionMetadata]
                 ddtree_num_tree_tokens_cpu=ddtree_num_tree_tokens_cpu,
                 for_cudagraph_capture=for_cudagraph_capture,
                 fast_build_epoch=ddtree_fast_build_epoch,
-                metadata_profile=metadata_profile,
-                metadata_profile_t0=metadata_profile_t0,
             )
             if fast_metadata is not None:
                 return fast_metadata
@@ -1644,9 +1571,6 @@ class GDNAttentionMetadataBuilder(AttentionMetadataBuilder[GDNAttentionMetadata]
 
             pure_ddtree_spec_fast_path = fast_path_state_block_ids is not None
             if pure_ddtree_spec_fast_path:
-                profile_state_contract_t0 = (
-                    time.perf_counter() if metadata_profile else 0.0
-                )
                 num_decodes = 0
                 num_prefills = 0
                 num_decode_tokens = 0
@@ -1693,10 +1617,6 @@ class GDNAttentionMetadataBuilder(AttentionMetadataBuilder[GDNAttentionMetadata]
                     spec_state_slot_selectors = spec_state_slot_selectors[
                         :num_spec_decodes
                     ]
-                if metadata_profile:
-                    profile_state_contract_ms = (
-                        time.perf_counter() - profile_state_contract_t0
-                    ) * 1000.0
             else:
                 # query_start_loc may be padded for CUDA graph replay. The CPU
                 # metadata is authoritative for the live request count here.
@@ -1705,9 +1625,6 @@ class GDNAttentionMetadataBuilder(AttentionMetadataBuilder[GDNAttentionMetadata]
                     query_lens = query_lens_cpu.to(
                         query_start_loc.device, non_blocking=True
                     )
-                profile_state_contract_t0 = (
-                    time.perf_counter() if metadata_profile else 0.0
-                )
                 state_contract = build_gdn_spec_decode_state_contract(
                     block_table_tensor=block_table_tensor,
                     seq_lens=m.seq_lens,
@@ -1720,10 +1637,6 @@ class GDNAttentionMetadataBuilder(AttentionMetadataBuilder[GDNAttentionMetadata]
                     spec_state_slot_selectors=spec_state_slot_selectors,
                     state_columns=self._state_columns,
                 )
-                if metadata_profile:
-                    profile_state_contract_ms = (
-                        time.perf_counter() - profile_state_contract_t0
-                    ) * 1000.0
 
                 if common_gdn_metadata is not None:
                     num_prefills = common_gdn_metadata.num_prefills
@@ -1926,7 +1839,6 @@ class GDNAttentionMetadataBuilder(AttentionMetadataBuilder[GDNAttentionMetadata]
             and num_spec_decodes <= self.decode_cudagraph_max_bs
             and num_spec_decode_tokens <= self.decode_cudagraph_max_bs
         ):
-            profile_graph_buffers_t0 = time.perf_counter() if metadata_profile else 0.0
             common_buffers = self._ddtree_fast_common_buffers
             spec_sequence_masks_buffer = (
                 common_buffers.spec_sequence_masks
@@ -2019,10 +1931,6 @@ class GDNAttentionMetadataBuilder(AttentionMetadataBuilder[GDNAttentionMetadata]
                     int(num_spec_decode_tokens),
                     self.num_spec_state_tokens + 1,
                 )
-            if metadata_profile:
-                profile_graph_buffers_ms = (
-                    time.perf_counter() - profile_graph_buffers_t0
-                ) * 1000.0
 
         if (
             self.use_full_cuda_graph
@@ -2072,62 +1980,10 @@ class GDNAttentionMetadataBuilder(AttentionMetadataBuilder[GDNAttentionMetadata]
             batch_ptr=batch_ptr,
             token_chunk_offset_ptr=token_chunk_offset_ptr,
         )
-        if ddtree_parent_ids is not None and _ddtree_trace_path():
-            _write_ddtree_trace_event(
-                "gdn_metadata",
-                {
-                    "for_cudagraph_capture": for_cudagraph_capture,
-                    "num_prefills": num_prefills,
-                    "num_decodes": num_decodes,
-                    "num_spec_decodes": num_spec_decodes,
-                    "num_spec_decode_tokens": num_spec_decode_tokens,
-                    "num_actual_tokens": m.num_actual_tokens,
-                    "seq_lens": _trace_tensor(m.seq_lens),
-                    "query_start_loc_cpu": _trace_tensor(query_start_loc_cpu),
-                    "num_accepted_tokens": _trace_tensor(num_accepted_tokens),
-                    "spec_state_slot_selectors": _trace_tensor(
-                        spec_state_slot_selectors
-                    ),
-                    "spec_query_start_loc": _trace_tensor(spec_query_start_loc),
-                    "spec_state_indices_tensor": _trace_tensor(
-                        spec_state_indices_tensor
-                    ),
-                    "current_state_block_ids": _trace_tensor(current_state_block_ids),
-                    "ddtree_parent_ids": _trace_tensor(ddtree_parent_ids),
-                    "ddtree_num_tree_tokens_cpu": _trace_tensor(
-                        ddtree_num_tree_tokens_cpu
-                    ),
-                },
-            )
         if self.use_spec_decode and envs.VLLM_SM70_QWEN_GDN_SPEC_CORE_OP:
-            profile_register_t0 = time.perf_counter() if metadata_profile else 0.0
             register_gdn_spec_metadata_tensors(
                 self.layer_names,
                 gdn_spec_metadata_tensors(attn_metadata, query_start_loc.device),
-            )
-            if metadata_profile:
-                profile_register_ms = (
-                    time.perf_counter() - profile_register_t0
-                ) * 1000.0
-        if metadata_profile:
-            logger.info(
-                "DFLASH_DDTREE_METADATA_PROFILE gdn_build total_ms=%.3f "
-                "state_contract_ms=%.3f graph_buffers_ms=%.3f "
-                "register_ms=%.3f num_prefills=%d num_decodes=%d "
-                "num_spec_decodes=%d num_spec_decode_tokens=%d "
-                "num_actual_tokens=%d full_graph=%s ddtree=%s layers=%d",
-                (time.perf_counter() - metadata_profile_t0) * 1000.0,
-                profile_state_contract_ms,
-                profile_graph_buffers_ms,
-                profile_register_ms,
-                num_prefills,
-                num_decodes,
-                num_spec_decodes,
-                num_spec_decode_tokens,
-                m.num_actual_tokens,
-                self.use_full_cuda_graph,
-                ddtree_parent_ids is not None,
-                len(self.layer_names),
             )
         if os.getenv("VLLM_SM70_DUMP_GDN_STATE_TABLE_DIR"):
 

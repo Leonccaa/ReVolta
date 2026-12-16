@@ -110,12 +110,14 @@ def install(worker):
     # IPC channels while that group still exists for coordinated buffer release.
     destroy = tp.destroy
 
-    def close():
+    def close(custom: bool = True, groups: bool = True):
+        # destroy_model_parallel calls the parts separately (custom first).
         try:
-            for route in routes.values():
-                route.close()
+            if custom:
+                for route in routes.values():
+                    route.close()
         finally:
-            destroy()
+            destroy(custom=custom, groups=groups)
 
     tp.destroy = close
     logger.info(

@@ -199,7 +199,7 @@ def test_terminal_io(mode, expected, tmp_path):
         kill=lambda: signal_child("KILL", child.kill),
     )
     try:
-        assert reader.poll(20), "CPU child did not finish imports"
+        assert reader.poll(120), "CPU child did not finish imports"
         assert reader.recv()["status"] in ("READY", "CONSTRUCTING")
         started = time.monotonic()
         mp.MultiprocExecutor._ensure_worker_termination([observed])

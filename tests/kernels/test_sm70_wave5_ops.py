@@ -162,7 +162,7 @@ def test_ple_local_kv_and_gate_norm_match_eager(rows: int, is_bytes: bool):
 
     kn = _gemma_rmsnorm(k_ref.view(rows, 4, 2560), nkw.view(4, 2560), eps)
     qn = _gemma_rmsnorm(hidden.view(rows, 4, 2560), nqw.view(4, 2560), eps)
-    dot = (kn * qn).sum(dim=-1, keepdim=True) / (2560**0.5)
+    dot = ((kn.float() * qn.float()).sum(dim=-1, keepdim=True) / (2560**0.5)).half()
     min_c = torch.tensor(1e-6, device=dev, dtype=torch.float16)
     gate = torch.sigmoid(
         torch.sign(dot) * torch.sqrt(torch.clamp(dot.abs(), min=min_c))

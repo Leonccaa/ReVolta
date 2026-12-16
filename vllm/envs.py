@@ -19,6 +19,8 @@ if TYPE_CHECKING:
     VLLM_PROMPT_LOGPROBS_MAX_OUTPUT_BYTES: int = 64 * 1024 * 1024
     VLLM_SM70_DEBUG: set[str] = set()
     VLLM_SM70_E4M3_LONG_ATTENTION: str | None = None
+    VLLM_SM70_HMX8_CE_ALLREDUCE: bool = False
+    VLLM_SM70_HMX8_CE_MIN_BYTES: int = 512 * 1024
     VLLM_CPU_CI_ENV: str | None = None
     VLLM_CPU_SIM_MULTI_NUMA: str | None = None
     VLLM_CUTLASS_SRC_DIR: str | None = None
@@ -1000,6 +1002,7 @@ if TYPE_CHECKING:
     VLLM_QWEN4EXP_PLE_HOST_GIB: float | None = None
     VLLM_QWEN4EXP_PLE_VRAM_RESERVE_GIB: float | None = None
     VLLM_QWEN4EXP_PLE_HOST_RESERVE_GIB: float | None = None
+    VLLM_HOST_MEMORY_LIMIT_GIB: float | None = None
     VLLM_HOST_MEMORY_PREFLIGHT: str = "error"
     VLLM_HOST_MEMORY_WORKER_RESERVE_GIB: float = 0.0
     VLLM_WORKER_MALLOC_MMAP_THRESHOLD: int = 0
@@ -4443,7 +4446,8 @@ environment_variables: dict[str, Callable[[], Any]] = {
         ),
         automatic_conditions=(
             (
-                "vllm/config/vllm.py:_apply_sm70_qwen38_decode_defaults sets '1' "
+                "vllm/revolta_profiles/qwen_qsa.py:"
+                "_apply_sm70_qwen38_decode_defaults sets '1' "
                 "when name not in os.environ; automatic defaults apply only when "
                 "the environment override is absent."
             ),
@@ -4469,7 +4473,8 @@ environment_variables: dict[str, Callable[[], Any]] = {
         ),
         automatic_conditions=(
             (
-                "vllm/config/vllm.py:_apply_sm70_qwen38_decode_defaults sets '1' "
+                "vllm/revolta_profiles/qwen_qsa.py:"
+                "_apply_sm70_qwen38_decode_defaults sets '1' "
                 "when name not in os.environ; automatic defaults apply only when "
                 "the environment override is absent."
             ),
@@ -5187,7 +5192,8 @@ environment_variables: dict[str, Callable[[], Any]] = {
         ),
         automatic_conditions=(
             (
-                "vllm/config/vllm.py:_apply_sm70_qwen38_decode_defaults sets '1' "
+                "vllm/revolta_profiles/qwen_qsa.py:"
+                "_apply_sm70_qwen38_decode_defaults sets '1' "
                 "when name not in os.environ; automatic defaults apply only when "
                 "the environment override is absent."
             ),
@@ -7768,6 +7774,34 @@ environment_variables: dict[str, Callable[[], Any]] = {
         acceleration_paths=("SM70 collectives",),
         user_visible=False,
     ),
+    "VLLM_SM70_HMX8_CE_ALLREDUCE": env_var(
+        lambda: bool(int(os.getenv("VLLM_SM70_HMX8_CE_ALLREDUCE", "0"))),
+        description=(
+            "Enable the opt-in SM70 H-MX8-CE Copy-Engine compressed FP16 "
+            "all-reduce for PCIe V100 TP2/TP4. Lossy: eager FP16 payloads of "
+            "at least VLLM_SM70_HMX8_CE_MIN_BYTES travel as 8-bit "
+            "block-scaled packets."
+        ),
+        category="experimental",
+        declared_default="False",
+        effective_default="False",
+        automatic_conditions=(),
+        acceleration_paths=("SM70 collectives",),
+        user_visible=False,
+    ),
+    "VLLM_SM70_HMX8_CE_MIN_BYTES": env_var(
+        lambda: int(os.getenv("VLLM_SM70_HMX8_CE_MIN_BYTES", str(512 * 1024))),
+        description=(
+            "Minimum FP16 payload size in bytes routed to SM70 H-MX8-CE "
+            "all-reduce. Smaller payloads keep the other backends."
+        ),
+        category="experimental",
+        declared_default="524288",
+        effective_default="524288",
+        automatic_conditions=(),
+        acceleration_paths=("SM70 collectives",),
+        user_visible=False,
+    ),
     "VLLM_SM70_NVLINK_HC": env_var(
         lambda: bool(int(os.getenv("VLLM_SM70_NVLINK_HC", "0"))),
         description=(
@@ -8976,7 +9010,8 @@ environment_variables: dict[str, Callable[[], Any]] = {
         ),
         automatic_conditions=(
             (
-                "vllm/config/vllm.py:_apply_sm70_qwen38_decode_defaults sets '1' "
+                "vllm/revolta_profiles/qwen_qsa.py:"
+                "_apply_sm70_qwen38_decode_defaults sets '1' "
                 "when name not in os.environ; automatic defaults apply only when "
                 "the environment override is absent."
             ),
@@ -13059,7 +13094,8 @@ environment_variables: dict[str, Callable[[], Any]] = {
             "vllm/revolta_profiles enables the AWQ+DFlash2 "
             "profile setting under the conditions above. Other TP4 profile "
             "configurations receive '0'.",
-            "vllm/config/vllm.py:_apply_sm70_qwen38_decode_defaults can enable "
+            "vllm/revolta_profiles/qwen_qsa.py:"
+            "_apply_sm70_qwen38_decode_defaults can enable "
             "overlap for eligible decode with expert parallelism and DBO disabled "
             "when the environment value is still unset.",
         ),
@@ -13274,7 +13310,8 @@ environment_variables: dict[str, Callable[[], Any]] = {
         ),
         automatic_conditions=(
             (
-                "vllm/config/vllm.py:_apply_sm70_qwen38_hybrid_ple_defaults sets '1' "
+                "vllm/revolta_profiles/qwen_qsa.py:"
+                "_apply_sm70_qwen38_hybrid_ple_defaults sets '1' "
                 "when owner policy; automatic defaults apply only when the "
                 "environment override is absent."
             ),
@@ -16067,7 +16104,8 @@ environment_variables: dict[str, Callable[[], Any]] = {
         ),
         automatic_conditions=(
             (
-                "vllm/config/vllm.py:_apply_sm70_qwen38_hybrid_ple_defaults sets "
+                "vllm/revolta_profiles/qwen_qsa.py:"
+                "_apply_sm70_qwen38_hybrid_ple_defaults sets "
                 "'1' when owner policy; automatic defaults apply only when the "
                 "environment override is absent."
             ),
@@ -16092,7 +16130,8 @@ environment_variables: dict[str, Callable[[], Any]] = {
         ),
         automatic_conditions=(
             (
-                "vllm/config/vllm.py:_apply_sm70_qwen38_hybrid_ple_defaults sets "
+                "vllm/revolta_profiles/qwen_qsa.py:"
+                "_apply_sm70_qwen38_hybrid_ple_defaults sets "
                 "'1' when owner policy; automatic defaults apply only when the "
                 "environment override is absent."
             ),
@@ -16239,6 +16278,18 @@ environment_variables: dict[str, Callable[[], Any]] = {
             "the table. Unset: 25 % of the host memory limit, capped at 8 GiB. "
             "CPU KV pools are accounted separately in the preflight."
         ),
+        category="configuration",
+        declared_default="None",
+        effective_default="None",
+        automatic_conditions=(),
+        acceleration_paths=(),
+        user_visible=True,
+    ),
+    "VLLM_HOST_MEMORY_LIMIT_GIB": env_var(
+        lambda: float(os.environ["VLLM_HOST_MEMORY_LIMIT_GIB"])
+        if os.getenv("VLLM_HOST_MEMORY_LIMIT_GIB", "").strip()
+        else None,
+        description="Optional outer memory limit in GiB for host memory preflight.",
         category="configuration",
         declared_default="None",
         effective_default="None",
@@ -19497,6 +19548,7 @@ def compile_factors(speculative_config: Any = None) -> dict[str, object]:
         "MAX_JOBS",
         # Startup host-memory accounting only.
         "VLLM_HOST_MEMORY_PREFLIGHT",
+        "VLLM_HOST_MEMORY_LIMIT_GIB",
         "VLLM_HOST_MEMORY_WORKER_RESERVE_GIB",
         # Host allocator policy of the worker process only.
         "VLLM_WORKER_MALLOC_MMAP_THRESHOLD",
@@ -19504,6 +19556,10 @@ def compile_factors(speculative_config: Any = None) -> dict[str, object]:
         "VLLM_SM70_IDLE_CLOCK_SECONDS",
         # Only the resolved physical mesh changes the traced HC graph.
         "VLLM_SM70_NVLINK_HC",
+        # Routes eager all-reduce payloads only; payloads issued during graph
+        # capture keep the other backends, so no compiled graph changes.
+        "VLLM_SM70_HMX8_CE_ALLREDUCE",
+        "VLLM_SM70_HMX8_CE_MIN_BYTES",
         # Scheduler/KV planning only; never changes compiled code.
         "VLLM_SM70_HOST_KV_STATIC_HOT_POOL",
         # Runtime branches inside opaque QSA ops; no traced graph change.
@@ -19531,6 +19587,9 @@ def compile_factors(speculative_config: Any = None) -> dict[str, object]:
         "VLLM_CI_USE_S3",
         "VLLM_MODEL_REDIRECT_PATH",
         "VLLM_HOST_IP",
+        # Credential; never affects compiled artifacts and must not be
+        # persisted in cache_key_factors.json.
+        "VLLM_API_KEY",
         "VLLM_FORCE_AOT_LOAD",
         "S3_ACCESS_KEY_ID",
         "S3_SECRET_ACCESS_KEY",

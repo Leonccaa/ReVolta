@@ -12,6 +12,7 @@ from torch import nn
 from vllm.config import CUDAGraphMode
 from vllm.models.common.ops import sequence_parallel as sp
 from vllm.models.qwen4_exp.nvidia import model, ple_layer
+from vllm.platforms import current_platform
 from vllm.sequence import IntermediateTensors
 from vllm.v1.worker.gpu import model_runner
 
@@ -380,6 +381,10 @@ def test_row_parallel_projection_reduction_override(monkeypatch):
     assert projection.reduce_results
 
 
+@pytest.mark.skipif(
+    current_platform.dispatch_key == "CUDA" and not torch.cuda.is_available(),
+    reason="CUDA GDN operator requires a visible GPU",
+)
 def test_gdn_opaque_output_contract(monkeypatch):
     from vllm.forward_context import ForwardContext, override_forward_context
     from vllm.model_executor.layers.mamba.gdn import qwen_gdn_linear_attn as gdn
@@ -396,7 +401,9 @@ def test_gdn_opaque_output_contract(monkeypatch):
     layer._output_projection = lambda x, z, output, n, defer_tp_reduce: output.copy_(
         x * (2 if defer_tp_reduce else TP * 2)
     )
-    x = torch.arange(12, dtype=torch.float32).reshape(3, 4)
+    x = torch.arange(
+        12, dtype=torch.float32, device=current_platform.dispatch_key.lower()
+    ).reshape(3, 4)
     out = torch.empty_like(x)
     cache = x.new_empty(0)
     name = _encode_layer_name(layer.prefix)

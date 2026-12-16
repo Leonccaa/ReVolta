@@ -240,7 +240,11 @@ class IdleClockEngineCoreProc(EngineCoreProc):
         assert clocks is not None
 
         def still_idle() -> bool:
-            return self.is_running() and self.input_queue.empty()
+            # Waiting for a lane completion also blocks on this queue. The
+            # model is active then and a clock change would fence its GPU work.
+            return (
+                self.is_running() and self.input_queue.empty() and not self.has_work()
+            )
 
         if still_idle() and not self.model_executor.is_sleeping:
             return clocks.wait_timeout(timeout, still_idle)

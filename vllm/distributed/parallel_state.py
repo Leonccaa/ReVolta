@@ -1597,26 +1597,30 @@ class GroupCoordinator:
             raise ValueError("No device communicator found")
         return self.device_communicator.recv(size, dtype, src)
 
-    def destroy(self):
+    def destroy(self, custom: bool = True, groups: bool = True):
         # Custom communicators may depend on the torch groups (including their
         # CPU rendezvous group). Release them while those groups are still live.
         # The caller must retire GPU work and release captured graphs first.
+        # custom / groups: release only that part (destroy_model_parallel).
         from vllm.distributed.shutdown import Cleanup
 
         cleanup = Cleanup()
         name = getattr(self, "unique_name", "group")
         communicator = getattr(self, "device_communicator", None)
-        if communicator is not None and cleanup.run(
-            name + ".custom", communicator.destroy
+        if (
+            custom
+            and communicator is not None
+            and cleanup.run(name + ".custom", communicator.destroy)
         ):
             self.device_communicator = None
-        for attr in ("device_group", "cpu_group"):
+        for attr in ("device_group", "cpu_group") if groups else ():
             if isinstance(getattr(self, attr, None), ProcessGroup) and cleanup.run(
                 name + "." + attr,
                 partial(torch.distributed.destroy_process_group, getattr(self, attr)),
             ):
                 delattr(self, attr)
-        self.mq_broadcaster = None
+        if groups:
+            self.mq_broadcaster = None
         cleanup.finish()
 
     def prepare_communication_buffer_for_model(self, model: torch.nn.Module):
@@ -2525,7 +2529,7 @@ def destroy_model_parallel():
     if context_isolated():
         return
     """Set the groups to none and destroy them."""
-    from vllm.distributed.shutdown import Cleanup
+    from vllm.distributed.shutdown import Cleanup, mark_peer_release_done
 
     cleanup = Cleanup()
     names = (
@@ -2548,9 +2552,21 @@ def destroy_model_parallel():
         comm = getattr(communicator, "pynccl_comm", None)
         if (start_abort := getattr(comm, "start_abort", None)) is not None:
             start_abort()
+    # Custom communicators first: once they are released this rank holds no
+    # more peer-release meetings, so it tells the store host before the torch
+    # group teardown, which can be slow.
     for name in names:
         group = globals()[name]
-        if group is not None and cleanup.run(name, group.destroy):
+        if group is not None:
+            cleanup.run(name + ".custom", partial(group.destroy, groups=False))
+    cleanup.run("peer_release.done", mark_peer_release_done)
+    for name in names:
+        group = globals()[name]
+        if (
+            group is not None
+            and cleanup.run(name, partial(group.destroy, custom=False))
+            and getattr(group, "device_communicator", None) is None
+        ):
             globals()[name] = None
     cleanup.finish()
 
@@ -2559,9 +2575,11 @@ def destroy_distributed_environment():
     if context_isolated():
         return
     global _WORLD, _NODE_COUNT
-    from vllm.distributed.shutdown import Cleanup
+    from vllm.distributed.shutdown import Cleanup, release_peer_store
 
     cleanup = Cleanup()
+    if torch.distributed.is_initialized():
+        cleanup.run("peer_release.store", release_peer_store)
     if _WORLD is not None and cleanup.run("WORLD", _WORLD.destroy):
         _WORLD = None
     _NODE_COUNT = None

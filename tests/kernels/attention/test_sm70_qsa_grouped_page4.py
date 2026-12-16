@@ -206,3 +206,132 @@ def test_sm70_qsa_hmma_page4_q16(tokens: int) -> None:
         scores.masked_fill_(ids[:, None, :] < 0, float("-inf"))
         reference = scores.softmax(dim=-1) @ vs
         torch.testing.assert_close(out[rows].float(), reference, atol=3e-2, rtol=3e-2)
+
+
+@pytest.mark.parametrize("page_size", [4, 16, 32])
+@torch.inference_mode()
+def test_qsa_page4_single_request_order_and_aliases(page_size):
+    if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (7, 0):
+        pytest.skip("requires SM70")
+    pytest.importorskip("vllm._sm70_flashnext_prefill_C")
+
+    op = torch.ops.vllm_sm70_fn_prefill.qsa_sparse_page4_plan_sm70
+    req = torch.zeros(16, dtype=torch.int32, device="cuda")
+    pitch = page_size // 4
+    first = 21 * pitch
+    cases = [
+        ("distinct", [21, 4], [first, 4 * pitch]),
+        ("shared", [21, 21], [first]),
+        ("pad", [21, -1], [first]),
+        ("out_of_range", [21, 22], [first]),
+    ]
+    if page_size == 4:
+        # Physical pages 21 and 11 hash to the same warp in reverse order.
+        # The hole must neither appear in the plan nor force physical order.
+        cases.append(("hole", [21, -1, 11], [21, 11]))
+    for name, bt, wanted in cases:
+        ids = torch.full((16, 2051), -1, dtype=torch.int32, device="cuda")
+        for i in range(len(bt)):
+            ids[:, 4 * i : 4 * (i + 1)] = torch.arange(4, device="cuda") + i * page_size
+        length = len(bt) * page_size
+        pos = torch.full((16,), length - 1, device="cuda", dtype=torch.int64)
+        seq = torch.tensor([length], dtype=torch.int32, device="cuda")
+        table = torch.tensor([bt], device="cuda", dtype=torch.int32)
+        p = torch.empty((1, 16), device="cuda", dtype=torch.int32)
+        m = torch.empty_like(p, dtype=torch.int64)
+        lengths = torch.empty((1,), device="cuda", dtype=torch.int32)
+        op(ids, table, req, pos, seq, p, m, lengths, page_size, 22, 16, True)
+        pages = p[0, : int(lengths[0]) // 4].tolist()
+        assert pages == wanted and (m[0, : len(pages)] == -1).all(), (name, pages)
+
+
+def _require_sm70_prefill() -> None:
+    from vllm._sm70_flashnext_prefill_ops import has_sm70_flashnext_prefill_ops
+
+    if not (
+        torch.cuda.is_available()
+        and torch.cuda.get_device_capability() == (7, 0)
+        and has_sm70_flashnext_prefill_ops()
+    ):
+        pytest.skip("Requires the SM70 prefill extension")
+
+
+@pytest.mark.parametrize("block_size", [4, 16, 32])
+@torch.inference_mode()
+def test_sm70_qsa_page4_q16_int8(block_size: int) -> None:
+    _require_sm70_prefill()
+    # Two Q16 groups, a masked hole and a partial final tile. Some rows
+    # start attending only after the first 64 keys.
+    rng = torch.Generator(device="cuda").manual_seed(42)
+    blocks = math.ceil(70 * 4 / block_size)
+    kv = torch.randint(
+        -128,
+        128,
+        (blocks, 2, block_size, 1, 256),
+        dtype=torch.int8,
+        device="cuda",
+        generator=rng,
+    )
+    scales = torch.rand(kv.shape[:-1], device="cuda", generator=rng) * 0.005
+    q = torch.randn(32, 4, 256, device="cuda", generator=rng).half() * 0.25
+    pages = torch.randperm(70, device="cuda", dtype=torch.int32, generator=rng).view(
+        2, 35
+    )
+    lengths = torch.tensor([140, 68], dtype=torch.int32, device="cuda")
+    col = torch.arange(140, device="cuda")
+    visible = col[None, None, :] < lengths[:, None, None]
+    visible = visible & (col >= torch.arange(16, device="cuda")[:, None] * 4 + 4)
+    visible[:, :, 8:12] = False
+    pages[:, 2] = -1
+    bits = visible.view(2, 16, 35, 4).transpose(1, 2).reshape(2, 35, 64)
+    masks = (bits.long() << torch.arange(64, device="cuda")).sum(-1)
+    out = torch.empty_like(q)
+
+    torch.ops.vllm_sm70_fn_prefill.qsa_sparse_page4_fwd_d256_int8_sm70(
+        out,
+        q,
+        kv[:, 0],
+        kv[:, 1],
+        scales[:, 0],
+        scales[:, 1],
+        pages,
+        masks,
+        lengths,
+        256**-0.5,
+    )
+
+    tokens = (pages.clamp_min(0).long()[:, :, None] * 4 + col[:4]).flatten(1)
+    dense = (kv.float() * scales.unsqueeze(-1)).half().float()
+    k, v = (plane.reshape(-1, 256)[tokens] for plane in dense.unbind(1))
+    scores = q.float().view(2, 64, 256) @ k.transpose(1, 2) / 16
+    scores.view(2, 16, 4, 140).masked_fill_(~visible[:, :, None, :], -torch.inf)
+    reference = (scores.softmax(-1) @ v).view_as(q)
+    torch.testing.assert_close(out.float(), reference, atol=2e-3, rtol=2e-3)
+
+
+@torch.inference_mode()
+def test_sm70_qsa_page4_q16_int8_partial_masks() -> None:
+    _require_sm70_prefill()
+    # Zero logits give a uniform average over the selected values. Rows 0
+    # and 15 cross the tile boundary, while their warp neighbors are masked.
+    q = torch.zeros(16, 4, 256, device="cuda", dtype=torch.float16)
+    k = torch.zeros(17, 4, 1, 256, device="cuda", dtype=torch.int8)
+    v = torch.zeros_like(k)
+    v[15:, :, 0] = torch.tensor(
+        [[1, 2, 4, 8], [16, 32, 64, -128]], device="cuda", dtype=torch.int8
+    )[:, :, None]
+    scales = torch.ones(17, 4, 1, device="cuda")
+    pages = torch.arange(17, device="cuda", dtype=torch.int32)[None, :]
+    masks = torch.zeros(1, 17, device="cuda", dtype=torch.int64)
+    masks[0, 15] = 0x1 | (0x7 << 60)
+    masks[0, 16] = 0x3 | (0x5 << 60)
+    lengths = torch.tensor([68], device="cuda", dtype=torch.int32)
+    out = torch.full_like(q, torch.nan)
+    torch.ops.vllm_sm70_fn_prefill.qsa_sparse_page4_fwd_d256_int8_sm70(
+        out, q, k, v, scales, scales, pages, masks, lengths, 256**-0.5
+    )
+
+    expected = torch.zeros_like(q)
+    expected[0] = (1 + 16 + 32) / 3
+    expected[15] = (1 + 2 + 4 + 16 + 64) / 5
+    torch.testing.assert_close(out, expected, rtol=0, atol=0)

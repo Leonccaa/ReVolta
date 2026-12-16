@@ -23,7 +23,7 @@ import functools
 import gc
 import os
 import time
-from copy import deepcopy
+from copy import copy, deepcopy
 from typing import TYPE_CHECKING, Any, NamedTuple
 
 import numpy as np
@@ -99,6 +99,7 @@ from vllm.v1.worker.gpu.cp_utils import prepare_dcp_local_seq_lens
 from vllm.v1.worker.gpu.cudagraph_utils import (
     BatchExecutionDescriptor,
     ModelCudaGraphManager,
+    _use_split_sm70_mtp_cudagraphs,
     get_explicit_cudagraph_memory_reserve,
     get_uniform_decode_token_count,
 )
@@ -122,7 +123,8 @@ from vllm.v1.worker.gpu.kv_connector import (
     get_kv_connector,
 )
 from vllm.v1.worker.gpu.lora_utils import LoraState
-from vllm.v1.worker.gpu.mm.encoder_cache import EncoderCache
+from vllm.v1.worker.gpu.mm.encoder_cache import EncoderCache, uses_host_encoder_cache
+from vllm.v1.worker.gpu.mm.encoder_runner import EncoderRunner
 from vllm.v1.worker.gpu.model_states import init_model_state
 from vllm.v1.worker.gpu.pool.pooling_runner import PoolingRunner
 from vllm.v1.worker.gpu.pp_utils import PPHandler, scatter_draft_tokens
@@ -293,6 +295,8 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         )
         self.encoder_cache = None
         if self.supports_mm_inputs and self.is_first_pp_rank:
+            if uses_host_encoder_cache(vllm_config):
+                EncoderRunner.preflight_host_region(vllm_config, self.mm_registry)
             self.encoder_cache = EncoderCache()
         self.ec_connector = get_ec_connector(vllm_config, self.encoder_cache)
 
@@ -1249,6 +1253,27 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         itself off later leaves it as profiled."""
         return self.main_step_tokens
 
+    def _uncaptured_warmup_sizes(self) -> list[int]:
+        """The sizes the worker warms up after the KV cache besides the
+        captured ones (CompilationConfig.uncaptured_warmup_sizes), with the
+        capture sizes as they will be then: initialize_kv_cache rounds them
+        to the decode query widths (resolve_cudagraph_mode_and_sizes, then
+        the graph managers, DFlash's after set_attn), which can drop the
+        largest and leave a compile range to warm up. Read on a copy."""
+        config = copy(self.compilation_config)
+        mode = config.cudagraph_mode or CUDAGraphMode.NONE
+        widths = []
+        if mode.decode_mode() == CUDAGraphMode.FULL:
+            widths.append(self.uniform_decode_query_len)
+        if not _use_split_sm70_mtp_cudagraphs(self.vllm_config):
+            widths.append(self.decode_query_len)
+            widths.append(getattr(self.speculator, "num_query_per_req", 1))
+        for width in widths:
+            config.adjust_cudagraph_sizes_for_spec_decode(
+                width, self.parallel_config.tensor_parallel_size
+            )
+        return config.uncaptured_warmup_sizes()
+
     @torch.inference_mode()
     def profile_run(self) -> None:
         self.encoder_profile_peak = 0
@@ -1279,12 +1304,17 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         models = [self.model]
         if self.speculator is not None:
             models.append(self.speculator.model)
+        warmup_sizes: list[int] | None = None
         for model in models:
             for module in model.modules():
                 reserve = getattr(module, "reserve_main_step_workspaces", None)
                 if callable(reserve):
+                    if warmup_sizes is None:
+                        warmup_sizes = self._uncaptured_warmup_sizes()
                     reserve(
-                        self.profile_num_tokens, module.layer_name in host_kv_layers
+                        self.profile_num_tokens,
+                        module.layer_name in host_kv_layers,
+                        warmup_sizes=warmup_sizes,
                     )
         # SM70 graph pools hold decoder activations only, so measure them
         # apart from the encoder profile's peak and the encoder cache it

@@ -544,7 +544,7 @@ __global__ __launch_bounds__(320, 3) void ple_gate_norm_kernel(
         __float2half_rn((kf[j] * inv_k) * (1.0f + __half2float(nkw[j])));
     const half qn =
         __float2half_rn((qf[j] * inv_q) * (1.0f + __half2float(nqw[j])));
-    dot += __half2float(__hmul(kn, qn));
+    dot += __half2float(kn) * __half2float(qn);
   }
   dot = ple_warp_sum(dot);
   if (lane == 0) s_red[0][warp] = dot;
@@ -553,8 +553,7 @@ __global__ __launch_bounds__(320, 3) void ple_gate_norm_kernel(
     float tdot = 0.0f;
 #pragma unroll
     for (int w = 0; w < 10; ++w) tdot += s_red[0][w];
-    const float g0 = __half2float(__float2half_rn(
-        __half2float(__float2half_rn(tdot)) / 50.59644256269407f));
+    const float g0 = __half2float(__float2half_rn(tdot / 50.59644256269407f));
     const float sign_g =
         isnan(g0) ? g0 : (g0 > 0.0f ? 1.0f : (g0 < 0.0f ? -1.0f : 0.0f));
     const half min_clamp = __ushort_as_half(0x0011u);  // float16(1e-6)

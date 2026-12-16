@@ -14,6 +14,7 @@ from vllm.logger import init_logger
 from vllm.reasoning.qwen3_boundary import Qwen3ReasoningBoundary
 from vllm.tokenizers import TokenizerLike
 from vllm.tokenizers.detokenizer_utils import (
+    INITIAL_INCREMENTAL_DETOKENIZATION_OFFSET,
     MAX_PENDING_TOKENS,
     convert_prompt_ids_to_tokens,
     detokenize_incrementally,
@@ -29,6 +30,43 @@ USE_FAST_DETOKENIZER = version.parse(tokenizers.__version__) >= version.parse("0
 
 # Error string from https://github.com/huggingface/tokenizers/blob/909fdde2a4ffedd9295206f705eb612be2a91b12/tokenizers/src/tokenizer/mod.rs#L1042
 INVALID_PREFIX_ERR_MSG = "Invalid prefix encountered"
+
+# Bounds the walk over prompt tokens that decode to no text (e.g. long runs of
+# skipped special tokens); such prompts are seeded with the full prompt.
+_MAX_SEED_WINDOW = 256
+
+
+def get_decode_stream_seed(
+    tokenizer: Tokenizer,
+    prompt_token_ids: list[int] | None,
+    skip_special_tokens: bool,
+) -> list[int] | None:
+    """Use a bounded prompt tail for native ByteLevel decoding."""
+    # ByteFallback can replace an entire malformed byte run. Dropping its
+    # first bytes may change how the same suffix is decoded.
+    if (
+        not prompt_token_ids
+        or not isinstance(tokenizer, Tokenizer)
+        or not isinstance(tokenizer.decoder, tokenizers.decoders.ByteLevel)
+    ):
+        return prompt_token_ids
+    start = len(prompt_token_ids)
+    min_start = max(0, start - _MAX_SEED_WINDOW)
+    needed = INITIAL_INCREMENTAL_DETOKENIZATION_OFFSET
+    while start > min_start and needed > 0:
+        start -= 1
+        if tokenizer.decode(
+            [prompt_token_ids[start]], skip_special_tokens=skip_special_tokens
+        ):
+            needed -= 1
+    if needed:
+        return prompt_token_ids
+    window = prompt_token_ids[start:]
+    if tokenizer.decode(window, skip_special_tokens=skip_special_tokens).endswith(
+        "\ufffd"
+    ):
+        return prompt_token_ids
+    return window
 
 
 class IncrementalDetokenizer:
@@ -247,12 +285,14 @@ class FastIncrementalDetokenizer(BaseIncrementalDetokenizer):
 
         self.tokenizer: Tokenizer = tokenizer._tokenizer
 
-        # Use native prefill to prime the decode stream with prompt tokens.
+        # Use native prefill to prime the decode stream with the prompt tail.
         # Look up DecodeStream on the module so backend patches (e.g. the
         # fastokens shim that replaces ``tokenizers.decoders.DecodeStream``)
         # are honored regardless of import order.
         self.stream = tokenizers.decoders.DecodeStream(
-            ids=request.prompt_token_ids,
+            ids=get_decode_stream_seed(
+                self.tokenizer, request.prompt_token_ids, self.skip_special_tokens
+            ),
             skip_special_tokens=self.skip_special_tokens,
         )
         # Tokens the stream has not rendered yet, and the tokens behind its

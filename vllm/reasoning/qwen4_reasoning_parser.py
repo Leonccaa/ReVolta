@@ -25,6 +25,7 @@ def adjust_qwen4_detokenization(
 
 class Qwen4ReasoningParser(Qwen3ReasoningParser):
     _spaced_stream = False
+    _pending_end: str | None = None
 
     def __init__(self, tokenizer: TokenizerLike, *args, **kwargs) -> None:
         chat_kwargs = dict(kwargs.get("chat_template_kwargs") or {})
@@ -36,6 +37,34 @@ class Qwen4ReasoningParser(Qwen3ReasoningParser):
         )
         kwargs["chat_template_kwargs"] = chat_kwargs
         super().__init__(tokenizer, *args, **kwargs)
+
+    def _has_redundant_end(self, ids: Sequence[int]) -> bool:
+        return (
+            not self.thinking_enabled
+            and len(ids) > 0
+            and ids[0] == self.end_token_id
+            and self.end_token_id in self.model_tokenizer.all_special_ids
+        )
+
+    def prepare_content_delta(
+        self, text: str, token_ids: list[int], previous_token_ids: Sequence[int]
+    ) -> tuple[str, list[int]]:
+        # Keep tool-parser offsets aligned without changing the sampled IDs.
+        if (
+            self._pending_end is None
+            and not previous_token_ids
+            and self._has_redundant_end(token_ids)
+        ):
+            self._pending_end = self.end_token
+            token_ids = token_ids[1:]
+        # Stop-string lookback may release the marker across multiple deltas.
+        if self._pending_end and text:
+            if self._pending_end == self.end_token and self._spaced_stream:
+                text = text.removeprefix(" ")
+            prefix = self._pending_end[: len(text)]
+            self._pending_end = self._pending_end[len(text) :]
+            text = text.removeprefix(prefix)
+        return text, token_ids
 
     def is_reasoning_end(self, input_ids: Sequence[int]) -> bool:
         return not self.thinking_enabled or super().is_reasoning_end(input_ids)
@@ -63,6 +92,9 @@ class Qwen4ReasoningParser(Qwen3ReasoningParser):
         prompt_token_ids: Sequence[int] | None = None,
     ) -> tuple[str | None, str | None]:
         self._spaced_stream = getattr(request, "spaces_between_special_tokens", True)
+        if self._has_redundant_end(token_ids):
+            _, end = self._boundary_offsets(token_ids, 0, model_output)
+            model_output = model_output[end:]
         return super().extract_reasoning_with_token_ids(
             model_output, token_ids, request, prompt_token_ids
         )

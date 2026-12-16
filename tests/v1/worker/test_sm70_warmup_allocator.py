@@ -34,6 +34,8 @@ def test_compile_allocator_restored_before_measuring_or_returning(
         gpu_worker.torch._C, "_accelerator_setAllocatorSettings", settings.append
     )
     worker = gpu_worker.Worker.__new__(gpu_worker.Worker)
+    # The fake CUDA worker has no TP/DCP process groups.
+    monkeypatch.setattr(worker, "_warmup_profile_communicators", lambda: None)
     worker.device = torch.device("cpu")
     worker.init_snapshot = SimpleNamespace(
         free_memory=1000 * MiB, torch_memory=10 * MiB

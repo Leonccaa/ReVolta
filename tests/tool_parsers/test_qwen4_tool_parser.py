@@ -97,6 +97,12 @@ def test_qwen4_tool_call_opens_on_the_control_token():
         token_id for char in _WRAPPED_CALL for token_id in tokenizer.encode(char)
     ]
     control_ids = tokenizer.encode(_WRAPPED_CALL)
+    tokenizer.add_special_tokens({"additional_special_tokens": ["</think>"]})
+    content, names, arguments = stream(tokenizer.encode("</think>") + control_ids)
+    assert content == ""
+    assert names == ["f"]
+    assert json.loads(arguments) == {"a": 1}
+
     assert stream(tokenizer.encode(_CALL)) == (_CALL, [], "")
     assert stream(ordinary_ids) == (_WRAPPED_CALL, [], "")
     content, names, arguments = stream(ordinary_ids + control_ids)
@@ -619,6 +625,7 @@ def test_qwen_responses_tool_loop_uses_current_prompt_token_ids():
         tool_parser_cls=None,
         chat_template=None,
         chat_template_content_format="auto",
+        chat_template_kwargs={},
     )
 
     for prompt, kind in [("q<think>", "reasoning"), ("q<think></think>", "message")]:
@@ -645,6 +652,7 @@ def test_qwen4_responses_tool_loop_uses_current_content_token_ids():
         tool_parser_cls=ToolParserManager.get_tool_parser("qwen4"),
         chat_template=None,
         chat_template_content_format="auto",
+        chat_template_kwargs={},
     )
     call = "<tool_call>\n<function=f>\n</function>\n</tool_call>"
 

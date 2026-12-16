@@ -18,6 +18,7 @@ from vllm.config.speculative import (
 )
 from vllm.config.vllm import VllmConfig
 from vllm.model_executor.models.qwen3_dflash import DFlashQwen3ForCausalLM
+from vllm.platforms import current_platform
 from vllm.v1.attention.backends.utils import PAD_SLOT_ID
 from vllm.v1.spec_decode.dflash import DFlashProposer
 from vllm.v1.spec_decode.llm_base_proposer import SpecDecodeBaseProposer
@@ -71,6 +72,7 @@ def test_mrv2_dflash_preserves_target_scheduler_token_budget() -> None:
     config = SimpleNamespace(
         speculative_config=_config("dflash"),
         scheduler_config=scheduler,
+        prefill_lane_config=SimpleNamespace(enabled=False),
     )
 
     VllmConfig._set_max_num_scheduled_tokens(config)
@@ -280,6 +282,7 @@ def test_dflash_forces_v2_and_rejects_explicit_v1(monkeypatch) -> None:
     fake = SimpleNamespace(
         speculative_config=SimpleNamespace(use_dflash=lambda: True),
         model_config=None,
+        is_cpu_encoder_only=False,
     )
     monkeypatch.setattr("vllm.config.vllm.envs.VLLM_USE_V2_MODEL_RUNNER", None)
     assert VllmConfig.use_v2_model_runner.fget(fake)
@@ -373,7 +376,11 @@ def test_ddtree_draft_config_combines_sm70_kv_and_non_causal(monkeypatch) -> Non
         attention_config=AttentionConfig(use_non_causal=False),
     )
     proposer = object.__new__(DFlashProposer)
-    proposer.speculative_config = SimpleNamespace(kv_cache_dtype=None)
+    proposer.vllm_config = SimpleNamespace(
+        cache_config=base.cache_config,
+        model_config=None,
+        speculative_config=SimpleNamespace(kv_cache_dtype=None),
+    )
     proposer.dflash_causal = False
 
     monkeypatch.setattr(
@@ -381,13 +388,8 @@ def test_ddtree_draft_config_combines_sm70_kv_and_non_causal(monkeypatch) -> Non
         "_create_draft_vllm_config",
         lambda _self: base,
     )
-    monkeypatch.setattr(
-        "vllm.v1.spec_decode.dflash.current_platform",
-        SimpleNamespace(
-            is_cuda=lambda: True,
-            is_device_capability=lambda capability: capability == 70,
-        ),
-    )
+    monkeypatch.setattr(current_platform, "is_cuda", lambda: True)
+    monkeypatch.setattr(current_platform, "is_device_capability", lambda cap: cap == 70)
 
     draft = DFlashProposer._create_draft_vllm_config(proposer)
 

@@ -281,6 +281,7 @@ class ParsableContext(ConversationContext):
         tool_parser_cls: type[ToolParser] | None,
         chat_template: str | None,
         chat_template_content_format: ChatTemplateContentFormatOption,
+        chat_template_kwargs: dict[str, Any],
     ):
         self.num_prompt_tokens = 0
         self.num_output_tokens = 0
@@ -298,8 +299,7 @@ class ParsableContext(ConversationContext):
             response_messages=response_messages,
             request=request,
             tool_parser_cls=tool_parser_cls,
-            chat_template=chat_template,
-            chat_template_content_format=chat_template_content_format,
+            chat_template_kwargs=chat_template_kwargs,
         )
         self.tool_parser_cls = tool_parser_cls
         self.request = request

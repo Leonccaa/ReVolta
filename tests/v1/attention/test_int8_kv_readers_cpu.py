@@ -126,6 +126,51 @@ def test_per_vector_native_reader_dispatch(
     assert calls == [expected]
 
 
+@pytest.mark.parametrize(
+    "rows,heads,single,xqa_page4,expected",
+    [
+        (8, 4, True, True, "decode"),
+        (8, 6, True, True, "decode"),
+        (8, 4, False, True, "grouped"),
+    ],
+)
+def test_single_row_requests_take_the_decode_reader(
+    rows, heads, single, xqa_page4, expected, monkeypatch
+):
+    """A decode step without speculative tokens (one row per request) reads
+    with the decode reader at any row count; rows of one request (a
+    verification batch or a prefill) keep the grouped reader from eight."""
+    from vllm.forward_context import ForwardContext, override_forward_context
+    from vllm.models.qwen4_exp.nvidia.ops import qsa
+
+    monkeypatch.setattr(qsa, "_SM70_QSA_XQA_PAGE4", xqa_page4)
+    monkeypatch.setattr(qsa, "_SM70_QSA_GROUPED_PAGE4", True)
+    _, _, view = cache()
+    calls = []
+    monkeypatch.setattr(reader, "native_decode", lambda *a, **k: calls.append("decode"))
+    monkeypatch.setattr(
+        reader, "native_grouped", lambda *a, **k: calls.append("grouped")
+    )
+    monkeypatch.setattr(
+        reader, "triton_attention", lambda *a, **k: calls.append("triton")
+    )
+    with override_forward_context(ForwardContext({}, None, {})):
+        qsa.qsa_sparse_paged_attention(
+            torch.empty((rows, heads, 256), dtype=torch.float16),
+            view.key,
+            view.value,
+            torch.empty((rows, 2051), dtype=torch.int32),
+            torch.zeros((rows, 1), dtype=torch.int32),
+            torch.arange(rows, dtype=torch.int32),
+            query_positions=torch.zeros(rows, dtype=torch.int64),
+            sequence_lengths=torch.ones(rows, dtype=torch.int32),
+            kv_cache_dtype=INT8.name,
+            single_row_requests=single,
+            **view.scale_kwargs,
+        )
+    assert calls == [expected]
+
+
 def test_reused_scalar_e4m3_selection_falls_back_without_batch_xqa(monkeypatch):
     from vllm.forward_context import ForwardContext, override_forward_context
     from vllm.models.qwen4_exp.nvidia.ops import qsa
@@ -237,6 +282,7 @@ def test_e4m3_forward_passes_planes_and_actual_rows(sharded, monkeypatch):
         topk_indices_buffer=ids,
         qsa_dcp_sharded=sharded,
         sm70_qsa_paged_int8_h6=False,
+        sm70_qsa_prefill_page4=False,
         _k_scale_float=1.0,
         _v_scale_float=1.0,
         qsa_draft_native_scales=None,
@@ -271,7 +317,11 @@ def test_e4m3_forward_passes_planes_and_actual_rows(sharded, monkeypatch):
         calls.append("combine")
         return partial[:, :6]
 
-    monkeypatch.setattr(qsa, "_qsa_output_gate", lambda *a: calls.append("gate"))
+    def gate(output, output_gate, *, merged):
+        calls.append("gate")
+        output.copy_(merged)
+
+    monkeypatch.setattr(qsa, "_qsa_output_gate", gate)
     impl = SimpleNamespace(
         head_size=256,
         kv_cache_dtype=FP8_E4M3_PER_TOKEN_HEAD.name,
@@ -283,9 +333,12 @@ def test_e4m3_forward_passes_planes_and_actual_rows(sharded, monkeypatch):
         dcp_combine=combine,
     )
     impl._forward_qsa_dcp = lambda *a, **kw: Impl._forward_qsa_dcp(impl, *a, **kw)
+    impl._dcp_combine_gate = Impl._dcp_combine_gate.__get__(impl)
     out = torch.empty_like(q)
     metadata = SimpleNamespace(
-        num_actual_tokens=5, block_table=torch.zeros(1, 153, dtype=torch.int32)
+        num_actual_tokens=5,
+        max_query_len=5,
+        block_table=torch.zeros(1, 153, dtype=torch.int32),
     )
     Impl.forward_qsa(
         impl,

@@ -6,20 +6,16 @@ import multiprocessing
 import os
 import sys
 import time
-from collections.abc import Callable
-from concurrent.futures import Future
 from contextlib import suppress
 from functools import partial
 from threading import Event
 from types import SimpleNamespace
-from typing import Any
 from unittest.mock import MagicMock
 
 import pytest
 
 from vllm.distributed.device_communicators import shm_broadcast
 from vllm.distributed.device_communicators.shm_broadcast import Handle, MessageQueue
-from vllm.distributed.kv_transfer.kv_connector.utils import KVOutputAggregator
 from vllm.engine.arg_utils import AsyncEngineArgs, EngineArgs
 from vllm.sampling_params import SamplingParams
 from vllm.v1.engine.async_llm import AsyncLLM
@@ -81,7 +77,9 @@ def _make_mq_ready_executor(monkeypatch, context, world_size):
         _api_process_count=1,
     )
     executor.vllm_config = SimpleNamespace(
-        parallel_config=executor.parallel_config, kv_transfer_config=None
+        parallel_config=executor.parallel_config,
+        kv_transfer_config=None,
+        prefill_lane_config=SimpleNamespace(enabled=False),
     )
     return executor
 
@@ -295,28 +293,12 @@ def test_uniproc_executor_delays_hybrid_ple_spawn(monkeypatch):
 
 
 class CustomMultiprocExecutor(MultiprocExecutor):
-    def collective_rpc(
-        self,
-        method: str | Callable,
-        timeout: float | None = None,
-        args: tuple = (),
-        kwargs: dict | None = None,
-        non_block: bool = False,
-        unique_reply_rank: int | None = None,
-        kv_output_aggregator: KVOutputAggregator = None,
-    ) -> Any | list[Any] | Future[Any | list[Any]]:
+    def collective_rpc(self, *args, **kwargs):
         # Drop marker to show that this was run
         with open(".marker", "w"):
             ...
-        return super().collective_rpc(
-            method,
-            timeout,
-            args,
-            kwargs,
-            non_block,
-            unique_reply_rank,
-            kv_output_aggregator,
-        )
+        # Pass everything through so new output aggregators reach the base class.
+        return super().collective_rpc(*args, **kwargs)
 
 
 CustomMultiprocExecutorAsync = CustomMultiprocExecutor

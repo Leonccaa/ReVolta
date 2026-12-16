@@ -89,13 +89,14 @@ def make_inputs(rows, q_len, rank, device, page=PAGE, interleave=1):
 
     # Same padded/packed view constructor as MRv2. Use the second member so
     # both planes have a nonzero storage offset and share the raw allocation.
+    # One kernel page per storage block: page_size_bytes covers `page` tokens.
     raw = torch.empty(BLOCKS * 2 * page * 512, dtype=torch.uint8, device=device)
     cache = bind_attention_cache(
         raw,
         shape=(BLOCKS, 2, page, 1, 256),
         dtype=torch.uint8,
         page_size_bytes=page * 512,
-        scheduler_block_size=PAGE,
+        scheduler_block_size=page,
         kernel_block_size=page,
         member_index=1,
         member_count=2,
@@ -474,7 +475,9 @@ def test_gpu_history_dispatch(rows, heads, dtype, enabled, prefill, hits, monkey
                 q,
                 q,
                 carrier,
-                SimpleNamespace(num_actual_tokens=rows, block_table=table),
+                SimpleNamespace(
+                    num_actual_tokens=rows, max_query_len=rows, block_table=table
+                ),
                 out,
                 requests,
                 gate,

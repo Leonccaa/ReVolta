@@ -763,6 +763,9 @@ class HostHistoryStore(_RunnerState):
             raise ValueError("CPU host history fixtures require TRITON_INTERPRET=1")
         self.shape, self.device, self.debug = shape, device, debug
         self.replica_debug: ReplicaWriteDebug | None = None
+        # (width, table stride, selection stride) of the marking passes whose
+        # union overflow modes are compiled (see _union_scan).
+        self.union_modes_compiled: set[tuple[int, int, int]] = set()
         # Long-context host KV decode fast path; read once per process, like
         # the interpreter gates around this store.
         self.decode_fast = envs.VLLM_SM70_HOST_DECODE_FAST
@@ -1273,10 +1276,16 @@ class HostHistoryRunnerView(_RunnerState):
     main store.
     """
 
-    def __init__(self, store: HostHistoryStore, max_write_rows: int) -> None:
+    def __init__(
+        self,
+        store: HostHistoryStore,
+        max_write_rows: int,
+        job_state_of: HostHistoryRunnerView | None = None,
+    ) -> None:
         self.shape = replace(store.shape, max_write_rows=max_write_rows)
         self.device, self.debug = store.device, store.debug
         self.decode_fast = store.decode_fast
+        self.union_modes_compiled = store.union_modes_compiled
         self.host, self.host_device, self.hot = store.host, store.host_device, store.hot
         self.page_of, self.page_of_cpu = store.page_of, store.page_of_cpu
         self.ready = store.ready
@@ -1296,6 +1305,15 @@ class HostHistoryRunnerView(_RunnerState):
             self.part_mask[0] = 0
             self.part_mine = 1
             self._job_ids: torch.Tensor | None = None
+        elif job_state_of is not None:
+            # A twin view (see ``twin``): the hot map and LRU are the other
+            # view's, and so are the gather's group marks with the list of
+            # those set (each fill clears the previous fill's marks by it).
+            v = job_state_of
+            self._init_runner_state((v.group_to_slot, v.slot_owner, v.age))
+            self.clock, self.eviction_hand = v.clock, v.eviction_hand
+            self.wanted, self.wanted_groups = v.wanted, v.wanted_groups
+            self.wanted_count = v.wanted_count
         else:
             self._init_runner_state()
         self.layer_index = store.layer_index
@@ -1375,6 +1393,21 @@ class HostHistoryRunnerView(_RunnerState):
         *tensors, self.available_slots = saved
         for name, tensor in zip(self._JOB_STATE, tensors):
             getattr(self, name).copy_(tensor)
+
+    def twin(self, store: HostHistoryStore) -> HostHistoryRunnerView:
+        """The view of a second lane runner that runs every other chunk of
+        this view's jobs: its own plans and scratch, this view's job state
+        (hot map and LRU) itself. The two runners' forwards of a job run on
+        one stream, so they update that state as one runner would. Only this
+        view switches jobs (``begin_job``, ``save_job``, ``restore_job``);
+        call ``follow`` after each switch, before the twin runs."""
+        return HostHistoryRunnerView(
+            store, self.shape.max_write_rows, job_state_of=self
+        )
+
+    def follow(self, view: HostHistoryRunnerView) -> None:
+        """Take ``view``'s current job (see ``twin``)."""
+        self.available_slots = view.available_slots
 
 
 class HostHistoryLayer:
@@ -1531,6 +1564,33 @@ class HostHistoryLayer:
         return out
 
     # ----- writes ---------------------------------------------------------
+
+    def write_nvfp4(
+        self,
+        key: torch.Tensor,
+        value: torch.Tensor,
+        slot_mapping: torch.Tensor,
+    ) -> None:
+        """Stage each token as a self-contained payload and scale pair."""
+        n = slot_mapping.shape[0]
+        if n == 0:
+            return
+        store = self.store
+        if n > store.shape.max_write_rows:
+            raise ValueError("host history write exceeds its staging rows")
+        k, v = store.staging[:n].unbind(1)
+        kd, ks = k.split((128, 16), dim=-1)
+        vd, vs = v.split((128, 16), dim=-1)
+        torch.ops.vllm_sm70_qsa_indexer.quantize_cache_planar_nvfp4_sm70(
+            key[:n],
+            value[:n],
+            kd,
+            vd,
+            ks,
+            vs,
+            store.staging_slots[:n],
+        )
+        self.write_encoded(k[:, 0], v[:, 0], slot_mapping)
 
     def write(
         self,
@@ -2035,24 +2095,41 @@ class HostHistoryLayer:
         store, s = self.store, self.store.shape
         geometry = (s.dcp_world_size, s.dcp_rank, s.interleave)
         tail_code, sentinel = num_row_groups + 1, num_row_groups + 2
-        if tails:
-            hk.union_tail[(seq_lens.shape[0],)](
-                block_table, seq_lens, store.ready, req_class, store.wanted,
-                store.wanted_groups, store.wanted_count, scan, tail_code,
-                sentinel, block_table.stride(0), s.kernel_block_tokens,
-                store.max_misses, *geometry, mode, debug=store.debug,
-            )  # fmt: skip
         rows, width = selection.shape
-        if rows == 0:
-            return
-        hk.union_selection[(rows, triton.cdiv(width, 128))](
+        tail_args = (
+            block_table, seq_lens, store.ready, req_class, store.wanted,
+            store.wanted_groups, store.wanted_count, scan, tail_code,
+            sentinel, block_table.stride(0), s.kernel_block_tokens,
+            store.max_misses, *geometry,
+        )  # fmt: skip
+        selection_args = (
             selection, token_to_req, block_table, seq_lens, store.ready,
             req_class, store.wanted, store.wanted_groups, store.wanted_count,
             scan, num_row_groups, sentinel, selection.stride(0),
             block_table.stride(0), width, s.kernel_block_tokens,
-            store.max_misses, 128, *geometry, mode, _UNION_ROW_GROUP,
-            debug=store.debug,
+            store.max_misses, 128, *geometry,
         )  # fmt: skip
+        if mode == hk.UNION_MARK and store.device.type == "cuda":
+            # Only an overflowing union (many long requests) reaches the other
+            # modes, which warmup never does. Compile them, without launching,
+            # on the first marking pass: same arguments, so the same keys.
+            # The other specialized arguments are fixed per store.
+            signature = (width, block_table.stride(0), selection.stride(0))
+            if signature not in store.union_modes_compiled:
+                store.union_modes_compiled.add(signature)
+                for other in (hk.UNION_FIRST, hk.UNION_COUNT, hk.UNION_RESET):
+                    hk.union_tail.warmup(
+                        *tail_args, other, grid=(1,), debug=store.debug
+                    )
+                    hk.union_selection.warmup(
+                        *selection_args, other, _UNION_ROW_GROUP,
+                        grid=(1,), debug=store.debug,
+                    )  # fmt: skip
+        if tails:
+            hk.union_tail[(seq_lens.shape[0],)](*tail_args, mode, debug=store.debug)
+        hk.union_selection[(rows, triton.cdiv(width, 128))](
+            *selection_args, mode, _UNION_ROW_GROUP, debug=store.debug
+        )
 
     def _union_clear(self) -> None:
         """Clear the previous fill's marks (a complete Touched list)."""

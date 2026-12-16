@@ -11,6 +11,7 @@ from types import SimpleNamespace
 from typing import Any
 
 import pytest
+import regex as re
 import torch
 from transformers import BatchFeature
 
@@ -146,6 +147,9 @@ def config(mode="data", consumer=False, **mm_kwargs):
         parallel_config=SimpleNamespace(tensor_parallel_size=TP),
         model_config=SimpleNamespace(
             max_model_len=524288,
+            original_max_model_len=524288,
+            dtype=torch.float16,
+            hf_config=SimpleNamespace(),
             multimodal_config=mm_config,
             get_multimodal_config=lambda: mm_config,
             get_inputs_embeds_size=lambda: HIDDEN_SIZE,
@@ -331,8 +335,8 @@ def test_host_ec_region_holds_one_request(
     """An ECCPUConnector consumer (consumer-only or ec_both) keeps loaded
     encoder outputs in host memory. Startup fails unless the host region
     holds the outputs a full encoder cache keeps pinned plus one request up
-    to its context, also with --skip-mm-profiling. The check runs once, when
-    the KV cache is set up and max_model_len is final, not in profile_run.
+    to its context, also with --skip-mm-profiling. Check before loading
+    weights and again when the KV cache has settled an auto-fit context.
     A consumer-only instance reserves no encoder cache, only the staging
     buffer allocated at init."""
     cfg = config("weights", consumer=consumer, skip_mm_profiling=skip_mm_profiling)
@@ -340,6 +344,11 @@ def test_host_ec_region_holds_one_request(
     cfg.ec_transfer_config = SimpleNamespace(
         get_from_extra_config=lambda key, default: {"ec_cpu_bytes": cpu_bytes}[key]
     )
+    if cpu_bytes < HOST_REGION_BYTES:
+        with pytest.raises(ValueError, match=f"at least {HOST_REGION_BYTES}"):
+            EncoderRunner.preflight_host_region(cfg, registry)
+        cfg.model_config.original_max_model_len = -1
+    EncoderRunner.preflight_host_region(cfg, registry)
     runner, encoder, _, allocations, _ = runner_fixture(monkeypatch, cfg, registry)
     encoder.host_staging = torch.empty(8192 * HIDDEN_SIZE * 2, dtype=torch.uint8)
     runner._dummy_run = lambda num_tokens, **kwargs: (torch.ones(8, 1),) * 2
@@ -458,6 +467,7 @@ def test_text_or_non_first_pp_rank_keeps_original_profile(
 
 
 MiB = 1 << 20
+GiB = 1 << 30
 
 
 @pytest.mark.parametrize("encoder_in_lane", [False, True])
@@ -515,7 +525,9 @@ def test_sm70_graph_reserve_takes_decoder_peak_and_kv_the_total(
     activation peak for graph pools; the KV budget still charges the encoder
     profile's larger peak. The main path keeps no encoder memory only while
     the lane runs as the instance's encoder (an ECCPU ec_both instance,
-    ``host_region``); otherwise it profiles its encoder."""
+    ``host_region``); otherwise it profiles its encoder. The budget line
+    shows the lane's buffers and activation peak as one term, and its terms
+    add up to the requested memory."""
     from contextlib import contextmanager
 
     import vllm.v1.lane as lane_module
@@ -534,6 +546,7 @@ def test_sm70_graph_reserve_takes_decoder_peak_and_kv_the_total(
     monkeypatch.setattr(
         gpu_worker.envs, "VLLM_MEMORY_PROFILER_ESTIMATE_CUDAGRAPHS", True
     )
+    monkeypatch.setattr(gpu_worker.envs, "VLLM_SM70_LOG_MEMORY_PEAKS", True)
     monkeypatch.setattr(
         gpu_worker.torch._C, "_accelerator_setAllocatorSettings", lambda _: None
     )
@@ -559,7 +572,16 @@ def test_sm70_graph_reserve_takes_decoder_peak_and_kv_the_total(
         scheduler_config=SimpleNamespace(disable_chunked_mm_input=False),
     )
     lane = SimpleNamespace(activation_peak=1200 * MiB) if lane_running else None
-    monkeypatch.setattr(prefill.PrefillLane, "create", lambda *args: lane)
+    # The lane's buffers stay allocated: warm-up residual, taken from the KV,
+    # beside 100 MiB that the warm-up itself leaves.
+    held = 200 * MiB if lane_running else 0
+    allocated = {"bytes": 100 * MiB}
+
+    def create(*args):
+        allocated["bytes"] += held
+        return lane
+
+    monkeypatch.setattr(prefill.PrefillLane, "create", create)
     worker.use_v2_model_runner = True
     calls = []
 
@@ -580,7 +602,7 @@ def test_sm70_graph_reserve_takes_decoder_peak_and_kv_the_total(
     def profile(snapshot, weights_memory):
         yield SimpleNamespace(
             before_profile=SimpleNamespace(
-                torch_peak=100 * MiB, torch_memory=100 * MiB
+                torch_peak=100 * MiB, torch_memory=200 * MiB + held
             ),
             after_profile=SimpleNamespace(free_memory=9000 * MiB),
             non_torch_increase=0,
@@ -588,7 +610,9 @@ def test_sm70_graph_reserve_takes_decoder_peak_and_kv_the_total(
         )
 
     monkeypatch.setattr(gpu_worker, "memory_profiling", profile)
-    monkeypatch.setattr(torch.accelerator, "memory_allocated", lambda _: 100 * MiB)
+    monkeypatch.setattr(
+        torch.accelerator, "memory_allocated", lambda _: allocated["bytes"]
+    )
     # The decoder peak over the resident 700 MiB encoder cache.
     monkeypatch.setattr(
         gpu_worker.torch.accelerator,
@@ -597,7 +621,7 @@ def test_sm70_graph_reserve_takes_decoder_peak_and_kv_the_total(
     )
     # Without the host region the main path keeps its encoder peak beside
     # the lane's.
-    available = 6200 if in_lane else 5300 if lane_running else 6500
+    available = 5900 if in_lane else 5000 if lane_running else 6400
     assert worker.determine_available_memory() == available * MiB
     assert calls == [False, in_lane]
     assert worker.cudagraph_memory_estimate == 300 * MiB
@@ -606,6 +630,15 @@ def test_sm70_graph_reserve_takes_decoder_peak_and_kv_the_total(
     text = caplog_vllm.text
     assert ("the main path keeps no encoder memory" in text) is in_lane
     assert ("Prefill lane takes" in text) is lane_running
+    budget = re.search(r"Memory budget: requested (.*) GiB = (.*) \(GiB\)", text)
+    assert budget is not None
+    terms = dict(
+        (name, float(value))
+        for name, value in re.findall(r"([a-zA-Z][a-zA-Z -]*?) ([0-9.]+)", budget[2])
+    )
+    assert terms["warmup residual"] == round(100 * MiB / GiB, 2)
+    assert terms["prefill lane"] == round((held + 1200 * MiB * lane_running) / GiB, 2)
+    assert abs(sum(terms.values()) - float(budget[1])) < 0.03
 
 
 HY4 = {"image": 16, "video": 1}
@@ -615,13 +648,12 @@ QFN = {"image": 128, "video": 1}
 def _check_floor(
     width, hidden, resident, limits, max_model_len, cpu_bytes, embeds=False
 ):
-    encoder = object.__new__(EncoderRunner)
-    encoder.dtype = torch.bfloat16
     cfg = SimpleNamespace(
         ec_transfer_config=SimpleNamespace(
             get_from_extra_config=lambda key, default: cpu_bytes
         ),
         model_config=SimpleNamespace(
+            dtype=torch.bfloat16,
             get_inputs_embeds_size=lambda: hidden,
             get_multimodal_config=lambda: SimpleNamespace(enable_mm_embeds=embeds),
         ),
@@ -629,7 +661,7 @@ def _check_floor(
     budget = SimpleNamespace(
         encoder_cache_size=resident, mm_limits=limits, max_model_len=max_model_len
     )
-    encoder._check_host_region(cfg, budget, width)
+    EncoderRunner._check_host_region(cfg, budget, width)
 
 
 QWEN4 = {"image": 128, "video": 1}
@@ -691,3 +723,30 @@ def test_host_region_floor_rounds_each_output_to_whole_blocks():
     _check_floor(*args, (4 + 6) * 2560 * 2, embeds=True)
     with pytest.raises(ValueError, match="too small"):
         _check_floor(*args, (4 + 6) * 2560 * 2 - 1, embeds=True)
+
+
+def test_eccpu_auto_fit_checks_deepstack_residency_before_weights():
+    cfg = config("weights")
+    cfg.model_config.original_max_model_len = -1
+    cfg.model_config.hf_config.vision_config = SimpleNamespace(
+        out_hidden_size=HIDDEN_SIZE, deepstack_visual_indexes=[1]
+    )
+    cfg.scheduler_config.encoder_cache_size = 524288
+    # Enough for one scale, but not for two, even without a request.
+    cpu_bytes = 3 << 30
+    cfg.ec_transfer_config = SimpleNamespace(
+        get_from_extra_config=lambda key, default: cpu_bytes
+    )
+    with pytest.raises(ValueError, match="encoder cache"):
+        EncoderRunner.preflight_host_region(cfg, Registry())
+
+    # The final request budget can shrink with the auto-fit context.
+    cfg.scheduler_config.encoder_cache_size = 8192
+    # One image raises the effective cache to 16384 rows at both scales.
+    cpu_bytes = 2 * UNPADDED_CACHE_BYTES - 1
+    with pytest.raises(ValueError, match="encoder cache"):
+        EncoderRunner.preflight_host_region(cfg, Registry())
+    cpu_bytes = 3 << 30
+    EncoderRunner.preflight_host_region(cfg, Registry())
+    cfg.model_config.max_model_len = 131072
+    EncoderRunner.check_host_capacity(cfg, Registry(), 2 * HIDDEN_SIZE)

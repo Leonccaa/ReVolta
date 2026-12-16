@@ -456,6 +456,8 @@ def build_report(cfg: VllmConfig) -> dict[str, Any]:
     from vllm.config.vllm import (
         _SM70_BATCH_GEMM_DEFAULTS,
         _SM70_DFLASH2_VERIFIER_DEFAULTS,
+    )
+    from vllm.revolta_profiles.qwen_qsa import (
         _is_sm70_qwen38_decode_compile_contract,
     )
 

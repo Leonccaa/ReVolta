@@ -79,10 +79,6 @@ def _sm70_mtp_profile_env_enabled() -> bool:
     return envs.VLLM_SM70_MTP_PROFILE
 
 
-def _dflash_ddtree_worker_profile_enabled() -> bool:
-    return False
-
-
 def _sm70_mtp_profile_interval() -> int:
     return envs.VLLM_SM70_MTP_PROFILE_INTERVAL
 
@@ -1234,17 +1230,6 @@ class SpecDecodeBaseProposer:
             self._sm70_mtp_profile_add_cpu_ms(
                 profile_cpu_ms, "first_setup_cpu", profile_wall_start
             )
-        ddtree_worker_profile = (
-            _dflash_ddtree_worker_profile_enabled()
-            and self.method == "dflash_ddtree"
-            and self.device.type == "cuda"
-        )
-        pre_forward_stream_wait_ms = 0.0
-        if ddtree_worker_profile:
-            sync_t0 = time.perf_counter()
-            torch.cuda.current_stream(self.device).synchronize()
-            pre_forward_stream_wait_ms = (time.perf_counter() - sync_t0) * 1000.0
-        forward_enqueue_t0 = time.perf_counter() if ddtree_worker_profile else 0.0
         first_forward_start = self._sm70_mtp_profile_start(profile_events)
         with set_forward_context(
             per_layer_attn_metadata,
@@ -1266,23 +1251,6 @@ class SpecDecodeBaseProposer:
         self._sm70_mtp_profile_finish(
             profile_events, "first_forward", first_forward_start
         )
-        if ddtree_worker_profile:
-            forward_enqueue_ms = (time.perf_counter() - forward_enqueue_t0) * 1000.0
-            sync_t0 = time.perf_counter()
-            torch.cuda.current_stream(self.device).synchronize()
-            post_forward_stream_wait_ms = (time.perf_counter() - sync_t0) * 1000.0
-            logger.info(
-                "DFLASH_DDTREE_WORKER_PROFILE proposer_forward_split "
-                "pre_forward_stream_wait_ms=%.3f "
-                "forward_enqueue_ms=%.3f post_forward_stream_wait_ms=%.3f "
-                "batch=%d num_tokens=%d num_input_tokens=%d",
-                pre_forward_stream_wait_ms,
-                forward_enqueue_ms,
-                post_forward_stream_wait_ms,
-                batch_size,
-                num_tokens,
-                num_input_tokens,
-            )
 
         sample_hidden_states = last_hidden_states[token_indices_to_sample]
         debug_logits = None

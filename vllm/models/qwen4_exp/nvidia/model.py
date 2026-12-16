@@ -110,6 +110,7 @@ from vllm.utils.torch_utils import STR_DTYPE_TO_TORCH_DTYPE, direct_register_cus
 from vllm.v1.attention.backends.registry import MambaAttentionBackendEnum
 from vllm.v1.kv_cache_interface import FullAttentionSpec, MambaSpec, get_kv_quant_mode
 from vllm.v1.lane import prefill_lane_chunk_tokens
+from vllm.v1.lane.pipeline import keep_baton
 from vllm.v1.lane.scope import register_lane_support, scoped_buffer
 
 from ..config import Qwen4ExpConfig
@@ -1577,7 +1578,7 @@ class Qwen4ExpForCausalLM(
                     for module in self.model.modules():
                         if isinstance(module, GatedResidual):
                             module.prepare_sm70_hc_prefill_projection()
-                    if self.vllm_config.kernel_config.sm70_skinny_pf_prefill:
+                    if self.vllm_config.kernel_config.use_skinny_pf_prefill:
                         self._prepare_hc_sp_shared_experts()
         config = self._hc_sp_compile_config()
         with set_current_vllm_config(config):
@@ -2467,7 +2468,10 @@ def qwen4exp_store_mtp_hidden(buf: torch.Tensor, hidden: torch.Tensor) -> None:
 
     The main runner writes ``buf``; a prefill lane writes its own copy
     (vllm.v1.lane.scope), which get_mtp_target_hidden_states() returns there.
+    A pipelined lane job's two runners share that copy: the thread keeps the
+    baton through its MTP tail (vllm.v1.lane.pipeline).
     """
+    keep_baton()
     scoped_buffer(buf, "mtp_hidden", buf, per_token=True)[: hidden.shape[0]].copy_(
         hidden
     )

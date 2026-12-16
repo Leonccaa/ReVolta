@@ -71,6 +71,22 @@ def _bare_qsa_attention(output_width: int) -> Qwen4ExpQSAAttention:
     return attention
 
 
+def test_kv_only_profile_skips_writes_before_cache_creation(monkeypatch):
+    from vllm.models.qwen4_exp.nvidia import qsa
+
+    layer = _bare_qsa_attention(4)
+    ctx = SimpleNamespace(attn_metadata=None)
+    monkeypatch.setattr(qsa, "get_forward_context", lambda: ctx)
+    positions = torch.arange(4)
+    hidden = torch.zeros(4, 8)
+    layer.forward_kv_only(positions, hidden)
+    # Missing metadata for a real layer must not silently skip its KV write.
+    ctx.attn_metadata = {}
+    layer.layer_name = "draft"
+    with pytest.raises(KeyError, match="draft"):
+        layer.forward_kv_only(positions, hidden)
+
+
 def test_qsa_attention_reuses_shared_topk_indices_buffer() -> None:
     attention = _bare_qsa_attention(output_width=7)
     shared = torch.empty(16, 7, dtype=torch.int32)
@@ -169,7 +185,10 @@ def test_qsa_forward_splits_local_flash_cache_layout(monkeypatch) -> None:
         kv_cache_dtype,
         k_scale,
         v_scale,
+        single_row_requests,
     ):
+        # A one-token decode step: the decode reader takes any row count.
+        assert single_row_requests is True
         captured["key_cache"] = key_cache_arg
         captured["value_cache"] = value_cache_arg
         assert torch.equal(query_arg, query)
@@ -205,7 +224,7 @@ def test_qsa_forward_splits_local_flash_cache_layout(monkeypatch) -> None:
         query[:, :1],
         query[:, :1],
         kv_cache,
-        SimpleNamespace(num_actual_tokens=1, block_table=block_table),
+        SimpleNamespace(num_actual_tokens=1, max_query_len=1, block_table=block_table),
         output,
         token_to_req,
         query_positions=query_positions,

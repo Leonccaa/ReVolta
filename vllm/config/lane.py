@@ -35,7 +35,11 @@ _BUILTIN_DEFAULTS = {
     "multimodal": False,
     "multimodal_max_jobs": 1,
     "cuda_graphs": False,
+    "graph_sm_tiers": [],
     "peer_copy_staging_mib": 64,
+    "twin_pipeline": False,
+    # None: half the text-only start-up activation peak per SM tier.
+    "twin_reserve_mib": None,
 }
 
 
@@ -72,6 +76,11 @@ class PrefillLaneConfig:
     after the engine handshake; a field still holding its filled value is the
     profile's there, not the user's (as for KernelConfig)."""
 
+    _scheduled_tokens_from_lane: bool = Field(default=False, init=False, repr=False)
+    """Set by ``VllmConfig``: max_num_scheduled_tokens was derived from
+    ``main_step_tokens``, so a lane turned off before the main path's
+    buffers exist gives it back (``VllmConfig.drop_prefill_lane_step``)."""
+
     multimodal: bool | None = None
     """For debugging, not kept long term: ``{"multimodal": false}`` keeps
     prompts with images or video on the main path while the lane still takes
@@ -90,6 +99,11 @@ class PrefillLaneConfig:
     """Smallest number of prompt tokens left to compute, after the prefix
     cache hit, for which a request takes the lane. None takes the model
     profile's value, else 4096."""
+
+    host_hot_wait_steps: int = Field(default=32, ge=0)
+    """Maximum times a request can be deferred for lack of hot slots while
+    the lane is idle and the main path is busy. At the next admission check
+    it takes the main path if slots are still short. Zero skips this wait."""
 
     host_hot_lane_share: float = Field(default=1.0, ge=0, le=1)
     """With Active Host KV in the shared hot-pool mode (``host_hot_mode``
@@ -166,6 +180,41 @@ class PrefillLaneConfig:
     CPU time between consecutive ones) and add the totals to each lane job's
     log line. Two clock reads per collective."""
 
+    twin_pipeline: bool | None = None
+    """A second lane runner, on a second lane thread with a scope of its own,
+    overlaps the forwards of a text-only lane job: one queues compute while
+    the other's TP collective runs on a stream of its own, in the same order
+    on every rank (vllm.v1.lane.pipeline). The forwards are split as the
+    lane runner alone splits them and run in segments of up to 4 on one
+    tier; the lane takes turns between jobs after each segment. Before each
+    later forward of a segment the ranks agree on the main path's load; when
+    it gives another tier, the segment stops there and the next one starts
+    on that tier. A job of one forward runs it on the lane runner alone. A
+    configuration it does not support is logged at start-up and turns it
+    off.
+
+    A forward must not reach a layer before the forward ahead of it has
+    passed it: the QSA, gated delta net and PLE layers hold it back there
+    (vllm.v1.lane.pipeline.enter_layer). A model with other attention or
+    recurrent layers (such as Qwen3NextAttention) needs the hook added first.
+
+    The pipelining runs on whichever tier the main path's load gives: on the
+    full tier with no request on the main path, on a restricted tier (which
+    leaves the main path its SMs) with some.
+
+    The second runner has its own copy of the lane buffers that are live
+    across a collective (counted by memory profiling), and two forwards in
+    flight peak above one: see ``twin_reserve_mib``. The collectives write
+    into outputs allocated on the compute stream, so the comm stream keeps
+    no pool of its own. None: the model profile's value, else off."""
+
+    twin_reserve_mib: int | None = Field(default=None, ge=0)
+    """With ``twin_pipeline``: GPU memory set aside before the KV cache is
+    sized for the second forward in flight of a pipelined segment, on top of
+    ``post_kv_reserve_mib`` (taken from the KV cache). None takes the model
+    profile's value, else half the text-only start-up activation peak per SM
+    tier (each tier's stream keeps its own pool)."""
+
     cuda_graphs: bool | None = None
     """Capture the full-GPU tier's chunks as CUDA graphs, one per stretch between
     two collectives (the collectives stay eager, so the lane still waits for its
@@ -179,6 +228,14 @@ class PrefillLaneConfig:
     64K prompt's first token came 0.63-0.77 s (8.5-9.5%) sooner, with mixed load
     the same; on four PCIe V100s, where the lane waits on the GPU rather than on
     kernel launches, 0.09 s (1%)."""
+
+    graph_sm_tiers: list[int] | None = None
+    """Restricted SM counts to capture when cuda_graphs is enabled. Matches
+    the actual SM counts after partition rounding. Each selected tier captures
+    the full tier's sequence-parallel sizes that fit its chunk limit. Serial
+    tiers share physical scratch pages. None takes the model profile's value,
+    else an empty list (full tier only). Experimental, requires the native
+    PyTorch CUDA allocator and CUDA virtual memory."""
 
     max_jobs: int | None = Field(default=None, ge=1)
     """Lane jobs in flight at the same time; the lane takes turns between
@@ -216,7 +273,8 @@ class PrefillLaneConfig:
     failure on one rank: NCCL ignores it, so in the ``nccl`` mode the other
     ranks may wait in a collective that rank never joins until the engine
     shuts them down.
-    ``peer_copy`` needs peer access between the TP GPUs. With the PLE CPU
+    ``peer_copy`` needs peer access between the TP GPUs, unless
+    ``peer_copy_staging`` is ``host`` (experimental). With the PLE CPU
     offload worker (``VLLM_PLE_CPU_OFFLOAD=1``, the table in the worker's
     memory or on disk, or the PLE disk cascade) the lane is experimental: it
     waits on the CPU for the worker's results before it queues each chunk, so
@@ -277,6 +335,14 @@ class PrefillLaneConfig:
     rank's whole input in one slot, an all-gather the rank's own part (half
     the group's parts when exchanging in pairs). None takes the model
     profile's value (32 for Qwen4-35B-A3B), else 64."""
+
+    peer_copy_staging: Literal["device", "host"] = "device"
+    """With ``comm_backend="peer_copy"``: where the staging slots live.
+    ``device``: in GPU memory, which needs peer access between the TP GPUs;
+    without it the lane turns itself off. ``host`` (experimental): in host
+    shared memory, which needs no peer access. It takes world x 2 slots of
+    /dev/shm (256 MiB at TP2 with 64 MiB slots); containers may need
+    ``--ipc=host`` or a larger ``--shm-size``."""
 
     post_kv_reserve_mib: int | None = Field(default=None, ge=0)
     """GPU memory set aside before the KV cache is sized, for what the lane

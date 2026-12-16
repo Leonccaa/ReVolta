@@ -4,22 +4,15 @@
 
 from __future__ import annotations
 
-import json
-import os
-import time
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 
 import torch
 
-from vllm.logger import init_logger
 from vllm.triton_utils import tl, triton
 from vllm.v1.outputs import SamplerOutput
 from vllm.v1.sample.ops.topk_topp_sampler import apply_top_k_top_p, random_sample
-from vllm.v1.spec_decode.ddtree_payload import (
-    DDTreeDraftPayload,
-    tree_from_payload,
-)
+from vllm.v1.spec_decode.ddtree_payload import DDTreeDraftPayload
 from vllm.v1.spec_decode.ddtree_verify import (
     DDTreeVerificationResult,
     greedy_verify_payload_from_compact_logits,
@@ -29,288 +22,6 @@ from vllm.v1.spec_decode.ddtree_verify import (
 PLACEHOLDER_TOKEN_ID = -1
 _SAMPLING_EPS = 1e-5
 _MAX_TOPK_FIRST_STOCHASTIC_K = 256
-logger = init_logger(__name__)
-
-
-def _ddtree_debug_enabled() -> bool:
-    return False
-
-
-def _ddtree_worker_profile_enabled() -> bool:
-    return False
-
-
-def _ddtree_trace_path() -> str | None:
-    return None
-
-
-def _ddtree_verify_row_trace_enabled() -> bool:
-    return False
-
-
-def _ddtree_verify_row_trace_topk() -> int:
-    return 8
-
-
-def _write_ddtree_trace_event(
-    event: str,
-    payload: Mapping[str, object],
-) -> None:
-    trace_path = _ddtree_trace_path()
-    if not trace_path:
-        return
-    record = {
-        "event": event,
-        "pid": os.getpid(),
-        **payload,
-    }
-    try:
-        with open(trace_path, "a", encoding="utf-8") as trace_file:
-            json.dump(record, trace_file, ensure_ascii=True, sort_keys=True)
-            trace_file.write("\n")
-    except OSError:
-        logger.exception("Failed to write DDTree trace event to %s", trace_path)
-
-
-def _candidate_rank(
-    payload: DDTreeDraftPayload,
-    *,
-    depth: int,
-    token_id: int,
-) -> int | None:
-    if depth < 1 or depth > len(payload.topk_token_ids_by_depth):
-        return None
-    try:
-        return payload.topk_token_ids_by_depth[depth - 1].index(token_id)
-    except ValueError:
-        return None
-
-
-def _verifier_row_trace(
-    payload: DDTreeDraftPayload,
-    compact_logits: torch.Tensor,
-    result: DDTreeVerificationResult,
-) -> dict[str, object]:
-    """Return row/path metadata for offline verifier-row recompute checks."""
-
-    tree = tree_from_payload(payload)
-    rows: list[dict[str, object]] = []
-    for node in tree.nodes:
-        children = tree.child_by_token(node.index)
-        parent_index = node.parent_index
-        parent_row = None if parent_index is None else int(parent_index)
-        path_token_ids = [int(token) for token in tree.path_token_ids(node.index)]
-        rows.append(
-            {
-                "row": int(node.index),
-                "parent_row": parent_row,
-                "depth": int(node.depth),
-                "row_token_id": None if node.index == 0 else int(node.token_id),
-                "path_token_ids": path_token_ids,
-                "child_token_to_row": {
-                    str(int(token)): int(child) for token, child in children.items()
-                },
-            }
-        )
-
-    accepted_path_token_ids: list[int] = []
-    for node_index in result.accepted_node_indices:
-        if node_index == 0:
-            continue
-        if 0 <= node_index < len(tree.nodes):
-            accepted_path_token_ids.append(int(tree.nodes[node_index].token_id))
-
-    trace: dict[str, object] = {
-        "verifier_rows": rows,
-        "accepted_path_token_ids": accepted_path_token_ids,
-        "bonus_parent_row": int(result.accepted_node_indices[-1]),
-        "row_trace_note": (
-            "Each non-root row should match target recompute on prefix plus "
-            "path_token_ids. Row 0 is the root verifier row."
-        ),
-    }
-
-    topk = min(_ddtree_verify_row_trace_topk(), compact_logits.shape[-1])
-    if topk > 0:
-        values, token_ids = torch.topk(
-            compact_logits.detach().float(),
-            k=topk,
-            dim=-1,
-        )
-        trace["logits_topk_k"] = topk
-        trace["logits_topk_token_ids"] = token_ids.detach().cpu().tolist()
-        trace["logits_topk_values"] = values.detach().cpu().tolist()
-
-    return trace
-
-
-def _debug_log_verification(
-    *,
-    req_id: str,
-    payload: DDTreeDraftPayload,
-    compact_logits: torch.Tensor,
-    result: DDTreeVerificationResult,
-) -> None:
-    debug_enabled = _ddtree_debug_enabled()
-    if not debug_enabled and not _ddtree_trace_path():
-        return
-
-    tree = tree_from_payload(payload)
-    target_argmax = compact_logits.argmax(dim=-1).detach().cpu().tolist()
-    cursor = 0
-    rows: list[str] = []
-    trace_rows: list[dict[str, object]] = []
-    while True:
-        if cursor >= len(target_argmax):
-            rows.append(f"cursor={cursor} missing_compact_row")
-            trace_rows.append({"row": cursor, "missing_compact_row": True})
-            break
-        next_token = int(target_argmax[cursor])
-        children = tree.child_by_token(cursor)
-        child_index = children.get(next_token)
-        depth = tree.nodes[cursor].depth + 1
-        rank = _candidate_rank(payload, depth=depth, token_id=next_token)
-        child_tokens = tuple(children.keys())[:8]
-        rows.append(
-            f"row={cursor} parent={cursor} depth={depth} target={next_token} "
-            f"child={child_index} topk_rank={rank} child_tokens={child_tokens}"
-        )
-        trace_rows.append(
-            {
-                "row": cursor,
-                "parent": tree.nodes[cursor].parent_index,
-                "depth": tree.nodes[cursor].depth,
-                "target": next_token,
-                "matched_child": child_index,
-                "topk_rank": rank,
-                "child_tokens_head": list(child_tokens),
-            }
-        )
-        if child_index is None:
-            break
-        cursor = child_index
-
-    trace_payload: dict[str, object] = {
-        "req_id": req_id,
-        "accepted_node_indices": list(result.accepted_node_indices),
-        "accepted_token_ids": list(result.accepted_token_ids),
-        "bonus_token_id": result.bonus_token_id,
-        "output_token_ids": list(result.output_token_ids),
-        "target_argmax": [int(token_id) for token_id in target_argmax],
-        "flat_draft_token_ids": list(payload.flat_draft_token_ids),
-        "top1_chain_token_ids": list(payload.top1_chain_token_ids),
-        "tree_token_ids": list(payload.tree_token_ids),
-        "parent_indices": list(payload.parent_indices),
-        "node_depths": list(payload.node_depths),
-        "walk": trace_rows,
-    }
-    if _ddtree_verify_row_trace_enabled():
-        trace_payload.update(_verifier_row_trace(payload, compact_logits, result))
-
-    _write_ddtree_trace_event(
-        "sampler_verify",
-        trace_payload,
-    )
-    if not debug_enabled:
-        return
-
-    logger.info(
-        "DFLASH_DDTREE_DEBUG verify req=%s accepted=%s output=%s "
-        "flat=%s top1=%s tree_head=%s walk=%s",
-        req_id,
-        result.accepted_node_indices,
-        result.output_token_ids,
-        payload.flat_draft_token_ids,
-        payload.top1_chain_token_ids,
-        payload.tree_token_ids[: min(16, len(payload.tree_token_ids))],
-        rows,
-    )
-
-
-def _debug_log_stochastic_verification(
-    *,
-    req_id: str,
-    payload: DDTreeDraftPayload,
-    compact_logits: torch.Tensor,
-    target_tokens: Sequence[int],
-    result: DDTreeVerificationResult,
-) -> None:
-    debug_enabled = _ddtree_debug_enabled()
-    if not debug_enabled and not _ddtree_trace_path():
-        return
-
-    tree = tree_from_payload(payload)
-    cursor = 0
-    rows: list[str] = []
-    trace_rows: list[dict[str, object]] = []
-    while True:
-        if cursor >= len(target_tokens):
-            rows.append(f"cursor={cursor} missing_sampled_row")
-            trace_rows.append({"row": cursor, "missing_sampled_row": True})
-            break
-        next_token = int(target_tokens[cursor])
-        children = tree.child_by_token(cursor)
-        child_index = children.get(next_token)
-        depth = tree.nodes[cursor].depth + 1
-        rank = _candidate_rank(payload, depth=depth, token_id=next_token)
-        child_tokens = tuple(children.keys())[:8]
-        trace_rows.append(
-            {
-                "row": cursor,
-                "parent": tree.nodes[cursor].parent_index,
-                "depth": tree.nodes[cursor].depth,
-                "sampled_target": next_token,
-                "matched_child": child_index,
-                "topk_rank": rank,
-                "child_tokens_head": list(child_tokens),
-            }
-        )
-        rows.append(
-            f"row={cursor} parent={tree.nodes[cursor].parent_index} "
-            f"depth={tree.nodes[cursor].depth} sampled={next_token} "
-            f"child={child_index} topk_rank={rank} "
-            f"child_tokens={child_tokens}"
-        )
-        if child_index is None:
-            break
-        cursor = child_index
-
-    trace_payload: dict[str, object] = {
-        "req_id": req_id,
-        "accepted_node_indices": list(result.accepted_node_indices),
-        "accepted_token_ids": list(result.accepted_token_ids),
-        "bonus_token_id": result.bonus_token_id,
-        "output_token_ids": list(result.output_token_ids),
-        "sampled_target_tokens": [int(token_id) for token_id in target_tokens],
-        "flat_draft_token_ids": list(payload.flat_draft_token_ids),
-        "top1_chain_token_ids": list(payload.top1_chain_token_ids),
-        "tree_token_ids": list(payload.tree_token_ids),
-        "parent_indices": list(payload.parent_indices),
-        "node_depths": list(payload.node_depths),
-        "tree_budget": int(payload.budget),
-        "tree_top_k": int(payload.top_k),
-        "chain_seed": bool(payload.chain_seed),
-        "tree_mode": payload.tree_mode,
-        "walk": trace_rows,
-    }
-    if _ddtree_verify_row_trace_enabled():
-        trace_payload.update(_verifier_row_trace(payload, compact_logits, result))
-
-    _write_ddtree_trace_event("stochastic_sampler_verify", trace_payload)
-    if not debug_enabled:
-        return
-
-    logger.info(
-        "DFLASH_DDTREE_DEBUG stochastic verify req=%s accepted=%s "
-        "output=%s flat=%s top1=%s tree_head=%s walk=%s",
-        req_id,
-        result.accepted_node_indices,
-        result.output_token_ids,
-        payload.flat_draft_token_ids,
-        payload.top1_chain_token_ids,
-        payload.tree_token_ids[: min(16, len(payload.tree_token_ids))],
-        rows,
-    )
 
 
 @dataclass(frozen=True)
@@ -469,23 +180,6 @@ def greedy_sample_ddtree_payloads(
             payload=payload,
             compact_logits=req_logits,
         )
-        _debug_log_verification(
-            req_id=req_id,
-            payload=payload,
-            compact_logits=req_logits,
-            result=result,
-        )
-        if _ddtree_debug_enabled():
-            logger.info(
-                "DFLASH_DDTREE_DEBUG sampler req=%s draft_len=%d "
-                "accepted_nodes=%s accepted_tokens=%s bonus=%s output=%s",
-                req_id,
-                int(draft_len),
-                result.accepted_node_indices,
-                result.accepted_token_ids,
-                result.bonus_token_id,
-                result.output_token_ids,
-            )
         results.append(result)
         output_token_rows.append(result.output_token_ids)
         accepted_node_rows.append(result.accepted_node_indices)
@@ -764,13 +458,9 @@ def stochastic_sample_ddtree_payloads(
     if len(req_ids) != len(num_draft_tokens):
         raise ValueError("req_ids and num_draft_tokens length mismatch")
 
-    profile_enabled = _ddtree_worker_profile_enabled()
-    profile_t0 = time.perf_counter() if profile_enabled else 0.0
-
     rows_consumed = 0
     row_req_indices: list[int] = []
-    payload_rows: list[tuple[str, int, int, int, DDTreeDraftPayload]] = []
-    validate_t0 = time.perf_counter() if profile_enabled else 0.0
+    payload_rows: list[tuple[int, int, DDTreeDraftPayload]] = []
     for req_index, (req_id, draft_len) in enumerate(
         zip(req_ids, num_draft_tokens, strict=True)
     ):
@@ -781,18 +471,14 @@ def stochastic_sample_ddtree_payloads(
         row_start = rows_consumed
         rows_consumed += num_rows
         row_req_indices.extend([req_index] * num_rows)
-        payload_rows.append((req_id, int(draft_len), row_start, rows_consumed, payload))
+        payload_rows.append((row_start, rows_consumed, payload))
 
     if rows_consumed != compact_logits.shape[0]:
         raise ValueError(
             f"compact_logits row mismatch: consumed {rows_consumed}, "
             f"got {compact_logits.shape[0]}"
         )
-    validate_ms = (
-        (time.perf_counter() - validate_t0) * 1000.0 if profile_enabled else 0.0
-    )
 
-    sample_t0 = time.perf_counter() if profile_enabled else 0.0
     target_tokens_tensor = _sample_compact_target_tokens(
         compact_logits=compact_logits,
         row_req_indices=row_req_indices,
@@ -802,46 +488,22 @@ def stochastic_sample_ddtree_payloads(
         top_p=top_p,
         generators=generators,
     )
-    sample_ms = (time.perf_counter() - sample_t0) * 1000.0 if profile_enabled else 0.0
 
-    copy_t0 = time.perf_counter() if profile_enabled else 0.0
     target_tokens = target_tokens_tensor.detach().cpu().tolist()
-    copy_ms = (time.perf_counter() - copy_t0) * 1000.0 if profile_enabled else 0.0
 
     output_token_rows: list[tuple[int, ...]] = []
     accepted_node_rows: list[tuple[int, ...]] = []
     results: list[DDTreeVerificationResult] = []
-    verify_t0 = time.perf_counter() if profile_enabled else 0.0
-    for req_id, draft_len, row_start, row_end, payload in payload_rows:
+    for row_start, row_end, payload in payload_rows:
         req_target_tokens = target_tokens[row_start:row_end]
         result = greedy_verify_payload_from_target_tokens(
             payload=payload,
             target_tokens=req_target_tokens,
         )
-        _debug_log_stochastic_verification(
-            req_id=req_id,
-            payload=payload,
-            compact_logits=compact_logits[row_start:row_end],
-            target_tokens=req_target_tokens,
-            result=result,
-        )
-        if _ddtree_debug_enabled():
-            logger.info(
-                "DFLASH_DDTREE_DEBUG stochastic_sampler req=%s draft_len=%d "
-                "accepted_nodes=%s accepted_tokens=%s bonus=%s output=%s",
-                req_id,
-                int(draft_len),
-                result.accepted_node_indices,
-                result.accepted_token_ids,
-                result.bonus_token_id,
-                result.output_token_ids,
-            )
         results.append(result)
         output_token_rows.append(result.output_token_ids)
         accepted_node_rows.append(result.accepted_node_indices)
-    verify_ms = (time.perf_counter() - verify_t0) * 1000.0 if profile_enabled else 0.0
 
-    tensor_t0 = time.perf_counter() if profile_enabled else 0.0
     sampled_token_ids = _padded_int_tensor(
         output_token_rows,
         device=compact_logits.device,
@@ -850,29 +512,6 @@ def stochastic_sample_ddtree_payloads(
         accepted_node_rows,
         device=compact_logits.device,
     )
-    tensor_ms = (time.perf_counter() - tensor_t0) * 1000.0 if profile_enabled else 0.0
-
-    if profile_enabled:
-        logger.info(
-            "DFLASH_DDTREE_WORKER_PROFILE stochastic_sampler "
-            "total_ms=%.3f validate_ms=%.3f sample_ms=%.3f "
-            "d2h_sample_tokens_ms=%.3f verify_walk_ms=%.3f "
-            "output_tensor_ms=%.3f rows=%d reqs=%d device=%s dtype=%s "
-            "top_k=%s top_p=%s generators=%d",
-            (time.perf_counter() - profile_t0) * 1000.0,
-            validate_ms,
-            sample_ms,
-            copy_ms,
-            verify_ms,
-            tensor_ms,
-            int(compact_logits.shape[0]),
-            len(req_ids),
-            compact_logits.device,
-            compact_logits.dtype,
-            top_k is not None,
-            top_p is not None,
-            len(generators),
-        )
 
     return DDTreeGreedySamplerResult(
         sampler_output=SamplerOutput(
@@ -906,13 +545,9 @@ def stochastic_sample_ddtree_payloads_from_topk(
     if len(req_ids) != len(num_draft_tokens):
         raise ValueError("req_ids and num_draft_tokens length mismatch")
 
-    profile_enabled = _ddtree_worker_profile_enabled()
-    profile_t0 = time.perf_counter() if profile_enabled else 0.0
-
     rows_consumed = 0
     row_req_indices: list[int] = []
-    payload_rows: list[tuple[str, int, int, int, DDTreeDraftPayload]] = []
-    validate_t0 = time.perf_counter() if profile_enabled else 0.0
+    payload_rows: list[tuple[int, int, DDTreeDraftPayload]] = []
     for req_index, (req_id, draft_len) in enumerate(
         zip(req_ids, num_draft_tokens, strict=True)
     ):
@@ -923,18 +558,14 @@ def stochastic_sample_ddtree_payloads_from_topk(
         row_start = rows_consumed
         rows_consumed += num_rows
         row_req_indices.extend([req_index] * num_rows)
-        payload_rows.append((req_id, int(draft_len), row_start, rows_consumed, payload))
+        payload_rows.append((row_start, rows_consumed, payload))
 
     if rows_consumed != target_topk_logits.shape[0]:
         raise ValueError(
             f"target top-k row mismatch: consumed {rows_consumed}, "
             f"got {target_topk_logits.shape[0]}"
         )
-    validate_ms = (
-        (time.perf_counter() - validate_t0) * 1000.0 if profile_enabled else 0.0
-    )
 
-    sample_t0 = time.perf_counter() if profile_enabled else 0.0
     target_tokens_tensor = _sample_compact_topk_target_tokens(
         topk_values=target_topk_logits,
         topk_indices=target_topk_token_ids,
@@ -945,40 +576,22 @@ def stochastic_sample_ddtree_payloads_from_topk(
         top_p=top_p,
         generators=generators,
     )
-    sample_ms = (time.perf_counter() - sample_t0) * 1000.0 if profile_enabled else 0.0
 
-    copy_t0 = time.perf_counter() if profile_enabled else 0.0
     target_tokens = target_tokens_tensor.detach().cpu().tolist()
-    copy_ms = (time.perf_counter() - copy_t0) * 1000.0 if profile_enabled else 0.0
 
     output_token_rows: list[tuple[int, ...]] = []
     accepted_node_rows: list[tuple[int, ...]] = []
     results: list[DDTreeVerificationResult] = []
-    verify_t0 = time.perf_counter() if profile_enabled else 0.0
-    for req_id, draft_len, row_start, row_end, payload in payload_rows:
+    for row_start, row_end, payload in payload_rows:
         req_target_tokens = target_tokens[row_start:row_end]
         result = greedy_verify_payload_from_target_tokens(
             payload=payload,
             target_tokens=req_target_tokens,
         )
-        if _ddtree_debug_enabled():
-            logger.info(
-                "DFLASH_DDTREE_DEBUG stochastic_topk_sampler req=%s "
-                "draft_len=%d accepted_nodes=%s accepted_tokens=%s "
-                "bonus=%s output=%s",
-                req_id,
-                int(draft_len),
-                result.accepted_node_indices,
-                result.accepted_token_ids,
-                result.bonus_token_id,
-                result.output_token_ids,
-            )
         results.append(result)
         output_token_rows.append(result.output_token_ids)
         accepted_node_rows.append(result.accepted_node_indices)
-    verify_ms = (time.perf_counter() - verify_t0) * 1000.0 if profile_enabled else 0.0
 
-    tensor_t0 = time.perf_counter() if profile_enabled else 0.0
     sampled_token_ids = _padded_int_tensor(
         output_token_rows,
         device=target_topk_logits.device,
@@ -987,30 +600,6 @@ def stochastic_sample_ddtree_payloads_from_topk(
         accepted_node_rows,
         device=target_topk_logits.device,
     )
-    tensor_ms = (time.perf_counter() - tensor_t0) * 1000.0 if profile_enabled else 0.0
-
-    if profile_enabled:
-        logger.info(
-            "DFLASH_DDTREE_WORKER_PROFILE stochastic_topk_sampler "
-            "total_ms=%.3f validate_ms=%.3f sample_ms=%.3f "
-            "d2h_sample_tokens_ms=%.3f verify_walk_ms=%.3f "
-            "output_tensor_ms=%.3f rows=%d reqs=%d top_k_width=%d "
-            "device=%s dtype=%s top_k=%s top_p=%s generators=%d",
-            (time.perf_counter() - profile_t0) * 1000.0,
-            validate_ms,
-            sample_ms,
-            copy_ms,
-            verify_ms,
-            tensor_ms,
-            int(target_topk_logits.shape[0]),
-            len(req_ids),
-            int(target_topk_logits.shape[1]),
-            target_topk_logits.device,
-            target_topk_logits.dtype,
-            top_k is not None,
-            top_p is not None,
-            len(generators),
-        )
 
     return DDTreeGreedySamplerResult(
         sampler_output=SamplerOutput(
@@ -1031,16 +620,12 @@ def greedy_sample_ddtree_payloads_from_top_tokens(
 ) -> DDTreeGreedySamplerResult | None:
     """Sample accepted DDTree paths from compact verifier-row top tokens."""
 
-    profile_enabled = _ddtree_worker_profile_enabled()
-    profile_t0 = time.perf_counter() if profile_enabled else 0.0
     compact_top_tokens = _compact_top_token_ids_1d(compact_top_tokens)
-    compact_ms = (time.perf_counter() - profile_t0) * 1000.0 if profile_enabled else 0.0
     if len(req_ids) != len(num_draft_tokens):
         raise ValueError("req_ids and num_draft_tokens length mismatch")
 
     rows_consumed = 0
-    payload_rows: list[tuple[str, int, int, int, DDTreeDraftPayload]] = []
-    validate_t0 = time.perf_counter() if profile_enabled else 0.0
+    payload_rows: list[tuple[int, int, DDTreeDraftPayload]] = []
     for req_id, draft_len in zip(req_ids, num_draft_tokens, strict=True):
         num_rows = int(draft_len) + 1
         payload = payload_by_req_id.get(req_id)
@@ -1048,48 +633,29 @@ def greedy_sample_ddtree_payloads_from_top_tokens(
             return None
         row_start = rows_consumed
         rows_consumed += num_rows
-        payload_rows.append((req_id, int(draft_len), row_start, rows_consumed, payload))
+        payload_rows.append((row_start, rows_consumed, payload))
 
     if rows_consumed != compact_top_tokens.shape[0]:
         raise ValueError(
             f"compact_top_tokens row mismatch: consumed {rows_consumed}, "
             f"got {compact_top_tokens.shape[0]}"
         )
-    validate_ms = (
-        (time.perf_counter() - validate_t0) * 1000.0 if profile_enabled else 0.0
-    )
 
-    copy_t0 = time.perf_counter() if profile_enabled else 0.0
     target_tokens = compact_top_tokens.detach().cpu().tolist()
-    copy_ms = (time.perf_counter() - copy_t0) * 1000.0 if profile_enabled else 0.0
 
     output_token_rows: list[tuple[int, ...]] = []
     accepted_node_rows: list[tuple[int, ...]] = []
     results: list[DDTreeVerificationResult] = []
-    verify_t0 = time.perf_counter() if profile_enabled else 0.0
-    for req_id, draft_len, row_start, row_end, payload in payload_rows:
+    for row_start, row_end, payload in payload_rows:
         req_top_tokens = target_tokens[row_start:row_end]
         result = greedy_verify_payload_from_target_tokens(
             payload=payload,
             target_tokens=req_top_tokens,
         )
-        if _ddtree_debug_enabled():
-            logger.info(
-                "DFLASH_DDTREE_DEBUG sampler_top_tokens req=%s draft_len=%d "
-                "accepted_nodes=%s accepted_tokens=%s bonus=%s output=%s",
-                req_id,
-                int(draft_len),
-                result.accepted_node_indices,
-                result.accepted_token_ids,
-                result.bonus_token_id,
-                result.output_token_ids,
-            )
         results.append(result)
         output_token_rows.append(result.output_token_ids)
         accepted_node_rows.append(result.accepted_node_indices)
-    verify_ms = (time.perf_counter() - verify_t0) * 1000.0 if profile_enabled else 0.0
 
-    tensor_t0 = time.perf_counter() if profile_enabled else 0.0
     sampled_token_ids = _padded_int_tensor(
         output_token_rows,
         device=compact_top_tokens.device,
@@ -1098,23 +664,6 @@ def greedy_sample_ddtree_payloads_from_top_tokens(
         accepted_node_rows,
         device=compact_top_tokens.device,
     )
-    tensor_ms = (time.perf_counter() - tensor_t0) * 1000.0 if profile_enabled else 0.0
-    if profile_enabled:
-        logger.info(
-            "DFLASH_DDTREE_WORKER_PROFILE top_token_sampler "
-            "total_ms=%.3f compact_ms=%.3f validate_ms=%.3f "
-            "d2h_top_tokens_ms=%.3f verify_walk_ms=%.3f "
-            "output_tensor_ms=%.3f rows=%d reqs=%d device=%s",
-            (time.perf_counter() - profile_t0) * 1000.0,
-            compact_ms,
-            validate_ms,
-            copy_ms,
-            verify_ms,
-            tensor_ms,
-            int(compact_top_tokens.shape[0]),
-            len(req_ids),
-            compact_top_tokens.device,
-        )
     return DDTreeGreedySamplerResult(
         sampler_output=SamplerOutput(
             sampled_token_ids=sampled_token_ids,
@@ -1192,8 +741,6 @@ def greedy_sample_ddtree_payloads_from_top_tokens_gpu(
             f"required compact rows {max_rows}"
         )
 
-    profile_enabled = _ddtree_worker_profile_enabled()
-    profile_t0 = time.perf_counter() if profile_enabled else 0.0
     device = compact_top_tokens.device
 
     if num_reqs == 1:
@@ -1216,17 +763,6 @@ def greedy_sample_ddtree_payloads_from_top_tokens_gpu(
             MAX_ROWS=max_rows,
             BLOCK_SIZE=_next_power_of_2(max_rows),
         )
-        if profile_enabled:
-            logger.info(
-                "DFLASH_DDTREE_WORKER_PROFILE gpu_top_token_sampler "
-                "enqueue_wall_ms=%.3f rows=%d reqs=%d max_rows=%d "
-                "device=%s mode=single_triton",
-                (time.perf_counter() - profile_t0) * 1000.0,
-                int(compact_top_tokens.shape[0]),
-                num_reqs,
-                max_rows,
-                device,
-            )
         return SamplerOutput(
             sampled_token_ids=sampled_token_ids,
             logprobs_tensors=None,
@@ -1304,17 +840,6 @@ def greedy_sample_ddtree_payloads_from_top_tokens_gpu(
         )
         cursor = torch.where(matched, child, cursor)
         active = matched
-
-    if profile_enabled:
-        logger.info(
-            "DFLASH_DDTREE_WORKER_PROFILE gpu_top_token_sampler "
-            "enqueue_wall_ms=%.3f rows=%d reqs=%d max_rows=%d device=%s",
-            (time.perf_counter() - profile_t0) * 1000.0,
-            int(compact_top_tokens.shape[0]),
-            num_reqs,
-            max_rows,
-            device,
-        )
 
     return SamplerOutput(
         sampled_token_ids=sampled_token_ids,

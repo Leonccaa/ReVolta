@@ -112,6 +112,7 @@ with NCCL against 0.48 GiB with the custom all-reduce.
 | Same MTP with planar KV and a schedule, K < 5 | 705 | Dynamic MTP captured 0.64 GiB/rank with AWQ on TP4. |
 | Same MTP with planar KV and a schedule, K >= 5 | 800 | NVFP4 MTP5 DSD captured 0.73 GiB/rank on TP4. The global K sets the widest captured graph. |
 | Qwen4-35B, ModelOpt NVFP4 MTP with planar KV on TP2, any frontend mode | 350 for capture sizes up to 16, else 1500 | Two V100s with the INT8 cache captured 0.22-0.23 GiB at four requests on the GPU cache and 0.29 GiB with Host KV (graphs up to 16 tokens); the default sizes took 1.34-1.39 GiB. On NCCL (`--disable-custom-all-reduce`, `no_p2p`) the same 16-token graphs took 0.29 GiB with Host KV, where the profiled peak was 0.10 GiB; larger sizes were not measured on NCCL. |
+| Qwen4-35B, ModelOpt NVFP4 MTP with an explicit `float16` KV cache on TP2, any frontend mode | 450 for capture sizes up to 16, 850 up to 32, else 1200 | Two 32 GB V100s on NCCL with the prefill lane off, per rank: graphs up to 16 tokens took 0.29-0.36 GiB at four requests, sizes 4 to 32 took 0.80 GiB at eight requests, and sizes up to 64 tokens took 0.98 GiB at sixteen. 850 is the eight-request measurement rounded up; 450 and 1200 are maintainer values for the other two. Only NCCL was measured. |
 | Qwen4-35B, FP8 MTP with planar KV on TP4, frontend mode other than `no_p2p` | 600, 705 or 800, as for the three rows above | FP8 MTP3 with a schedule and the INT8 cache captured 0.48 GiB/rank on four PCIe V100s with the custom all-reduce (graphs up to 64 tokens); without a row the reserve was the 8192-token profile peak, 0.93 GiB. With NCCL (`no_p2p`) the same graphs took 0.84 GiB, so that mode, like FP8 on TP2 (not measured), keeps the profiled peak. |
 | Hy4, API, any topology or supported KV | 384 | AWQ and NVFP4 acceptance environment. |
 
@@ -154,12 +155,12 @@ key and its deprecated `dflash_concurrency_drafts` input. Explicit
 `null` blocks schedule or lookup insertion because those are presence
 checks. DFlash2 K7 takes its native K from the draft block size minus
 one if K is omitted. For a draft with `n_predict`, speculative
-configuration can derive K from that field. The profile does not
-select a speculative method for these models.
-
-Qwen4-35B's documented FP8 MTP3 launch supplies
-`[[1,1,3],[2,4,2],[5,16,1]]` explicitly. The engine has no default MTP3
-schedule for that shape.
+configuration can derive K from that field. With the Qwen API profile, `{}` disables speculation.
+Omitting the option selects [automatic MTP](../../../docs/speculative-decoding.md#automatic-mtp)
+when the built-in draft can be verified. The snapshot simulates the
+Qwen4 BF16, NVFP4 and FP8 with BF16 MTP checkpoints (MTP3) and
+Flash-Next FP4-Local (MTP4). Explicit MTP3 still needs an explicit
+schedule to use dynamic widths.
 
 [Engine scheduler and backend](../../../vllm/engine/arg_utils.py#L2185)
 [Fixed prefill](../../../vllm/engine/arg_utils.py#L2484)
@@ -208,8 +209,11 @@ is inactive.
 | Qwen, profile admitted, target INT8, DCP2, V2, unset | `sm70_qsa_paged_int8_h12` | `true`. Other unset cases resolve to `false` | Shared PCIe and NVLink INT8 reader. Host KV uses it for the hot GPU pool. |
 | Qwen, profile admitted, MTP, DCP2, GPU KV, unset | `sm70_qsa_paged_fp16_h6` | `true` for async ModelOpt NVFP4 with target `auto`/FP16, or NVLink auto with effective draft `auto`/FP16. Otherwise `false`. | NVLink's test uses draft dtype when provided, otherwise target dtype. |
 | Qwen, API, unset | `qsa_dcp_index_shard` | `true` for DFlash2 or Host KV MTP when `indexer_budget // indexer_compress_ratio == 512`. Other cases use `false` | Host KV MTP keeps draft main K/V on host only with a sharded index. |
-| Qwen, ModelOpt NVFP4 profile with auto MoE backend and no explicit policy | `sm70_skinny_moe` | `true` for Qwen4-35B MTP or DFlash2. Other cases use `false` | Keeps most NVFP4 experts on TurboMind. Qwen4-35B uses block-level Skinny decode and matches TurboMind in prompt processing. Outside this rule the audit reports the generic `true` default. |
+| Qwen, ModelOpt NVFP4 profile with auto MoE backend and no explicit policy | `sm70_skinny_moe` | `true` for Qwen4-35B MTP or DFlash2. Other cases use `false` | Keeps most NVFP4 experts on TurboMind. Qwen4-35B uses block-level Skinny decode. Outside this rule the audit reports the generic `true` default. |
+| Qwen4-35B, TP4, NVFP4 weights, unset | `sm70_skinny_pf_prefill` | `true` | Eligible Skinny MoE prefills use per-route writes and a weighted reduction. Explicit `false` keeps the previous path. |
 | Qwen4-35B, profile admitted, MTP or DFlash2, unset | `sm70_qsa_device_history`, `sm70_qsa_input_batch`, `sm70_hc_down_fixed_order` | `true` | With NVFP4 M64 expert prefill, long-chunk HC increased 4K-prompt processing from 5,821 to 6,307 tokens/s. |
+| Qwen4-35B, profile admitted, NVFP4 weights, MTP3 with a per-batch-size schedule, planar KV cache, TP4 with the frontend topology `pex_p2p`, `max_num_seqs` within the MTP graph request cap (16 by default) and piecewise graphs for mixed steps, unset | `sm70_hc_down_fixed_order` | `false` | The fixed-order kernel keeps steps with prefill rows out of graph replay: about 160 ms to the first token at 32 to 256 prompt tokens, against about 87 ms with it off and the default capture sizes extended to 256 tokens. 4096 and 16384 token prompts were not slower. Other forms, including more requests than the cap, a FULL mixed mode, `--enforce-eager`, `VLLM_SM70_MTP_SPLIT_DRAFT_CUDAGRAPHS=0`, an unknown topology, `no_p2p`, MTP with another draft count or no schedule, and a non-planar cache, keep `true`. |
+| Same form, `sm70_hc_down_fixed_order` false, default MTP capture sizes | `cudagraph_capture_sizes` | Default sizes plus 96, 128, 160, 192, 256 | Steps with prefill rows replay piecewise graphs only at captured sizes. The graphs took 0.61 GiB per rank on four PCIe V100s, inside the 705 MiB reserve of this form. An explicit capture list or cap is not extended (the switch still turns off), and an explicit switch outside the form adds no sizes. |
 | Qwen, NVLink auto with MTP or DFlash2, unset | `parallel_config.enable_hc_sp`, `sm70_hc_ll_async` | `true` | Outside these rules unset `enable_hc_sp` resolves to `false`. |
 | Qwen4-35B and Flash-Next, MTP or DFlash2, local single-replica TP4 on PCIe (`pex_p2p` or `no_p2p`), unset | `parallel_config.enable_hc_sp` | `true` | Not where the frontend does not see the placement (TP2, DP, PP): its PCIe modes are fallbacks there, also on NVLink. |
 | Qwen, NVLink auto MTP, unset | `sm70_sparse_target_sampling` | `device_top64` | — |
@@ -333,7 +337,7 @@ BFLA geometry lie outside the five target architecture rows.
 ## CPU baseline snapshot
 
 The matrix crosses the five architecture names above with the checkpoint
-formats in `test_baseline.py`, no speculation, MTP K=1–5 and DFlash2 K=1–7
+formats in `test_baseline.py`, omitted speculative config (`none`), MTP K=1–5 and DFlash2 K=1–7
 (including omission of K for the native DFlash2 width), the listed target
 KV dtype and placement pairs, three interconnects and API versus library
 use. K=5 covers the highest MTP default-policy tier. The matrix uses FP16

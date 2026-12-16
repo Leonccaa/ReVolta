@@ -176,6 +176,16 @@ NOTES: dict[str, dict[str, str]] = {
         ),
         metrics="",
     ),
+    "VLLM_HOST_MEMORY_LIMIT_GIB": dict(
+        section="deployment",
+        since="0.3.1",
+        range="non-negative GiB or unset",
+        tradeoff=(
+            "Caps the host memory budget for the service cgroup. "
+            "Preflight subtracts visible usage and still honors tighter limits."
+        ),
+        metrics="",
+    ),
     "VLLM_HOST_MEMORY_PREFLIGHT": dict(
         section="deployment",
         since="0.2.2",
@@ -695,6 +705,32 @@ NOTES: dict[str, dict[str, str]] = {
             "Applies only with raw grouped decode, Model Runner V2 and equal "
             "gate/up global scales; other deployments are unchanged. Set 0 to "
             "use the ordinary route."
+        ),
+        metrics="",
+    ),
+    "VLLM_SM70_HMX8_CE_ALLREDUCE": dict(
+        section="research",
+        since="0.3.1",
+        range="0, 1",
+        tradeoff=(
+            "Sends eager FP16 all-reduce payloads between PCIe V100s (TP2, TP4) as"
+            " 8-bit block-scaled packets: about 1.94x fewer bytes on the link,"
+            " with quantization noise in the result. Routing is decided per"
+            " eager payload, not per phase: with `--enforce-eager` and a low"
+            " `VLLM_SM70_HMX8_CE_MIN_BYTES`, decode payloads are compressed too,"
+            " and decode rows of a mixed batch are quantized with their chunk."
+            " Uses about 29 MiB per GPU, plus 8 MiB on TP4."
+        ),
+        metrics="",
+    ),
+    "VLLM_SM70_HMX8_CE_MIN_BYTES": dict(
+        section="research",
+        since="0.3.1",
+        range="integer bytes",
+        tradeoff=(
+            "Smallest FP16 payload routed to SM70 H-MX8-CE; smaller payloads keep"
+            " the custom push all-reduce or NCCL. The crossover depends on the"
+            " PCIe link width of the host."
         ),
         metrics="",
     ),

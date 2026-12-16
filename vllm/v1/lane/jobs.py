@@ -3,7 +3,8 @@
 """Messages between the scheduler and the lanes on the workers.
 
 A ``LaneJob`` in ``SchedulerOutput.lane_jobs`` reaches every TP rank in the
-same order; ranks answer with ``LaneReport`` in ``ModelRunnerOutput``.
+same order. Ranks return ``LaneReport`` independently to the local engine
+process, or in ``ModelRunnerOutput`` for executors without that channel.
 Invariants: the scheduler allocates the job's blocks on the normal path and
 keeps the request out of the main batch while the job runs; the main runner
 zeroes the job's new blocks before the lane starts; lane forwards have at
@@ -129,6 +130,13 @@ def next_chunk_end(chunks: list[tuple[int, int]], i: int, limit: int) -> int:
     while j < len(chunks) and chunks[j][1] - lo <= limit:
         j += 1
     return j
+
+
+# Forwards of a pipelined segment (prefill_lane_config.twin_pipeline): the
+# runtime takes turns between jobs after each segment. The same on every
+# rank, so the ranks need not agree where a segment ends. Two forwards in
+# flight need at least two; each segment ends with one forward alone.
+PIPELINE_SEGMENT = 4
 
 
 @dataclass

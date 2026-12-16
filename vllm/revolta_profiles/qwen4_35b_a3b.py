@@ -6,6 +6,7 @@ Takes the shared Qwen QSA tables in qwen_qsa.py; the speculative tables
 below are this model's alone. Measurement notes sit next to each value.
 """
 
+import os
 from typing import TYPE_CHECKING, Any
 
 from vllm.logger import init_logger
@@ -68,6 +69,7 @@ class Qwen4_35BA3BProfile(RevoltaModelProfile):
         "sm70_qsa_input_batch": True,
         # Long-chunk HC kernels: with the NVFP4 M64 expert prefill, 4K
         # prompt processing went from 5,821 to 6,307 tokens per second.
+        # piecewise_prefill_scope turns it off for the form measured there.
         "sm70_hc_down_fixed_order": True,
         # One resident copy of the replicated HC weights (about 0.65 GiB per
         # GPU less); turn off to reload weights in place.
@@ -165,6 +167,20 @@ class Qwen4_35BA3BProfile(RevoltaModelProfile):
         (16, 600),
         (None, 1200),
     )
+    # The same for NVFP4 + MTP3 with an explicit FP16 cache on TP2, which
+    # takes no planar-cache defaults and so had no tier before. Measured per
+    # rank on two 32 GB V100s with NCCL and the prefill lane off: sizes up to
+    # 16 took 0.29-0.36 GiB at four requests, sizes [4, ..., 32] 0.80 GiB at
+    # eight requests (about 820 MiB), and sizes up to 64 tokens 0.98 GiB at
+    # sixteen requests. The 850 tier is the eight-request measurement rounded
+    # up, with a small margin; 450 and 1200 are the maintainers' values for
+    # the four- and sixteen-request measurements. Only NCCL was measured: the
+    # custom all-reduce, 16 GB cards and Host KV at sixteen requests were not.
+    TP2_MTP_FP16_KV_GRAPH_TIERS: tuple[tuple[int | None, int], ...] = (
+        (16, 450),
+        (32, 850),
+        (None, 1200),
+    )
     # Graph reserve (MiB) of NVFP4 + MTP with a planar cache on TP1. Graphs
     # of up to 16 tokens took about 0.29 GiB on one V100; above that is
     # twice the TP2 tier, not measured.
@@ -173,6 +189,17 @@ class Qwen4_35BA3BProfile(RevoltaModelProfile):
         (16, 400),
         (None, 3000),
     )
+
+    @classmethod
+    def lane_graph_node_bytes(cls, model_config: Any) -> int:
+        from vllm import revolta_profile
+
+        # On V100 TP4, seven NVFP4 captures added 186 MiB per rank outside
+        # the PyTorch allocator. At 40 layers and ~75 nodes per layer and
+        # shape, that is about 9 KiB per node.
+        if revolta_profile.has_nvfp4_weights(model_config):
+            return 9 * 1024
+        return super().lane_graph_node_bytes(model_config)
 
     @classmethod
     def prefill_lane_defaults(cls, ctx: RevoltaProfileContext) -> dict[str, Any]:
@@ -185,10 +212,7 @@ class Qwen4_35BA3BProfile(RevoltaModelProfile):
         # and seven blocks gave 2329, 3966 and 4684 lane tokens/s over NVLink
         # with decode TPOT unchanged; lane memory is sized by the full tier.
         return {
-            # One 32 GB card holds the NVFP4 weights with a few GiB left, about
-            # what a 16 GB card has at TP2, where the lane does not fit beside
-            # a long request. --prefill-lane-config turns it on.
-            "enabled": ctx.tensor_parallel_size != 1,
+            "enabled": True,
             "main_coresident_sms": 1,
             "chunk_tokens": 8192,
             # Long prompts take turns in the lane instead of prefilling on the
@@ -349,6 +373,14 @@ class Qwen4_35BA3BProfile(RevoltaModelProfile):
                     graph_reserve = _graph_reserve_tier(
                         tiers, max_cudagraph_capture_size
                     )
+            elif (
+                speculative_method == "mtp"
+                and kv_cache_dtype == "float16"
+                and tensor_parallel_size == 2
+            ):
+                graph_reserve = _graph_reserve_tier(
+                    cls.TP2_MTP_FP16_KV_GRAPH_TIERS, max_cudagraph_capture_size
+                )
         elif quantization == "fp8" and speculative_method == "dflash":
             # Not measured with FP8 weights: the NVFP4 values, since the
             # graphs follow the speculative method rather than the format.
@@ -410,6 +442,7 @@ class Qwen4_35BA3BProfile(RevoltaModelProfile):
     def apply_engine_defaults(
         cls, engine_args: "EngineArgs", model_config: Any, ctx: RevoltaProfileContext
     ) -> None:
+        qwen_qsa.apply_serving_arguments(engine_args, model_config, ctx, qwen4=True)
         cls.apply_env_defaults(
             model_config,
             engine_args.tensor_parallel_size,
@@ -420,7 +453,6 @@ class Qwen4_35BA3BProfile(RevoltaModelProfile):
                 engine_args.enable_expert_parallel or engine_args.enable_dbo
             ),
         )
-        qwen_qsa.apply_serving_arguments(engine_args, model_config, ctx)
 
     @classmethod
     def speculative_config_defaults(
@@ -478,9 +510,69 @@ class Qwen4_35BA3BProfile(RevoltaModelProfile):
 
     @classmethod
     def skinny_moe_default(cls, vllm_config: "VllmConfig") -> bool:
-        """The block-level Skinny decode of MTP and DFlash2 needs the option;
-        its prompt processing matches TurboMind."""
+        """Enable the block-level Skinny decode for MTP and DFlash2."""
         return cls.has_spec_profile(vllm_config)
+
+    @classmethod
+    def skinny_prefill_default(cls, vllm_config: "VllmConfig") -> bool:
+        from vllm import revolta_profile
+
+        return (
+            vllm_config.parallel_config.tensor_parallel_size == 4
+            and revolta_profile.has_nvfp4_weights(vllm_config.model_config)
+        )
+
+    @classmethod
+    def piecewise_prefill_scope(cls, vllm_config: "VllmConfig") -> bool:
+        """Whether steps with prefill rows replay graphs by default.
+
+        With the fixed-order HC down projection on, they run without graph
+        replay, which costs short prompts about 70 ms to the first token (see
+        tests/config/revolta_profiles/INVENTORY.md). Only the measured form
+        leaves the kernel off: NVFP4, MTP3 with a schedule, planar KV, four
+        PCIe V100s, graphs captured at the default sizes, and no more requests
+        than the MTP graph request cap (16 by default).
+        """
+        from vllm import revolta_profile
+        from vllm.config.compilation import CompilationMode, CUDAGraphMode
+        from vllm.config.vllm import _SM70_MTP_CUDAGRAPH_MAX_REQUESTS
+
+        spec = vllm_config.speculative_config
+        mode = vllm_config.compilation_config.cudagraph_mode
+        compile_mode = vllm_config.compilation_config.mode
+        max_graph_reqs = (
+            vllm_config.kernel_config.sm70_mtp_graph_max_requests
+            or _SM70_MTP_CUDAGRAPH_MAX_REQUESTS
+        )
+        # The split MTP default (on) is set after the kernel defaults, so only an
+        # explicit value is visible here.
+        return (
+            not vllm_config.model_config.enforce_eager
+            and bool(int(os.environ.get("VLLM_SM70_MTP_SPLIT_DRAFT_CUDAGRAPHS", "1")))
+            and compile_mode in (None, CompilationMode.VLLM_COMPILE)
+            and vllm_config.scheduler_config.max_num_seqs <= max_graph_reqs
+            and (mode is None or mode.mixed_mode() == CUDAGraphMode.PIECEWISE)
+            and vllm_config.parallel_config.sm70_tp4_topology == "pex_p2p"
+            and spec is not None
+            and spec.method == "mtp"
+            and spec.num_speculative_tokens == 3
+            and spec.num_speculative_tokens_per_batch_size is not None
+            and vllm_config.cache_config.cache_dtype in qwen_qsa.PLANAR_KV_DTYPES
+            and revolta_profile.has_nvfp4_weights(vllm_config.model_config)
+        )
+
+    @classmethod
+    def mtp_prefill_graph_token_sizes(
+        cls, vllm_config: "VllmConfig"
+    ) -> tuple[int, ...]:
+        # With the fixed-order kernel on, steps with prefill rows never replay
+        # a graph. An explicit switch outside the measured form adds nothing.
+        if (
+            vllm_config.kernel_config.sm70_hc_down_fixed_order is False
+            and cls.piecewise_prefill_scope(vllm_config)
+        ):
+            return vllm_config.kernel_config.sm70_graph_sizes.mixed_prefill_token_sizes
+        return ()
 
     @classmethod
     def kernel_config_defaults(cls, vllm_config: "VllmConfig") -> dict[str, Any]:
@@ -489,10 +581,13 @@ class Qwen4_35BA3BProfile(RevoltaModelProfile):
         defaults: dict[str, Any] = {
             "sm70_ple_tuning": Sm70PleTuningConfig(),
             "sm70_gdn_tuning": Sm70GdnTuningConfig(),
+            "sm70_qsa_prefill_page4": True,
             **qwen_qsa.sm70_qsa_tuning_defaults(),
         }
         if cls.has_spec_profile(vllm_config):
             defaults.update(cls.QWEN4_35B_SPEC_KERNEL_DEFAULTS)
+            if cls.piecewise_prefill_scope(vllm_config):
+                defaults["sm70_hc_down_fixed_order"] = False
         return defaults
 
     @classmethod

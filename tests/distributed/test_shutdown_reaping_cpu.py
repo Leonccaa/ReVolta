@@ -451,7 +451,7 @@ def test_real_unreapable_leader_waits_without_parent_signals(isolated, tmp_path)
     writer.close()
     state = reaping.ProcessRetirement(reader)
     try:
-        assert reader.poll(20)
+        assert reader.poll(120)
         assert state.observe()
         assert proc.is_alive()
         assert proc.exitcode is None
@@ -582,7 +582,7 @@ def test_worker_five_second_cleanup_retires_without_term():
     terminate = terminate_patch.start()
     kill = kill_patch.start()
     try:
-        assert ready.poll(20)
+        assert ready.poll(120)
         assert ready.recv()["status"] == "READY"
         executor = mp.MultiprocExecutor.__new__(mp.MultiprocExecutor)
         executor.vllm_config = SimpleNamespace(shutdown_timeout=10)
@@ -601,8 +601,13 @@ def test_worker_five_second_cleanup_retires_without_term():
         assert events.poll(1)
         names = ("TP", "DCP", "PCP", "PP", "DP", "EP", "EPLB", "WORLD")
         assert events.recv() == ["response", "runner"] + [
-            name + suffix for name in names for suffix in (".custom", ".device", ".cpu")
-        ] + ["default"]
+            name + ".custom" for name in names[:-1]
+        ] + [name + suffix for name in names[:-1] for suffix in (".device", ".cpu")] + [
+            "WORLD.custom",
+            "WORLD.device",
+            "WORLD.cpu",
+            "default",
+        ]
         release.set()
         proc.join(3)
         assert proc.exitcode == 0
@@ -640,6 +645,9 @@ def test_worker_escalation_uses_remaining_shutdown_budget(clock):
 
 
 def _receipt_worker_entry(ready, writer, mode):
+    # Imports are done once the child runs this; the parent times the
+    # receipt from here.
+    ready.send("started")
     entry = mp.WorkerProc.worker_main
 
     class Worker:
@@ -694,6 +702,8 @@ def test_real_worker_entry_reports_success_or_isolation(mode, tmp_path):
     ready_writer.close()
     state = reaping.ProcessRetirement(reader)
     try:
+        assert ready.poll(120)
+        assert ready.recv() == "started"
         assert reader.poll(20)
         assert state.observe()
         assert state.isolated is (mode != "success")
@@ -758,11 +768,12 @@ def test_engine_terminal_flush_precedes_deferred_reaping(clock, monkeypatch, com
 
 
 @pytest.mark.parametrize("value", [None, 0, 10, 60])
-def test_cli_exposes_reap_budget_without_changing_shutdown_default(value):
+def test_cli_exposes_reap_budget_without_changing_shutdown_default(value, tmp_path):
     from vllm.engine.arg_utils import EngineArgs
     from vllm.utils.argparse_utils import FlexibleArgumentParser
 
     parser = EngineArgs.add_cli_args(FlexibleArgumentParser())
+    parser.set_defaults(model=str(tmp_path))  # Avoid resolving a Hub snapshot offline.
     argv = [] if value is None else ["--shutdown-reap-timeout", str(value)]
     args = EngineArgs.from_cli_args(parser.parse_args(argv))
     assert args.shutdown_timeout == 0

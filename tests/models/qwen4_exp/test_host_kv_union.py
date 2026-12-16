@@ -676,6 +676,43 @@ def test_overflowing_probe_restores_every_state_bit():
     engine.union_step(_mixed_rows(engine, chunk=6))
 
 
+def test_first_mark_compiles_the_overflow_modes_once(monkeypatch):
+    # Warmup never overflows the union, so the first marking pass compiles
+    # FIRST/COUNT/RESET from its own arguments, which keeps the keys equal.
+    engine = UnionEngine(_shape(rows_per_pass=1, requests=2, blocks=40), seed=2)
+    _history(engine, lengths=(200, 160))
+    _, table, seq_lens, token_to_req, selection, _ = engine.inputs(
+        _mixed_rows(engine, chunk=30)
+    )
+    layer, store = engine.layer, engine.store
+    req_class = torch.ones(seq_lens.shape[0], dtype=torch.int32)
+    scan = torch.zeros(64, dtype=torch.int32)
+    args = (selection, token_to_req, table, seq_lens, req_class, scan)
+    compiled = {"union_tail": 0, "union_selection": 0}
+
+    def count(name):
+        compiled[name] += 1
+
+    for name in compiled:
+        monkeypatch.setattr(
+            getattr(hk, name),
+            "warmup",
+            lambda *a, _name=name, **kw: count(_name),
+            raising=False,
+        )
+    layer._union_clear()
+    layer._union_scan(hk.UNION_MARK, *args)
+    assert compiled == {"union_tail": 0, "union_selection": 0}  # only on CUDA
+    monkeypatch.setattr(store, "device", torch.device("cuda"))
+    layer._union_scan(hk.UNION_MARK, *args)
+    # FIRST, COUNT and RESET.
+    assert compiled == {"union_tail": 3, "union_selection": 3}
+    for mode in (hk.UNION_RESET, hk.UNION_MARK):
+        layer._union_scan(mode, *args)
+    assert compiled == {"union_tail": 3, "union_selection": 3}
+    store.wanted_count.zero_()
+
+
 @pytest.mark.parametrize("seed", [1, 2, 3])
 def test_first_reference_counts_equal_brute_force(seed):
     engine = UnionEngine(_shape(rows_per_pass=4, blocks=40), seed=seed)
@@ -910,7 +947,9 @@ def test_union_bill_matches_the_grouped_reader_shapes(monkeypatch, rows, heads, 
         # The DCP grouped route plans whole groups of a six-head slice;
         # native_grouped (H12) keeps FP16 query and FP32 output scratch, and
         # the FP16 wrapper copies each six-head query slice.
-        qsa_int8.reserve_dcp_grouped(rows, heads, torch.float32, device)
+        qsa_int8.reserve_dcp_grouped(
+            rows, heads, torch.float32, device, codec=INT8, unflagged_rows=rows
+        )
         copies = rows // 8 * 8 * 6 * 256 * 2
     else:
         qsa_int8.reserve_sparse_attention(

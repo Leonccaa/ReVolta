@@ -81,6 +81,172 @@ def geometry(*, max_model_len=MI, speculative_blocks=7, num_spec=7):
     )
 
 
+@pytest.fixture
+def nvfp4_host_case():
+    config = production_config(
+        max_model_len=SPAN,
+        max_num_seqs=1,
+        long_context=LongContextKVConfig(enabled=True, host_pool_tokens=4 * SPAN),
+    )
+    config.speculative_config = None
+    config.main_step_max_tokens = lambda: 32
+    config.model_config.original_max_model_len = SPAN
+    config.model_config.get_num_attention_heads = lambda _: 4
+    config.parallel_config.decode_context_parallel_size = 1
+    config.cache_config.cache_dtype = "nvfp4"
+    config.instance_id = uuid4().hex
+    specs = {}
+    for name, spec in production_specs(drafter=False, speculative_blocks=0).items():
+        if name.startswith(("model.layers.3.", "model.layers.7.")):
+            specs[name] = (
+                replace(spec, block_size=SPAN, kv_quant_mode=KVQuantMode.NVFP4)
+                if type(spec) is FullAttentionSpec
+                else spec
+            )
+        elif name == "model.layers.0.linear_attn":
+            specs[name] = replace(spec, shapes=((1, 1024),))
+    return config, specs
+
+
+@pytest.mark.parametrize(("q_heads", "shared_hot"), [(4, True), (8, False)])
+def test_nvfp4_host_capacity_and_binding(
+    nvfp4_host_case, q_heads, shared_hot, monkeypatch, tmp_path
+):
+    from vllm.config import KVTransferConfig, set_current_vllm_config
+    from vllm.models.qwen4_exp.common.qsa_cache import QSAStateBackend
+    from vllm.models.qwen4_exp.nvidia.host_kv.engine import build_host_history_store
+    from vllm.models.qwen4_exp.nvidia.qsa import Qwen4ExpQSAFlashAttentionBackend
+    from vllm.v1.attention.backends.gdn_attn import GDNAttentionBackend
+    from vllm.v1.attention.backends.utils import get_kv_cache_layout
+    from vllm.v1.kv_cache_interface import MambaSpec, UniformTypeKVCacheSpecs
+    from vllm.v1.worker.gpu.attn_utils import (
+        _allocate_kv_cache,
+        _packed_attention_members,
+        _reshape_kv_cache,
+    )
+    from vllm.v1.worker.utils import AttentionGroup, prepare_kernel_block_sizes
+
+    config, specs = nvfp4_host_case
+    config.model_config.get_num_attention_heads = lambda _: q_heads
+    config.parallel_config.tensor_parallel_size = 16 // q_heads
+    monkeypatch.setenv("VLLM_SM70_HOST_KV_STATIC_HOT_POOL", str(int(not shared_hot)))
+    (cfg,) = get_kv_cache_configs(config, [specs], [16 << 20])
+    plan = cfg.long_context_plan
+    geo = plan.geometry
+    slot_bytes = 4 * 2 * 144
+    assert (geo.hot_query_heads, geo.hot_head_dim, geo.hot_layers) == (q_heads, 256, 2)
+    assert geo.hot_slot_bytes == 2 * slot_bytes
+    assert geo.hot_page_layout is None
+    assert cfg.host_kv_page_size_bytes == 2 * SPAN * 2 * 144
+    assert _union_gather_bill(geo, 1, 32)["window_output"] == 32 * q_heads * 256 * 2
+    assert plan.fits(SPAN)
+    assert bool(plan.hot_slots_per_block) == shared_hot
+    manager = KVCacheManager(
+        generate_scheduler_kv_cache_config([cfg]),
+        max_model_len=SPAN,
+        hash_block_size=16,
+    )
+    (request,) = make_requests(1, 16, 1)
+    assert manager.allocate_slots(request, 16) is not None
+
+    layout = host_region_layout(cfg, config.instance_id)
+    assert layout.main_bytes == cfg.host_kv_page_size_bytes
+    assert layout.num_pages * layout.row_bytes == plan.host_pool_bytes
+    backing = tmp_path / f"vllm_offload_host_v2_{config.instance_id}.mmap"
+    with backing.open("wb") as file:
+        file.truncate(plan.host_pool_bytes)
+    monkeypatch.setattr(
+        "vllm.v1.kv_offload.cpu.shared_offload_region._SHM_DIR", tmp_path
+    )
+    monkeypatch.setattr(
+        "vllm.distributed.get_world_group", lambda: SimpleNamespace(rank_in_group=0)
+    )
+    names = cfg.host_kv_layers
+    layers = {
+        name: SimpleNamespace(indexer=SimpleNamespace(output_width=geo.selection_width))
+        for name in names
+    }
+    # MRv2 reshapes the mixed GPU cache before binding the Host history.
+    # The connector selects HND even though the skipped main K/V is NVFP4.
+    config.model_config.is_hybrid = True
+    config.cache_config.mamba_ssm_cache_dtype = "float32"
+    config.cache_config.mamba_cache_dtype = "auto"
+    config.kv_transfer_config = KVTransferConfig(
+        kv_connector="OffloadingConnector", kv_role="kv_both"
+    )
+    monkeypatch.delenv("VLLM_KV_CACHE_LAYOUT", raising=False)
+    groups = []
+    for group_id, group in enumerate(cfg.kv_cache_groups):
+        members = []
+        for name in group.layer_names:
+            spec = group.kv_cache_spec
+            if isinstance(spec, UniformTypeKVCacheSpecs):
+                spec = spec.kv_cache_specs[name]
+            if type(spec) is FullAttentionSpec:
+                backend = Qwen4ExpQSAFlashAttentionBackend
+            elif isinstance(spec, MambaSpec):
+                backend = GDNAttentionBackend
+            else:
+                backend = QSAStateBackend
+            members.append(AttentionGroup(backend, [name], spec, group_id))
+        groups.append(members)
+    get_kv_cache_layout.cache_clear()
+    try:
+        with set_current_vllm_config(config):
+            assert get_kv_cache_layout() == "HND"
+            kernel_block_sizes = prepare_kernel_block_sizes(cfg, groups)
+            index_caches = _reshape_kv_cache(
+                [member for group in groups for member in group],
+                _allocate_kv_cache(cfg, {}, torch.device("cpu")),
+                config.cache_config.cache_dtype,
+                kernel_block_sizes,
+                {},
+                _packed_attention_members(cfg),
+                names,
+                {
+                    name: tensor
+                    for tensor in cfg.kv_cache_tensors
+                    for name in tensor.shared_by
+                },
+            )
+    finally:
+        get_kv_cache_layout.cache_clear()
+    assert all(name not in index_caches for name in names)
+    store = build_host_history_store(
+        cfg,
+        config,
+        layers,
+        kernel_block_sizes,
+        torch.device("cpu"),
+        index_caches,
+    )
+    assert store is not None
+    try:
+        shape = store.shape
+        assert (shape.head_dim, shape.dtype, shape.layout_cache_dtype) == (
+            144,
+            torch.uint8,
+            "nvfp4",
+        )
+        assert not shape.planar_scales
+        assert shape.page_bytes == layout.main_bytes
+        assert store.host.shape[-5:] == (2, 2, shape.kernel_block_tokens, 1, 144)
+        assert store.staging.shape == (32, 2, 1, 1, 144)
+        assert store.fixed_device_memory_bytes()["write_stage"] == 32 * 2 * 144
+        assert (
+            sum(store.fixed_device_memory_bytes().values()) <= plan.gpu_hot_pool_bytes
+        )
+        for i, name in enumerate(names):
+            assert layers[name].host_history is store.layer(name)
+            assert store.hot[i].shape == (shape.hot_slots, 2, 4, 1, 144)
+            if shared_hot:
+                index = index_caches[f"{name}.compressed"]
+                assert index.untyped_storage().nbytes() == shape.hot_slots * slot_bytes
+                assert store.hot[i].data_ptr() == index.data_ptr()
+    finally:
+        store.close()
+
+
 @pytest.mark.parametrize(
     "dedup,dcp,replicas,mtp",
     [

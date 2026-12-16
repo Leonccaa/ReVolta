@@ -316,17 +316,14 @@ class ResponsesRequest(OpenAIBaseModel):
         # chat templates require explicit opt-in (e.g., Gemma4 defaults
         # enable_thinking to false). For templates that don't declare the
         # variable, resolve_chat_template_kwargs filters it out harmlessly.
-        user_kwargs = self.chat_template_kwargs or {}
+        user_kwargs = merge_kwargs(None, self.chat_template_kwargs)
         if reasoning_effort is not None and "enable_thinking" not in user_kwargs:
             extra_kwargs["enable_thinking"] = reasoning_effort != "none"
 
         return ChatParams(
             chat_template=default_template,
             chat_template_content_format=default_template_content_format,
-            chat_template_kwargs=merge_kwargs(
-                self.chat_template_kwargs,
-                extra_kwargs,
-            ),
+            chat_template_kwargs=merge_kwargs(user_kwargs, extra_kwargs),
             media_io_kwargs=self.media_io_kwargs,
         )
 

@@ -72,6 +72,7 @@ from vllm.v1.kv_cache_interface import (
     MambaSpec,
 )
 from vllm.v1.lane import lane_encodes_for_main
+from vllm.v1.lane.jobs import LaneReport
 from vllm.v1.metrics.perf import ModelMetrics, PerfStats
 from vllm.v1.metrics.stats import PrefixCacheStats, SchedulerStats
 from vllm.v1.metrics.store import CPU_SAMPLE_STRIDE, StoreMetrics
@@ -91,15 +92,6 @@ from vllm.v1.structured_output import StructuredOutputGrammar, StructuredOutputM
 from vllm.v1.utils import record_function_or_nullcontext
 
 logger = init_logger(__name__)
-
-
-def _ddtree_debug_enabled() -> bool:
-    return False
-
-
-def _ddtree_debug_log(message: str, *args: object) -> None:
-    if _ddtree_debug_enabled():
-        logger.info("DFlash DDTree debug: %s", message % args if args else message)
 
 
 _PIXEL_KEYS = ("pixel_values", "pixel_values_videos")
@@ -255,13 +247,6 @@ class Scheduler(SchedulerInterface):
         self.dflash_ddtree_allow_branched_tree = self.dflash_ddtree_tree_verify and (
             not vllm_config.model_config.is_hybrid
             or self.dflash_ddtree_enable_hybrid_tree_state
-        )
-        _ddtree_debug_log(
-            "init tree_verify=%s allow_branched=%s hybrid=%s hybrid_tree_state=%s",
-            self.dflash_ddtree_tree_verify,
-            self.dflash_ddtree_allow_branched_tree,
-            vllm_config.model_config.is_hybrid,
-            self.dflash_ddtree_enable_hybrid_tree_state,
         )
         # Scheduling policy
         try:
@@ -483,6 +468,7 @@ class Scheduler(SchedulerInterface):
             next(iter(mamba_state_block_sizes)) if mamba_state_block_sizes else None
         )
         self.lane: PrefillLaneScheduler | None = None
+        self._lane_reports: dict[int, list[LaneReport]] = {}
         if vllm_config.prefill_lane_config.enabled:
             # Host KV: lane jobs borrow hot slots from the shared hot region.
             ledger = self.kv_cache_manager.admission_ledger
@@ -538,6 +524,7 @@ class Scheduler(SchedulerInterface):
         )
         if self.lane is not None:
             self.lane.retention_interval = self.mamba_state_retention_interval
+            self.lane.replay_boundaries = coordinator.get_replay_boundaries
             if self.mamba_state_retention_interval:
                 logger.info(
                     "Prefill lane: prompts that cross a "
@@ -611,49 +598,19 @@ class Scheduler(SchedulerInterface):
         request: Request,
     ) -> DDTreeDraftPayload | None:
         if not self.dflash_ddtree_tree_verify or not request.spec_token_ids:
-            _ddtree_debug_log(
-                "payload unavailable req=%s tree_verify=%s spec_len=%d",
-                request.request_id,
-                self.dflash_ddtree_tree_verify,
-                len(request.spec_token_ids),
-            )
             return None
         payload = self.ddtree_payloads_by_req_id.get(request.request_id)
         if payload is None:
-            _ddtree_debug_log(
-                "payload missing req=%s spec_len=%d",
-                request.request_id,
-                len(request.spec_token_ids),
-            )
             return None
         if tuple(request.spec_token_ids) != getattr(
             payload, "flat_draft_token_ids", ()
         ):
-            _ddtree_debug_log(
-                "payload flat mismatch req=%s spec_len=%d flat_len=%d",
-                request.request_id,
-                len(request.spec_token_ids),
-                len(getattr(payload, "flat_draft_token_ids", ())),
-            )
             return None
         if (
             not self.dflash_ddtree_allow_branched_tree
             and not self._ddtree_payload_is_flat_chain(payload)
         ):
-            _ddtree_debug_log(
-                "payload rejected branched req=%s tree_len=%d flat_len=%d",
-                request.request_id,
-                len(getattr(payload, "tree_token_ids", ())),
-                len(getattr(payload, "flat_draft_token_ids", ())),
-            )
             return None
-        _ddtree_debug_log(
-            "payload ready req=%s tree_len=%d flat_len=%d is_flat=%s",
-            request.request_id,
-            len(getattr(payload, "tree_token_ids", ())),
-            len(getattr(payload, "flat_draft_token_ids", ())),
-            self._ddtree_payload_is_flat_chain(payload),
-        )
         return payload
 
     @staticmethod
@@ -1032,21 +989,6 @@ class Scheduler(SchedulerInterface):
                 remaining_output_tokens = self._remaining_output_tokens(request)
                 threshold = long_prefill_token_threshold
                 max_len_tokens = self.max_model_len - 1 - request.num_computed_tokens
-                _ddtree_debug_log(
-                    "schedule candidate req=%s base_new=%d tree_new=%d "
-                    "flat_len=%d tree_len=%d token_budget=%d threshold=%d "
-                    "max_len_tokens=%d remaining_output=%d tree_max_output=%d",
-                    request.request_id,
-                    num_new_tokens,
-                    tree_num_new_tokens,
-                    flat_len,
-                    tree_len,
-                    token_budget,
-                    threshold,
-                    max_len_tokens,
-                    remaining_output_tokens,
-                    tree_max_output_tokens,
-                )
                 ddtree_payload_fits_output_budget = (
                     tree_max_output_tokens <= remaining_output_tokens
                 )
@@ -1058,11 +1000,6 @@ class Scheduler(SchedulerInterface):
                     and tree_num_new_tokens <= max_len_tokens
                 ):
                     num_new_tokens = tree_num_new_tokens
-                    _ddtree_debug_log(
-                        "schedule expanded req=%s num_new=%d",
-                        request.request_id,
-                        num_new_tokens,
-                    )
             if 0 < long_prefill_token_threshold < num_new_tokens:
                 num_new_tokens = long_prefill_token_threshold
             is_prefill = request.num_computed_tokens < request.num_prompt_tokens
@@ -1115,15 +1052,6 @@ class Scheduler(SchedulerInterface):
                     - request.num_output_placeholders
                 )
                 if num_scheduled_spec_tokens not in (flat_len, tree_len):
-                    _ddtree_debug_log(
-                        "schedule restoring flat req=%s scheduled_spec=%d "
-                        "flat_len=%d tree_len=%d num_new_before=%d",
-                        request.request_id,
-                        num_scheduled_spec_tokens,
-                        flat_len,
-                        tree_len,
-                        num_new_tokens,
-                    )
                     num_new_tokens -= num_scheduled_spec_tokens - flat_len
 
             if num_new_tokens == 0:
@@ -1252,20 +1180,9 @@ class Scheduler(SchedulerInterface):
                     ):
                         spec_token_ids = list(ddtree_tree_token_ids)
                         scheduled_ddtree_payloads[request_id] = ddtree_payload
-                        _ddtree_debug_log(
-                            "scheduled tree req=%s spec_len=%d",
-                            request_id,
-                            len(spec_token_ids),
-                        )
                     else:
                         spec_token_ids = list(
                             request.spec_token_ids[:num_scheduled_spec_tokens]
-                        )
-                        _ddtree_debug_log(
-                            "scheduled flat req=%s spec_len=%d tree_len=%d",
-                            request_id,
-                            len(spec_token_ids),
-                            len(ddtree_tree_token_ids),
                         )
                     scheduled_spec_decode_tokens[request.request_id] = spec_token_ids
                     if (
@@ -2086,6 +2003,12 @@ class Scheduler(SchedulerInterface):
         )
         if self.lane is not None:
             scheduler_output.lane_jobs = self.lane.take_jobs()
+            # The worker samples main_load on submission, including zero. A
+            # step that schedules none of the running requests (one still
+            # in flight, say) leaves them load: the lane's tier follows the
+            # requests the main path has, not one step's batch.
+            scheduler_output.num_main_requests = len(self.running)
+            self.lane.main_idle = not num_scheduled_tokens
 
         # NOTE(Kuntai): this function is designed for multiple purposes:
         # 1. Plan the KV cache store
@@ -3310,29 +3233,15 @@ class Scheduler(SchedulerInterface):
             self._update_from_kv_xfer_finished(kv_connector_output)
 
         if self.lane is not None:
-            # Aborted while in the lane: every rank is done with the blocks.
-            for request in self.lane.update(model_runner_output.lane_report):
-                self._free_blocks(request)
+            self.lane.record_main_step()
+            self.settle_lane_report(model_runner_output.lane_report)
+            for report in self._lane_reports.pop(id(scheduler_output), ()):
+                self.settle_lane_report(report)
 
         if self.ec_connector is not None and ec_connector_output:
             self.ec_connector.update_connector_output(ec_connector_output)
 
-        # collect KV cache events from KV cache manager
-        events = self.kv_cache_manager.take_events()
-
-        # collect KV cache events from connector
-        if self.connector is not None:
-            connector_events = self.connector.take_events()
-            if connector_events:
-                if events is None:
-                    events = list(connector_events)
-                else:
-                    events.extend(connector_events)
-
-        # publish collected KV cache events
-        if events:
-            batch = KVEventBatch(ts=time.time(), events=events)
-            self.kv_event_publisher.publish(batch)
+        self._publish_kv_events()
 
         # Create EngineCoreOutputs for all clients that have requests with
         # outputs in this step.
@@ -3608,32 +3517,9 @@ class Scheduler(SchedulerInterface):
                 or request.is_prefill_chunk
                 or not request.spec_token_ids
             ):
-                _ddtree_debug_log(
-                    "payload store skipped req=%s request=%s finished=%s "
-                    "prefill_chunk=%s spec_len=%d",
-                    req_id,
-                    request is not None,
-                    request.is_finished() if request is not None else None,
-                    request.is_prefill_chunk if request is not None else None,
-                    len(request.spec_token_ids) if request is not None else 0,
-                )
                 continue
             if tuple(request.spec_token_ids) == ddtree_payload.flat_draft_token_ids:
                 self.ddtree_payloads_by_req_id[req_id] = ddtree_payload
-                _ddtree_debug_log(
-                    "payload stored req=%s tree_len=%d flat_len=%d is_flat=%s",
-                    req_id,
-                    len(getattr(ddtree_payload, "tree_token_ids", ())),
-                    len(getattr(ddtree_payload, "flat_draft_token_ids", ())),
-                    self._ddtree_payload_is_flat_chain(ddtree_payload),
-                )
-            else:
-                _ddtree_debug_log(
-                    "payload store flat mismatch req=%s spec_len=%d flat_len=%d",
-                    req_id,
-                    len(request.spec_token_ids),
-                    len(getattr(ddtree_payload, "flat_draft_token_ids", ())),
-                )
 
     def update_draft_token_ids_in_output(
         self, draft_token_ids: DraftTokenIds, scheduler_output: SchedulerOutput
@@ -3670,11 +3556,6 @@ class Scheduler(SchedulerInterface):
                 # the flat DFlash draft row returned by the proposer. Keep the
                 # scheduled tree placeholders intact; replacing them with the
                 # flat row plus -1 padding would silently disable tree verify.
-                _ddtree_debug_log(
-                    "output update preserved tree req=%s spec_len=%d",
-                    req_id,
-                    len(placeholder_spec_tokens),
-                )
                 continue
 
             orig_num_spec_tokens = len(placeholder_spec_tokens)
@@ -3705,19 +3586,8 @@ class Scheduler(SchedulerInterface):
                 and tuple(spec_token_ids) == ddtree_payload.flat_draft_token_ids
             ):
                 sched_ddtree_payloads[req_id] = ddtree_payload
-                _ddtree_debug_log(
-                    "output update attached flat payload req=%s spec_len=%d",
-                    req_id,
-                    len(spec_token_ids),
-                )
             else:
                 sched_ddtree_payloads.pop(req_id, None)
-                _ddtree_debug_log(
-                    "output update removed payload req=%s spec_len=%d has_payload=%s",
-                    req_id,
-                    len(spec_token_ids),
-                    ddtree_payload is not None,
-                )
 
         scheduler_output.num_invalid_spec_tokens = num_invalid_spec_tokens
 
@@ -3845,6 +3715,47 @@ class Scheduler(SchedulerInterface):
 
         return kv_xfer_params, ec_xfer_params
 
+    def _publish_kv_events(self) -> None:
+        # collect KV cache events from KV cache manager
+        events = self.kv_cache_manager.take_events()
+
+        # collect KV cache events from connector
+        if self.connector is not None:
+            connector_events = self.connector.take_events()
+            if connector_events:
+                if events is None:
+                    events = list(connector_events)
+                else:
+                    events.extend(connector_events)
+
+        # publish collected KV cache events
+        if events:
+            batch = KVEventBatch(ts=time.time(), events=events)
+            self.kv_event_publisher.publish(batch)
+
+    def lane_report_received(
+        self, report: LaneReport, after: SchedulerOutput | None
+    ) -> None:
+        """Fence success behind batches already issued when the report arrived.
+
+        The newest of those batches retires after all earlier ones, including
+        the step that issued the job. Later batches cannot extend this wait.
+        A failure stops the engine without returning any blocks.
+        """
+        if after is not None and not report.failed:
+            self._lane_reports.setdefault(id(after), []).append(report)
+            return
+        self.settle_lane_report(report)
+        self._publish_kv_events()
+
+    def settle_lane_report(self, report: LaneReport | None) -> None:
+        """On the scheduler thread, settle one complete group report."""
+        assert self.lane is not None
+        for request in self.lane.update(report):
+            self._free_blocks(request)
+        if report:
+            self._unpin_paused_lane_inputs()
+
     def _free_blocks(self, request: Request):
         assert request.is_finished()
         self.kv_cache_manager.free(request)
@@ -3857,18 +3768,114 @@ class Scheduler(SchedulerInterface):
 
     def set_pause_state(self, pause_state: PauseState) -> None:
         self._pause_state = pause_state
+        if (
+            pause_state != PauseState.UNPAUSED
+            and self.lane is not None
+            and self.lane.encodes_to_host
+        ):
+            # A promoted request may be waiting for the save to land.
+            # It will check the host cache again on admission.
+            assert self.ec_connector is not None
+            for request in itertools.chain(self.waiting, self.skipped_waiting):
+                if request.status in (RequestStatus.WAITING, RequestStatus.PREEMPTED):
+                    self.ec_connector.unpin_request(request, request.num_tokens)
+        self._unpin_paused_lane_inputs()
+
+    def _unpin_paused_lane_inputs(self) -> None:
+        # Pause and completion can arrive in either order. An encode-only
+        # request checks the cache again on admission. Its pins would keep
+        # EC busy until resume, while a real transfer retains its own pin.
+        if (
+            self._pause_state != PauseState.UNPAUSED
+            and self.ec_connector is not None
+            and self.lane is not None
+        ):
+            for job in self.lane.jobs.values():
+                if job.settled and job.resume is not None:
+                    self.ec_connector.unpin_request(job.request, job.request.num_tokens)
 
     def get_num_unfinished_requests(self) -> int:
-        if self._pause_state == PauseState.PAUSED_ALL:
-            return 0
-        if self._pause_state == PauseState.PAUSED_NEW:
-            return len(self.running)
+        if self._pause_state != PauseState.UNPAUSED:
+            # Both pauses must drain work already on the lane. Aborts
+            # remain visible through has_finished_requests().
+            count = (
+                len(self.running) if self._pause_state == PauseState.PAUSED_NEW else 0
+            )
+            if self.lane is not None:
+                count += sum(
+                    not job.settled and not job.aborted
+                    for job in self.lane.jobs.values()
+                )
+            return count
         num_waiting = (
             len(self.waiting)
             + len(self.skipped_waiting)
             - self.num_waiting_for_streaming_input
         )
         return num_waiting + len(self.running)
+
+    def has_requests(self) -> bool:
+        if self.lane is None or self._pause_state == PauseState.UNPAUSED:
+            return super().has_requests()
+        # Paused requests leave the runnable count before their transfers
+        # finish. Keep collecting worker receipts until both paths drain.
+        return (
+            self.has_unfinished_requests()
+            or self.has_finished_requests()
+            # V2 reports post-draft Host KV writes on the next step, outside
+            # offloading jobs. After any nonempty main step, Host KV publishes
+            # zero main load once on pause, even without speculative decoding.
+            or (self.host_history_pool is not None and not self.lane.main_idle)
+            or self._lane_transfers_pending()
+        )
+
+    def can_wait_for_lane(self) -> bool:
+        """Wait only after publishing zero main load, finish and preemption IDs.
+
+        EC polling, KV and EC receipts and Host KV role changes still
+        require steps. Only lane reports wake us independently.
+        """
+        lane = self.lane
+        if (
+            lane is None
+            or not lane.main_idle
+            or not lane.jobs
+            or self.finished_req_ids
+            or self._pending_preempted_req_ids
+        ):
+            return False
+        # Paused requests cannot be admitted until resume. Wait-mode
+        # continues to schedule running requests, keep-mode freezes them.
+        if self._pause_state == PauseState.UNPAUSED:
+            if len(self.requests) != len(lane.jobs) or any(
+                job.settled for job in lane.jobs.values()
+            ):
+                return False
+        elif (self._pause_state == PauseState.PAUSED_NEW and self.running) or all(
+            job.settled for job in lane.jobs.values()
+        ):
+            return False
+        if self.ec_connector is not None and self.ec_connector.needs_idle_poll():
+            return False
+        if self._lane_transfers_pending():
+            return False
+        pool = self.host_history_pool
+        return pool is None or not pool.has_pending_role_updates()
+
+    def _lane_transfers_pending(self) -> bool:
+        ec = self.ec_connector
+        if ec is not None:
+            if self._pause_state == PauseState.UNPAUSED:
+                if ec.has_pending_push_work():
+                    return True
+            elif ec.has_pending_pause_work():
+                return True
+        if self.connector is None:
+            return False
+        from vllm.distributed.kv_transfer.kv_connector.v1 import offloading_connector
+
+        assert isinstance(self.connector, offloading_connector.OffloadingConnector)
+        return self.connector.has_pending_transfers()
 
     def has_finished_requests(self) -> bool:
         if self.finished_req_ids:
@@ -3911,6 +3918,18 @@ class Scheduler(SchedulerInterface):
                 # otherwise.
                 request.async_tokens_to_discard = request.num_output_placeholders
                 request.num_output_placeholders = 0
+
+            # A lane or remote load may have finished without a main
+            # batch admitting its request. Recompute in place after reset.
+            # In-flight loads are not holders and still reject a direct reset.
+            if self.lane is not None:
+                for request in itertools.chain(self.waiting, self.skipped_waiting):
+                    if not self._is_waiting_kv_holder(request):
+                        continue
+                    if self._is_blocked_waiting_status(request.status):
+                        self._try_promote_blocked_waiting_request(request)
+                    if request.num_computed_tokens:
+                        self._preempt_request(request, timestamp, enqueue=False)
 
             # Clear scheduled request ids cache. Since we are forcing preemption
             # + resumption in the same step, we must act as if these requests were

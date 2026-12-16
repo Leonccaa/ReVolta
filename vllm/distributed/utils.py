@@ -506,6 +506,41 @@ def get_cached_tcp_store_client(host: str, port: int) -> TCPStore:
     return TCPStore(host, port, is_master=False, wait_for_workers=False)
 
 
+_RANK_WAIT_ROUNDS: dict[tuple[str, str], int] = {}
+
+
+def wait_for_ranks(group: ProcessGroup, name: str, timeout_s: float) -> list[int]:
+    """Meet the other ranks of ``group`` at ``name``, waiting up to ``timeout_s``.
+
+    Returns [] when the meeting succeeded, else the ranks missing when it
+    failed. Each round has one decision in the group's c10d store, written
+    once: "ok" by the first rank to see every rank arrive, or the missing
+    ranks by the first to time out. Every rank returns that decision, so a
+    rank that arrives after another gave up fails too instead of going on
+    alone. Every rank's wait is bounded and names the missing ranks.
+    Every rank must call it the same number of times for each ``name``.
+    """
+    from torch.distributed import DistStoreError
+    from torch.distributed.distributed_c10d import _world
+
+    store = _world.pg_map[group][1]
+    rank = group.rank()
+    counter = (group.group_name, name)
+    round_ = _RANK_WAIT_ROUNDS.get(counter, 0)
+    _RANK_WAIT_ROUNDS[counter] = round_ + 1
+    prefix = f"wait_for_ranks/{name}/{round_}/"
+    keys = [prefix + str(r) for r in range(group.size())]
+    store.set(keys[rank], b"1")
+    try:
+        store.wait(keys, timedelta(seconds=timeout_s))
+        proposal = b"ok"
+    except DistStoreError:
+        missing = [r for r, key in enumerate(keys) if not store.check([key])]
+        proposal = ",".join(map(str, missing)).encode() if missing else b"ok"
+    decision = store.compare_set(prefix + "decision", "", proposal)
+    return [] if decision == b"ok" else [int(r) for r in decision.split(b",")]
+
+
 def get_cpu_distributed_timeout_or_none() -> timedelta | None:
     from vllm.config import get_current_vllm_config_or_none
 

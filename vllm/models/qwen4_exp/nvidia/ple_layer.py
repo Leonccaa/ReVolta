@@ -93,6 +93,7 @@ from vllm.v1.attention.backends.short_conv_attn import (
 from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
 from vllm.v1.kv_cache_interface import MambaSpec
 from vllm.v1.lane.scope import scoped_buffer
+from vllm.v1.worker.gpu.mamba_align import run_layer_precopy
 
 from ..common.ple import (
     PLE_SHARD_PREFIX,
@@ -2207,6 +2208,9 @@ def _warmup_sm70_ple_ngram_ids(forward_context: dict[str, object]) -> bool:
 
 
 class Qwen4ExpPLELayer(nn.Module, MambaBase):
+    # Calls vllm.v1.lane.pipeline.enter_layer (run_layer_precopy).
+    lane_enter_layer = True
+
     def __init__(
         self,
         config: Qwen4ExpTextConfig,
@@ -3122,6 +3126,8 @@ class Qwen4ExpPLELayer(nn.Module, MambaBase):
                 f"{type(layer_attn_metadata).__name__}."
             )
 
+        # A pipelined prefill lane chunk copies this layer's state here.
+        run_layer_precopy(self.prefix)
         conv_state = self.kv_cache[0]
         if not is_conv_state_dim_first():
             conv_state = conv_state.transpose(-1, -2)
@@ -3143,6 +3149,23 @@ class Qwen4ExpPLELayer(nn.Module, MambaBase):
             conv_weights.to(dtype=inputs.dtype),
         )
 
+    def _scaled_gate_dot(self, key: torch.Tensor, query: torch.Tensor) -> torch.Tensor:
+        # Inductor fuses the reduction with normalization. In CUDA eager mode
+        # bmm avoids materializing the full FP32 inputs and product.
+        if (
+            not torch.compiler.is_compiling()
+            and key.is_cuda
+            and key.dtype == torch.float16
+        ):
+            total = torch.bmm(
+                key.reshape(-1, 1, self.hidden_size),
+                query.reshape(-1, self.hidden_size, 1),
+                out_dtype=torch.float32,
+            ).view(key.shape[0], self.hc_count, 1)
+        else:
+            total = (key.float() * query.float()).sum(dim=-1, keepdim=True)
+        return (total / math.sqrt(self.hidden_size)).to(key.dtype)
+
     def _gate_norm(
         self, hidden_states: torch.Tensor, key: torch.Tensor, value: torch.Tensor
     ) -> tuple[torch.Tensor, torch.Tensor]:
@@ -3151,7 +3174,7 @@ class Qwen4ExpPLELayer(nn.Module, MambaBase):
         query = hidden_states.reshape(token_count, self.hc_count, self.hidden_size)
         key = self._apply_norm(self.norm_key, key)
         query = self._apply_norm(self.norm_query, query)
-        gate = (key * query).sum(dim=-1, keepdim=True) / math.sqrt(self.hidden_size)
+        gate = self._scaled_gate_dot(key, query)
         gate = torch.sigmoid(gate.sign() * gate.abs().clamp_min(1e-6).sqrt())
         gated_value = gate * value.unsqueeze(-2)
         normalized = self._apply_norm(self.norm_conv, gated_value).flatten(-2)

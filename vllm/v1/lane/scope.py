@@ -53,6 +53,13 @@ class RunnerScope:
     # Tokens in the lane's largest forward (its full tier's chunk): the rows
     # of its per-token buffers.
     max_tokens: int = 0
+    # A scope whose buffers this one uses instead of its own (the twin lane
+    # runner of prefill_lane_config.twin_pipeline borrows the lane runner's):
+    # the two runners queue work in turn, swapping only at a TP collective,
+    # so a buffer no forward keeps across one is never live in both. Those
+    # kept across one (scoped_buffer across_collectives) and per-runner
+    # state (scoped_get / scoped_set) stay this scope's.
+    lender: RunnerScope | None = None
 
     def freeze(self) -> None:
         self.frozen = True
@@ -113,7 +120,11 @@ def scoped_max_tokens(main_tokens: int) -> int:
 
 
 def scoped_buffer(
-    owner: object, name: str, persistent: torch.Tensor, per_token: bool = False
+    owner: object,
+    name: str,
+    persistent: torch.Tensor,
+    per_token: bool = False,
+    across_collectives: bool = False,
 ) -> torch.Tensor:
     """The runner's own copy of a scratch tensor kept on ``owner``.
 
@@ -121,10 +132,15 @@ def scoped_buffer(
     made once per scope (before the scope is frozen) and then reused.
     ``per_token``: dimension 0 counts tokens; the main path sized it for its
     step, a lane's copy has a row for each token of its largest chunk.
+    ``across_collectives``: a forward writes it before a TP collective and
+    reads it after one, so a scope with a lender (RunnerScope.lender) keeps
+    a copy of its own: the lender's forward runs between the two.
     """
     scope = _local.__dict__.get("scope")
     if scope is None:
         return persistent
+    if scope.lender is not None and not across_collectives:
+        scope = scope.lender
     key = (id(owner), name)
     buf = scope.buffers.get(key)
     if buf is None:

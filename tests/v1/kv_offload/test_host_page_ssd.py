@@ -546,6 +546,7 @@ def _shutdown_with(env, plan=None, deadline=None):
         host_history_pool=SimpleNamespace(host_pages=env.table),
     )
     Scheduler.shutdown(fake, deadline=deadline)
+    Scheduler.release_host_region(fake)
     return calls
 
 

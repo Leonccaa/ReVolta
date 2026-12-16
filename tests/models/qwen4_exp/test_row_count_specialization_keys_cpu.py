@@ -356,6 +356,7 @@ def rejection_with_reasoning_mask(n):
 
 ROUTER = "vllm/model_executor/layers/fused_moe/router/fused_topk_router.py"
 CONV = "vllm/model_executor/layers/mamba/ops/causal_conv1d.py"
+PLE_NGRAM = "vllm/model_executor/kernels/ple/ngram.py"
 
 
 def conv_update_args(n):
@@ -497,6 +498,12 @@ CURRENT_CASES = CASES | {
         },
     ),
     (CONV, "_causal_conv1d_update_kernel"): conv_update_args,
+    # Small-batch PLE n-gram IDs: the request count of the step (#774). Only
+    # BLOCK_R, its power-of-two bucket, may select a variant.
+    (PLE_NGRAM, "_ngram_ids"): lambda n: (
+        (I32, I32, I32, I64, I64, I64, I64, n),
+        {"BLOCK_R": 64, "EOS": 248044},
+    ),
 }
 
 

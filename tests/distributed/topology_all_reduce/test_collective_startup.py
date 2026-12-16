@@ -56,9 +56,12 @@ class InstallTests(unittest.TestCase):
             cpu_group="cpu",
         )
 
-        def destroy_group():
-            lifecycle["cpu_alive"] = False
-            comm.destroy()
+        def destroy_group(custom=True, groups=True):
+            # GroupCoordinator.destroy: the communicator, then the groups.
+            if custom:
+                comm.destroy()
+            if groups:
+                lifecycle["cpu_alive"] = False
 
         tp.destroy = destroy_group
 
@@ -160,6 +163,14 @@ class InstallTests(unittest.TestCase):
         tensor.data_ptr = lambda: 2
         self.assertEqual(comm.all_reduce(tensor)[0], "existing")
         tp.destroy()
+        self.assertEqual(calls, [10240, 81920, "destroy"])
+
+    def test_close_follows_the_two_teardown_phases(self):
+        # destroy_model_parallel: every custom communicator, then the groups.
+        tp, _, calls, _ = self.run_install()
+        tp.destroy(groups=False)
+        self.assertEqual(calls, [10240, 81920, "destroy"])
+        tp.destroy(custom=False)
         self.assertEqual(calls, [10240, 81920, "destroy"])
 
     def test_explicit_fp32_reaches_tuner_and_uses_separate_cache(self):

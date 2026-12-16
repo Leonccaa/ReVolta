@@ -649,7 +649,7 @@ def test_lane_off_without_warmup_when_memory_is_short(monkeypatch, reserve):
     monkeypatch.setattr(torch.accelerator, "memory_allocated", lambda d: 400 * MiB)
     votes: list[bool] = []
 
-    def any_rank(flag):
+    def any_rank(flag, config):
         votes.append(flag)
         return flag
 
@@ -705,8 +705,8 @@ def test_lane_reserve_covers_only_what_profiling_did_not(
     monkeypatch.setattr(torch.accelerator, "get_memory_info", lambda d: (4096 * MiB, 0))
     monkeypatch.setattr(torch.accelerator, "memory_reserved", lambda d: 0)
     monkeypatch.setattr(torch.accelerator, "memory_allocated", lambda d: 0)
-    monkeypatch.setattr(prefill, "_any_rank", lambda flag: flag)
-    monkeypatch.setattr(prefill, "_max_rank", lambda value: value)
+    monkeypatch.setattr(prefill, "_any_rank", lambda flag, config: flag)
+    monkeypatch.setattr(prefill, "_max_rank", lambda value, config: value)
     lane = object.__new__(PrefillLane)
     lane.tiers = []
     lane._comm_timer = None
@@ -759,8 +759,8 @@ def test_lane_reserve_check_leaves_out_the_tiers_pools_and_the_twin(
     monkeypatch.setattr(torch.accelerator, "get_memory_info", lambda d: (4096 * MiB, 0))
     monkeypatch.setattr(torch.accelerator, "memory_reserved", lambda d: 0)
     monkeypatch.setattr(torch.accelerator, "memory_allocated", lambda d: 0)
-    monkeypatch.setattr(prefill, "_any_rank", lambda flag: flag)
-    monkeypatch.setattr(prefill, "_max_rank", lambda value: value)
+    monkeypatch.setattr(prefill, "_any_rank", lambda flag, config: flag)
+    monkeypatch.setattr(prefill, "_max_rank", lambda value, config: value)
     reasons: list[str] = []
     monkeypatch.setattr(
         prefill, "_turn_off", lambda config, reason, fix="": reasons.append(reason)
@@ -804,8 +804,8 @@ def _lane_after_kv(monkeypatch, reserve_mib, peaks, graphs_mib=0):
     monkeypatch.setattr(torch.accelerator, "get_memory_info", lambda d: (4096 * MiB, 0))
     monkeypatch.setattr(torch.accelerator, "memory_reserved", lambda d: 0)
     monkeypatch.setattr(torch.accelerator, "memory_allocated", lambda d: 0)
-    monkeypatch.setattr(prefill, "_any_rank", lambda flag: flag)
-    monkeypatch.setattr(prefill, "_max_rank", lambda value: value)
+    monkeypatch.setattr(prefill, "_any_rank", lambda flag, config: flag)
+    monkeypatch.setattr(prefill, "_max_rank", lambda value, config: value)
     warnings: list[tuple] = []
     monkeypatch.setattr(
         prefill,
@@ -908,8 +908,8 @@ def test_fixed_kv_check_leaves_out_what_was_built_before_the_kv_cache(
     monkeypatch.setattr(torch.accelerator, "get_memory_info", lambda d: (300 * MiB, 0))
     monkeypatch.setattr(torch.accelerator, "memory_reserved", lambda d: 600 * MiB)
     monkeypatch.setattr(torch.accelerator, "memory_allocated", lambda d: 400 * MiB)
-    monkeypatch.setattr(prefill, "_any_rank", lambda flag: flag)
-    monkeypatch.setattr(prefill, "_max_rank", lambda value: value)
+    monkeypatch.setattr(prefill, "_any_rank", lambda flag, config: flag)
+    monkeypatch.setattr(prefill, "_max_rank", lambda value, config: value)
     lane = object.__new__(PrefillLane)
     lane.tiers = []
     lane.tiers_ran_before_kv = False
@@ -944,8 +944,8 @@ def test_restricted_tiers_warm_up_every_planned_chunk_size(monkeypatch, full_sms
     monkeypatch.setattr(torch.accelerator, "memory_reserved", lambda d: 0)
     monkeypatch.setattr(torch.accelerator, "memory_allocated", lambda d: 0)
     monkeypatch.setattr(torch.cuda, "stream", lambda s: nullcontext())
-    monkeypatch.setattr(prefill, "_any_rank", lambda flag: flag)
-    monkeypatch.setattr(prefill, "_max_rank", lambda value: value)
+    monkeypatch.setattr(prefill, "_any_rank", lambda flag, config: flag)
+    monkeypatch.setattr(prefill, "_max_rank", lambda value, config: value)
     seen: list[int] = []
     stream = SimpleNamespace(wait_stream=lambda other: None)
     lane = object.__new__(PrefillLane)
@@ -1604,8 +1604,8 @@ def test_lane_precheck_counts_peak_and_main_headroom(
     )
     monkeypatch.setattr(torch.accelerator, "memory_reserved", lambda d: 0)
     monkeypatch.setattr(torch.accelerator, "memory_allocated", lambda d: 0)
-    monkeypatch.setattr(prefill, "_any_rank", lambda flag: flag)
-    monkeypatch.setattr(prefill, "_max_rank", lambda value: value)
+    monkeypatch.setattr(prefill, "_any_rank", lambda flag, config: flag)
+    monkeypatch.setattr(prefill, "_max_rank", lambda value, config: value)
     lane = object.__new__(PrefillLane)
     lane.tiers = []
     lane.tiers_ran_before_kv = False
@@ -1654,7 +1654,7 @@ def test_fixed_kv_precheck_takes_back_the_billed_grouped_plan(
     )
     monkeypatch.setattr(torch.accelerator, "memory_reserved", lambda d: 0)
     monkeypatch.setattr(torch.accelerator, "memory_allocated", lambda d: 0)
-    monkeypatch.setattr(prefill, "_any_rank", lambda flag: flag)
+    monkeypatch.setattr(prefill, "_any_rank", lambda flag, config: flag)
     monkeypatch.setattr(
         kv_cache_utils,
         "long_context_fixed_kv_grouped_plan_bytes",
@@ -2160,7 +2160,7 @@ def test_lane_stays_off_for_undeclared_models(monkeypatch):
         raise AssertionError("must not get as far as the partition")
 
     monkeypatch.setattr("vllm.v1.lane.partition.create_partition", no_partition)
-    monkeypatch.setattr(prefill, "_any_rank", lambda flag: flag)
+    monkeypatch.setattr(prefill, "_any_rank", lambda flag, config: flag)
     assert PrefillLane.create(*_fake_main(_UndeclaredModel())) is None
     assert PrefillLane.create(*_fake_main(_UndeclaredModel(), enabled=False)) is None
 
@@ -2171,7 +2171,7 @@ def test_lane_stays_off_when_unsupported(monkeypatch):
     class Declared:
         pass
 
-    monkeypatch.setattr(prefill, "_any_rank", lambda flag: flag)
+    monkeypatch.setattr(prefill, "_any_rank", lambda flag, config: flag)
     monkeypatch.setitem(ls._LANE_SUPPORT, Declared, (("x",), None))
     main, vllm_config = _fake_main(Declared())
     vllm_config.kernel_config.long_context_kv.enabled = True
@@ -2254,7 +2254,7 @@ def test_lane_off_when_a_tier_exceeds_the_full_tier(monkeypatch):
     # 78, more than the 76 SMs the full tier keeps with 4 reserved.
     released: list[int] = []
     _stub_partitions(monkeypatch, released)
-    main, vllm_config, warnings = _declared_main(monkeypatch, lambda flag: flag)
+    main, vllm_config, warnings = _declared_main(monkeypatch, lambda flag, config: flag)
     vllm_config.prefill_lane_config.main_reserved_sms = 4
     vllm_config.prefill_lane_config.sm_tiers = [77]
     assert PrefillLane.create(main, vllm_config) is None
@@ -2279,7 +2279,7 @@ def test_lane_caps_its_nccl_ctas(monkeypatch, coresident, cap):
         raise Stop
 
     _stub_partitions(monkeypatch, [])
-    main, vllm_config, _ = _declared_main(monkeypatch, lambda flag: flag)
+    main, vllm_config, _ = _declared_main(monkeypatch, lambda flag, config: flag)
     vllm_config.prefill_lane_config.main_coresident_sms = coresident
     monkeypatch.setattr(parallel_state, "init_tp_lane_group", init_lane)
     with pytest.raises(Stop):
@@ -2290,7 +2290,7 @@ def test_lane_caps_its_nccl_ctas(monkeypatch, coresident, cap):
 def test_lane_off_with_hcx(monkeypatch):
     released: list[int] = []
     _stub_partitions(monkeypatch, released)
-    main, vllm_config, warnings = _declared_main(monkeypatch, lambda flag: flag)
+    main, vllm_config, warnings = _declared_main(monkeypatch, lambda flag, config: flag)
     vllm_config.kernel_config.sm70_hcx_active = True
     assert PrefillLane.create(main, vllm_config) is None
     assert "HCX" in warnings[-1] and released == []
@@ -2302,7 +2302,7 @@ def _stub_peer_copy_queries(
     from vllm.v1.lane import prefill
 
     monkeypatch.setattr(prefill, "_peer_access", lambda d, t: (reachable, None))
-    monkeypatch.setattr(prefill, "_raise_on_any_rank", lambda failure: None)
+    monkeypatch.setattr(prefill, "_raise_on_any_rank", lambda failure, config: None)
     monkeypatch.setattr(prefill, "_default_pairwise_min_kib", lambda nvlink: pairwise)
     monkeypatch.setattr(
         prefill, "_default_concurrent_min_kib", lambda nvlink: concurrent
@@ -2455,7 +2455,7 @@ def test_peer_copy_lane_groups_take_no_nccl_cap(monkeypatch):
         raise Stop
 
     _stub_partitions(monkeypatch, [])
-    main, vllm_config, _ = _declared_main(monkeypatch, lambda flag: flag)
+    main, vllm_config, _ = _declared_main(monkeypatch, lambda flag, config: flag)
     _stub_peer_copy_queries(monkeypatch)
     vllm_config.prefill_lane_config.comm_backend = "peer_copy"
     vllm_config.prefill_lane_config.hang_timeout_s = 40.0
@@ -2485,7 +2485,7 @@ def test_peer_copy_lane_staging(monkeypatch, staging, reachable, expected):
         raise Stop
 
     _stub_partitions(monkeypatch, [])
-    main, vllm_config, _ = _declared_main(monkeypatch, lambda flag: flag)
+    main, vllm_config, _ = _declared_main(monkeypatch, lambda flag, config: flag)
     _stub_peer_copy_queries(monkeypatch, reachable=reachable, concurrent=2048)
     vllm_config.prefill_lane_config.comm_backend = "peer_copy"
     vllm_config.prefill_lane_config.peer_copy_staging = staging
@@ -2511,9 +2511,11 @@ def test_peer_copy_lane_setup_failure_reaches_every_rank(monkeypatch, staging):
 
     reported: list[str] = []
     _stub_partitions(monkeypatch, [])
-    main, vllm_config, _ = _declared_main(monkeypatch, lambda flag: flag)
+    main, vllm_config, _ = _declared_main(monkeypatch, lambda flag, config: flag)
     _stub_peer_copy_queries(monkeypatch)
-    monkeypatch.setattr(prefill, "_raise_on_any_rank", reported.append)
+    monkeypatch.setattr(
+        prefill, "_raise_on_any_rank", lambda failure, config: reported.append(failure)
+    )
     vllm_config.prefill_lane_config.comm_backend = "peer_copy"
     vllm_config.prefill_lane_config.peer_copy_staging = staging
     monkeypatch.setattr(parallel_state, "init_tp_lane_group", init_lane)
@@ -2543,7 +2545,7 @@ def test_lane_sets_switch_interval_and_one_step(monkeypatch):
     intervals: list[float] = []
     monkeypatch.setattr(sys, "setswitchinterval", intervals.append)
     _stub_partitions(monkeypatch, [])
-    main, vllm_config, _ = _declared_main(monkeypatch, lambda flag: flag)
+    main, vllm_config, _ = _declared_main(monkeypatch, lambda flag, config: flag)
     _stub_peer_copy_queries(monkeypatch, pairwise=1024, concurrent=2048)
     config = vllm_config.prefill_lane_config
     config.comm_backend = "peer_copy"
@@ -2595,9 +2597,9 @@ def test_pcie_lane_pairs_without_custom_all_reduce(monkeypatch, nvlink, expected
         raise Stop
 
     _stub_partitions(monkeypatch, [])
-    main, vllm_config, _ = _declared_main(monkeypatch, lambda flag: flag)
+    main, vllm_config, _ = _declared_main(monkeypatch, lambda flag, config: flag)
     monkeypatch.setattr(prefill, "_peer_access", lambda d, t: (True, nvlink))
-    monkeypatch.setattr(prefill, "_raise_on_any_rank", lambda failure: None)
+    monkeypatch.setattr(prefill, "_raise_on_any_rank", lambda failure, config: None)
     tp = SimpleNamespace(device_communicator=SimpleNamespace(ca_comm=None))
     monkeypatch.setattr(parallel_state, "get_tp_group", lambda: tp)
     vllm_config.prefill_lane_config.comm_backend = "peer_copy"
@@ -2636,7 +2638,7 @@ def test_comm_timer_reads_backend_counters():
 def test_peer_copy_lane_off_without_peer_access(monkeypatch):
     released: list[int] = []
     _stub_partitions(monkeypatch, released)
-    main, vllm_config, warnings = _declared_main(monkeypatch, lambda flag: flag)
+    main, vllm_config, warnings = _declared_main(monkeypatch, lambda flag, config: flag)
     _stub_peer_copy_queries(monkeypatch, reachable=False)
     vllm_config.prefill_lane_config.comm_backend = "peer_copy"
     assert PrefillLane.create(main, vllm_config) is None
@@ -2737,7 +2739,7 @@ def test_lane_off_on_every_rank_when_one_rank_fails(monkeypatch):
     # this rank must not go on to create the lane groups alone.
     released: list[int] = []
     _stub_partitions(monkeypatch, released)
-    main, vllm_config, warnings = _declared_main(monkeypatch, lambda flag: True)
+    main, vllm_config, warnings = _declared_main(monkeypatch, lambda flag, config: True)
     assert PrefillLane.create(main, vllm_config) is None
     assert "another rank" in warnings[-1]
     assert released == [78, 56]

@@ -2,7 +2,6 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 
-from datetime import timedelta
 from typing import TYPE_CHECKING
 
 import torch
@@ -805,6 +804,8 @@ class CudaCommunicator(DeviceCommunicatorBase):
         that fails to unmap or never reaches the barrier keeps its banks
         allocated until the process exits.
         """
+        from vllm.distributed.shutdown import wait_for_peer_release
+
         owners = [
             (name, owner)
             for name in (
@@ -823,9 +824,7 @@ class CudaCommunicator(DeviceCommunicatorBase):
         ]
         if not all(unmapped) or not cleanup.run(
             "peer_banks.barrier",
-            lambda: torch.distributed.monitored_barrier(
-                group=self.cpu_group, timeout=timedelta(seconds=60)
-            ),
+            lambda: wait_for_peer_release(self.cpu_group, self.unique_name, self.ranks),
         ):
             return
         for name, owner in owners:

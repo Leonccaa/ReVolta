@@ -242,7 +242,7 @@ def test_positive_budget_exhaustion_keeps_error_log(monkeypatch):
     assert not any("final write-back skipped" in message for message in logs)
 
 
-def _region_engine(monkeypatch, executor, events):
+def _region_engine(monkeypatch, executor, events, timeout=5.1):
     """An engine whose scheduler and one worker map a real unlinked region."""
     from vllm.v1.core.sched.scheduler import Scheduler
     from vllm.v1.engine import core
@@ -262,7 +262,7 @@ def _region_engine(monkeypatch, executor, events):
     scheduler.host_region = layout.open(None)
     scheduler.host_region.unlink()
     assert not Path(owner.mmap_path).exists()
-    engine = _host_engine(monkeypatch, core, 5.1, executor, scheduler)
+    engine = _host_engine(monkeypatch, core, timeout, executor, scheduler)
     engine._host_kv_drained = True
 
     def stop_worker():
@@ -276,17 +276,20 @@ def _region_engine(monkeypatch, executor, events):
     return engine, scheduler, stop_worker
 
 
+def _steps(events):
+    return [e.split()[1] if e.startswith("Shutdown step=") else e for e in events]
+
+
 def test_engine_releases_host_region_after_executor_stop(monkeypatch):
     events: list[str] = []
     executor = SimpleNamespace()
     engine, scheduler, stop_worker = _region_engine(monkeypatch, executor, events)
     executor.shutdown = stop_worker
-    region = scheduler.host_region
+    mapping = scheduler.host_region.mmap_obj
 
     engine.shutdown()
 
-    order = [e.split()[1] if e.startswith("Shutdown step=") else e for e in events]
-    assert order == [
+    assert _steps(events) == [
         "step=scheduler-shutdown",
         "worker-released(nlink=0)",
         "step=model-executor-shutdown",
@@ -294,35 +297,92 @@ def test_engine_releases_host_region_after_executor_stop(monkeypatch):
         "step=dist-env-cleanup",
     ]
     assert scheduler.host_region is None
-    assert region.fd is None and region.mmap_obj is None
+    assert mapping.closed
     assert engine._resources_shutdown_complete
 
 
-def test_process_exit_releases_host_region_after_reaping_workers(monkeypatch):
+@pytest.mark.parametrize("multiproc", [True, False])
+def test_process_exit_releases_host_region_after_retirement_receipt(
+    monkeypatch, multiproc
+):
+    import multiprocessing
+
+    from vllm.utils.process_reaping import ProcessRetirement
+    from vllm.v1.executor.multiproc_executor import MultiprocExecutor
+    from vllm.v1.executor.uniproc_executor import UniProcExecutor
+
+    events: list[str] = []
+    cls = MultiprocExecutor if multiproc else UniProcExecutor
+    executor = cls.__new__(cls)
+    engine, scheduler, stop_worker = _region_engine(monkeypatch, executor, events)
+    reader, writer = multiprocessing.Pipe(duplex=False)
+    receipt = ProcessRetirement(reader)
+    mapping = scheduler.host_region.mmap_obj
+    release = scheduler.release_host_region
+
+    def stop():
+        if multiproc:
+            assert executor._defer_worker_reap
+            events.append("executor-stop")
+        else:
+            stop_worker()
+
+    def reap():
+        assert receipt.observe()
+        stop_worker()
+        events.append("reap")
+
+    def release_after_receipt():
+        assert receipt.observe()
+        events.append("release")
+        release()
+
+    executor.shutdown = stop
+    executor.reap_workers = reap
+    scheduler.release_host_region = release_after_receipt
+    try:
+        engine._shutdown_for_process_exit(writer)
+        engine.shutdown()
+    finally:
+        reader.close()
+        writer.close()
+
+    steps = _steps(events)
+    expected = ["worker-released(nlink=0)", "reap"] if multiproc else []
+    assert steps[-3 - len(expected) :] == [
+        "step=dist-env-cleanup",
+        *expected,
+        "release",
+        "step=host-kv-release",
+    ]
+    assert steps.count("release") == 1
+    assert scheduler.host_region is None
+    assert mapping.closed
+
+
+def test_incomplete_process_exit_keeps_host_region(monkeypatch):
     from vllm.v1.executor.multiproc_executor import MultiprocExecutor
 
     events: list[str] = []
     executor = MultiprocExecutor.__new__(MultiprocExecutor)
-    engine, scheduler, stop_worker = _region_engine(monkeypatch, executor, events)
+    engine, scheduler, stop_worker = _region_engine(
+        monkeypatch, executor, events, timeout=0
+    )
+    region = scheduler.host_region
 
-    def stop():
-        assert executor._defer_worker_reap
-        events.append("executor-stop")
+    def quarantined(**_):
+        raise TimeoutError("Host KV SSD shutdown quarantined; retaining region")
 
-    def reap():
+    scheduler.shutdown = quarantined
+    executor.shutdown = lambda: events.append("executor-stop")
+    executor.reap_workers = lambda: events.append("reap")
+    try:
+        engine._shutdown_for_process_exit(None)
+        assert not getattr(engine, "_resources_shutdown_complete", False)
+        assert _steps(events)[-1] == "reap"
+        assert "step=host-kv-release" not in _steps(events)
+        assert scheduler.host_region is region
+        assert not region.mmap_obj.closed
+    finally:
         stop_worker()
-        events.append("reap")
-
-    executor.shutdown = stop
-    executor.reap_workers = reap
-
-    engine._shutdown_for_process_exit(None)
-
-    order = [e.split()[1] if e.startswith("Shutdown step=") else e for e in events]
-    assert order[-3:] == [
-        "worker-released(nlink=0)",
-        "reap",
-        "step=host-kv-release",
-    ]
-    assert "executor-stop" in order[: order.index("worker-released(nlink=0)")]
-    assert scheduler.host_region is None
+        region.cleanup()

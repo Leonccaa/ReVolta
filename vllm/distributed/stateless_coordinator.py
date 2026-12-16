@@ -184,9 +184,12 @@ class StatelessGroupCoordinator(GroupCoordinator):
         )
         self.use_cpu_custom_send_recv = False
 
-    def destroy(self):
-        if self.device_communicator:
+    def destroy(self, custom: bool = True, groups: bool = True):
+        if custom and self.device_communicator:
             self.device_communicator.destroy()
+            self.device_communicator = None
+        if not groups:
+            return
         if self.device_group:
             stateless_destroy_torch_distributed_process_group(self.device_group)
         if self.cpu_group:

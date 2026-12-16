@@ -457,6 +457,37 @@ def test_cleanup_errors_do_not_skip_later_groups_or_world(monkeypatch, wrappers)
     assert order[0] == "tp.failed" and order[-1] == "default"
 
 
+def test_stateless_groups_release_in_both_phases(monkeypatch):
+    # Elastic EP makes DP, EP and EPLB stateless coordinators.
+    from vllm.distributed import stateless_coordinator as sc
+
+    order: list[str] = []
+    monkeypatch.setattr(
+        sc,
+        "stateless_destroy_torch_distributed_process_group",
+        lambda pg: order.append(pg.label),
+    )
+    monkeypatch.setattr(
+        ps.torch.distributed, "destroy_process_group", lambda pg: order.append(pg.label)
+    )
+    monkeypatch.setattr(ps, "context_isolated", lambda: False)
+    for name in ("TP", "DCP", "PCP", "PP", "DP", "EP", "EPLB"):
+        group = coordinator(name.lower(), order)
+        if name in ("DP", "EP"):
+            stateless = sc.StatelessGroupCoordinator.__new__(
+                sc.StatelessGroupCoordinator
+            )
+            stateless.__dict__.update(group.__dict__)
+            group = stateless
+        monkeypatch.setattr(ps, "_" + name, group)
+    ps.destroy_model_parallel()
+    names = ("tp", "dcp", "pcp", "pp", "dp", "ep", "eplb")
+    assert order == [n + ".custom" for n in names] + [
+        n + suffix for n in names for suffix in (".nccl", ".gloo")
+    ]
+    assert all(getattr(ps, "_" + n.upper()) is None for n in names)
+
+
 @pytest.mark.parametrize("present", [(), ("TP",), ("TP", "DCP"), ("EP",)])
 def test_partial_group_inventory_cleanup(monkeypatch, present):
     order: list[str] = []

@@ -1114,6 +1114,13 @@ class EngineCore:
             )
             self.model_executor.shutdown()
 
+    def _release_host_region(self) -> None:
+        """Release the Host KV region last, after every worker has exited."""
+        scheduler = getattr(self, "scheduler", None)
+        if getattr(scheduler, "host_region", None) is not None:
+            with _shutdown_step("host-kv-release"):
+                cast(Any, scheduler).release_host_region()
+
     def _shutdown_resources(self):
         if getattr(self, "_host_kv_shutdown_complete", False):
             return
@@ -1161,6 +1168,10 @@ class EngineCore:
             finally:
                 if self.model_executor:
                     self._shutdown_model_executor()
+            # A deferred reap leaves retired workers mapping the region until
+            # they exit; _shutdown_for_process_exit() releases it after them.
+            if not getattr(self.model_executor, "_defer_worker_reap", False):
+                self._release_host_region()
             if self.scheduler and deadline is None:
                 with _shutdown_step("scheduler-shutdown"):
                     self.scheduler.shutdown()
@@ -1884,10 +1895,14 @@ class EngineCoreProc(EngineCore):
         if isinstance(executor, MultiprocExecutor):
             executor._defer_worker_reap = True
         self.shutdown()
-        if getattr(self, "_resources_shutdown_complete", False):
+        complete = getattr(self, "_resources_shutdown_complete", False)
+        if complete:
             notify_process_retired(retirement_pipe)
         if isinstance(executor, MultiprocExecutor):
             executor.reap_workers()
+            if complete:
+                # After this process's receipt, inside its reap budget.
+                self._release_host_region()
 
     def _start_lane_reports(self) -> list[Connection]:
         """Route local workers' completions through the engine input queue."""

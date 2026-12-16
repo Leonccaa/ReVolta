@@ -1104,7 +1104,9 @@ def _union_update(
         tl.store(Wanted + gid, 0, valid)
 
 
-@triton.jit
+# The codes are only stored and compared, so specializing on their value
+# (1, a multiple of 16, other) would only add variants that warmup misses.
+@triton.jit(do_not_specialize=["tail_code", "sentinel"])
 def union_tail(
     Table,
     SeqLens,
@@ -1141,7 +1143,7 @@ def union_tail(
     _union_update(gid, valid, code, Wanted, Touched, Count, Hist, 0, sentinel, M, MODE)
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["num_row_groups", "sentinel"])
 def union_selection(
     Indices,
     Req,

@@ -48,8 +48,9 @@ MockTensor = jit.MockTensor
 assert triton is not None
 
 # Row counts that span the three specialization classes: equal to one,
-# divisible by 16 and neither.
-COUNTS = (1, 2, 3, 15, 16, 17, 33)
+# divisible by 16 and neither. 14 makes n + 2 (the union sentinel) a multiple
+# of 16.
+COUNTS = (1, 2, 3, 14, 15, 16, 17, 33)
 
 
 def _module(rel):
@@ -73,12 +74,12 @@ def baseline_kernel(rel, name):
     return namespace[name]
 
 
-def keys(kernel, build):
+def keys(kernel, build, counts=COUNTS):
     binder = jit.create_function_from_signature(
         inspect.signature(kernel.fn), kernel.params, BACKEND
     )
     found = set()
-    for count in COUNTS:
+    for count in counts:
         _, specialization, _ = binder(*build(count)[0], **build(count)[1])
         found.add(repr(specialization))
     return found
@@ -102,6 +103,7 @@ I64 = MockTensor(torch.int64)
 F32 = MockTensor(torch.float32)
 F16 = MockTensor(torch.float16)
 U64 = MockTensor(torch.uint64)
+U8 = MockTensor(torch.uint8)
 
 
 def _pointers(count):
@@ -379,6 +381,26 @@ CURRENT_CASES = CASES | {
             "DEFERRED_REPLAY": False,
         },
     ),
+    # The overflow passes of a long sixteen-request union: the codes follow the
+    # remaining row groups (#757).
+    (MARKS, "union_tail"): lambda n: (
+        (I32, I32, U8, I32, I32, I32, I32, I32, n + 1, n + 2, 2051),
+        {"KBS": 16, "M": 90335, "WORLD": 2, "RANK": 0, "IL": 1, "MODE": 1},
+    ),
+    (MARKS, "union_selection"): lambda n: (
+        (I32, I32, I32, I32, U8, I32, I32, I32, I32, I32, n, n + 2, 2051, 2051),
+        {
+            "W": 2051,
+            "KBS": 16,
+            "M": 90335,
+            "B": 128,
+            "WORLD": 2,
+            "RANK": 0,
+            "IL": 1,
+            "MODE": 1,
+            "ROW_GROUP": 8,
+        },
+    ),
     (SEGMENTS, "_segment_scores"): lambda n: (
         (
             F16,  # q
@@ -418,6 +440,14 @@ def test_row_count_does_not_change_the_specialization_key(target):
     candidate = getattr(_module(rel), name)
     found = keys(candidate, build)
     assert len(found) == 1, f"{name} still recompiles per row count: {found}"
+
+
+@pytest.mark.parametrize("name", ["union_tail", "union_selection"])
+def test_union_overflow_keys_match_the_first_mark(name):
+    # The first marking pass, with no row groups left (0), compiles the
+    # overflow modes that later passes run with the remaining row groups.
+    build = CURRENT_CASES[(MARKS, name)]
+    assert len(keys(getattr(_module(MARKS), name), build, (0, *COUNTS))) == 1
 
 
 @pytest.mark.parametrize("target", sorted(CASES))
@@ -538,3 +568,39 @@ def test_vision_position_embedding_key_is_independent_of_grid_size():
         return (F16, F16, h, w, 47 / (h - 1), 47 / (w - 1), 48, 2, 1152, 2048), {}
 
     assert len(keys(_bilinear_pos_embed_kernel, build)) == 1
+
+
+class _OffsetTensor:
+    """A slice that starts 4 bytes past a 16-byte boundary."""
+
+    def __init__(self, dtype):
+        self.dtype = dtype
+
+    @staticmethod
+    def data_ptr():
+        return 4
+
+
+def test_precopy_key_ignores_per_layer_slice_alignment():
+    # A prefill lane's deferred precopy passes per-layer slices of the
+    # per-state arrays (layer_views); warmup passes the whole arrays.
+    kernel = _module(MAMBA_ALIGN)._precopy_mamba_align_kernel
+    binder = jit.create_function_from_signature(
+        inspect.signature(kernel.fn), kernel.params, BACKEND
+    )
+    meta = {"COPY_BLOCK_SIZE": 1024, "TEMPORAL_TILES": 16, "SPEC_STATE_REPLAY": True}
+
+    def key(per_state):
+        args = (I32, I32, I32, I64, 8, *per_state, I32, I32, None, 3)
+        return repr(binder(*args, **meta)[1])
+
+    whole = (I64, I64, MockTensor(torch.int32), I64, I32, I32)
+    sliced = (
+        _OffsetTensor(torch.int64),
+        _OffsetTensor(torch.int64),
+        _OffsetTensor(torch.int32),
+        _OffsetTensor(torch.int64),
+        _OffsetTensor(torch.int32),
+        _OffsetTensor(torch.int32),
+    )
+    assert key(sliced) == key(whole)

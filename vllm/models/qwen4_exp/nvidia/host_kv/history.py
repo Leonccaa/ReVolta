@@ -763,6 +763,9 @@ class HostHistoryStore(_RunnerState):
             raise ValueError("CPU host history fixtures require TRITON_INTERPRET=1")
         self.shape, self.device, self.debug = shape, device, debug
         self.replica_debug: ReplicaWriteDebug | None = None
+        # (width, table stride, selection stride) of the marking passes whose
+        # union overflow modes are compiled (see _union_scan).
+        self.union_modes_compiled: set[tuple[int, int, int]] = set()
         # Long-context host KV decode fast path; read once per process, like
         # the interpreter gates around this store.
         self.decode_fast = envs.VLLM_SM70_HOST_DECODE_FAST
@@ -1282,6 +1285,7 @@ class HostHistoryRunnerView(_RunnerState):
         self.shape = replace(store.shape, max_write_rows=max_write_rows)
         self.device, self.debug = store.device, store.debug
         self.decode_fast = store.decode_fast
+        self.union_modes_compiled = store.union_modes_compiled
         self.host, self.host_device, self.hot = store.host, store.host_device, store.hot
         self.page_of, self.page_of_cpu = store.page_of, store.page_of_cpu
         self.ready = store.ready
@@ -2091,24 +2095,41 @@ class HostHistoryLayer:
         store, s = self.store, self.store.shape
         geometry = (s.dcp_world_size, s.dcp_rank, s.interleave)
         tail_code, sentinel = num_row_groups + 1, num_row_groups + 2
-        if tails:
-            hk.union_tail[(seq_lens.shape[0],)](
-                block_table, seq_lens, store.ready, req_class, store.wanted,
-                store.wanted_groups, store.wanted_count, scan, tail_code,
-                sentinel, block_table.stride(0), s.kernel_block_tokens,
-                store.max_misses, *geometry, mode, debug=store.debug,
-            )  # fmt: skip
         rows, width = selection.shape
-        if rows == 0:
-            return
-        hk.union_selection[(rows, triton.cdiv(width, 128))](
+        tail_args = (
+            block_table, seq_lens, store.ready, req_class, store.wanted,
+            store.wanted_groups, store.wanted_count, scan, tail_code,
+            sentinel, block_table.stride(0), s.kernel_block_tokens,
+            store.max_misses, *geometry,
+        )  # fmt: skip
+        selection_args = (
             selection, token_to_req, block_table, seq_lens, store.ready,
             req_class, store.wanted, store.wanted_groups, store.wanted_count,
             scan, num_row_groups, sentinel, selection.stride(0),
             block_table.stride(0), width, s.kernel_block_tokens,
-            store.max_misses, 128, *geometry, mode, _UNION_ROW_GROUP,
-            debug=store.debug,
+            store.max_misses, 128, *geometry,
         )  # fmt: skip
+        if mode == hk.UNION_MARK and store.device.type == "cuda":
+            # Only an overflowing union (many long requests) reaches the other
+            # modes, which warmup never does. Compile them, without launching,
+            # on the first marking pass: same arguments, so the same keys.
+            # The other specialized arguments are fixed per store.
+            signature = (width, block_table.stride(0), selection.stride(0))
+            if signature not in store.union_modes_compiled:
+                store.union_modes_compiled.add(signature)
+                for other in (hk.UNION_FIRST, hk.UNION_COUNT, hk.UNION_RESET):
+                    hk.union_tail.warmup(
+                        *tail_args, other, grid=(1,), debug=store.debug
+                    )
+                    hk.union_selection.warmup(
+                        *selection_args, other, _UNION_ROW_GROUP,
+                        grid=(1,), debug=store.debug,
+                    )  # fmt: skip
+        if tails:
+            hk.union_tail[(seq_lens.shape[0],)](*tail_args, mode, debug=store.debug)
+        hk.union_selection[(rows, triton.cdiv(width, 128))](
+            *selection_args, mode, _UNION_ROW_GROUP, debug=store.debug
+        )
 
     def _union_clear(self) -> None:
         """Clear the previous fill's marks (a complete Touched list)."""

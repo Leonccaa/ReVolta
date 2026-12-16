@@ -485,6 +485,9 @@ class OpenAIServingResponses(OpenAIServing):
                         available_tools=available_tools,
                         chat_template=self.chat_template,
                         chat_template_content_format=self.chat_template_content_format,
+                        chat_template_kwargs=self._effective_chat_template_kwargs(
+                            request
+                        ),
                     )
                 else:
                     context = SimpleContext()

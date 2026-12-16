@@ -44,6 +44,7 @@ class ResponsesParser:
         tool_parser_cls: type[ToolParser] | None,
         chat_template: str | None,
         chat_template_content_format: ChatTemplateContentFormatOption,
+        chat_template_kwargs: dict[str, Any] | None = None,
     ):
         self.response_messages: list[ResponseInputOutputItem] = (
             # TODO: initial messages may not be properly typed
@@ -53,13 +54,14 @@ class ResponsesParser:
         self.tokenizer = tokenizer
         self.request = request
 
-        self.reasoning_parser_instance = reasoning_parser_cls(
-            tokenizer,
-            chat_template_kwargs=_effective_chat_template_kwargs(
+        if chat_template_kwargs is None:
+            chat_template_kwargs = _effective_chat_template_kwargs(
                 request,
                 chat_template=chat_template,
                 chat_template_content_format=chat_template_content_format,
-            ),
+            )
+        self.reasoning_parser_instance = reasoning_parser_cls(
+            tokenizer, chat_template_kwargs=chat_template_kwargs
         )
         self.tool_parser_cls = tool_parser_cls
 
@@ -185,6 +187,7 @@ def get_responses_parser_for_simple_context(
     tool_parser_cls,
     chat_template: str | None,
     chat_template_content_format: ChatTemplateContentFormatOption,
+    chat_template_kwargs: dict[str, Any] | None = None,
 ) -> ResponsesParser:
     """Factory function to create a ResponsesParser with
     optional reasoning parser.
@@ -200,6 +203,7 @@ def get_responses_parser_for_simple_context(
         tool_parser_cls=tool_parser_cls,
         chat_template=chat_template,
         chat_template_content_format=chat_template_content_format,
+        chat_template_kwargs=chat_template_kwargs,
     )
 
 

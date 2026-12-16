@@ -104,7 +104,7 @@ class ChatParams:
             chat_template=self.chat_template,
             chat_template_content_format=self.chat_template_content_format,
             chat_template_kwargs=merge_kwargs(
-                default_chat_template_kwargs,
+                merge_kwargs(None, default_chat_template_kwargs),
                 self.chat_template_kwargs,
             ),
             media_io_kwargs=merge_media_io_kwargs(

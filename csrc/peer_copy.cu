@@ -601,8 +601,6 @@ void reduce_scatter_pairwise(const Group& g, const torch::Tensor& parts,
                              bool device_staging) {
   const int64_t world = g.world();
   const int64_t itemsize = static_cast<int64_t>(parts.element_size());
-  // Partial sums of the rounds before the last; the last writes `out`. The
-  // caller may pass it (of the shape of `parts`), else it is allocated here.
   // A round carries up to world / 2 rows of a piece.
   for_pieces(
       g, parts.size(1), itemsize * world / 2, [&](int64_t lo, int64_t hi) {
@@ -702,8 +700,8 @@ torch::Tensor reduce_scatter(int64_t header, int64_t rank, double timeout_s,
 
 // `input` splits into one equal part per rank along a dim with nothing but
 // sizes 1 before it; `out` (contiguous) gets the sum of this rank's part.
-// `work`, if given, holds the pairwise exchange's partial sums (contiguous,
-// of the input's dtype and length).
+// Optional pairwise scratch `work` is contiguous with the input's dtype and
+// length. Four ranks with device staging use a slot instead.
 void reduce_scatter_out(int64_t header, int64_t rank, double timeout_s,
                         int64_t capacity, int64_t pairwise_min_bytes,
                         int64_t concurrent_min_bytes,

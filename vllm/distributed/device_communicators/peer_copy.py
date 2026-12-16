@@ -826,8 +826,6 @@ class PeerCopyCommunicator(DeviceCommunicatorBase):
         rounds and sums are those of ``_reduce_pairwise``, so the result is
         bitwise this rank's share of the pairwise all-reduce."""
         world = self.world_size
-        # Partial sums of the rounds before the last (of the shape of
-        # ``parts``, made here if not given); the last writes ``out``.
         # A round carries up to world / 2 rows of a piece.
         for lo, hi in self._pieces(parts.shape[1], parts.element_size() * world // 2):
             source = parts
@@ -1126,9 +1124,9 @@ class PeerCopyCommunicator(DeviceCommunicatorBase):
     ) -> None:
         """``reduce_scatter`` along ``dim`` (not negative) written into
         ``out``, of the result's shape and the input's dtype, sharing no
-        memory with the input. ``work``, if given (contiguous, of the input's
-        dtype and length), holds the pairwise exchange's partial sums when
-        ``out`` is written in place."""
+        memory with the input. Optional pairwise scratch ``work`` is contiguous
+        with the input's dtype and length. Four ranks with device staging
+        use a slot instead."""
         if not self._writes_in_place(input_, out, dim):
             out.copy_(self.reduce_scatter(input_, dim))
             return

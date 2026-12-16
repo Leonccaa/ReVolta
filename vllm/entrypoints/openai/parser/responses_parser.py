@@ -16,7 +16,6 @@ from openai.types.responses.response_reasoning_item import (
     ResponseReasoningItem,
 )
 
-from vllm.entrypoints.chat_utils import ChatTemplateContentFormatOption
 from vllm.entrypoints.constants import MCP_PREFIX
 from vllm.entrypoints.openai.responses.protocol import (
     ResponseInputOutputItem,
@@ -42,8 +41,7 @@ class ResponsesParser:
         response_messages: list[ResponseInputOutputItem],
         request: ResponsesRequest,
         tool_parser_cls: type[ToolParser] | None,
-        chat_template: str | None,
-        chat_template_content_format: ChatTemplateContentFormatOption,
+        chat_template_kwargs: dict[str, Any],
     ):
         self.response_messages: list[ResponseInputOutputItem] = (
             # TODO: initial messages may not be properly typed
@@ -54,12 +52,7 @@ class ResponsesParser:
         self.request = request
 
         self.reasoning_parser_instance = reasoning_parser_cls(
-            tokenizer,
-            chat_template_kwargs=_effective_chat_template_kwargs(
-                request,
-                chat_template=chat_template,
-                chat_template_content_format=chat_template_content_format,
-            ),
+            tokenizer, chat_template_kwargs=chat_template_kwargs
         )
         self.tool_parser_cls = tool_parser_cls
 
@@ -183,8 +176,7 @@ def get_responses_parser_for_simple_context(
     response_messages: list[ResponseInputOutputItem],
     request: ResponsesRequest,
     tool_parser_cls,
-    chat_template: str | None,
-    chat_template_content_format: ChatTemplateContentFormatOption,
+    chat_template_kwargs: dict[str, Any],
 ) -> ResponsesParser:
     """Factory function to create a ResponsesParser with
     optional reasoning parser.
@@ -198,17 +190,5 @@ def get_responses_parser_for_simple_context(
         response_messages=response_messages,
         request=request,
         tool_parser_cls=tool_parser_cls,
-        chat_template=chat_template,
-        chat_template_content_format=chat_template_content_format,
+        chat_template_kwargs=chat_template_kwargs,
     )
-
-
-def _effective_chat_template_kwargs(
-    request: ResponsesRequest,
-    chat_template: str | None,
-    chat_template_content_format: ChatTemplateContentFormatOption,
-) -> dict[str, Any]:
-    return request.build_chat_params(
-        default_template=chat_template,
-        default_template_content_format=chat_template_content_format,
-    ).chat_template_kwargs

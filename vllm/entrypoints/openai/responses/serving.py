@@ -386,12 +386,15 @@ class OpenAIServingResponses(OpenAIServing):
         lora_request = self._maybe_get_adapters(request)
         model_name = self.models.model_name(lora_request)
 
+        chat_template_kwargs = self._effective_chat_template_kwargs(request)
         if self.use_harmony:
             messages, engine_inputs = self._make_request_with_harmony(
                 request, prev_response
             )
         else:
-            messages, engine_inputs = await self._make_request(request, prev_response)
+            messages, engine_inputs = await self._make_request(
+                request, prev_response, chat_template_kwargs
+            )
 
         request_metadata = RequestResponseMetadata(request_id=request.request_id)
         if raw_request:
@@ -485,15 +488,12 @@ class OpenAIServingResponses(OpenAIServing):
                         available_tools=available_tools,
                         chat_template=self.chat_template,
                         chat_template_content_format=self.chat_template_content_format,
-                        chat_template_kwargs=self._effective_chat_template_kwargs(
-                            request
-                        ),
+                        chat_template_kwargs=chat_template_kwargs,
                     )
                 else:
                     context = SimpleContext()
 
             if self.parser and self.parser.reasoning_parser_cls is not None:
-                chat_template_kwargs = self._effective_chat_template_kwargs(request)
                 reasoning_parser_kwargs = {
                     "chat_template_kwargs": chat_template_kwargs,
                 }
@@ -615,6 +615,7 @@ class OpenAIServingResponses(OpenAIServing):
         self,
         request: ResponsesRequest,
         prev_response: ResponsesResponse | None,
+        chat_template_kwargs: dict[str, Any],
     ):
         tool_dicts = construct_tool_dicts(request.tools, request.tool_choice)
         # Construct the input messages.
@@ -624,7 +625,6 @@ class OpenAIServingResponses(OpenAIServing):
             prev_msg=self.msg_store.get(prev_response.id) if prev_response else None,
             prev_response_output=prev_response.output if prev_response else None,
         )
-        chat_template_kwargs = self._effective_chat_template_kwargs(request)
         _, engine_inputs = await self.openai_serving_render.preprocess_chat(
             request,
             messages,

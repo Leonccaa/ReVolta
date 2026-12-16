@@ -33,6 +33,7 @@ from vllm.entrypoints.openai.responses.protocol import ResponsesRequest
 from vllm.entrypoints.openai.responses.serving import OpenAIServingResponses
 from vllm.entrypoints.serve.render.serving import OpenAIServingRender
 from vllm.inputs import tokens_input
+from vllm.renderers import ChatParams
 
 
 def _build_chat_request(**kwargs) -> ChatCompletionRequest:
@@ -51,6 +52,12 @@ def _build_responses_request(**kwargs) -> ResponsesRequest:
     )
     defaults.update(kwargs)
     return ResponsesRequest(**defaults)
+
+
+@pytest.mark.parametrize("unset", [None, "auto"])
+def test_unset_server_template_default_is_omitted(unset):
+    params = ChatParams().with_defaults({"enable_thinking": unset, "keep": False})
+    assert params.chat_template_kwargs == {"keep": False}
 
 
 class TestChatCompletionReasoningEffort:

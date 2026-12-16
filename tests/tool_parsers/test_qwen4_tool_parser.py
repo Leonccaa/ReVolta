@@ -625,6 +625,7 @@ def test_qwen_responses_tool_loop_uses_current_prompt_token_ids():
         tool_parser_cls=None,
         chat_template=None,
         chat_template_content_format="auto",
+        chat_template_kwargs={},
     )
 
     for prompt, kind in [("q<think>", "reasoning"), ("q<think></think>", "message")]:
@@ -651,6 +652,7 @@ def test_qwen4_responses_tool_loop_uses_current_content_token_ids():
         tool_parser_cls=ToolParserManager.get_tool_parser("qwen4"),
         chat_template=None,
         chat_template_content_format="auto",
+        chat_template_kwargs={},
     )
     call = "<tool_call>\n<function=f>\n</function>\n</tool_call>"
 

@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """With Mamba align caching the lane ends a job at the first state boundary
-the main path keeps (a shared prefix's end, a retention interval) and the
+the main path keeps (replay, shared prefix, or retention interval) and the
 rest of the prompt takes the lane again as a further job of the same
 request."""
 
@@ -428,3 +428,68 @@ def test_host_kv_first_jobs_pages_hit_while_the_second_runs():
 
     (twin,) = make_requests(1, PROMPT, 4, tag="twin")
     assert lookup(twin)[1] == boundary
+
+
+@pytest.mark.parametrize("interval", [0, None], ids=["sparse", "dense"])
+@pytest.mark.parametrize(
+    "draft_block, length, expected_hit",
+    [
+        (1104, 3313, 2208),
+        (1104, 3312, 1104),
+        # The drafter needs one more sub-page to resume at 3312.
+        (16, 3313, 2208),
+        (16, 3329, 3312),
+    ],
+)
+def test_dflash_lane_replay_on_resend(draft_block, length, expected_hit, interval):
+    """Only the drafter drops a block. Keep the state its lookup needs."""
+    from tests.v1.core.test_mamba_sparse_retention import dflash2_groups
+    from tests.v1.core.test_scheduler_kv_capacity import make_config
+    from tests.v1.lane.test_lane_host_kv import _step as host_step
+    from vllm.config import PrefillLaneConfig
+    from vllm.sampling_params import SamplingParams
+    from vllm.utils.hashing import sha256
+    from vllm.v1.core.kv_cache_utils import get_request_block_hasher, init_none_hash
+    from vllm.v1.core.sched.scheduler import Scheduler
+    from vllm.v1.kv_cache_interface import KVCacheConfig
+    from vllm.v1.request import Request
+    from vllm.v1.structured_output import StructuredOutputManager
+
+    config = make_config(dcp=1, speculative_tokens=7)
+    config.speculative_config.method = "dflash"
+    config.cache_config.prefix_cache_retention_interval = interval
+    config.prefill_lane_config = PrefillLaneConfig(enabled=True, min_prompt_tokens=1000)
+    config.prefill_lane_config.resolve({})
+    groups = dflash2_groups(drafter_block=draft_block, state_block=1104)
+    s = Scheduler(
+        config,
+        KVCacheConfig(1024, [], groups),
+        StructuredOutputManager(config),
+        block_size=1104,
+        hash_block_size=16,
+    )
+    init_none_hash(sha256)
+
+    def prompt(name, salt):
+        return Request(
+            name,
+            [7] * length,
+            SamplingParams(max_tokens=1),
+            None,
+            cache_salt=salt,
+            block_hasher=get_request_block_hasher(16, sha256),
+        )
+
+    req = prompt("first", "same")
+    s.add_request(req)
+    out = host_step(s)
+    assert out.lane_jobs
+    while out.lane_jobs:
+        (job,) = out.lane_jobs
+        host_step(s, LaneReport(finished={job.job_id}))
+        out = host_step(s)
+    assert req.is_finished()
+
+    lookup = s.kv_cache_manager.get_computed_blocks
+    assert lookup(prompt("again", "same"))[1] == expected_hit
+    assert lookup(prompt("other", "different"))[1] == 0

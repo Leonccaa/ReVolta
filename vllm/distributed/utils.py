@@ -517,8 +517,7 @@ def wait_for_ranks(group: ProcessGroup, name: str, timeout_s: float) -> list[int
     once: "ok" by the first rank to see every rank arrive, or the missing
     ranks by the first to time out. Every rank returns that decision, so a
     rank that arrives after another gave up fails too instead of going on
-    alone. Every rank's wait is bounded and names the missing ranks; with
-    monitored_barrier the others wait as long as rank 0 is away.
+    alone. Every rank's wait is bounded and names the missing ranks.
     Every rank must call it the same number of times for each ``name``.
     """
     from torch.distributed import DistStoreError

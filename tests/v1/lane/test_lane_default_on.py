@@ -382,7 +382,7 @@ def test_main_path_takes_the_encoder_when_the_lane_stops_late(
     from vllm.v1.worker import gpu_worker
 
     MiB = 1 << 20
-    monkeypatch.setattr(prefill, "_any_rank", lambda flag: flag)
+    monkeypatch.setattr(prefill, "_any_rank", lambda flag, config: flag)
     monkeypatch.setattr(
         torch.accelerator, "get_memory_info", lambda d: (free_mib * MiB, 0)
     )

@@ -2559,9 +2559,11 @@ def destroy_distributed_environment():
     if context_isolated():
         return
     global _WORLD, _NODE_COUNT
-    from vllm.distributed.shutdown import Cleanup
+    from vllm.distributed.shutdown import Cleanup, release_peer_store
 
     cleanup = Cleanup()
+    if torch.distributed.is_initialized():
+        cleanup.run("peer_release.store", release_peer_store)
     if _WORLD is not None and cleanup.run("WORLD", _WORLD.destroy):
         _WORLD = None
     _NODE_COUNT = None

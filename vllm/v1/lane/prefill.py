@@ -129,34 +129,37 @@ GRAPH_POOL_MARGIN = 1.1
 LANE_SETUP_WAIT_S = 300.0
 
 
-def _wait_for_ranks(group) -> None:
+def _setup_wait_s(vllm_config: VllmConfig) -> float:
+    """How long a lane agreement waits: --cpu-distributed-timeout-seconds,
+    else LANE_SETUP_WAIT_S."""
+    configured = vllm_config.parallel_config.cpu_distributed_timeout_seconds
+    return LANE_SETUP_WAIT_S if configured is None else float(configured)
+
+
+def _wait_for_ranks(group, vllm_config: VllmConfig) -> None:
     """Fail start-up on every rank if one has not reached the same lane
     agreement in time: a rank that failed earlier (e.g. in memory profiling)
     never comes, and Gloo alone would wait for it for its group timeout (30
     minutes by default)."""
-    from vllm.distributed.utils import (
-        get_cpu_distributed_timeout_or_none,
-        wait_for_ranks,
-    )
+    from vllm.distributed.utils import wait_for_ranks
 
-    configured = get_cpu_distributed_timeout_or_none()
-    timeout = LANE_SETUP_WAIT_S if configured is None else configured.total_seconds()
-    missing = wait_for_ranks(group.cpu_group, "prefill_lane_setup", timeout)
+    timeout_s = _setup_wait_s(vllm_config)
+    missing = wait_for_ranks(group.cpu_group, "prefill_lane_setup", timeout_s)
     if missing:
         raise RuntimeError(
             f"Prefill lane setup: ranks {missing} did not reach it within "
-            f"{timeout:g} s (see their logs; --cpu-distributed-timeout-seconds "
+            f"{timeout_s:g} s (see their logs; --cpu-distributed-timeout-seconds "
             "sets the wait)"
         )
 
 
-def _max_rank(value: int) -> int:
+def _max_rank(value: int, vllm_config: VllmConfig) -> int:
     """The largest ``value`` over the ranks. Every rank takes the same lane
     decision, or a lane job would wait on a rank without a lane."""
     from vllm.distributed.parallel_state import get_world_group
 
     group = get_world_group()
-    _wait_for_ranks(group)
+    _wait_for_ranks(group, vllm_config)
     t = torch.tensor([value], dtype=torch.int64)
     torch.distributed.all_reduce(
         t, op=torch.distributed.ReduceOp.MAX, group=group.cpu_group
@@ -164,19 +167,19 @@ def _max_rank(value: int) -> int:
     return int(t.item())
 
 
-def _any_rank(flag: bool) -> bool:
+def _any_rank(flag: bool, vllm_config: VllmConfig) -> bool:
     """Whether ``flag`` holds on any rank (see _max_rank)."""
-    return _max_rank(int(flag)) > 0
+    return _max_rank(int(flag), vllm_config) > 0
 
 
-def _raise_on_any_rank(failure: str) -> None:
+def _raise_on_any_rank(failure: str, vllm_config: VllmConfig) -> None:
     """Raise on every rank if ``failure`` is set on any: a DCP lane group's
     setup failure otherwise reaches the engine only after rank 0, in another
     group, times out in its first lane collective."""
     from vllm.distributed.parallel_state import get_world_group
 
     group = get_world_group()
-    _wait_for_ranks(group)
+    _wait_for_ranks(group, vllm_config)
     failures: list[str] = [""] * group.world_size
     torch.distributed.all_gather_object(failures, failure, group=group.cpu_group)
     if any(failures):
@@ -1728,7 +1731,7 @@ class PrefillLane:
                     )
         # A partition can fail on one rank only (e.g. out of memory); the lane
         # groups below are created collectively, so all ranks decide alike.
-        if _any_rank(reason is not None):
+        if _any_rank(reason is not None, vllm_config):
             # Nothing has run on these streams yet. Once the lane has run, its
             # partitions stay until the process exits: the caching allocator
             # still synchronizes a segment's streams when it releases it.
@@ -1787,9 +1790,9 @@ class PrefillLane:
                 try:
                     tp_lane = init_tp_lane_group(peer_copy=peer_copy)
                 except Exception as error:
-                    _raise_on_any_rank(str(error) or type(error).__name__)
+                    _raise_on_any_rank(str(error) or type(error).__name__, vllm_config)
                     raise
-                _raise_on_any_rank("")
+                _raise_on_any_rank("", vllm_config)
             else:
                 tp_lane = init_tp_lane_group(peer_copy=peer_copy)
             logger.info(
@@ -1859,7 +1862,9 @@ class PrefillLane:
             room -= self.main_headroom
         else:
             room = self.activation_peak
-        if not measured or _any_rank(room < self.encoder_peak_bytes):
+        if not measured or _any_rank(
+            room < self.encoder_peak_bytes, self.main.vllm_config
+        ):
             measured_text = (
                 f"needs {format_gib(self.encoder_peak_bytes)} GiB"
                 if measured
@@ -1903,7 +1908,7 @@ class PrefillLane:
         required = (
             peak_mib + max(0, self.post_kv_reserve - (self.prebuilt_bytes >> 20))
         ) << 20
-        if _any_rank(free < required):
+        if _any_rank(free < required, self.main.vllm_config):
             _turn_off(
                 self.main.vllm_config.prefill_lane_config,
                 f"with the fixed KV cache size, less than {format_gib(required)} "
@@ -1953,7 +1958,7 @@ class PrefillLane:
         required_mib = peak_mib + max(
             0, self.post_kv_reserve - (self.prebuilt_bytes >> 20)
         )
-        if _any_rank(free < required_mib << 20):
+        if _any_rank(free < required_mib << 20, self.main.vllm_config):
             _turn_off(
                 self.main.vllm_config.prefill_lane_config,
                 f"less than {required_mib} MiB (the lane's activation peak plus "
@@ -2037,12 +2042,13 @@ class PrefillLane:
         held = (self.tier_pools_mib + self.twin_reserve_mib) << 20
         # Each rank compares with its own budget (with a fixed KV cache size
         # it comes from that rank's peak); every rank takes the same decision.
-        if _any_rank(need > budget - held):
-            most = _max_rank(need)
+        config = self.main.vllm_config
+        if _any_rank(need > budget - held, config):
+            most = _max_rank(need, config)
             # What each rank would have to set aside itself (its graphs, twin
             # reserve and tiers' pools come on top), the largest over the
             # ranks.
-            least = _max_rank(-(-need >> 20) - self.graphs_mib)
+            least = _max_rank(-(-need >> 20) - self.graphs_mib, config)
             _turn_off(
                 self.main.vllm_config.prefill_lane_config,
                 "at least one rank needs more after the KV cache than it set "

@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Observable, exception-isolated cleanup stages."""
 
+import contextlib
 import time
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
@@ -15,6 +16,7 @@ logger = init_logger(__name__)
 # Short, so the ranks that got there leave within the executor's shutdown
 # budget (30 s by default) even if one rank never comes.
 PEER_RELEASE_WAIT_S = 10.0
+_peer_release_used = False
 _peer_release_timed_out = False
 
 
@@ -26,18 +28,74 @@ def wait_for_peer_release(group, label: str, ranks: list[int]) -> None:
     process, later groups only check, so a rank stuck elsewhere costs one wait
     however many groups hold peer-mapped memory.
     """
-    global _peer_release_timed_out
+    global _peer_release_used, _peer_release_timed_out
+    from torch.distributed import DistNetworkError
+
     from vllm.distributed.utils import wait_for_ranks
 
-    timeout = 0.001 if _peer_release_timed_out else PEER_RELEASE_WAIT_S
-    missing = wait_for_ranks(group, "peer_release", timeout)
-    if missing:
+    _peer_release_used = True
+    checked_only = _peer_release_timed_out
+    try:
+        missing = wait_for_ranks(
+            group, "peer_release", 0.001 if checked_only else PEER_RELEASE_WAIT_S
+        )
+    except DistNetworkError:
         _peer_release_timed_out = True
         raise RuntimeError(
-            f"{label} ranks {missing} (global {[ranks[r] for r in missing]}) did not "
-            f"finish unmapping within {timeout:g} s; this rank keeps its peer-mapped "
-            "memory until exit"
-        )
+            f"{label}: the store host (global rank 0) has already exited after "
+            "giving up on this rank; this rank keeps its peer-mapped memory "
+            "until exit"
+        ) from None
+    if not missing:
+        return
+    _peer_release_timed_out = True
+    waited = (
+        "not waited for, as this process already timed out at an earlier group"
+        if checked_only
+        else f"did not finish unmapping within {PEER_RELEASE_WAIT_S:g} s"
+    )
+    raise RuntimeError(
+        f"{label} ranks {missing} (global {[ranks[r] for r in missing]}) "
+        f"{waited}; this rank keeps its peer-mapped memory until exit"
+    )
+
+
+def release_peer_store() -> None:
+    """Keep the store alive until every rank is done with it.
+
+    Global rank 0 hosts the c10d store the peer-release meetings use, and a
+    rank can still be meeting another group when rank 0 is done with its own
+    groups. Call after the last meeting, before destroying the default group:
+    the other ranks report that they are done, and rank 0 waits for them as
+    long as a meeting would. A no-op in a process that held no meeting.
+    """
+    if not _peer_release_used:
+        return
+    from datetime import timedelta
+
+    import torch.distributed as dist
+    from torch.distributed import DistNetworkError, DistStoreError
+    from torch.distributed.distributed_c10d import _world
+
+    group = dist.group.WORLD
+    store = _world.pg_map[group][1]
+    rank = group.rank()
+    keys = [f"peer_release_done/{r}" for r in range(1, group.size())]
+    if rank:
+        # Rank 0 gone: it gave up on this rank and the store with it.
+        with contextlib.suppress(DistNetworkError):
+            store.set(keys[rank - 1], b"1")
+        return
+    timeout = 0.001 if _peer_release_timed_out else PEER_RELEASE_WAIT_S
+    try:
+        store.wait(keys, timedelta(seconds=timeout))
+    except DistStoreError:
+        missing = [r for r, key in enumerate(keys, 1) if not store.check([key])]
+        if missing:
+            raise RuntimeError(
+                f"Global ranks {missing} were not done with the store within "
+                f"{timeout:g} s; their releases fail once this rank exits"
+            ) from None
 
 
 class ShutdownError(RuntimeError):

@@ -1123,7 +1123,8 @@ class PeerCopyCommunicator(DeviceCommunicatorBase):
 
         Every rank must have stopped issuing collectives on the group. If the
         others do not all arrive (wait_for_peer_release), CUDA staging this
-        rank exported stays allocated until exit.
+        rank exported stays allocated until exit, and a later call does not
+        try again.
         """
         if not (self._registered or self._device_pointers):
             return
@@ -1144,10 +1145,10 @@ class PeerCopyCommunicator(DeviceCommunicatorBase):
             from vllm import _custom_ops as ops
             from vllm.distributed.shutdown import wait_for_peer_release
 
+            pointers, self._device_pointers = self._device_pointers, []
             # CUDA IPC: every importer unmaps before the exporter frees.
-            for rank, pointer in enumerate(self._device_pointers):
+            for rank, pointer in enumerate(pointers):
                 if rank != self.rank:
                     ops.sm70_ring_close_mem_handle(pointer)
             wait_for_peer_release(self.cpu_group, self.unique_name, self.ranks)
-            ops.free_shared_buffer(self._device_pointers[self.rank])
-            self._device_pointers = []
+            ops.free_shared_buffer(pointers[self.rank])

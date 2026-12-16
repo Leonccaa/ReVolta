@@ -5,6 +5,7 @@
 import multiprocessing
 import queue
 import time
+from types import SimpleNamespace
 
 import pytest
 
@@ -50,12 +51,18 @@ def _late_rank(rank, port, results, release):
         "World", (), {"cpu_group": group, "world_size": 2}
     )()
     dist.all_reduce = lambda *args, **kwargs: calls.append("all_reduce")
-    prefill.LANE_SETUP_WAIT_S = TIMEOUT_S
     if rank == 0:
         # Arrives only after rank 1 gave up.
         release.wait(30)
     try:
-        prefill._max_rank(1)
+        prefill._max_rank(
+            1,
+            SimpleNamespace(
+                parallel_config=SimpleNamespace(
+                    cpu_distributed_timeout_seconds=TIMEOUT_S
+                )
+            ),
+        )
         error = None
     except RuntimeError as e:
         error = str(e)
@@ -78,12 +85,46 @@ def _peer_release_rank(rank, port, results, release):
         return
     shutdown.PEER_RELEASE_WAIT_S = TIMEOUT_S
     times = []
-    for group in (group_a, group_b):
+    for group, waited in ((group_a, "did not finish"), (group_b, "not waited for")):
         start = time.monotonic()
-        with pytest.raises(RuntimeError, match=r"ranks \[1\]"):
+        with pytest.raises(
+            RuntimeError, match=rf"tp:0 ranks \[1\] \(global \[5\]\) {waited}"
+        ):
             shutdown.wait_for_peer_release(group, "tp:0", [4, 5])
         times.append(time.monotonic() - start)
     results.put((rank, times))
+
+
+def _store_rank(rank, port, stuck, results, release):
+    import torch.distributed as dist
+
+    from vllm.distributed import shutdown
+
+    _init(rank, 4, port)
+    pairs = [
+        dist.new_group([0, 1], backend="gloo"),
+        dist.new_group([2, 3], backend="gloo"),
+    ]
+    shutdown.PEER_RELEASE_WAIT_S = 5.0 if stuck is None else TIMEOUT_S
+    if rank == stuck:
+        # Stuck elsewhere until rank 0 gave up and exited.
+        release.wait(30)
+        time.sleep(1.0)
+    elif rank >= 2 and stuck is None:
+        # The second pair releases after rank 0 is done with its own pair.
+        time.sleep(0.5)
+    errors = []
+    for action in (
+        lambda: shutdown.wait_for_peer_release(
+            pairs[rank // 2], "dcp", [[0, 1], [2, 3]][rank // 2]
+        ),
+        shutdown.release_peer_store,
+    ):
+        try:
+            action()
+        except Exception as e:
+            errors.append(f"{type(e).__name__}: {e}")
+    results.put((rank, errors))
 
 
 def _run(target, world, extra, collect, release_after=None):
@@ -145,47 +186,114 @@ def test_later_peer_releases_only_check_after_a_timeout():
     assert times[1] < 0.5
 
 
-def test_peer_release_names_missing_ranks(monkeypatch):
-    from vllm.distributed import shutdown, utils
+def test_rank_0_keeps_the_store_until_every_pair_released():
+    # Rank 0 hosts the store; ranks 2 and 3 still meet after rank 0 finished
+    # its own pair.
+    reports = _run(_store_rank, 4, (None,), 4)
+    assert reports == {rank: ([],) for rank in range(4)}
 
-    calls = []
 
-    def wait(group, name, timeout):
-        calls.append((group, name, timeout))
-        return [0]
-
-    monkeypatch.setattr(utils, "wait_for_ranks", wait)
-    monkeypatch.setattr(shutdown, "_peer_release_timed_out", False)
-    with pytest.raises(
-        RuntimeError, match=r"tp:0 ranks \[0\] \(global \[4\]\).*this rank keeps"
-    ):
-        shutdown.wait_for_peer_release("tp.gloo", "tp:0", [4, 5, 6, 7])
-    with pytest.raises(RuntimeError):
-        shutdown.wait_for_peer_release("dcp.gloo", "dcp:0", [4, 6])
-    assert calls == [
-        ("tp.gloo", "peer_release", shutdown.PEER_RELEASE_WAIT_S),
-        ("dcp.gloo", "peer_release", 0.001),
+def test_a_rank_released_after_rank_0_exited_keeps_its_memory():
+    reports = _run(_store_rank, 4, (2,), 4, release_after=0)
+    (errors,) = reports[0]
+    assert len(errors) == 1 and errors[0].startswith("RuntimeError: Global ranks [")
+    assert "2" in errors[0].split("[")[1].split("]")[0]
+    assert reports[1] == ([],)
+    (errors,) = reports[3]
+    assert errors == [
+        "RuntimeError: dcp ranks [0] (global [2]) did not finish unmapping within "
+        "1 s; this rank keeps its peer-mapped memory until exit"
     ]
+    (errors,) = reports[2]
+    assert len(errors) == 1 and errors[0].startswith("RuntimeError: ")
+    assert "keeps its peer-mapped memory until exit" in errors[0]
 
 
-def test_lane_setup_waits_for_the_cpu_timeout_or_its_default(monkeypatch):
-    from datetime import timedelta
+def test_lane_setup_waits_for_the_timeout_of_the_config_given_to_create(
+    monkeypatch,
+):
+    # Workers create the lane outside the global config context, so the wait
+    # must come from the config passed in.
+    import torch
 
-    from vllm.distributed import utils
+    from vllm.distributed import parallel_state, utils
     from vllm.v1.lane import prefill
 
     timeouts = []
 
     def wait(group, name, timeout):
         timeouts.append(timeout)
-        return [3]
+        return []
 
     monkeypatch.setattr(utils, "wait_for_ranks", wait)
-    group = type("Group", (), {"cpu_group": "world.gloo"})()
-    for configured in (None, timedelta(seconds=90)):
-        monkeypatch.setattr(
-            utils, "get_cpu_distributed_timeout_or_none", lambda c=configured: c
+    monkeypatch.setattr(
+        parallel_state,
+        "get_world_group",
+        lambda: SimpleNamespace(cpu_group="world.gloo", world_size=1),
+    )
+    monkeypatch.setattr(torch.distributed, "all_reduce", lambda *a, **k: None)
+    monkeypatch.setattr(prefill, "lane_unsupported_reason", lambda config: "test")
+    main = SimpleNamespace(speculator=None, model=None, device="cpu")
+    for configured in (None, 90):
+        vllm_config = SimpleNamespace(
+            prefill_lane_config=SimpleNamespace(
+                enabled=True,
+                enabled_by_default=True,
+                comm_backend="nccl",
+                peer_copy_staging="device",
+            ),
+            parallel_config=SimpleNamespace(cpu_distributed_timeout_seconds=configured),
+            kernel_config=SimpleNamespace(sm70_hcx_active=False),
         )
-        with pytest.raises(RuntimeError, match=r"ranks \[3\] did not reach it"):
-            prefill._wait_for_ranks(group)
+        assert prefill.PrefillLane.create(main, vllm_config) is None
     assert timeouts == [prefill.LANE_SETUP_WAIT_S, 90.0]
+
+
+def test_peer_copy_destroy_does_not_close_twice_after_a_failed_wait(monkeypatch):
+    import sys
+    import types
+
+    import torch
+
+    from vllm import _custom_ops as ops
+    from vllm.distributed import shutdown
+    from vllm.distributed.device_communicators.peer_copy import PeerCopyCommunicator
+
+    bindings = types.ModuleType("cuda.bindings")
+    bindings.runtime = types.SimpleNamespace(cudaStreamDestroy=lambda stream: None)  # type: ignore[attr-defined]
+    cuda = types.ModuleType("cuda")
+    cuda.bindings = bindings  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "cuda", cuda)
+    monkeypatch.setitem(sys.modules, "cuda.bindings", bindings)
+    monkeypatch.setattr(torch.accelerator, "synchronize", lambda device=None: None)
+    calls = []
+    monkeypatch.setattr(
+        ops, "sm70_ring_close_mem_handle", lambda p: calls.append(("close", p))
+    )
+    monkeypatch.setattr(ops, "free_shared_buffer", lambda p: calls.append(("free", p)))
+
+    def wait(group, label, ranks):
+        calls.append(("wait", label))
+        raise RuntimeError("rank 1 missing")
+
+    monkeypatch.setattr(shutdown, "wait_for_peer_release", wait)
+    comm = object.__new__(PeerCopyCommunicator)
+    comm.__dict__.update(
+        device="cpu",
+        native=False,
+        rank=0,
+        ranks=[0, 1],
+        cpu_group="tp_lane.gloo",
+        unique_name="tp_lane:0",
+        _registered=0,
+        _device_pointers=[100, 200],
+        _staging=[],
+        _copy_streams=[],
+        _side_streams=[],
+        _side_stream_handles=[],
+    )
+    with pytest.raises(RuntimeError, match="rank 1 missing"):
+        comm.destroy()
+    # The retry from destroy_model_parallel: nothing left to close or free.
+    comm.destroy()
+    assert calls == [("close", 200), ("wait", "tp_lane:0")]

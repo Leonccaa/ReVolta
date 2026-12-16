@@ -2190,10 +2190,17 @@ def _warmup_sm70_ple_ngram_ids(forward_context: dict[str, object]) -> bool:
         if (embedding.ngram_size, embedding.heads_per_ngram) != (3, 8):
             continue
         device = multipliers.device
-        ids = torch.zeros(7, dtype=torch.int32, device=device)
-        starts = torch.arange(8, dtype=torch.int32, device=device)
-        context = ids.new_full((7, 2), embedding.eos_token_id)
-        for requests in (4, 5, 6, 7):
+        # One request count per BLOCK_R = next_power_of_2(requests + 1) bucket
+        # compiles every variant the small-batch band can reach. Calls above
+        # padded_buffer's row count are rejected, so they never compile.
+        largest = min(
+            embedding._sm70_ple_ngram.tuning.ngram_max_requests,
+            embedding.padded_buffer.shape[0],
+        )
+        ids = torch.zeros(largest, dtype=torch.int32, device=device)
+        starts = torch.arange(largest + 1, dtype=torch.int32, device=device)
+        context = ids.new_full((largest, 2), embedding.eos_token_id)
+        for requests in (1 << i for i in range(largest.bit_length())):
             sm70_ple_ngram_ids(
                 ids[:requests],
                 starts[: requests + 1],

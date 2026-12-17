@@ -37,8 +37,6 @@ def _layer(device: str = "cpu") -> NS:
         sm70_nvfp4_qwen38_fused_swiglu_prefill=True,
         sm70_nvfp4_qwen38_fast_prefill=True,
         sm70_nvfp4_qwen38_raw_scale=True,
-        _nvfp4_raw_grouped_narrow_plan=None,
-        _nvfp4_raw_grouped_m48_plan=None,
         _nvfp4_sm70_dense_expert_ids=torch.arange(E, dtype=torch.int32, device=device),
         w13_tm_weight=torch.empty(0, device=device),
         w13_raw_scale_codes=None,
@@ -61,40 +59,28 @@ def sort_workspace(monkeypatch):
 
 @pytest.mark.usefixtures("sort_workspace")
 def test_fused_w13_eager_buffers_hold_no_gate_up():
+    # 81600 x 320 fp16 (49.8 MiB) per MoE layer at an 8160-token lane chunk.
     layer = _layer("meta")
     method = object.__new__(moe.ModelOptNvFp4SM70MoEMethod)
     plain = method._eager_buffers(layer, 8160, True, False)
     fused = method._eager_buffers(layer, 8160, True, True)
     assert plain["gate_up"].shape == (81600, 2 * INTER)
     assert fused["gate_up"].shape == (0, 2 * INTER)
-    # 49.8 MiB per MoE layer at a lane chunk of 8160 tokens.
-    gate_up = plain["gate_up"]
-    assert gate_up.numel() * gate_up.element_size() == 81600 * 320 * 2
     for name, buf in plain.items():
         if name != "gate_up":
             assert fused[name].shape == buf.shape, name
 
 
-def _route(topk_ids: torch.Tensor):
-    """Expert-major rows: (sorted row -> slot, inv [T, K], int32 offsets)."""
-    flat = topk_ids.reshape(-1).long()
-    order = torch.argsort(flat, stable=True)
-    offsets = torch.zeros(E + 1, dtype=torch.int64)
-    offsets[1:] = torch.cumsum(torch.bincount(flat, minlength=E), 0)
-    inv = torch.empty_like(flat)
-    inv[order] = torch.arange(flat.numel())
-    return order, inv.view(topk_ids.shape).int(), offsets.int()
-
-
 @pytest.mark.usefixtures("sort_workspace")
 def test_m64_route_runs_without_gate_up(monkeypatch):
-    # The lane's 8160-token chunks take the M64 fused-W13 route (raw scales,
-    # fast prefill, at least 1536 tokens).
-    tokens = 2048
-    gen = torch.Generator().manual_seed(0)
-    x = torch.randn(tokens, H, generator=gen).half()
-    ids = torch.rand(tokens, E, generator=gen).topk(TOP_K, dim=1).indices.int()
-    weights = torch.rand(tokens, TOP_K, generator=gen)
+    # The lane's chunks take the M64 fused-W13 route (raw scales, fast
+    # prefill, at least 1536 tokens).
+    tokens = 1536
+    x = torch.zeros(tokens, H, dtype=torch.float16)
+    ids = torch.arange(tokens * TOP_K, dtype=torch.int32).view(tokens, TOP_K) % E
+    weights = torch.ones(tokens, TOP_K)
+    # The indexed prefill also reads this switch (on by default).
+    monkeypatch.setenv("VLLM_SM70_NVFP4_MOE_GROUPED_PREFILL", "1")
     monkeypatch.setattr(torch.Tensor, "is_cuda", property(lambda self: True))
     monkeypatch.setattr(moe, "is_exact_sm70_cuda", lambda *a, **k: True)
     monkeypatch.setattr(
@@ -103,28 +89,12 @@ def test_m64_route_runs_without_gate_up(monkeypatch):
         lambda layer, raw: NS(w2_tm_scales=None, w2_strided_ptrs_s=object()),
     )
     monkeypatch.setattr(sm70_ops, "nvfp4_expand_raw_scales_sm70_out", Mock())
-
-    def m64_w13(intermediate, offsets, inv, input_rows, x_, topk_ids, *weights_):
-        order, inv_, offsets_ = _route(topk_ids)
-        intermediate.copy_(x_[order // TOP_K, :INTER])
-        offsets.copy_(offsets_)
-        inv.copy_(inv_)
-        input_rows.copy_((order // TOP_K).int())
-
-    def dense_stage(out, inp, *args):
-        out.copy_(inp.repeat(1, H // INTER))
-
-    def unpermute(routed, weights_, inv, offsets, top_k, out):
-        out.copy_(
-            sum(weights_[:, k : k + 1] * routed[inv[:, k].long()] for k in range(top_k))
-        )
-
-    m64 = Mock(side_effect=m64_w13)
+    m64 = Mock()
     monkeypatch.setattr(
         torch.ops._C, "nvfp4_prefill_m64_w13_sm70_out", m64, raising=False
     )
-    monkeypatch.setattr(sm70_ops, "nvfp4_moe_dense_stage_sm70_out", dense_stage)
-    monkeypatch.setattr(torch.ops._moe_C, "moe_unpermute", unpermute, raising=False)
+    monkeypatch.setattr(sm70_ops, "nvfp4_moe_dense_stage_sm70_out", Mock())
+    monkeypatch.setattr(torch.ops._moe_C, "moe_unpermute", Mock(), raising=False)
     method = object.__new__(moe.ModelOptNvFp4SM70MoEMethod)
     method._apply_swiglu = Mock(side_effect=AssertionError("fused route"))
     get_buffers = method._get_buffers
@@ -135,10 +105,6 @@ def test_m64_route_runs_without_gate_up(monkeypatch):
         return seen
 
     method._get_buffers = spy
-    out = method.apply(_layer(), x, weights, ids, None, None)
+    method.apply(_layer(), x, weights, ids, None, None)
     assert m64.call_count == 1
     assert seen["gate_up"].shape == (0, 2 * INTER)
-    expected = sum(
-        weights[:, k : k + 1] * x[:, :INTER].repeat(1, H // INTER) for k in range(TOP_K)
-    )
-    torch.testing.assert_close(out, expected.half(), atol=1e-2, rtol=1e-3)

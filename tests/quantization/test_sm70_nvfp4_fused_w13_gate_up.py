@@ -2,8 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """The SM70 NVFP4 MoE's fused-SwiGLU W13 routes write the intermediate
 directly, so their eager buffers hold no gate/up rows. CPU: the CUDA ops are
-replaced by references, so these check the buffers and the route, not the
-kernels."""
+mocked, so these check the buffers and the route, not the kernels."""
 
 from types import SimpleNamespace as NS
 from unittest.mock import Mock
@@ -19,17 +18,13 @@ E, H, INTER, TOP_K = 512, 2560, 160, 10
 
 def _layer(device: str = "cpu") -> NS:
     return NS(
-        moe_config=NS(tp_size=4, moe_parallel_config=NS(use_ep=False)),
+        moe_config=NS(tp_size=4),
         global_num_experts=E,
-        local_num_experts=E,
         expert_map=None,
-        swiglu_limit=None,
         sm70_nvfp4_num_experts=E,
         sm70_nvfp4_hidden_size=H,
         sm70_nvfp4_intermediate_size=INTER,
         sm70_nvfp4_top_k=TOP_K,
-        sm70_nvfp4_w13_k_dim=H,
-        sm70_nvfp4_w13_n_dim=2 * INTER,
         sm70_nvfp4_w2_k_dim=INTER,
         sm70_nvfp4_w2_n_dim=H,
         sm70_nvfp4_group_size=16,
@@ -65,10 +60,12 @@ def test_fused_w13_eager_buffers_hold_no_gate_up():
     plain = method._eager_buffers(layer, 8160, True, False)
     fused = method._eager_buffers(layer, 8160, True, True)
     assert plain["gate_up"].shape == (81600, 2 * INTER)
+    assert plain["gate_up"].dtype == torch.float16
     assert fused["gate_up"].shape == (0, 2 * INTER)
     for name, buf in plain.items():
         if name != "gate_up":
             assert fused[name].shape == buf.shape, name
+            assert fused[name].dtype == buf.dtype, name
 
 
 @pytest.mark.usefixtures("sort_workspace")
@@ -93,7 +90,8 @@ def test_m64_route_runs_without_gate_up(monkeypatch):
     monkeypatch.setattr(
         torch.ops._C, "nvfp4_prefill_m64_w13_sm70_out", m64, raising=False
     )
-    monkeypatch.setattr(sm70_ops, "nvfp4_moe_dense_stage_sm70_out", Mock())
+    w2 = Mock()
+    monkeypatch.setattr(sm70_ops, "nvfp4_moe_dense_stage_sm70_out", w2)
     monkeypatch.setattr(torch.ops._moe_C, "moe_unpermute", Mock(), raising=False)
     method = object.__new__(moe.ModelOptNvFp4SM70MoEMethod)
     method._apply_swiglu = Mock(side_effect=AssertionError("fused route"))
@@ -108,3 +106,7 @@ def test_m64_route_runs_without_gate_up(monkeypatch):
     method.apply(_layer(), x, weights, ids, None, None)
     assert m64.call_count == 1
     assert seen["gate_up"].shape == (0, 2 * INTER)
+    # W13 writes, and W2 reads, the intermediate (not the empty gate/up).
+    w2.assert_called_once()
+    assert m64.call_args.args[0] is seen["intermediate"]
+    assert w2.call_args.args[1] is seen["intermediate"]

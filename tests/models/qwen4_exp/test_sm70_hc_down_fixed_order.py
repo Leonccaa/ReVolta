@@ -100,14 +100,14 @@ def _fused(down, up, x):
 
 def _project(down, up, x):
     """GatedResidual._project with its real wiring, on a minimal self."""
-    me = SimpleNamespace(
-        use_combine=True,
-        input_mix_weight_down_block_inject=down,
-        input_mix_weight_up=lambda lora: up.weight.new_zeros(lora.shape[0], 10240),
-        hc_count=4,
-        lora_rank=320,
-        pad_size=12,
-    )
+    me = GatedResidual.__new__(GatedResidual)
+    torch.nn.Module.__init__(me)
+    me.use_combine = True
+    me.input_mix_weight_down_block_inject = down
+    me.input_mix_weight_up = lambda lora: up.weight.new_zeros(lora.shape[0], 10240)
+    me.hc_count = 4
+    me.lora_rank = 320
+    me.pad_size = 12
     return GatedResidual._project(me, x)
 
 

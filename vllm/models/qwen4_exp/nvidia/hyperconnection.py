@@ -343,8 +343,8 @@ class GatedResidual(nn.Module):
         self, xn: torch.Tensor, *, hc_sp: bool = False, gather: bool = False
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
         """The block input and injection of ``xn``. ``gather`` (sequence
-        parallel only, not with ``_sm70_hc_prefill_gathers``, which gathers
-        already): the block input all-gathered across the TP group."""
+        parallel only): the block input all-gathered across the TP group, as
+        the ``_sm70_hc_prefill_gathers`` path always returns it."""
         if self.use_combine:
             if hc_sp and self._sm70_hc_prefill_gathers:
                 down = self.input_mix_weight_down_block_inject

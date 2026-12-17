@@ -408,6 +408,7 @@ class _CommTimer:
     METHODS = (
         "all_reduce",
         "all_gather",
+        "all_gather_filled",
         "all_to_all",
         "reduce_scatter",
         "gather",

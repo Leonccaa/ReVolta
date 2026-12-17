@@ -847,15 +847,12 @@ class PeerCopyCommunicator(DeviceCommunicatorBase):
                 self._sum(target, [theirs, mine] if upper else [mine, theirs])
                 distance = step
 
-    def _gather_pairwise(self, flat: torch.Tensor | None, out: torch.Tensor) -> None:
+    def _gather_pairwise(self, out: torch.Tensor) -> None:
         """Recursive doubling: in round ``d`` rank ``r`` trades the ``d`` rows
-        it has with rank ``r ^ d``. ``flat`` None: this rank's row of ``out``
-        already holds its input."""
+        it has with rank ``r ^ d``. This rank's row of ``out`` holds its
+        input."""
         world = self.world_size
-        if flat is not None:
-            out[self.rank].copy_(flat)
-        else:
-            flat = out[self.rank]
+        flat = out[self.rank]
         # A round carries up to world / 2 rows of a piece.
         for lo, hi in self._pieces(flat.numel(), flat.element_size() * world // 2):
             distance = 1
@@ -923,7 +920,9 @@ class PeerCopyCommunicator(DeviceCommunicatorBase):
         out = out.view(world, -1)
         flat = out[self.rank] if input_ is None else input_.reshape(-1)
         if self._pairwise(out.numel() * out.element_size()):
-            self._gather_pairwise(None if input_ is None else flat, out)
+            if input_ is not None:
+                out[self.rank].copy_(flat)
+            self._gather_pairwise(out)
         else:
             for lo, hi in self._pieces(flat.numel(), flat.element_size()):
                 offset = self._exchange(flat[lo:hi])

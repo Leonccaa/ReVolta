@@ -4,7 +4,9 @@
 
 import bisect
 import copy
+import functools
 import hashlib
+import importlib
 import math
 import os
 from collections import defaultdict
@@ -17,7 +19,7 @@ from vllm import envs
 from vllm.config import KVTransferConfig, VllmConfig
 from vllm.logger import init_logger
 from vllm.models.qwen4_exp.common.qsa_cache import is_mtp_draft_prefix
-from vllm.utils.hashing import sha256_cbor, xxhash_cbor
+from vllm.utils.hashing import sha256, sha256_cbor, xxhash_cbor
 from vllm.utils.math_utils import cdiv, round_up
 from vllm.utils.mem_utils import format_gib
 from vllm.utils.torch_utils import get_dtype_size
@@ -726,7 +728,6 @@ def get_request_block_hasher(
         num_tokens = request.num_tokens
 
         if start_token_idx + block_size > num_tokens:
-            # Early stop when there no new full blocks created.
             return []
 
         curr_mm_idx = 0
@@ -773,7 +774,113 @@ def get_request_block_hasher(
 
         return new_block_hashes
 
+    if envs.REVOLTA_RESEARCH_PREFIX_HASH_RUST:
+        native = _get_native_request_block_hasher(
+            block_size, caching_hash_fn, request_block_hasher
+        )
+        if native is not None:
+            return native
     return request_block_hasher
+
+
+def _native_prefix_hash_mismatch(hash_blocks: Callable[..., Any]) -> str | None:
+    """Compare the extension with `hash_block_tokens` on fixed inputs: pickle
+    opcode widths, tuple lengths, digest chaining, and the
+    token types it must hand back to Python."""
+    parent = BlockHash(bytes(range(32)))
+    widths = [0, 1, 255, 256, 65535, 65536, 151645, 2**31 - 1, -1, -(2**31)]
+    for block_size, tokens in (
+        (1, widths),
+        (4, widths * 3),
+        (12, list(range(100, 160))),
+        (2, widths),
+        (3, widths * 2),
+    ):
+        end = len(tokens) - len(tokens) % block_size
+        expected: list[BlockHash] = []
+        prev = parent
+        for start in range(0, end, block_size):
+            prev = hash_block_tokens(sha256, prev, tokens[start : start + block_size])
+            expected.append(prev)
+        if hash_blocks(parent, tokens, 0, end, block_size) != expected:
+            return f"block_size={block_size}"
+    for token in (True, 2**31, -(2**31) - 1, 1.0):
+        if hash_blocks(parent, [token], 0, 1, 1) is not None:
+            return f"token {token!r} was not handed back"
+    return None
+
+
+@functools.cache
+def _load_native_prefix_hash() -> tuple[Callable[..., Any] | None, str | None]:
+    """Import and self-check the extension once per process. Returns
+    `(hash_blocks, None)`, or `(None, reason)` if it cannot be used."""
+    try:
+        _prefix_hash = importlib.import_module("vllm._prefix_hash")
+    except ImportError as e:
+        return None, f"extension unavailable ({e})"
+    mismatch = _native_prefix_hash_mismatch(_prefix_hash.hash_blocks)
+    if mismatch is not None:
+        return None, f"extension self-check failed at {mismatch}"
+    return _prefix_hash.hash_blocks, None
+
+
+def _get_native_request_block_hasher(
+    block_size: int,
+    caching_hash_fn: Callable[[Any], bytes],
+    python_hasher: Callable[[Request], list[BlockHash]],
+) -> Callable[[Request], list[BlockHash]] | None:
+    """Return a request block hasher backed by the vllm._prefix_hash Rust
+    extension, or None to keep `python_hasher`.
+
+    Only plain-text requests hashed with `sha256` go to Rust; the request
+    keeps owning `block_hashes`, and each call passes only the new full blocks
+    and their parent (the last hash or NONE_HASH). Everything else, including
+    tokens the pickle encoding of the extension does not cover, falls back to
+    `python_hasher`, so the hashes are byte-identical either way."""
+    reason: str | None
+    if caching_hash_fn is not sha256:
+        name = getattr(caching_hash_fn, "__name__", repr(caching_hash_fn))
+        loaded, reason = None, f"prefix caching hash {name} is not sha256"
+    else:
+        loaded, reason = _load_native_prefix_hash()
+    if loaded is None:
+        logger.warning_once(
+            "REVOLTA_RESEARCH_PREFIX_HASH_RUST: %s; using Python block hashing.",
+            reason,
+        )
+        return None
+    hash_blocks = loaded
+    logger.info_once(
+        "Prefix-cache block hashes use the Rust extension (sha256, block size %d).",
+        block_size,
+    )
+
+    def native_request_block_hasher(request: Request) -> list[BlockHash]:
+        token_ids = getattr(request, "_all_token_ids", None)
+        if (
+            type(token_ids) is not list
+            or request.mm_features
+            or request.lora_request
+            or request.cache_salt
+            or request.prompt_embeds is not None
+        ):
+            return python_hasher(request)
+        start_token_idx = len(request.block_hashes) * block_size
+        num_tokens = len(token_ids)
+        if start_token_idx + block_size > num_tokens:
+            return []
+        end_token_idx = num_tokens - num_tokens % block_size
+        prev_block_hash = request.block_hashes[-1] if request.block_hashes else None
+        # As hash_block_tokens: an empty or missing parent chains from NONE_HASH.
+        parent = prev_block_hash or NONE_HASH
+        new_block_hashes = hash_blocks(
+            parent, token_ids, start_token_idx, end_token_idx, block_size
+        )
+        if new_block_hashes is None:
+            return python_hasher(request)
+        return new_block_hashes
+
+    return native_request_block_hasher
 
 
 def _check_enough_kv_cache_memory(

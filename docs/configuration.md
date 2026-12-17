@@ -232,6 +232,10 @@ Image resizing, video frames and per-request media budgets are in [Multimodal in
 - To try six-way split-K on the Qwen4 GDN and QSA input projections, set both `sm70_qwen4_qpn8_projections` and `sm70_qwen4_qpn8_split_k` to `true` in `--kernel-config`. Both default to `false`. Split-K applies to 33–40 decode rows on four fully NVLink-connected V100s (TP4), with input width 2048 and output width 3072 or 3200. Other batch sizes and PCIe systems keep the existing projection path.
 - With 49–64 target rows (16 requests with three drafts each), the native H12 paged reader and the GDN input projection now serve up to 64 rows instead of 48 ([#411](https://github.com/Leonccaa/ReVolta/pull/411), [#412](https://github.com/Leonccaa/ReVolta/pull/412)). `VLLM_SM70_NVFP4_RAW_GROUPED_M48_V154` is on by default and, for NVFP4 deployments that meet its admission conditions, applies from 41 to 64 rows ([#413](https://github.com/Leonccaa/ReVolta/pull/413)). AWQ is not affected by it.
 
+### Prefix-cache hashing in Rust (research)
+
+`REVOLTA_RESEARCH_PREFIX_HASH_RUST=1` (default `0`, experimental) computes the prefix-cache block hashes of plain-text requests in the optional `vllm._prefix_hash` extension instead of Python. It applies only with `--prefix-caching-hash-algo sha256` (the default). The hashes are byte-identical, so cache hits, KV events and the Host KV SSD page identity do not change. Requests with images, LoRA, a cache salt or prompt embeds, and token IDs that are not plain integers in the 32-bit range keep the Python hasher. Startup compares the extension with Python on fixed inputs. A missing extension or a failed comparison logs a warning and keeps Python hashing. The startup log states which hasher is active. The extension is built from `rust/prefix-hash` (see its README); a build without Rust omits it.
+
 ### Shutdown and diagnostics
 
 | Option | Type | Default | Since | Status | Effect and trade-offs |

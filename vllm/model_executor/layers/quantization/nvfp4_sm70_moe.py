@@ -1761,7 +1761,7 @@ class NvFp4SM70MoEMethod(FusedMoEMethodBase):
 
     @staticmethod
     def _eager_buffers(
-        layer: RoutedExperts, num_tokens: int, indexed_w13: bool
+        layer: RoutedExperts, num_tokens: int, indexed_w13: bool, fused_w13: bool
     ) -> dict[str, torch.Tensor]:
         device = layer.w13_tm_weight.device
         top_k = int(layer.sm70_nvfp4_top_k)
@@ -1786,8 +1786,12 @@ class NvFp4SM70MoEMethod(FusedMoEMethodBase):
                 if indexed_w13
                 else torch.empty(0, dtype=torch.int32, device=device)
             ),
+            # The fused-SwiGLU W13 routes write the intermediate directly.
             "gate_up": torch.empty(
-                slots, 2 * intermediate, dtype=torch.float16, device=device
+                0 if fused_w13 else slots,
+                2 * intermediate,
+                dtype=torch.float16,
+                device=device,
             ),
             "intermediate": torch.empty(
                 slots, intermediate, dtype=torch.float16, device=device
@@ -1825,11 +1829,15 @@ class NvFp4SM70MoEMethod(FusedMoEMethodBase):
         }
 
     def _get_buffers(
-        self, layer: RoutedExperts, num_tokens: int, indexed_w13: bool
+        self,
+        layer: RoutedExperts,
+        num_tokens: int,
+        indexed_w13: bool,
+        fused_w13: bool,
     ) -> dict[str, torch.Tensor]:
         if 0 < num_tokens <= _GRAPH_SAFE_MAX_TOKENS:
             return self._persistent_buffers(layer, num_tokens)
-        return self._eager_buffers(layer, num_tokens, indexed_w13)
+        return self._eager_buffers(layer, num_tokens, indexed_w13, fused_w13)
 
     @staticmethod
     def _apply_swiglu(
@@ -2041,7 +2049,7 @@ class NvFp4SM70MoEMethod(FusedMoEMethodBase):
         glm53_qpn_w13_q8 = _use_glm53_qpn_w13_q8(
             layer, x, topk_ids, fused_permute=glm53_fused_permute_q8
         )
-        buffers = self._get_buffers(layer, num_tokens, indexed_w13)
+        buffers = self._get_buffers(layer, num_tokens, indexed_w13, fused_indexed_w13)
         output = buffers["output"]
         direct_single_token = num_tokens == 1
         direct_qpn_m1 = _use_qwen38_qpn_m1_decode(layer, x, topk_ids)

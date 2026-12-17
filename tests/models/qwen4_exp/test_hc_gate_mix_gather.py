@@ -40,12 +40,22 @@ def _inputs(rows: int, hidden: int = HIDDEN_SIZE) -> tuple[torch.Tensor, ...]:
 
 
 class _Comm:
-    """Stands in for the peer-copy communicator: checks this rank's rows are
-    written before the gather, then fills the other ranks' rows."""
+    """Stands in for the peer-copy communicator: gathers in place
+    (``all_gather_filled``) or from a separate input (``all_gather``), filling
+    the other ranks' rows from ``peers``."""
 
-    def __init__(self, world: int, rank: int, peers: torch.Tensor) -> None:
+    def __init__(
+        self, world: int, rank: int, peers: torch.Tensor, in_place: bool = True
+    ) -> None:
         self.world, self.rank, self.peers = world, rank, peers
+        self.in_place = in_place
+        self.asked: list[int] = []
         self.calls = 0
+        self.gathered: list[torch.Tensor] = []
+
+    def fills_in_place(self, nbytes: int) -> bool:
+        self.asked.append(nbytes)
+        return self.in_place
 
     def all_gather_filled(self, out: torch.Tensor) -> None:
         self.calls += 1
@@ -53,6 +63,13 @@ class _Comm:
         for peer in range(self.world):
             if peer != self.rank:
                 out[peer * rows : (peer + 1) * rows] = self.peers[peer]
+
+    def all_gather(self, block: torch.Tensor, dim: int) -> torch.Tensor:
+        assert dim == 0
+        self.gathered.append(block)
+        parts = self.peers.clone()
+        parts[self.rank] = block
+        return parts.flatten(0, 1)
 
 
 def _group(world: int, rank: int, comm: object, emit_out_ops: bool = False):
@@ -95,10 +112,53 @@ def test_gate_mix_all_gather_matches_mix_then_gather(
 
     expected = peers.clone()
     expected[rank] = mine
-    assert comm.calls == 1
+    assert comm.asked == [world * rows * HIDDEN_SIZE * mine.element_size()]
+    assert comm.calls == 1 and not comm.gathered
     assert torch.equal(out, expected.view(world * rows, HIDDEN_SIZE))
     fake = hc._hc_gate_mix_all_gather_fake(x, gate, HC)
     assert fake.shape == out.shape and fake.dtype == out.dtype
+
+
+@kernels
+def test_gate_mix_all_gather_gathers_the_mix_where_in_place_does_not_pay(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    world, rank, rows = 4, 2, 5
+    x, gate = _inputs(rows)
+    mine = hc._hc_gate_mix(x, gate, HC)
+    peers = torch.randn(world, rows, HIDDEN_SIZE).to(mine.dtype).to(_device)
+    comm = _Comm(world, rank, peers, in_place=False)
+    monkeypatch.setattr(hc, "get_tp_group", lambda: _group(world, rank, comm))
+
+    out = hc._hc_gate_mix_all_gather(x, gate, HC)
+
+    assert comm.calls == 0 and len(comm.gathered) == 1
+    assert torch.equal(comm.gathered[0], mine)
+    expected = peers.clone()
+    expected[rank] = mine
+    assert torch.equal(out, expected.view(world * rows, HIDDEN_SIZE))
+
+
+@pytest.mark.parametrize(
+    ("host_staging", "pairwise", "expected"),
+    [(False, True, True), (True, True, False), (False, False, False)],
+)
+def test_fills_in_place_only_with_device_staging_and_pairwise(
+    host_staging: bool, pairwise: bool, expected: bool
+) -> None:
+    from vllm.distributed.device_communicators.peer_copy import (
+        PeerCopyCommunicator,
+    )
+
+    asked: list[int] = []
+
+    def _pairwise(nbytes: int) -> bool:
+        asked.append(nbytes)
+        return pairwise
+
+    comm = SimpleNamespace(host_staging=host_staging, _pairwise=_pairwise)
+    assert PeerCopyCommunicator.fills_in_place(comm, 1 << 20) is expected
+    assert asked in ([], [1 << 20])
 
 
 def test_in_place_gather_only_where_the_collective_runs_unsplit(

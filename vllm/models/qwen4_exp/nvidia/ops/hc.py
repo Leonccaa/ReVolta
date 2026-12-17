@@ -2,6 +2,8 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """NVIDIA HyperConnection kernels for Qwen4Exp."""
 
+from typing import Any
+
 import torch
 
 from vllm.distributed import get_tp_group
@@ -200,13 +202,18 @@ def _hc_gate_mix_all_gather(
     x: torch.Tensor, gate: torch.Tensor, hc_count: int
 ) -> torch.Tensor:
     """``sp_all_gather(_hc_gate_mix(x, gate, hc_count))`` for a TP group whose
-    communicator gathers in place (``all_gather_filled``): the mix is written
-    straight into this rank's rows of the result."""
+    communicator gathers in place (``all_gather_filled``): where it pays off
+    for this size (``fills_in_place``), the mix is written straight into this
+    rank's rows of the result; else it is gathered as a separate input."""
     group = get_tp_group()
+    comm: Any = group.device_communicator
     world, rank, rows = group.world_size, group.rank_in_group, x.shape[0]
-    out = x.new_empty(world * rows, x.shape[1] // hc_count)
+    hc_dim = x.shape[1] // hc_count
+    if not comm.fills_in_place(world * rows * hc_dim * x.element_size()):
+        return comm.all_gather(_hc_gate_mix(x, gate, hc_count), 0)
+    out = x.new_empty(world * rows, hc_dim)
     _hc_gate_mix_into(x, gate, hc_count, out[rank * rows : (rank + 1) * rows])
-    group.device_communicator.all_gather_filled(out)  # type: ignore[union-attr]
+    comm.all_gather_filled(out)
     return out
 
 

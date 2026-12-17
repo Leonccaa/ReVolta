@@ -982,6 +982,14 @@ class PeerCopyCommunicator(DeviceCommunicatorBase):
             return
         self._gather_rows(input_, out)
 
+    def fills_in_place(self, nbytes: int) -> bool:
+        """Whether a caller that can write its own row of an all-gather's
+        output (``nbytes`` in all) should, and gather with
+        ``all_gather_filled``: only with device staging and the pairwise
+        exchange, the one case measured to gain steadily over gathering a
+        separate input in a pipelined lane job."""
+        return not self.host_staging and self._pairwise(nbytes)
+
     @_collective()
     def all_gather_filled(self, out: torch.Tensor) -> None:
         """All-gather in place: ``out`` (contiguous) is viewed as one row per

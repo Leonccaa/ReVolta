@@ -926,6 +926,7 @@ class precompiled_wheel_utils:
                     exact_members.update(
                         {
                             "vllm/_C.abi3.so",
+                            "vllm/_prefix_hash.abi3.so",
                             "vllm/_C_stable_libtorch.abi3.so",
                             "vllm/_moe_C.abi3.so",
                             "vllm/_flashmla_C.abi3.so",

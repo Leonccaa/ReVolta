@@ -222,7 +222,7 @@ class PrefillLaneConfig:
     where the lane runs without CUDA graphs (smaller chunks run the plain
     model); with ``cuda_graphs`` the full tier runs every chunk in the view.
     Only for models with that view (``enable_hc_sp``). None takes the model
-    profile's value, else 4096, the main path's threshold."""
+    profile's value, else 4096 (HC_SP_MIN_TOKENS)."""
 
     cuda_graphs: bool | None = None
     """Capture the full-GPU tier's chunks as CUDA graphs, one per stretch between

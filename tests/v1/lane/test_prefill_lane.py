@@ -2944,7 +2944,6 @@ def test_lane_runner_takes_its_own_sp_view(monkeypatch, main_sp, has_hook, expec
         (True, False, 1632, 3264, [(3264, True), (1631, False)]),
         (True, False, 1632, 1632, [(1632, True), (1631, False)]),
         (True, True, 1632, 8192, [(8192, True)]),
-        (True, True, 4096, 8192, [(8192, True)]),
         (False, False, 4096, 8192, [(8192, False)]),
     ],
 )
@@ -3013,6 +3012,47 @@ def test_lane_warmup_chunks_select_sp_before_and_after_the_kv_cache(
         model_runner.HC_SP_MIN_TOKENS,
         skip_compiled=False,
         profile_hc_sp=kwargs["profile_hc_sp"] and kwargs["dummy_run"],
+    )
+
+
+@pytest.mark.parametrize(
+    "sp_min, tokens, sharded",
+    [
+        (1632, 1631, False),
+        (1632, 1632, True),
+        (1632, 3264, True),
+        (4096, 3264, False),
+        (4096, 4095, False),
+        (4096, 4096, True),
+    ],
+)
+def test_lane_chunk_takes_the_sp_view_from_the_lane_threshold(sp_min, tokens, sharded):
+    # A real lane chunk: pure prefill, no draft tokens, no graph dispatch.
+    import numpy as np
+
+    from vllm.config.compilation import CUDAGraphMode
+    from vllm.v1.worker.gpu import model_runner
+
+    runner = object.__new__(PrefillLaneRunner)
+    runner._hc_sp_enabled = True
+    runner.full_tier_mode = None
+    runner.vllm_config = SimpleNamespace(
+        prefill_lane_config=SimpleNamespace(hc_sp_min_tokens=sp_min)
+    )
+    batch = SimpleNamespace(
+        num_tokens=tokens, num_draft_tokens=0, is_prefilling_np=np.ones(1, bool)
+    )
+    assert (
+        bool(
+            model_runner._should_use_hc_sp(
+                batch,
+                CUDAGraphMode.NONE,
+                runner.hc_sp_min_tokens,
+                skip_compiled=False,
+                profile_hc_sp=False,
+            )
+        )
+        is sharded
     )
 
 

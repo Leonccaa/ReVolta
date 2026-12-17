@@ -116,8 +116,9 @@ def test_hc_sp_leaves_the_tp_sum_at_the_peer_boundary(monkeypatch, admitted):
     projected = torch.empty((324, 2048), dtype=torch.float16)
     local = projected[:81]
     injection = torch.empty((81, 4), dtype=torch.float16)
-    mix = Mock(return_value=(hidden, local, injection))
-    combine_and_mix = Mock(return_value=(hidden, local, injection))
+    # Under sequence parallelism the HC mixes return the block input gathered.
+    mix = Mock(return_value=(hidden, projected, injection))
+    combine_and_mix = Mock(return_value=(hidden, projected, injection))
     rs = Mock(return_value=local)
     layer = SimpleNamespace(
         attn_hyper_connection=SimpleNamespace(mix=mix, _sm70_hc_prefill_gathers=False),
@@ -134,7 +135,6 @@ def test_hc_sp_leaves_the_tp_sum_at_the_peer_boundary(monkeypatch, admitted):
     )
     monkeypatch.setattr(model, "get_tp_hc_prefill_peer", lambda: admitted or None)
     monkeypatch.setattr(model, "sp_reduce_scatter", rs)
-    monkeypatch.setattr(model, "sp_all_gather", lambda _: projected)
     _, block, _ = model.Qwen4ExpDecoderLayer.forward(
         layer,
         hidden,
@@ -149,6 +149,13 @@ def test_hc_sp_leaves_the_tp_sum_at_the_peer_boundary(monkeypatch, admitted):
     attn = combine_and_mix.call_args.args[1]
     assert layer.self_attn.call_args.kwargs["reduce_results"] is False
     assert layer._forward_mlp.call_args.kwargs["defer_tp_reduce"] is True
+    # The gathered block input, cut to the step's 323 rows.
+    for block_input in (
+        layer.self_attn.call_args.kwargs["hidden_states"],
+        layer._forward_mlp.call_args.args[0],
+    ):
+        assert block_input.shape[0] == 323
+        assert block_input.data_ptr() == projected.data_ptr()
     if admitted:
         rs.assert_not_called()
         assert attn.value is projected and block.value is projected

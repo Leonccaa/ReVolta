@@ -853,31 +853,33 @@ class Scheduler(SchedulerInterface):
             # Do not schedule any requests when paused.
             token_budget = 0
 
-        # Preserve decode capacity even if a running partial prefill precedes a
-        # resident in FCFS order. Replay after preemption counts as prefill too.
-        prefill_remaining = {
-            r.request_id: max(
-                0, max(r.num_prompt_tokens, r.num_tokens - 1) - r.num_computed_tokens
-            )
-            for r in self.running
-        }
-        resident_tokens = {
-            r.request_id: max(0, self._num_new_tokens_with_spec(r))
-            for r in self.running
-            if prefill_remaining[r.request_id] == 0
-            and r.num_output_tokens > 0
-            and self.current_step >= r.next_decode_eligible_step
-        }
-        resident_tokens = {rid: n for rid, n in resident_tokens.items() if n > 0}
         control_mixed_prefill = (
             self.mixed_prefill_enabled
-            and bool(resident_tokens)
             and self.scheduler_config.mixed_prefill_step_latency_ms > 0
             and self.scheduler_config.enable_chunked_prefill
             and not self.scheduler_config.disable_chunked_mm_input
             and self.parallel_config.pipeline_parallel_size == 1
             and not self.is_encoder_decoder
         )
+        prefill_remaining: dict[str, int] = {}
+        resident_tokens: dict[str, int] = {}
+        if control_mixed_prefill:
+            # Preserve decode capacity even if a running partial prefill precedes a
+            # resident in FCFS order. Replay after preemption counts as prefill too.
+            for r in self.running:
+                prefill_left = (
+                    max(r.num_prompt_tokens, r.num_tokens - 1) - r.num_computed_tokens
+                )
+                prefill_remaining[r.request_id] = max(0, prefill_left)
+                if (
+                    prefill_left <= 0
+                    and r.num_output_tokens > 0
+                    and self.current_step >= r.next_decode_eligible_step
+                ):
+                    tokens = self._num_new_tokens_with_spec(r)
+                    if tokens > 0:
+                        resident_tokens[r.request_id] = tokens
+            control_mixed_prefill = bool(resident_tokens)
 
         def limit_prefill(req_id: str, tokens: int) -> int:
             if not control_mixed_prefill or prefill_remaining.get(req_id, 0) <= 0:
@@ -1547,12 +1549,15 @@ class Scheduler(SchedulerInterface):
                             step_skipped_waiting.prepend_request(request)
                             continue
                     assert num_new_tokens > 0
-                    prefill_remaining[request.request_id] = max(
-                        0,
-                        max(request.num_prompt_tokens, request.num_tokens - 1)
-                        - num_computed_tokens,
-                    )
-                    num_new_tokens = limit_prefill(request.request_id, num_new_tokens)
+                    if control_mixed_prefill:
+                        prefill_remaining[request.request_id] = max(
+                            0,
+                            max(request.num_prompt_tokens, request.num_tokens - 1)
+                            - num_computed_tokens,
+                        )
+                        num_new_tokens = limit_prefill(
+                            request.request_id, num_new_tokens
+                        )
                     if num_new_tokens == 0:
                         self._store_retry(request, "budget", scheduled_timestamp)
                         break
@@ -1934,10 +1939,20 @@ class Scheduler(SchedulerInterface):
             num_spec_tokens_to_schedule = self.dynamic_sd_lookup[
                 len(num_scheduled_tokens)
             ]
-        if self._adaptive_mtp_depths and len(num_scheduled_tokens) == 1:
-            req_id = next(iter(num_scheduled_tokens))
-            depth = self._adaptive_mtp_depths.get(req_id)
-            if req_id in resident_tokens and depth is not None:
+        if (
+            self._adaptive_mtp_depths
+            and len(num_scheduled_tokens) == 1
+            and scheduled_running_reqs
+        ):
+            # Only a scheduled resident can use adaptive depth. Its computed
+            # count still excludes this step, so replay is easy to distinguish.
+            req = scheduled_running_reqs[0]
+            depth = self._adaptive_mtp_depths.get(req.request_id)
+            if (
+                depth is not None
+                and req.num_output_tokens > 0
+                and req.num_computed_tokens >= req.num_tokens - 1
+            ):
                 # The current target inputs already contain the previous proposal.
                 num_spec_tokens_to_schedule = min(
                     num_spec_tokens_to_schedule, depth.depth
@@ -3374,6 +3389,24 @@ class Scheduler(SchedulerInterface):
         # Append generated tokens and check for stop. Note that if
         # a request is still being prefilled, we expect the model runner
         # to return empty token ids for the request.
+        # Append a whole accepted run when no prefix can trigger check_stop.
+        # Use its live stop IDs, which can change after SamplingParams init.
+        n = len(new_token_ids)
+        if (
+            n > 1
+            and (params := request.sampling_params) is not None
+            and params.repetition_detection is None
+            and request.num_tokens + n < self.max_model_len
+            and request.num_output_tokens + n < request.max_tokens
+            and params.eos_token_id not in new_token_ids
+            and (
+                not params.stop_token_ids
+                or set(new_token_ids).isdisjoint(params.stop_token_ids)
+            )
+        ):
+            request.append_output_token_ids(new_token_ids)
+            return new_token_ids, False
+
         stopped = False
         for num_new, output_token_id in enumerate(new_token_ids, 1):
             request.append_output_token_ids(output_token_id)

@@ -3672,6 +3672,7 @@ def test_lane_main_coresident_sms(profile_name, expected, tp, reserve, mode):
     }
     if profile_name == "flash_next":
         lane["twin_pipeline"] = True
+        lane["hc_sp_min_tokens"] = 1632
     if profile_name == "qwen4":
         lane["peer_copy_staging_mib"] = 32
         # Graphs remove kernel launches, which the lane waits on over NVLink.
@@ -3695,6 +3696,17 @@ def test_lane_cuda_graphs_on_over_nvlink_unless_given(mode, given):
     lane = PrefillLaneConfig(cuda_graphs=given)
     lane.resolve(Qwen4_35BA3BProfile.prefill_lane_defaults(ctx))
     assert lane.cuda_graphs is (mode == "nvlink" if given is None else given)
+
+
+@pytest.mark.parametrize("given", [None, 4096])
+@pytest.mark.parametrize("profiled", [None, 1632])
+def test_lane_hc_sp_min_tokens_from_the_profile_unless_given(given, profiled):
+    from vllm.config.lane import PrefillLaneConfig
+
+    lane = PrefillLaneConfig(hc_sp_min_tokens=given)
+    lane.resolve({} if profiled is None else {"hc_sp_min_tokens": profiled})
+    expected = given or profiled or 4096
+    assert lane.hc_sp_min_tokens == expected
 
 
 @pytest.mark.parametrize("given", [None, False, True])

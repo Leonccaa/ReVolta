@@ -694,13 +694,14 @@ class PrefillLaneRunner(GPUModelRunner):
     @property
     def hc_sp_min_tokens(self) -> int | None:
         # The same threshold before and after the KV cache, whatever the
-        # main path captures. With graphs every full-tier chunk runs the
-        # sequence-parallel view, whose graphs they are.
+        # main path captures (prefill_lane_config.hc_sp_min_tokens). With
+        # graphs every full-tier chunk runs the sequence-parallel view, whose
+        # graphs they are.
         if not self._hc_sp_enabled:
             return None
         if self.full_tier_mode is not None:
             return MIN_LANE_CHUNK_TOKENS
-        return HC_SP_MIN_TOKENS
+        return self.vllm_config.prefill_lane_config.hc_sp_min_tokens
 
     def _prepare_forward_context(self, forward_context: ForwardContext) -> None:
         """Every lane forward is a prefill: the warm-ups, whose dummy batches
@@ -2585,7 +2586,8 @@ class PrefillLane:
     def _plan_restricted_graphs(
         self, selected: list[int] | None, sizes: Sequence[int]
     ) -> None:
-        # Match the eager view. Small restricted chunks use the plain model.
+        # From the main path's threshold; smaller restricted chunks run
+        # eager (in the view from the lane's hc_sp_min_tokens).
         self.restricted_graph_sizes = tuple(
             sorted(n for n in sizes if HC_SP_MIN_TOKENS <= n <= self.chunk_limit)
         )

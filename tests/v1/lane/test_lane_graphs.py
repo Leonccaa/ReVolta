@@ -203,7 +203,10 @@ def test_restricted_graph_has_a_distinct_key():
 def test_full_tier_forwards_take_the_sp_view_at_any_size():
     runner = object.__new__(PrefillLaneRunner)
     runner._hc_sp_enabled = True
-    assert runner.hc_sp_min_tokens == 4096
+    runner.vllm_config = SimpleNamespace(
+        prefill_lane_config=SimpleNamespace(hc_sp_min_tokens=1632)
+    )
+    assert runner.hc_sp_min_tokens == 1632
     runner.full_tier_mode = PW
     assert runner.hc_sp_min_tokens == MIN_LANE_CHUNK_TOKENS
     runner.full_tier_mode = NONE

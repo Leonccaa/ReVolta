@@ -458,17 +458,20 @@ void all_reduce_out(int64_t header, int64_t rank, double timeout_s,
 }
 
 // Row r of `out` (contiguous, world times the length of `input`) is the
-// input of rank r.
-void gather_rows(const Group& g, const torch::Tensor& input,
+// input of rank r. Without `input`, this rank's row of `out` already holds
+// it (all_gather_filled).
+void gather_rows(const Group& g, const torch::Tensor* input,
                  torch::Tensor out) {
   const int64_t world = g.world();
-  torch::Tensor flat = input.reshape({-1});
-  out = out.view({world, flat.numel()});
+  out = out.view({world, -1});
+  torch::Tensor flat =
+      input == nullptr ? out.select(0, g.rank) : input->reshape({-1});
+  const bool filled = input == nullptr;
   const int64_t itemsize = static_cast<int64_t>(flat.element_size());
   if (g.pairwise(out.numel() * itemsize)) {
     // Recursive doubling: in round d rank r trades the d rows it has with
     // rank r ^ d. A round carries up to world / 2 rows of a piece.
-    out.select(0, g.rank).copy_(flat);
+    if (!filled) out.select(0, g.rank).copy_(flat);
     for_pieces(g, flat.numel(), itemsize * world / 2,
                [&](int64_t lo, int64_t hi) {
                  for (int64_t distance = 1; distance < world; distance <<= 1) {
@@ -488,9 +491,11 @@ void gather_rows(const Group& g, const torch::Tensor& input,
         g, flat.numel(), static_cast<int64_t>(flat.element_size()),
         [&](int64_t lo, int64_t hi) {
           const int64_t offset = exchange(g, flat.narrow(0, lo, hi - lo));
-          out.select(0, g.rank)
-              .narrow(0, lo, hi - lo)
-              .copy_(flat.narrow(0, lo, hi - lo));
+          if (!filled) {
+            out.select(0, g.rank)
+                .narrow(0, lo, hi - lo)
+                .copy_(flat.narrow(0, lo, hi - lo));
+          }
           std::vector<std::pair<torch::Tensor, torch::Tensor>> copies;
           for (int64_t peer = 0; peer < world; ++peer) {
             if (peer == g.rank) continue;
@@ -526,7 +531,7 @@ torch::Tensor all_gather(int64_t header, int64_t rank, double timeout_s,
   stacked.insert(stacked.begin(), world);
   joined[dim] *= world;
   torch::Tensor out = at::empty(stacked, input.options());
-  gather_rows(g, input, out);
+  gather_rows(g, &input, out);
   return out.movedim(0, dim).reshape(joined);
 }
 
@@ -549,7 +554,31 @@ void all_gather_out(int64_t header, int64_t rank, double timeout_s,
                 side_streams};
   const CallTimer timer{g.stats()};
   check_out(input, out, g.world() * input.numel());
-  gather_rows(g, input, out);
+  gather_rows(g, &input, out);
+}
+
+// all_gather_out where this rank's row of `out` (contiguous, its length
+// divisible by the number of ranks) was written by the caller instead of
+// passed as an input: no input to copy in, and no input to alias `out`.
+void all_gather_filled(int64_t header, int64_t rank, double timeout_s,
+                       int64_t capacity, int64_t pairwise_min_bytes,
+                       int64_t concurrent_min_bytes,
+                       std::vector<torch::Tensor> staging,
+                       std::vector<int64_t> side_streams, torch::Tensor out) {
+  const Group g{reinterpret_cast<char*>(header),
+                rank,
+                timeout_s,
+                capacity,
+                0,
+                pairwise_min_bytes,
+                concurrent_min_bytes,
+                staging,
+                side_streams};
+  const CallTimer timer{g.stats()};
+  TORCH_CHECK(out.is_contiguous() && out.numel() % g.world() == 0,
+              "peer_copy: `out` must be contiguous and divisible into ",
+              g.world(), " rows");
+  gather_rows(g, nullptr, out);
 }
 
 // `input` and `output` are contiguous, of one dtype and length, divisible by
@@ -739,6 +768,11 @@ TORCH_LIBRARY_FRAGMENT(_C, m) {
       "Tensor[] staging, int[] side_streams, Tensor input, "
       "Tensor(a!) out) -> ()",
       &all_gather_out);
+  m.def(
+      "peer_copy_all_gather_filled(int header, int rank, float timeout_s, "
+      "int capacity, int pairwise_min_bytes, int concurrent_min_bytes, "
+      "Tensor[] staging, int[] side_streams, Tensor(a!) out) -> ()",
+      &all_gather_filled);
   m.def(
       "peer_copy_all_to_all(int header, int rank, float timeout_s, "
       "int capacity, int concurrent_min_bytes, Tensor[] staging, int[] "

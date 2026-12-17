@@ -631,25 +631,28 @@ class Qwen4ExpDecoderLayer(nn.Module):
                 **hc_kwargs,
             )
 
+        # Under sequence parallelism the block input comes back all-gathered:
+        # by the HC projection itself, or else asked of it here.
+        attn_mix_kwargs = (
+            {"hc_sp": True, "gather": not attn_hc._sm70_hc_prefill_gathers}
+            if hc_sp
+            else {}
+        )
         # Fuse a pending combine with this HC module's mix when possible.
         if prev_block_output is not None and prev_injection is not None:
             hidden_states, block_input, injection = attn_hc.combine_and_mix(
-                hidden_states, prev_block_output, prev_injection, **hc_kwargs
+                hidden_states, prev_block_output, prev_injection, **attn_mix_kwargs
             )
         else:
             hidden_states, block_input, injection = attn_hc.mix(
-                hidden_states, **hc_kwargs
+                hidden_states, **attn_mix_kwargs
             )
         if tap:
             # combine_and_mix returns the materialized multi-stream state of the
             # previous layer; reading it adds no work to the target path.
             assert aux_hidden_states is not None
             if self.aux_hidden_state_block_input:
-                local = (
-                    sp_shard(block_input)
-                    if hc_sp and attn_hc._sm70_hc_prefill_gathers
-                    else block_input
-                )
+                local = sp_shard(block_input) if hc_sp else block_input
                 local_copy = (
                     torch.ops.vllm.sm70_clone_after_hc_ag(local)
                     if peer_prefill and attn_hc._sm70_hc_prefill_gathers
@@ -660,8 +663,6 @@ class Qwen4ExpDecoderLayer(nn.Module):
                 aux_hidden_states.append(hc_stream_mean(hidden_states, self.hc_count))
 
         if hc_sp:
-            if not attn_hc._sm70_hc_prefill_gathers:
-                block_input = sp_all_gather(block_input)
             block_input = block_input[: positions.shape[-1]]
 
         if row_indices is not None:
@@ -725,11 +726,16 @@ class Qwen4ExpDecoderLayer(nn.Module):
         elif self._sm70_hc_ll_attn_partial or attn_partial:
             pending_attn = HCTensorParallelPartial(attn_out)
         hidden_states, block_input, injection = mlp_hc.combine_and_mix(
-            hidden_states, pending_attn, injection, **hc_kwargs
+            hidden_states,
+            pending_attn,
+            injection,
+            **(
+                {"hc_sp": True, "gather": not mlp_hc._sm70_hc_prefill_gathers}
+                if hc_sp
+                else {}
+            ),
         )
         if hc_sp:
-            if not mlp_hc._sm70_hc_prefill_gathers:
-                block_input = sp_all_gather(block_input)
             block_input = block_input[: positions.shape[-1]]
         if (
             peer_prefill

@@ -4,6 +4,7 @@
 
 import torch
 
+from vllm.distributed import get_tp_group
 from vllm.platforms import current_platform
 from vllm.triton_utils import tl, triton
 from vllm.utils.torch_utils import direct_register_custom_op
@@ -161,7 +162,11 @@ def _hc_gate_mix_kernel(
     tl.store(y_ptr + row * stride_y + offs_inner, acc, mask)
 
 
-def _hc_gate_mix(x: torch.Tensor, gate: torch.Tensor, hc_count: int) -> torch.Tensor:
+def _hc_gate_mix_into(
+    x: torch.Tensor, gate: torch.Tensor, hc_count: int, out: torch.Tensor
+) -> None:
+    """The gate mix of ``x`` written into ``out`` (N, DIM // hc_count), whose
+    rows may be strided."""
     N, DIM = gate.shape
     assert x.shape == gate.shape
     assert DIM % hc_count == 0
@@ -169,7 +174,7 @@ def _hc_gate_mix(x: torch.Tensor, gate: torch.Tensor, hc_count: int) -> torch.Te
     assert gate.stride(1) == 1
 
     HC_DIM = DIM // hc_count
-    out = x.new_empty(N, HC_DIM)
+    assert out.shape == (N, HC_DIM) and out.stride(1) == 1
     BLOCK_SIZE = 512
     _hc_gate_mix_kernel[(N, triton.cdiv(HC_DIM, BLOCK_SIZE))](
         x,
@@ -183,7 +188,38 @@ def _hc_gate_mix(x: torch.Tensor, gate: torch.Tensor, hc_count: int) -> torch.Te
         BLOCK_SIZE,
         launch_pdl=current_platform.is_arch_support_pdl(),
     )
+
+
+def _hc_gate_mix(x: torch.Tensor, gate: torch.Tensor, hc_count: int) -> torch.Tensor:
+    out = x.new_empty(x.shape[0], x.shape[1] // hc_count)
+    _hc_gate_mix_into(x, gate, hc_count, out)
     return out
+
+
+def _hc_gate_mix_all_gather(
+    x: torch.Tensor, gate: torch.Tensor, hc_count: int
+) -> torch.Tensor:
+    """``sp_all_gather(_hc_gate_mix(x, gate, hc_count))`` for a TP group whose
+    communicator gathers in place (``all_gather_filled``): the mix is written
+    straight into this rank's rows of the result."""
+    group = get_tp_group()
+    world, rank, rows = group.world_size, group.rank_in_group, x.shape[0]
+    out = x.new_empty(world * rows, x.shape[1] // hc_count)
+    _hc_gate_mix_into(x, gate, hc_count, out[rank * rows : (rank + 1) * rows])
+    group.device_communicator.all_gather_filled(out)  # type: ignore[union-attr]
+    return out
+
+
+def hc_gate_mix_gathers_in_place() -> bool:
+    """Whether ``hc_gate_mix_all_gather`` may be used: the TP communicator
+    gathers in place, and no graphs are split at the collectives (those see
+    only the out variants)."""
+    group = get_tp_group()
+    return (
+        group.world_size > 1
+        and not group.emit_out_ops
+        and hasattr(group.device_communicator, "all_gather_filled")
+    )
 
 
 @triton.jit
@@ -406,6 +442,14 @@ def _hc_gate_mix_fake(
     return x.new_empty((x.shape[0], x.shape[1] // hc_count))
 
 
+def _hc_gate_mix_all_gather_fake(
+    x: torch.Tensor, gate: torch.Tensor, hc_count: int
+) -> torch.Tensor:
+    del gate
+    world = get_tp_group().world_size
+    return x.new_empty((world * x.shape[0], x.shape[1] // hc_count))
+
+
 def _hc_combine_fake(
     residual: torch.Tensor,
     block_output: torch.Tensor,
@@ -444,6 +488,11 @@ direct_register_custom_op(
     fake_impl=_hc_gate_mix_fake,
 )
 direct_register_custom_op(
+    op_name="qwen4_exp_hc_gate_mix_all_gather",
+    op_func=_hc_gate_mix_all_gather,
+    fake_impl=_hc_gate_mix_all_gather_fake,
+)
+direct_register_custom_op(
     op_name="qwen4_exp_hc_combine",
     op_func=_hc_combine,
     fake_impl=_hc_combine_fake,
@@ -467,6 +516,12 @@ def hc_silu(x: torch.Tensor, hc_count: int) -> torch.Tensor:
 
 def hc_gate_mix(x: torch.Tensor, gate: torch.Tensor, hc_count: int) -> torch.Tensor:
     return torch.ops.vllm.qwen4_exp_hc_gate_mix(x, gate, hc_count)
+
+
+def hc_gate_mix_all_gather(
+    x: torch.Tensor, gate: torch.Tensor, hc_count: int
+) -> torch.Tensor:
+    return torch.ops.vllm.qwen4_exp_hc_gate_mix_all_gather(x, gate, hc_count)
 
 
 def hc_combine(
@@ -503,5 +558,7 @@ __all__ = [
     "hc_combine",
     "hc_combine_norm",
     "hc_gate_mix",
+    "hc_gate_mix_all_gather",
+    "hc_gate_mix_gathers_in_place",
     "hc_silu",
 ]

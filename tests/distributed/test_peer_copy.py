@@ -173,6 +173,13 @@ def _out_versions(comm: PeerCopyCommunicator, dtype: torch.dtype) -> None:
     for shape, dim in (((40, 6), 0), ((1, 40, 6), 1), ((40, 6), 1)):
         x = _payload(rank, shape, dtype).to(device)
         check(comm.all_gather_out, x, comm.all_gather(x, dim), dim)
+    # In place: this rank's rows are written first; the gather fills the rest
+    # and leaves them as they are.
+    x = _payload(rank, (40, 6), dtype).to(device)
+    out = torch.zeros((world * 40, 6), dtype=dtype, device=device)
+    out[rank * 40 : (rank + 1) * 40] = x
+    comm.all_gather_filled(out)
+    assert torch.equal(out, comm.all_gather(x, 0))
     for shape, dim in (
         ((world * 3, world * 5), 0),
         ((1, world * 3, 5), 1),
@@ -423,6 +430,7 @@ def test_refuses_graph_capture(monkeypatch: pytest.MonkeyPatch) -> None:
         lambda: PeerCopyCommunicator.all_to_all(group, x, x),
         lambda: PeerCopyCommunicator.all_reduce_out(group, x, x),
         lambda: PeerCopyCommunicator.all_gather_out(group, x, x, 0),
+        lambda: PeerCopyCommunicator.all_gather_filled(group, x),
         lambda: PeerCopyCommunicator.reduce_scatter_out(group, x, x, 0),
     ]
     for call in calls:

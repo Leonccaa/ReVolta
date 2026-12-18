@@ -735,6 +735,7 @@ class HostHistoryStore(_RunnerState):
     # the lane is enabled. A class default: close() also runs when __init__
     # fails.
     lane_view: HostHistoryRunnerView | None = None
+    _lane_twin: weakref.ReferenceType[HostHistoryRunnerView] | None = None
 
     def __init__(
         self,
@@ -1031,12 +1032,14 @@ class HostHistoryStore(_RunnerState):
 
     def close(self) -> None:
         """Called only after all workers' drain acknowledgements were collected."""
-        if self.lane_view is not None:
-            # The lane thread has exited: drop its views of the host pages
-            # before the mapping closes.
-            self.lane_view.layers.clear()
-            self.lane_view.host = self.lane_view.host_device = None
-            self.lane_view = None
+        # Each seat and its layers form a cycle. Drop both seats' exports
+        # before unregistering the host pages, even if GC has not run yet.
+        twin = self._lane_twin() if self._lane_twin is not None else None
+        for view in (self.lane_view, twin):
+            if view is not None:
+                view.layers.clear()
+                view.host = view.host_device = None
+        self.lane_view = self._lane_twin = None
         self.layers.clear()
         self.layer_index.clear()
         self.index_payloads.clear()
@@ -1401,9 +1404,12 @@ class HostHistoryRunnerView(_RunnerState):
         one stream, so they update that state as one runner would. Only this
         view switches jobs (``begin_job``, ``save_job``, ``restore_job``);
         call ``follow`` after each switch, before the twin runs."""
-        return HostHistoryRunnerView(
+        twin = HostHistoryRunnerView(
             store, self.shape.max_write_rows, job_state_of=self
         )
+        # Do not keep the second runner's buffers alive if the lane shuts down.
+        store._lane_twin = weakref.ref(twin)
+        return twin
 
     def follow(self, view: HostHistoryRunnerView) -> None:
         """Take ``view``'s current job (see ``twin``)."""

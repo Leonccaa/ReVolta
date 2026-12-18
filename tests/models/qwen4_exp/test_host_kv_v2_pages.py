@@ -13,6 +13,7 @@ import pytest
 import torch
 
 from vllm.models.qwen4_exp.nvidia.host_kv.history import (
+    HostHistoryRunnerView,
     HostHistoryShape,
     HostHistoryStore,
     HostKVResourceError,
@@ -113,6 +114,49 @@ def test_constructor_failure_closes_local_mapping_but_owner_unlinks(
             region.cleanup()
         owner.cleanup()
     assert not Path(owner.mmap_path).exists()
+
+
+@requires_cpu_history
+def test_close_releases_both_lane_views_before_unmapping():
+    shape = HostHistoryShape(
+        num_blocks=8,
+        kernel_blocks_per_block=1,
+        kernel_block_tokens=16,
+        num_layers=1,
+        kv_heads=1,
+        head_dim=256,
+        dtype=torch.int8,
+        layout_cache_dtype="int8",
+        hot_slots=56,
+        slots_per_block=7,
+        max_requests=1,
+        selection_width=4,
+        max_write_rows=4,
+        row_groups=2,
+        staged_writethrough=True,
+    )
+    layout = HostRegionLayout(uuid4().hex, 8, 1, shape.page_bytes, (32,))
+    owner = HostRegionOwner(layout)
+    try:
+        store = HostHistoryStore(
+            shape,
+            ["l"],
+            device="cpu",
+            region_layout=layout,
+            hot_views=[torch.zeros(shape.hot_shape(), dtype=shape.dtype)],
+        )
+        try:
+            assert store.region is not None
+            mapping = store.region.mmap_obj
+            store.lane_view = HostHistoryRunnerView(store, 4)
+            # Keep the twin alive so cyclic GC cannot mask a missed release.
+            twin = store.lane_view.twin(store)
+            assert twin.layers[0].host_view.data_ptr() == store.host.data_ptr()
+        finally:
+            store.close()
+        assert mapping is not None and mapping.closed
+    finally:
+        owner.cleanup()
 
 
 @requires_cpu_history

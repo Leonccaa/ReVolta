@@ -3120,6 +3120,7 @@ def test_engineargs_profile_receives_the_speculative_method(profile, monkeypatch
 
 
 def test_vllmconfig_profile_receives_the_speculative_method(profile, monkeypatch):
+    from vllm.config.lane import PrefillLaneConfig
     from vllm.revolta_profiles import RevoltaProfileContext
 
     calls: list[dict[str, Any]] = []
@@ -3133,6 +3134,7 @@ def test_vllmconfig_profile_receives_the_speculative_method(profile, monkeypatch
     schedule = [(1, 8, 3)]
     config = SimpleNamespace(
         model_config=model(),
+        prefill_lane_config=PrefillLaneConfig(),
         parallel_config=SimpleNamespace(
             tensor_parallel_size=4, enable_expert_parallel=False, enable_dbo=False
         ),
@@ -3678,6 +3680,63 @@ def test_lane_main_coresident_sms(profile_name, expected, tp, reserve, mode):
         # Graphs remove kernel launches, which the lane waits on over NVLink.
         lane["cuda_graphs"] = mode == "nvlink"
     assert profile[profile_name].prefill_lane_defaults(ctx) == lane
+
+
+@pytest.mark.parametrize(
+    "mode,dtype,options,expected",
+    [
+        ("pex_p2p", "int8", {}, (4896, 4896)),
+        ("pex_p2p", "float16", {}, (4992, 4992)),
+        ("pex_p2p", "nvfp4", {}, (8192, None)),
+        ("nvlink", "int8", {}, (8192, None)),
+        ("no_p2p", "int8", {}, (8192, None)),
+        ("pex_p2p", "int8", {"enabled": False}, (8192, None)),
+        ("pex_p2p", "int8", {"twin_pipeline": False}, (8192, None)),
+        ("pex_p2p", "int8", {"cuda_graphs": True}, (8192, None)),
+        ("pex_p2p", "int8", {"chunk_tokens": 3264}, (3264, None)),
+        ("pex_p2p", "int8", {"chunk_tokens_full": 8192}, (8192, 8192)),
+        (
+            "pex_p2p",
+            "float16",
+            {"chunk_tokens": 4160, "chunk_tokens_full": 4160},
+            (4160, 4160),
+        ),
+    ],
+)
+def test_flash_next_twin_chunks(monkeypatch, mode, dtype, options, expected):
+    from vllm.config.lane import PrefillLaneConfig
+    from vllm.revolta_profiles import RevoltaProfileContext
+    from vllm.v1.lane import prefill_lane_chunk_limits
+
+    cls = qwen38_flash_next()
+    monkeypatch.setattr(cls, "apply_env_defaults", Mock())
+    ctx = RevoltaProfileContext(True, True, mode, True, 4)
+    lane = PrefillLaneConfig(**options)
+    config = SimpleNamespace(
+        prefill_lane_config=lane,
+        cache_config=SimpleNamespace(cache_dtype=dtype, kv_cache_memory_bytes=None),
+        parallel_config=SimpleNamespace(
+            tensor_parallel_size=4, enable_expert_parallel=False, enable_dbo=False
+        ),
+        scheduler_config=SimpleNamespace(
+            max_num_batched_tokens=8192, mixed_prefill_step_latency_ms=0
+        ),
+        model_config=model(),
+        speculative_config=None,
+    )
+    given = lane.given_limits()
+    for _ in range(2):
+        lane.resolve(cls.prefill_lane_defaults(ctx))
+        cls.refine_resolved_config(config, ctx)
+        assert (lane.chunk_tokens, lane.chunk_tokens_full) == expected
+        assert lane.given_limits() == given
+        assert (lane.main_step_tokens, lane.min_prompt_tokens) == (1760, 3264)
+        assert lane.hc_sp_min_tokens == 1632
+        assert prefill_lane_chunk_limits(config) == (expected[0], expected[1] or 8192)
+    if not given:
+        config.scheduler_config.max_num_batched_tokens = 4096
+        lane.check_given_limits(lane.given_limits(), 4096)
+        assert prefill_lane_chunk_limits(config) == (4096, 4096)
 
 
 @pytest.mark.parametrize("mode", ["pex_p2p", "no_p2p", "nvlink"])

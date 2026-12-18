@@ -382,6 +382,14 @@ class PrefillLaneConfig:
             if (v := getattr(self, n)) is not None and not _profile_filled(self, n, v)
         }
 
+    def set_default_chunk_limits(self, tokens: int) -> None:
+        """Refine both tiers together, keeping any user-defined split."""
+        if {"chunk_tokens", "chunk_tokens_full"}.intersection(self.given_limits()):
+            return
+        self.chunk_tokens = self.chunk_tokens_full = tokens
+        # The engine handshake resolves the profile again.
+        self._profile_values.update(chunk_tokens=tokens, chunk_tokens_full=tokens)
+
     def check_given_limits(
         self, given: dict[str, int], max_num_batched_tokens: int
     ) -> None:

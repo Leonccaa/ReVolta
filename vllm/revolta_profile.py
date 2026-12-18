@@ -222,6 +222,23 @@ def frontend_interconnect_mode(
     device_ids: tuple[int, ...] = (),
 ) -> InterconnectMode:
     """Select frontend defaults from topology before worker P2P admission."""
+    return (
+        probe_frontend_interconnect(
+            tensor_parallel_size=tensor_parallel_size,
+            disable_custom_all_reduce=disable_custom_all_reduce,
+            device_ids=device_ids,
+        )
+        or "pex_p2p"
+    )
+
+
+def probe_frontend_interconnect(
+    *,
+    tensor_parallel_size: int,
+    disable_custom_all_reduce: bool = False,
+    device_ids: tuple[int, ...] = (),
+) -> InterconnectMode | None:
+    """Leave a failed topology probe distinct from the PCIe profile fallback."""
     if disable_custom_all_reduce:
         return "no_p2p"
     requested = os.environ.get("VLLM_SM70_INTERCONNECT", "auto").strip().lower()
@@ -248,7 +265,7 @@ def frontend_interconnect_mode(
                 str(error),
                 "no_p2p" if pcie_disabled else "PCIe (pex_p2p)",
             )
-            return "no_p2p" if pcie_disabled else "pex_p2p"
+            return "no_p2p" if pcie_disabled else None
         if decision.mode == "nvlink":
             return "nvlink"
         logger.warning_once(

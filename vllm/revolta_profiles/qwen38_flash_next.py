@@ -303,28 +303,7 @@ class Qwen38FlashNextProfile(RevoltaModelProfile):
     def refine_resolved_config(
         cls, vllm_config: "VllmConfig", ctx: RevoltaProfileContext
     ) -> None:
-        from vllm.v1.lane import twin_kv_off_reason
-
-        # Resolve after QSA has selected its KV dtype. On four PCIe V100s
-        # (TP4/DCP2, MTP5) these are three INT8 or six FP16 state blocks.
-        # Lower both tiers: the full tier sizes the shared buffers.
-        lane = vllm_config.prefill_lane_config
-        cache = vllm_config.cache_config
         parallel = vllm_config.parallel_config
-        if (
-            parallel.sm70_tp4_topology == "pex_p2p"
-            and lane.enabled
-            and lane.twin_pipeline
-            and lane.comm_backend == "peer_copy"
-            and not lane.main_reserved_sms
-            and not lane.cuda_graphs
-            and twin_kv_off_reason(vllm_config) is None
-        ):
-            # Unquantized "auto" uses the model's FP16 dtype.
-            size = {"int8": 4896, "float16": 4992, "auto": 4992}.get(cache.cache_dtype)
-            if size is not None:
-                lane.set_default_chunk_limits(size)
-
         cls.apply_env_defaults(
             vllm_config.model_config,
             parallel.tensor_parallel_size,
@@ -340,12 +319,37 @@ class Qwen38FlashNextProfile(RevoltaModelProfile):
     def apply_late_defaults(
         cls, vllm_config: "VllmConfig", topology_mode: "InterconnectMode | None"
     ) -> bool:
-        """The AWQ MTP4 wide verifier, once the KV connector is known."""
+        """Finalize the lane after PLE placement, then check the AWQ MTP4 verifier."""
         from vllm import revolta_profile
+        from vllm.model_executor.layers.ple_offload_layer import ple_offload_enabled
+        from vllm.v1.lane import twin_kv_off_reason
 
         model = vllm_config.model_config
         spec = vllm_config.speculative_config
         parallel = vllm_config.parallel_config
+        # Resolve after QSA has selected its KV dtype. On four PCIe V100s
+        # (TP4/DCP2, MTP5) these are three INT8 or six FP16 state blocks.
+        # Lower both tiers: the full tier sizes the shared buffers.
+        lane = vllm_config.prefill_lane_config
+        cache = vllm_config.cache_config
+        if (
+            parallel.sm70_tp4_pcie
+            and lane.enabled
+            and lane.twin_pipeline
+            and lane.comm_backend == "peer_copy"
+            and not lane.main_reserved_sms
+            and not lane.cuda_graphs
+            and twin_kv_off_reason(vllm_config) is None
+            and not (
+                getattr(model.hf_text_config, "ple_layer_ids", None)
+                and ple_offload_enabled(vllm_config)
+            )
+        ):
+            # Unquantized "auto" uses the model's FP16 dtype.
+            size = {"int8": 4896, "float16": 4992, "auto": 4992}.get(cache.cache_dtype)
+            if size is not None:
+                lane.set_default_chunk_limits(size)
+
         if (
             topology_mode != "pex_p2p"
             or spec is None

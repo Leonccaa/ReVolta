@@ -3136,7 +3136,6 @@ def test_vllmconfig_profile_receives_the_speculative_method(profile, monkeypatch
         model_config=model(),
         prefill_lane_config=PrefillLaneConfig(),
         parallel_config=SimpleNamespace(
-            sm70_tp4_topology="pex_p2p",
             tensor_parallel_size=4,
             enable_expert_parallel=False,
             enable_dbo=False,
@@ -3685,10 +3684,32 @@ def test_lane_main_coresident_sms(profile_name, expected, tp, reserve, mode):
     assert profile[profile_name].prefill_lane_defaults(ctx) == lane
 
 
+@pytest.mark.parametrize("success", [True, False])
+def test_lane_pcie_requires_a_successful_probe(monkeypatch, success):
+    from vllm import revolta_profile as profile
+    from vllm.config.parallel import ParallelConfig
+
+    parallel = object.__new__(ParallelConfig)
+    parallel.tensor_parallel_size = 4
+    parallel.disable_custom_all_reduce = False
+    monkeypatch.setenv("VLLM_SM70_INTERCONNECT", "auto")
+    monkeypatch.setenv("VLLM_SM70_PCIE_SWITCH_CUSTOM_AR", "auto")
+    monkeypatch.setattr(profile, "local_tp4_device_ids", lambda _: (0, 1, 2, 3))
+    probe = Mock(return_value=SimpleNamespace(mode="pex_p2p"))
+    if not success:
+        probe.side_effect = RuntimeError("ambiguous device order")
+    monkeypatch.setattr(profile, "_select_sm70_interconnect", probe)
+    assert parallel.sm70_tp4_topology == "pex_p2p"
+    assert parallel.sm70_tp4_pcie is success
+    probe.assert_called_once()
+
+
 @pytest.mark.parametrize(
     "mode,dtype,options,expected",
     [
         ("pex_p2p", "int8", {}, (4896, 4896)),
+        ("pex_p2p", "int8", {"ple": True}, (8192, None)),
+        ("pex_p2p", "float16", {"cascade": True}, (8192, None)),
         ("pex_p2p", "int8", {"topology": None}, (8192, None)),
         ("pex_p2p", "float16", {"topology": None}, (8192, None)),
         ("pex_p2p", "float16", {}, (4992, 4992)),
@@ -3727,6 +3748,8 @@ def test_flash_next_twin_chunks(monkeypatch, mode, dtype, options, expected):
     ctx = RevoltaProfileContext(True, True, mode, True, 4)
     options = options.copy()
     topology = options.pop("topology", mode)
+    offload = options.pop("ple", False)
+    cascade = options.pop("cascade", False)
     hot = options.pop("hot_mode", "lend")
     monkeypatch.setattr(
         envs, "VLLM_SM70_HOST_KV_HOT_MODE", options.pop("hot_override", "")
@@ -3747,7 +3770,7 @@ def test_flash_next_twin_chunks(monkeypatch, mode, dtype, options, expected):
             tensor_parallel_size=4,
             enable_expert_parallel=False,
             enable_dbo=False,
-            sm70_tp4_topology=topology,
+            sm70_tp4_pcie=topology == "pex_p2p",
         ),
         scheduler_config=SimpleNamespace(
             max_num_batched_tokens=8192, mixed_prefill_step_latency_ms=0
@@ -3757,10 +3780,14 @@ def test_flash_next_twin_chunks(monkeypatch, mode, dtype, options, expected):
     )
     if dtype == "auto":
         assert not resolve_qsa_auto_cache_dtype(config)
+    config.model_config.hf_text_config.ple_layer_ids = [2]
     given = lane.given_limits()
     for _ in range(2):
         lane.resolve(cls.prefill_lane_defaults(ctx))
         cls.refine_resolved_config(config, ctx)
+        monkeypatch.setattr(envs, "VLLM_PLE_CPU_OFFLOAD", offload)
+        config.kernel_config.ple_disk_cascade_active = cascade
+        cls.apply_late_defaults(config, topology)
         assert (lane.chunk_tokens, lane.chunk_tokens_full) == expected
         assert lane.given_limits() == given
         assert (lane.main_step_tokens, lane.min_prompt_tokens) == (1760, 3264)

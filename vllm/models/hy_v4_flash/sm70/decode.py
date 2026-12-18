@@ -25,6 +25,7 @@ def gather_decode_group(
     RATIO: tl.constexpr,
     DIM: tl.constexpr,
     RING: tl.constexpr,
+    WRITE_GROUP_POSITIONS: tl.constexpr,
 ):
     row = tl.program_id(0)
     length = tl.load(Lengths + row)
@@ -44,11 +45,12 @@ def gather_decode_group(
     )
     raw = tl.where(member[:, None] == RATIO - 1, current[None, :], saved)
     tl.store(Raw + (row * RATIO + member[:, None]) * DIM + d[None, :], raw)
-    for axis in tl.static_range(3):
-        first_position = tl.load(
-            base + first * ring_row_stride + DIM + axis, close, other=0
-        ).to(tl.int64)
-        tl.store(GroupPositions + axis * group_axis_stride + row, first_position)
+    if WRITE_GROUP_POSITIONS:
+        for axis in tl.static_range(3):
+            first_position = tl.load(
+                base + first * ring_row_stride + DIM + axis, close, other=0
+            ).to(tl.int64)
+            tl.store(GroupPositions + axis * group_axis_stride + row, first_position)
 
 
 @triton.jit

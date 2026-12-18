@@ -110,6 +110,8 @@ def test_attention_dispatch(monkeypatch, layer_idx, query_rows, route):
     monkeypatch.setattr(attention, "window_prefill", paths["flash"])
     monkeypatch.setattr(dsa_prefill, "sparse_prefill", paths["sparse"])
     monkeypatch.setattr(attention, "paged_attention_splitk", paths["splitk"])
+    rotate = Mock()
+    monkeypatch.setattr(attention.ops, "rotary_embedding", rotate)
     with patch.object(
         torch.Tensor, "is_cuda", new_callable=PropertyMock, return_value=True
     ):
@@ -120,6 +122,7 @@ def test_attention_dispatch(monkeypatch, layer_idx, query_rows, route):
     assert {name: path.call_count for name, path in paths.items()} == {
         name: int(name == route) for name in paths
     }
+    assert rotate.call_count == int(route == "splitk")
     layer._write_device_cache.assert_called_once()
 
 

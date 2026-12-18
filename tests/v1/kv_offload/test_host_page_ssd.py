@@ -546,10 +546,11 @@ def _shutdown_with(env, plan=None, deadline=None):
         host_history_pool=SimpleNamespace(host_pages=env.table),
     )
     Scheduler.shutdown(fake, deadline=deadline)
+    Scheduler.release_host_region(fake)
     return calls
 
 
-def test_scheduler_unlinks_only_after_every_io_owner_retired(tmp_path, envs, gate):
+def test_scheduler_shutdown_returns_after_every_io_owner_retired(tmp_path, envs, gate):
     env = envs(tmp_path / "ssd", write_delay_s=300)
     first = env.publish(1)
     env.publish(2)

@@ -4245,10 +4245,20 @@ class Scheduler(SchedulerInterface):
                     getattr(self.host_region, "mmap_path", "?"),
                 )
                 raise TimeoutError("Host KV SSD shutdown quarantined; retaining region")
-            else:
-                self.host_region.cleanup()
-            self.host_region = None
+        # EngineCore releases the region with release_host_region() once the
+        # workers have exited.
         self.host_kv_ssd = None
+
+    def release_host_region(self) -> None:
+        """Drop this process's mapping of the Host KV region.
+
+        The name was removed at startup, so the last process to release the
+        region frees all of its pages synchronously. Call this only after the
+        workers have exited, so that this work stays out of their shutdown.
+        """
+        if self.host_region is not None:
+            self.host_region.cleanup()
+            self.host_region = None
 
     ########################################################################
     # KV Connector Related Methods

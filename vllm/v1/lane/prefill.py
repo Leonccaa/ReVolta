@@ -2711,6 +2711,11 @@ class PrefillLane:
         if self.twin is not None:
             self.twin.stop()
             self.twin.scope.state.clear()
+            if (
+                self.twin_runner is not None
+                and self.twin_runner.host_history is not None
+            ):
+                self.twin_runner.host_history.close()
         self.twin = self.twin_runner = None
         self.pipeline_streams = None
         self._watchdog_stop.set()

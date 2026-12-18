@@ -77,6 +77,21 @@ def lane_unsupported_reason(vllm_config) -> str | None:
     return None
 
 
+def twin_kv_off_reason(vllm_config) -> str | None:
+    """KV restrictions shared by the model profile and the twin runner."""
+    if vllm_config.cache_config.kv_cache_memory_bytes:
+        return "a fixed KV cache size"
+    long_context = vllm_config.kernel_config.long_context_kv
+    if long_context.enabled:
+        if envs.VLLM_SM70_HOST_KV_COMPARE_REPLICAS:
+            return "host KV replica debug"
+        hot_mode = envs.VLLM_SM70_HOST_KV_HOT_MODE or long_context.host_hot_mode
+        if hot_mode == "shared":
+            # The twin's host KV view follows the lane view's own hot map.
+            return "the shared host KV hot map"
+    return None
+
+
 def lane_takes_multimodal(vllm_config) -> bool:
     """Whether prompts with images or video may take the lane. Not with
     DeepStack: the model keeps those features in one buffer that the main path

@@ -3687,6 +3687,13 @@ def test_lane_main_coresident_sms(profile_name, expected, tp, reserve, mode):
     [
         ("pex_p2p", "int8", {}, (4896, 4896)),
         ("pex_p2p", "float16", {}, (4992, 4992)),
+        ("pex_p2p", "auto", {}, (4992, 4992)),
+        ("pex_p2p", "int8", {"hot_mode": "shared"}, (8192, None)),
+        ("pex_p2p", "float16", {"hot_override": "shared"}, (8192, None)),
+        ("pex_p2p", "int8", {"replica_debug": True}, (8192, None)),
+        ("pex_p2p", "int8", {"kv_cache_memory_bytes": 2**30}, (8192, None)),
+        ("pex_p2p", "int8", {"main_reserved_sms": 2}, (8192, None)),
+        ("pex_p2p", "int8", {"comm_backend": "nccl"}, (8192, None)),
         ("pex_p2p", "nvfp4", {}, (8192, None)),
         ("nvlink", "int8", {}, (8192, None)),
         ("no_p2p", "int8", {}, (8192, None)),
@@ -3704,17 +3711,32 @@ def test_lane_main_coresident_sms(profile_name, expected, tp, reserve, mode):
     ],
 )
 def test_flash_next_twin_chunks(monkeypatch, mode, dtype, options, expected):
+    import vllm.envs as envs
     from vllm.config.lane import PrefillLaneConfig
+    from vllm.models.qwen4_exp.common.kv_policy import resolve_qsa_auto_cache_dtype
     from vllm.revolta_profiles import RevoltaProfileContext
     from vllm.v1.lane import prefill_lane_chunk_limits
 
     cls = qwen38_flash_next()
     monkeypatch.setattr(cls, "apply_env_defaults", Mock())
     ctx = RevoltaProfileContext(True, True, mode, True, 4)
+    options = options.copy()
+    hot = options.pop("hot_mode", "lend")
+    monkeypatch.setattr(
+        envs, "VLLM_SM70_HOST_KV_HOT_MODE", options.pop("hot_override", "")
+    )
+    monkeypatch.setattr(
+        envs, "VLLM_SM70_HOST_KV_COMPARE_REPLICAS", options.pop("replica_debug", False)
+    )
+    fixed = options.pop("kv_cache_memory_bytes", None)
     lane = PrefillLaneConfig(**options)
     config = SimpleNamespace(
         prefill_lane_config=lane,
-        cache_config=SimpleNamespace(cache_dtype=dtype, kv_cache_memory_bytes=None),
+        cache_config=SimpleNamespace(cache_dtype=dtype, kv_cache_memory_bytes=fixed),
+        kernel_config=SimpleNamespace(
+            long_context_kv=SimpleNamespace(enabled=True, host_hot_mode=hot),
+            qsa_auto_e4m3=False,
+        ),
         parallel_config=SimpleNamespace(
             tensor_parallel_size=4, enable_expert_parallel=False, enable_dbo=False
         ),
@@ -3724,6 +3746,8 @@ def test_flash_next_twin_chunks(monkeypatch, mode, dtype, options, expected):
         model_config=model(),
         speculative_config=None,
     )
+    if dtype == "auto":
+        assert not resolve_qsa_auto_cache_dtype(config)
     given = lane.given_limits()
     for _ in range(2):
         lane.resolve(cls.prefill_lane_defaults(ctx))

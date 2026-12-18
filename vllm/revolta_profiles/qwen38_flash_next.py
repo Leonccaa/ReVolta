@@ -303,6 +303,8 @@ class Qwen38FlashNextProfile(RevoltaModelProfile):
     def refine_resolved_config(
         cls, vllm_config: "VllmConfig", ctx: RevoltaProfileContext
     ) -> None:
+        from vllm.v1.lane import twin_kv_off_reason
+
         # Resolve after QSA has selected its KV dtype. On four PCIe V100s
         # (TP4/DCP2, MTP5) these are three INT8 or six FP16 state blocks.
         # Lower both tiers: the full tier sizes the shared buffers.
@@ -315,9 +317,10 @@ class Qwen38FlashNextProfile(RevoltaModelProfile):
             and lane.comm_backend == "peer_copy"
             and not lane.main_reserved_sms
             and not lane.cuda_graphs
-            and not cache.kv_cache_memory_bytes
+            and twin_kv_off_reason(vllm_config) is None
         ):
-            size = {"int8": 4896, "float16": 4992}.get(cache.cache_dtype)
+            # Unquantized "auto" uses the model's FP16 dtype.
+            size = {"int8": 4896, "float16": 4992, "auto": 4992}.get(cache.cache_dtype)
             if size is not None:
                 lane.set_default_chunk_limits(size)
 

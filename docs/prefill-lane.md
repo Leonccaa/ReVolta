@@ -70,7 +70,7 @@ Long prompts that stay on the main path: prompts with images or video the lane d
 
 ### Choosing a chunk size
 
-On four PCIe V100s with peer access, Flash-Next defaults to **4896 tokens on both tiers with INT8 KV** and **4992 with FP16 KV** when configured for the eager twin pipeline. The profile uses the resolved KV dtype, including the automatic choice. These limits leave the main step, lane threshold and global token budget unchanged.
+On four PCIe V100s with peer access, Flash-Next defaults to **4896 tokens on both tiers with INT8 KV** and **4992 with FP16 KV** when configured for the eager twin pipeline with peer-copy communication and automatic KV sizing. A shared Host KV hot map disables the twin pipeline and retains the single-runner limits. With automatic KV dtype selection the limits follow the chosen format, including FP16 when automatic quantization is off. These limits leave the main step, lane threshold and global token budget unchanged.
 
 Setting either chunk limit overrides this pair. Unset fields then keep the original defaults of 8192 on the restricted tier and `--max-num-batched-tokens` on the full tier. To adjust memory use, set both. The lane sizes shared buffers for the larger limit and warms up each tier at its configured limit. With 1632-token state blocks, use these settings for three blocks per forward.
 

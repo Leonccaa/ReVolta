@@ -972,6 +972,7 @@ if TYPE_CHECKING:
     VLLM_CUSTOM_SCOPES_FOR_PROFILING: bool = False
     VLLM_NVTX_SCOPES_FOR_PROFILING: bool = False
     VLLM_KV_EVENTS_USE_INT_BLOCK_HASHES: bool = True
+    REVOLTA_RESEARCH_PREFIX_HASH_RUST: bool = False
     VLLM_OBJECT_STORAGE_SHM_BUFFER_NAME: str = "VLLM_OBJECT_STORAGE_SHM_BUFFER"
     VLLM_DEEPEP_BUFFER_SIZE_MB: int = 1024
     VLLM_DEEPEP_HIGH_THROUGHPUT_FORCE_INTRA_NODE: bool = False
@@ -15768,6 +15769,24 @@ environment_variables: dict[str, Callable[[], Any]] = {
         acceleration_paths=(),
         user_visible=True,
     ),
+    # Research A/B switch: compute plain-text sha256 prefix-cache block hashes
+    # in the optional vllm._prefix_hash Rust extension.
+    "REVOLTA_RESEARCH_PREFIX_HASH_RUST": env_var(
+        lambda: bool(int(os.getenv("REVOLTA_RESEARCH_PREFIX_HASH_RUST", "0"))),
+        description=(
+            "Compute prefix-cache block hashes of plain-text requests with the "
+            "sha256 algorithm in the optional vllm._prefix_hash Rust extension. "
+            "Hashes are byte-identical; requests with multimodal inputs, LoRA, "
+            "cache salt or prompt embeds, other algorithms, and a missing or "
+            "failing extension keep the Python hasher."
+        ),
+        category="experimental",
+        declared_default="False",
+        effective_default="False",
+        automatic_conditions=(),
+        acceleration_paths=(),
+        user_visible=True,
+    ),
     # Name of the shared memory buffer used for object storage.
     # Only effective when mm_config.mm_processor_cache_type == "shm".
     # Automatically generates a unique UUID-based name per process tree
@@ -19562,6 +19581,8 @@ def compile_factors(speculative_config: Any = None) -> dict[str, object]:
         "VLLM_SM70_HMX8_CE_MIN_BYTES",
         # Scheduler/KV planning only; never changes compiled code.
         "VLLM_SM70_HOST_KV_STATIC_HOT_POOL",
+        # Engine-core prefix hashing backend; identical hashes, no graph change.
+        "REVOLTA_RESEARCH_PREFIX_HASH_RUST",
         # Runtime branches inside opaque QSA ops; no traced graph change.
         "VLLM_SM70_DCP2_P2P",
         "VLLM_SM70_HOST_DECODE_FAST",

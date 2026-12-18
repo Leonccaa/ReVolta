@@ -52,6 +52,7 @@ def build_gguf() -> bool:
 
 
 PRECOMPILED_RUST_FRONTEND_PATH = ROOT_DIR / "vllm" / "vllm-rs"
+PRECOMPILED_PREFIX_HASH_PATH = ROOT_DIR / "vllm" / "_prefix_hash.abi3.so"
 FLASH_ATTN_V100_ROOT = ROOT_DIR / "flash-attention-v100"
 FLASH_ATTN_V100_PACKAGE = FLASH_ATTN_V100_ROOT / "flash_attn_v100"
 FLASH_QLA_SM70_ROOT = (
@@ -925,6 +926,7 @@ class precompiled_wheel_utils:
                     exact_members.update(
                         {
                             "vllm/_C.abi3.so",
+                            "vllm/_prefix_hash.abi3.so",
                             "vllm/_C_stable_libtorch.abi3.so",
                             "vllm/_moe_C.abi3.so",
                             "vllm/_flashmla_C.abi3.so",
@@ -1585,6 +1587,23 @@ rust_extensions = (
         ),
     ]
 )
+# Optional prefix-cache hash extension. A copy pre-built in the Docker rust
+# stage is shipped as-is; otherwise build it with the other Rust targets.
+# Without it, REVOLTA_RESEARCH_PREFIX_HASH_RUST falls back to Python hashing.
+if not _no_device() and PRECOMPILED_PREFIX_HASH_PATH.exists():
+    vllm_files = package_data.setdefault("vllm", [])
+    if PRECOMPILED_PREFIX_HASH_PATH.name not in vllm_files:
+        vllm_files.append(PRECOMPILED_PREFIX_HASH_PATH.name)
+elif not _no_device():
+    rust_extensions.append(
+        RustExtension(
+            target="vllm._prefix_hash",
+            path="rust/prefix-hash/Cargo.toml",
+            args=["--locked"],
+            binding=Binding.PyO3,
+            optional=True,
+        )
+    )
 
 
 class EncoderDistribution(Distribution):

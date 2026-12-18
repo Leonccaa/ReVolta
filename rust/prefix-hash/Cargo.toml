@@ -1,0 +1,28 @@
+# Standalone PyO3 module `vllm._prefix_hash`: plain-text SHA-256 prefix-cache
+# block hashes. Kept out of the `rust/` workspace so its lock file and the
+# vllm-rs build stay independent; see README.md.
+[package]
+name = "vllm-prefix-hash"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+publish = false
+
+[lib]
+name = "_prefix_hash"
+crate-type = ["cdylib"]
+
+[features]
+default = ["python"]
+# Disable to run the pure-Rust tests without a Python library to link.
+python = ["dep:pyo3"]
+
+[dependencies]
+pyo3 = { version = "=0.28.3", optional = true, features = ["extension-module", "abi3-py310"] }
+sha2 = "0.10.9"
+
+[profile.release]
+codegen-units = 1
+lto = "thin"
+
+[workspace]

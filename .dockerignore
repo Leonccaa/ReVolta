@@ -49,6 +49,7 @@ share/python-wheels/
 *.egg
 MANIFEST
 rust/target/
+rust/prefix-hash/target/
 
 # Local verification environments and hook caches.
 /.cache

@@ -278,7 +278,14 @@ def probe_frontend_interconnect(
             # Workers make the same choice and only ever narrow pex_p2p to
             # no_p2p, so this one is final.
             return "no_p2p"
-    return "pex_p2p"
+        if (
+            decision.mode == "pex_p2p"
+            and envs.VLLM_SM70_PCIE_SWITCH_CUSTOM_AR == "auto"
+        ):
+            return "pex_p2p"
+    # An explicit PEX override selects the communication policy but skips
+    # the switch probe. Keep the lane at its standard size in that case.
+    return None
 
 
 def local_tp4_device_ids(parallel: "ParallelConfig") -> tuple[int, ...]:

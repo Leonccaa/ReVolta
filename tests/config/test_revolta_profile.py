@@ -3120,7 +3120,6 @@ def test_engineargs_profile_receives_the_speculative_method(profile, monkeypatch
 
 
 def test_vllmconfig_profile_receives_the_speculative_method(profile, monkeypatch):
-    from vllm.config.lane import PrefillLaneConfig
     from vllm.revolta_profiles import RevoltaProfileContext
 
     calls: list[dict[str, Any]] = []
@@ -3134,11 +3133,8 @@ def test_vllmconfig_profile_receives_the_speculative_method(profile, monkeypatch
     schedule = [(1, 8, 3)]
     config = SimpleNamespace(
         model_config=model(),
-        prefill_lane_config=PrefillLaneConfig(),
         parallel_config=SimpleNamespace(
-            tensor_parallel_size=4,
-            enable_expert_parallel=False,
-            enable_dbo=False,
+            tensor_parallel_size=4, enable_expert_parallel=False, enable_dbo=False
         ),
         speculative_config=SimpleNamespace(
             method="mtp",
@@ -3684,24 +3680,34 @@ def test_lane_main_coresident_sms(profile_name, expected, tp, reserve, mode):
     assert profile[profile_name].prefill_lane_defaults(ctx) == lane
 
 
-@pytest.mark.parametrize("success", [True, False])
-def test_lane_pcie_requires_a_successful_probe(monkeypatch, success):
+@pytest.mark.parametrize(
+    "policy,switch,fail,confirmed",
+    [
+        ("auto", "auto", False, True),
+        ("auto", "auto", True, False),
+        ("pex", "auto", False, False),
+        ("auto", "1", False, False),
+    ],
+)
+def test_lane_pcie_requires_a_successful_probe(
+    monkeypatch, policy, switch, fail, confirmed
+):
     from vllm import revolta_profile as profile
     from vllm.config.parallel import ParallelConfig
 
     parallel = object.__new__(ParallelConfig)
     parallel.tensor_parallel_size = 4
     parallel.disable_custom_all_reduce = False
-    monkeypatch.setenv("VLLM_SM70_INTERCONNECT", "auto")
-    monkeypatch.setenv("VLLM_SM70_PCIE_SWITCH_CUSTOM_AR", "auto")
+    monkeypatch.setenv("VLLM_SM70_INTERCONNECT", policy)
+    monkeypatch.setattr(profile.envs, "VLLM_SM70_PCIE_SWITCH_CUSTOM_AR", switch)
     monkeypatch.setattr(profile, "local_tp4_device_ids", lambda _: (0, 1, 2, 3))
     probe = Mock(return_value=SimpleNamespace(mode="pex_p2p"))
-    if not success:
+    if fail:
         probe.side_effect = RuntimeError("ambiguous device order")
     monkeypatch.setattr(profile, "_select_sm70_interconnect", probe)
     assert parallel.sm70_tp4_topology == "pex_p2p"
-    assert parallel.sm70_tp4_pcie is success
-    probe.assert_called_once()
+    assert parallel.sm70_tp4_pcie is confirmed
+    assert probe.call_count == int(policy == "auto")
 
 
 @pytest.mark.parametrize(
@@ -3719,7 +3725,12 @@ def test_lane_pcie_requires_a_successful_probe(monkeypatch, success):
         ("pex_p2p", "int8", {"replica_debug": True}, (8192, None)),
         ("pex_p2p", "int8", {"kv_cache_memory_bytes": 2**30}, (8192, None)),
         ("pex_p2p", "int8", {"main_reserved_sms": 2}, (8192, None)),
-        ("pex_p2p", "int8", {"comm_backend": "nccl"}, (8192, None)),
+        (
+            "pex_p2p",
+            "int8",
+            {"comm_backend": "nccl", "main_reserved_sms": 0},
+            (8192, None),
+        ),
         ("pex_p2p", "nvfp4", {}, (8192, None)),
         ("nvlink", "int8", {}, (8192, None)),
         ("no_p2p", "int8", {}, (8192, None)),

@@ -3555,6 +3555,103 @@ def test_qwen4_35b_mtp_prefill_graph_sizes_through_the_engine_config(
         assert wanted <= set(rounded.cudagraph_capture_sizes)
 
 
+@pytest.mark.skip_global_cleanup
+@pytest.mark.parametrize(
+    ("options", "expected", "chunks"),
+    [
+        ({}, True, (7504, 7504)),
+        (
+            {"chunk_tokens": 7504, "chunk_tokens_full": 7504, "twin_pipeline": True},
+            True,
+            (7504, 7504),
+        ),
+        ({"weights": "fp8"}, False, (8192, 8192)),
+        ({"dtype": "nvfp4"}, False, (8192, 8192)),
+        ({"main_reserved_sms": 2}, False, (8192, 8192)),
+        ({"fixed": 2**30}, False, (8192, 8192)),
+        ({"dcp": 2}, False, (8192, 8192)),
+        ({"topology": "nvlink"}, False, (8192, 8192)),
+        ({"async": False}, False, (8192, 8192)),
+        ({"twin_pipeline": False}, False, (8192, 8192)),
+        ({"twin_pipeline": True}, True, (7504, 7504)),
+        ({"chunk_tokens": 5360}, True, (5360, 8192)),
+        ({"chunk_tokens_full": 8192}, True, (8192, 8192)),
+        ({"sm_tiers": [40]}, False, (8192, 8192)),
+        ({"cuda_graphs": True}, False, (8192, 8192)),
+        ({"comm_backend": "nccl"}, False, (8192, 8192)),
+        ({"pcie": False}, False, (8192, 8192)),
+        ({"dtype": "float16"}, False, (8192, 8192)),
+        ({"drafts": 4}, False, (8192, 8192)),
+    ],
+)
+def test_qwen4_35b_pcie_twin_defaults(
+    profile, monkeypatch, tmp_path, sm70_serving_resolution, options, expected, chunks
+):
+    from vllm.config.parallel import ParallelConfig
+    from vllm.platforms import current_platform
+    from vllm.v1.lane import prefill_lane_chunk_limits
+
+    opts = options.copy()
+    confirmed = opts.pop("pcie", True)
+    topology = opts.pop("topology", "pex_p2p")
+    monkeypatch.setattr(ParallelConfig, "_sm70_tp4_selection", (topology, confirmed))
+    monkeypatch.setattr(current_platform, "use_custom_allreduce", lambda: True)
+    monkeypatch.setattr(current_platform, "device_count", lambda: 4)
+    monkeypatch.setattr(
+        current_platform,
+        "is_device_capability",
+        lambda capability, device_id=0: capability == (7, 0),
+    )
+    dtype = opts.pop("dtype", "int8")
+    drafts = opts.pop("drafts", 3)
+    weights = opts.pop("weights", "modelopt_fp4")
+    fixed = opts.pop("fixed", None)
+    args, context = hybrid_serving_args(
+        profile,
+        monkeypatch,
+        tmp_path,
+        "mtp",
+        [
+            "--kv-cache-dtype",
+            dtype,
+            "--max-num-seqs",
+            "8",
+            "--max-num-batched-tokens",
+            "8192",
+            "--enable-prefix-caching",
+            "--decode-context-parallel-size",
+            str(opts.pop("dcp", 1)),
+            "--async-scheduling"
+            if opts.pop("async", True)
+            else "--no-async-scheduling",
+        ]
+        + (["--kv-cache-memory-bytes", str(fixed)] if fixed else [])
+        + (["--prefill-lane-config", json.dumps(opts)] if opts else []),
+        {
+            "num_speculative_tokens": drafts,
+            "num_speculative_tokens_per_batch_size": [[1, 1, 3], [2, 4, 2], [5, 8, 1]],
+        },
+    )
+    target = args.create_model_config()
+    target.model_arch_config.architectures = ["Qwen4MoeForConditionalGeneration"]
+    target.quantization = weights
+    target.hf_config.quantization_config = (
+        {"quant_method": "modelopt", "quant_algo": "NVFP4", "group_size": 16}
+        if weights == "modelopt_fp4"
+        else {"quant_method": "fp8", "activation_scheme": "dynamic"}
+    )
+    target.hf_text_config.update(dict(Qwen4_35BA3BProfile.GDN_SHAPE))
+    cfg = args.create_engine_config(usage_context=context)
+    lane = cfg.prefill_lane_config
+    assert lane.enabled
+    assert lane.twin_pipeline is expected
+    assert prefill_lane_chunk_limits(cfg) == chunks
+    assert (lane.main_step_tokens, lane.min_prompt_tokens) == (1200, 2144)
+    assert lane.given_limits() == {
+        k: v for k, v in opts.items() if k.startswith("chunk_tokens")
+    }
+
+
 def test_qwen4_35b_admits_tp1_with_the_tp4_defaults():
     nvfp4 = _qwen4_35b("modelopt_fp4")
     assert Qwen4_35BA3BProfile.admits_parallel(1, 1)

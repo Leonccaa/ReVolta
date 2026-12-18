@@ -260,6 +260,47 @@ class Qwen4_35BA3BProfile(RevoltaModelProfile):
         }
 
     @classmethod
+    def apply_late_defaults(
+        cls, vllm_config: "VllmConfig", topology_mode: "InterconnectMode | None"
+    ) -> bool:
+        """Set the PCIe lane defaults once KV precision and scheduling are known."""
+        from vllm import revolta_profile
+
+        lane = vllm_config.prefill_lane_config
+        parallel = vllm_config.parallel_config
+        cache = vllm_config.cache_config
+        spec = vllm_config.speculative_config
+        if (
+            parallel.sm70_tp4_pcie
+            and parallel.decode_context_parallel_size == 1
+            and lane.enabled
+            and lane.comm_backend == "peer_copy"
+            and not lane.main_reserved_sms
+            and not lane.cuda_graphs
+            and lane.sm_tiers == [48]
+            and spec is not None
+            and spec.method == "mtp"
+            and spec.num_speculative_tokens == 3
+            and spec.num_speculative_tokens_per_batch_size is not None
+            and vllm_config.scheduler_config.async_scheduling
+            and cache.cache_dtype == "int8"
+            and not cache.kv_cache_memory_bytes
+            and not vllm_config.kernel_config.long_context_kv.enabled
+            and revolta_profile.has_nvfp4_weights(vllm_config.model_config)
+        ):
+            # Two concurrent 64K prompts reached first text 7.25 and 2.58 s
+            # sooner, at a cost of 10% of background decode frames per second.
+            if revolta_profile._profile_filled(
+                lane, "twin_pipeline", lane.twin_pipeline
+            ):
+                lane.twin_pipeline = True
+                lane._profile_values["twin_pipeline"] = True
+            if lane.twin_pipeline:
+                lane.set_default_chunk_limits(7 * 1072)
+        # This hook's return value selects the Flash-Next wide verifier.
+        return False
+
+    @classmethod
     def admits_parallel(
         cls, tensor_parallel_size: int, decode_context_parallel_size: int
     ) -> bool:

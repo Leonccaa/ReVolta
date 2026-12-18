@@ -310,8 +310,9 @@ class Qwen38FlashNextProfile(RevoltaModelProfile):
         # Lower both tiers: the full tier sizes the shared buffers.
         lane = vllm_config.prefill_lane_config
         cache = vllm_config.cache_config
+        parallel = vllm_config.parallel_config
         if (
-            ctx.interconnect_mode == "pex_p2p"
+            parallel.sm70_tp4_topology == "pex_p2p"
             and lane.enabled
             and lane.twin_pipeline
             and lane.comm_backend == "peer_copy"
@@ -324,7 +325,6 @@ class Qwen38FlashNextProfile(RevoltaModelProfile):
             if size is not None:
                 lane.set_default_chunk_limits(size)
 
-        parallel = vllm_config.parallel_config
         cls.apply_env_defaults(
             vllm_config.model_config,
             parallel.tensor_parallel_size,

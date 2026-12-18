@@ -3136,7 +3136,10 @@ def test_vllmconfig_profile_receives_the_speculative_method(profile, monkeypatch
         model_config=model(),
         prefill_lane_config=PrefillLaneConfig(),
         parallel_config=SimpleNamespace(
-            tensor_parallel_size=4, enable_expert_parallel=False, enable_dbo=False
+            sm70_tp4_topology="pex_p2p",
+            tensor_parallel_size=4,
+            enable_expert_parallel=False,
+            enable_dbo=False,
         ),
         speculative_config=SimpleNamespace(
             method="mtp",
@@ -3686,6 +3689,8 @@ def test_lane_main_coresident_sms(profile_name, expected, tp, reserve, mode):
     "mode,dtype,options,expected",
     [
         ("pex_p2p", "int8", {}, (4896, 4896)),
+        ("pex_p2p", "int8", {"topology": None}, (8192, None)),
+        ("pex_p2p", "float16", {"topology": None}, (8192, None)),
         ("pex_p2p", "float16", {}, (4992, 4992)),
         ("pex_p2p", "auto", {}, (4992, 4992)),
         ("pex_p2p", "int8", {"hot_mode": "shared"}, (8192, None)),
@@ -3721,6 +3726,7 @@ def test_flash_next_twin_chunks(monkeypatch, mode, dtype, options, expected):
     monkeypatch.setattr(cls, "apply_env_defaults", Mock())
     ctx = RevoltaProfileContext(True, True, mode, True, 4)
     options = options.copy()
+    topology = options.pop("topology", mode)
     hot = options.pop("hot_mode", "lend")
     monkeypatch.setattr(
         envs, "VLLM_SM70_HOST_KV_HOT_MODE", options.pop("hot_override", "")
@@ -3738,7 +3744,10 @@ def test_flash_next_twin_chunks(monkeypatch, mode, dtype, options, expected):
             qsa_auto_e4m3=False,
         ),
         parallel_config=SimpleNamespace(
-            tensor_parallel_size=4, enable_expert_parallel=False, enable_dbo=False
+            tensor_parallel_size=4,
+            enable_expert_parallel=False,
+            enable_dbo=False,
+            sm70_tp4_topology=topology,
         ),
         scheduler_config=SimpleNamespace(
             max_num_batched_tokens=8192, mixed_prefill_step_latency_ms=0

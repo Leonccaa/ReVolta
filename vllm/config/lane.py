@@ -371,6 +371,12 @@ class PrefillLaneConfig:
     needs more at startup, it is disabled on every rank and the log gives
     the measured amount to set here."""
 
+    mtp_tail: bool = False
+    """Under decode pressure, let the lane finish one more full state block
+    of a text prompt after keeping the MTP replay checkpoint. Requires
+    synchronous scheduling, aligned state caching and Active Host KV.
+    Off by default. A separate lane job can delay the prompt's first token."""
+
     def given_limits(self) -> dict[str, int]:
         """The step and chunk limits set by the user."""
         from vllm.revolta_profile import _profile_filled

@@ -849,6 +849,8 @@ class Scheduler(SchedulerInterface):
         num_scheduled_tokens: dict[str, int] = {}
         token_budget = self.max_num_scheduled_tokens
         prefill_token_budget = self._get_prefill_pressure_token_budget()
+        if self.lane is not None and self.lane.mtp_tail:
+            self.lane.decode_pressure = prefill_token_budget is not None
         if self._pause_state == PauseState.PAUSED_ALL:
             # Do not schedule any requests when paused.
             token_budget = 0
@@ -1299,6 +1301,22 @@ class Scheduler(SchedulerInterface):
 
                 # Get already-cached tokens.
                 if request.num_computed_tokens == 0:
+                    # A resend during the tail would miss the MTP checkpoint
+                    # and start from zero. Defer just this lookup, before
+                    # recording any cache metrics. Never assume a hit.
+                    if (
+                        self.lane is not None
+                        and self.lane.mtp_tail
+                        and self.kv_cache_manager.enable_caching
+                        and request.status == RequestStatus.WAITING
+                        and not request.skip_reading_prefix_cache
+                        and self.lane.finishing_prefix(
+                            request, self.kv_cache_manager.hash_block_size
+                        )
+                    ):
+                        request_queue.pop_request()
+                        step_skipped_waiting.prepend_request(request)
+                        continue
                     if self.store_metrics is not None:
                         self.store_metrics.begin_lookup(request)
                     elif self.log_stats:

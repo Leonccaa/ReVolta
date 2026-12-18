@@ -104,6 +104,7 @@ def test_compact_lane_requires_matching_eager_tiers(dtype, limit):
     cfg.model_config.architectures = ["Qwen4ExpForConditionalGeneration"]
     cfg.model_config.quantization = "modelopt_fp4"
     cfg.parallel_config.dcp_comm_backend = "a2a"
+    cfg.parallel_config.sm70_tp4_topology = "pex_p2p"
     ctx = RevoltaProfileContext(True, True, "pex_p2p", True, 4)
     defaults = Qwen38FlashNextProfile.prefill_lane_defaults(ctx)
     lane.resolve(defaults)
@@ -125,6 +126,8 @@ def test_compact_lane_requires_matching_eager_tiers(dtype, limit):
         (cfg.cache_config, "kv_cache_memory_bytes", GiB),
         (cfg.cache_config, "cache_dtype", "float16" if dtype == "int8" else "int8"),
         (cfg.parallel_config, "decode_context_parallel_size", 1),
+        (cfg.parallel_config, "sm70_tp4_topology", None),
+        (cfg.parallel_config, "sm70_tp4_topology", "nvlink"),
         (cfg.kernel_config.long_context_kv, "host_hot_mode", "shared"),
     ):
         original = getattr(obj, field)

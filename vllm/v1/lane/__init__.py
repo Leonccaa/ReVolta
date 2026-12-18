@@ -170,7 +170,7 @@ def compact_lane_buffers(vllm_config) -> bool:
     return (
         restricted == full
         and full in limits.get(dtype, ())
-        and parallel.tensor_parallel_size == 4
+        and parallel.sm70_tp4_topology == "pex_p2p"
         and parallel.decode_context_parallel_size == 2
         and parallel.dcp_comm_backend == "a2a"
         and not cache.kv_cache_memory_bytes

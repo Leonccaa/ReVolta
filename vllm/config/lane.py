@@ -38,6 +38,7 @@ _BUILTIN_DEFAULTS = {
     "graph_sm_tiers": [],
     "peer_copy_staging_mib": 64,
     "twin_pipeline": False,
+    "compact_buffers": False,
     # None: half the text-only start-up activation peak per SM tier.
     "twin_reserve_mib": None,
     # The main path's (vllm.v1.worker.gpu.model_runner.HC_SP_MIN_TOKENS).
@@ -376,6 +377,15 @@ class PrefillLaneConfig:
     of a text prompt after keeping the MTP replay checkpoint. Requires
     synchronous scheduling, aligned state caching and Active Host KV.
     Off by default. A separate lane job can delay the prompt's first token."""
+
+    compact_buffers: bool | None = None
+    """Use a compact lane directory and share DCP and MTP scratch space.
+    On by default for Flash-Next NVFP4 on four peer-connected PCIe V100s
+    with staged Host KV, hot-slot lending, DCP2 all-to-all and eager twin
+    execution. Use equal chunk limits on the two tiers (INT8: 3264, 4896,
+    6528 or 8192; FP16: 4160 or 4992). The directory and scratch space
+    have separate runtime checks. The post-KV reserve check counts the
+    twin view with either layout. Restart to change the layout."""
 
     def given_limits(self) -> dict[str, int]:
         """The step and chunk limits set by the user."""

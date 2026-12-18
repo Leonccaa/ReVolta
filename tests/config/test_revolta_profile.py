@@ -3672,6 +3672,7 @@ def test_lane_main_coresident_sms(profile_name, expected, tp, reserve, mode):
     }
     if profile_name == "flash_next":
         lane["twin_pipeline"] = True
+        lane["compact_buffers"] = mode == "pex_p2p"
         lane["hc_sp_min_tokens"] = 1632
     if profile_name == "qwen4":
         lane["peer_copy_staging_mib"] = 32

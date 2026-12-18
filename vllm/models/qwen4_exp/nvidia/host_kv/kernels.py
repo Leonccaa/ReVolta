@@ -218,6 +218,15 @@ def mark_tail(
 
 
 @triton.jit
+def map_key(gid, Loc, GPB: tl.constexpr):
+    if Loc is None:
+        return gid
+    else:
+        safe = tl.maximum(gid, 0)
+        return tl.load(Loc + safe // GPB) * GPB + safe % GPB
+
+
+@triton.jit
 def collect_misses(
     Touched,
     WantedCount,
@@ -228,11 +237,13 @@ def collect_misses(
     Count,
     M: tl.constexpr,
     B: tl.constexpr,
+    Loc=None,
+    GPB: tl.constexpr = 1,
 ):
     i = tl.program_id(0).to(tl.int64) * B + tl.arange(0, B)
     active = i < tl.load(WantedCount)
     gid = tl.load(Touched + i, active, 0)
-    slot = tl.load(Map + gid, active, -1)
+    slot = tl.load(Map + map_key(gid, Loc, GPB), active, -1)
     missing = active & (slot < 0)
     tl.store(Age + tl.maximum(slot, 0), tl.load(Clock), active & (slot >= 0))
     rank = tl.cumsum(missing.to(tl.int32)) - 1
@@ -244,7 +255,9 @@ def collect_misses(
 
 
 @triton.jit
-def victim_bucket(x, Wanted, Owner, Age, Clock, S: tl.constexpr):
+def victim_bucket(
+    x, Wanted, Owner, Age, Clock, S: tl.constexpr, Part=None, KPB: tl.constexpr = 1
+):
     owner = tl.load(Owner + x, x < S, -1)
     age = tl.load(Age + x, x < S, 0)
     needed = tl.load(Wanted + tl.maximum(owner, 0), (x < S) & (owner >= 0), 0)
@@ -252,7 +265,10 @@ def victim_bucket(x, Wanted, Owner, Age, Clock, S: tl.constexpr):
     # always wins over age, including current hits whose age was just updated.
     # Owner -2 is a reserved shared-region slot (an in-use ID page): never.
     bucket = tl.where(owner < 0, 0, tl.where(age < tl.load(Clock) - 8, 1, 2))
-    return tl.where((x < S) & (needed == 0) & (owner != -2), bucket, 3)
+    eligible = (x < S) & (needed == 0) & (owner != -2)
+    if Part is not None:
+        eligible = eligible & (tl.load(Part + x // KPB, x < S, 0) != 0)
+    return tl.where(eligible, bucket, 3)
 
 
 @triton.jit
@@ -320,7 +336,7 @@ def count_victim_buckets(
                     x, Wanted, Owner, Age, Clock, Resolved, Part, S, KPB, MINE
                 )
             else:
-                bucket = victim_bucket(x, Wanted, Owner, Age, Clock, S)
+                bucket = victim_bucket(x, Wanted, Owner, Age, Clock, S, Part, KPB)
             bucket = tl.where(offset < S, bucket, 3)
             free += tl.sum((bucket == 0).to(tl.int32), 0)
             old += tl.sum((bucket == 1).to(tl.int32), 0)
@@ -381,7 +397,7 @@ def select_bucket_victims(
                         x, Wanted, Owner, Age, Clock, Resolved, Part, S, KPB, MINE
                     )
                 else:
-                    bucket = victim_bucket(x, Wanted, Owner, Age, Clock, S)
+                    bucket = victim_bucket(x, Wanted, Owner, Age, Clock, S, Part, KPB)
                 bucket = tl.where(offset < S, bucket, 3)
                 for b in tl.static_range(3):
                     start = tl.where(
@@ -431,6 +447,8 @@ def allocate_slots(
     S: tl.constexpr,
     B: tl.constexpr,
     EXACT: tl.constexpr,
+    Loc=None,
+    GPB: tl.constexpr = 1,
 ):
     i = tl.program_id(0).to(tl.int64) * B + tl.arange(0, B)
     count = tl.load(Count)
@@ -444,8 +462,8 @@ def allocate_slots(
         )
     old = tl.load(Owner + slot, active, -1)
     gid = tl.load(Misses + i, active, 0)
-    tl.store(Map + old, -1, active & (old >= 0))
-    tl.store(Map + gid, slot.to(tl.int32), active)
+    tl.store(Map + map_key(old, Loc, GPB), -1, active & (old >= 0))
+    tl.store(Map + map_key(gid, Loc, GPB), slot.to(tl.int32), active)
     tl.store(Owner + slot, gid, active)
     tl.store(MissSlots + i, slot.to(tl.int32), active)
     tl.store(Age + slot, tl.load(Clock), active)

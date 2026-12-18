@@ -232,6 +232,7 @@ def test_a_finished_job_is_not_kept_while_the_lane_waits():
 
 
 def test_jobs_stopped_by_shutdown_are_not_errors(caplog_vllm):
+    caplog_vllm.set_level(logging.INFO, logger="vllm")
     rt = _runtime()
     started, stopped = threading.Event(), threading.Event()
 
@@ -463,7 +464,7 @@ def _tier_lane(
         state_block_size=None,
         graph_sizes=frozenset(),
         run_chunk=run_chunk,
-        enter_job=lambda job_id, hot_ids: None,
+        enter_job=lambda job_id, hot_ids, job=None: None,
         end_job=lambda job_id: None,
         _remove_request=lambda req_id: removed("main"),
         hold_encoder_outputs=lambda job: frees.append("hold"),
@@ -1060,6 +1061,7 @@ def test_restricted_tiers_run_before_the_kv_cache_with_a_given_reserve(
             prefill_lane_config=SimpleNamespace(
                 hang_timeout_s=0,
                 comm_timing=False,
+                compact_buffers=False,
                 twin_pipeline=False,
                 post_kv_reserve_mib=reserve,
                 cuda_graphs=False,
@@ -1168,6 +1170,7 @@ def test_twin_reserve_default_covers_every_tiers_text_only_peak(
             prefill_lane_config=SimpleNamespace(
                 hang_timeout_s=0,
                 comm_timing=False,
+                compact_buffers=False,
                 twin_pipeline=True,
                 twin_reserve_mib=given,
                 post_kv_reserve_mib=64,
@@ -1241,6 +1244,7 @@ def test_lane_instance_encoder_peak_holds_no_handover(monkeypatch, jobs):
             prefill_lane_config=SimpleNamespace(
                 hang_timeout_s=0,
                 comm_timing=False,
+                compact_buffers=False,
                 twin_pipeline=False,
                 post_kv_reserve_mib=64,
                 cuda_graphs=False,
@@ -3282,6 +3286,7 @@ def test_shutdown_fails_the_running_and_queued_jobs_on_every_rank():
 
 
 def test_a_rank_that_stops_before_receiving_the_voted_job_exits(caplog_vllm):
+    caplog_vllm.set_level(logging.INFO, logger="vllm")
     # Rank 0 has received job 2 and the ranks agreed on it, but rank 1's worker
     # shuts down before job 2 is submitted there: rank 1 must not wait for it.
     aborted, voted = threading.Event(), threading.Event()
@@ -3361,6 +3366,7 @@ def test_host_history_job_state_round_trips_in_place():
     view = SimpleNamespace(
         _JOB_STATE=names,
         shared=False,
+        active=None,
         available_slots=12,
         **{n: torch.arange(6) for n in names},
     )

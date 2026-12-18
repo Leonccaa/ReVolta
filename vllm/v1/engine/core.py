@@ -211,12 +211,12 @@ class EngineCore:
                 block_size=scheduler_block_size,
                 hash_block_size=hash_block_size,
             )
-            lane_states: list[tuple[bool, int | None]] = (
+            lane_states: list[tuple[bool, int | None, bool]] = (
                 self.collective_rpc("prefill_lane_running")
                 if getattr(self.scheduler, "lane", None) is not None
                 else []
             )
-            if lane_states and not all(running for running, _ in lane_states):
+            if lane_states and not all(running for running, _, _ in lane_states):
                 # A worker found the lane unsupported or over its memory budget.
                 cast(Any, self.scheduler).lane = None
             elif (
@@ -403,9 +403,13 @@ class EngineCore:
         on explicitly, the lane makes start-up fail there instead."""
         lane = vllm_config.prefill_lane_config
         if lane.enabled:
-            running, steps = zip(
+            running, steps, twins = zip(
                 *self.model_executor.collective_rpc("prefill_lane_running")
             )
+            if not all(twins):
+                # The requested twin may have fallen back to a single runner.
+                # All workers must use the same host history layout.
+                lane.compact_buffers = False
             if not all(running):
                 # A worker found the lane unsupported: plan the KV cache (host
                 # KV's lane view included) without it.

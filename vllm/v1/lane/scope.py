@@ -65,7 +65,12 @@ class RunnerScope:
         self.frozen = True
 
     def reserved_bytes(self) -> int:
-        return sum(b.numel() * b.element_size() for b in self.buffers.values())
+        # DCP and MTP can share storage. Count the allocation, including padding, once.
+        storages: dict[tuple[torch.device, int], int] = {}
+        for buf in self.buffers.values():
+            storage = buf.untyped_storage()
+            storages[buf.device, storage.data_ptr()] = storage.nbytes()
+        return sum(storages.values())
 
 
 MAIN_SCOPE = RunnerScope(name="main")

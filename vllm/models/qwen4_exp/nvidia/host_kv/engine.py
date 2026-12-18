@@ -242,7 +242,9 @@ def build_host_history_store(
     if plan.lane_view:
         # The prefill lane's runner state, billed by the plan: its writes are
         # one lane chunk at most.
-        store.lane_view = HostHistoryRunnerView(store, plan.lane_view_rows)
+        store.lane_view = HostHistoryRunnerView(
+            store, plan.lane_view_rows, active_rows=plan.lane_active_rows
+        )
     for name, layer in zip(names, layers):
         layer.host_history = store.layer(name)
     logger.info(

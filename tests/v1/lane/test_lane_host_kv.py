@@ -3,6 +3,7 @@
 """Prefill lane with host KV on the scheduler: hot slots lent from the shared
 hot region, returned after every rank's report, and the planner's lane bill."""
 
+import logging
 from dataclasses import replace
 
 import pytest
@@ -654,6 +655,7 @@ def test_an_idle_short_region_waits_while_the_main_path_runs():
 def test_short_hot_region_cannot_defer_a_prompt_forever(limit, caplog_vllm):
     from tests.v1.core.test_long_context_admission import make_requests
 
+    caplog_vllm.set_level(logging.INFO, logger="vllm")
     s, _ = _lane_scheduler()
     if limit is None:
         limit = 32  # Default.

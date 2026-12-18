@@ -189,7 +189,9 @@ class CPUOffloadingManager(OffloadingManager):
         self,
         keys: Collection[OffloadKey],
         req_context: ReqContext,
+        protected: Collection[OffloadKey] = (),
     ) -> PrepareStoreOutput | None:
+        """``protected`` names stored blocks this call must not evict."""
         if self.counts is not None:
             keys = [k for k in keys if self.counts.get(k, 0) >= self.store_threshold]
         # filter out blocks that are already stored
@@ -208,8 +210,7 @@ class CPUOffloadingManager(OffloadingManager):
         if num_blocks_to_evict > 0:
             # Blocks from the original input are excluded from eviction candidates:
             # a block that was already stored must remain in the cache after this call.
-            protected = set(keys)
-            evicted = self._policy.evict(num_blocks_to_evict, protected)
+            evicted = self._policy.evict(num_blocks_to_evict, {*keys, *protected})
             if evicted is None:
                 return None
             for key, block in evicted:
@@ -466,6 +467,10 @@ class GroupedCPUOffloadingManager(OffloadingManager):
     def complete_load(self, keys: Collection[OffloadKey], req_context: ReqContext):
         for group_idx, group_keys in self._partition(keys).items():
             self.managers[group_idx].complete_load(group_keys, req_context)
+
+    def cancel_pending_promotions(self, req_context: ReqContext) -> None:
+        for manager in self.managers.values():
+            manager.cancel_pending_promotions(req_context)
 
     def prepare_store(
         self, keys: Collection[OffloadKey], req_context: ReqContext

@@ -764,13 +764,24 @@ class TestSlidingWindowLookup:
 
     def test_none_with_full_window_still_defers(self):
         """Even if a real window is found after a None, result is deferred."""
-        # Scan right-to-left: 4(True), 3(None) resets, 2(True), 1(True) = window
-        # but block 3 was None so defer_lookup is set
+        # Scan right-to-left: 4(True), 3(None) completes window and sets defer_lookup
         sched = _make_scheduler_with_lookup({1: True, 2: True, 3: None, 4: True})
         assert (
             sched._sliding_window_lookup(to_keys([1, 2, 3, 4]), 2, _EMPTY_REQ_CTX)
             is None
         )
+
+    def test_none_stops_after_window(self):
+        """A deferred block counts as a hit, so the scan stops after one window."""
+        sched = _make_scheduler_with_lookup(
+            {1: None, 2: None, 3: None, 4: None, 5: None}
+        )
+        assert (
+            sched._sliding_window_lookup(to_keys([1, 2, 3, 4, 5]), 2, _EMPTY_REQ_CTX)
+            is None
+        )
+        # Only the trailing window (blocks 5 and 4) should be looked up / promoted.
+        assert sched.manager.lookup.call_count == 2
 
 
 @pytest.mark.parametrize("async_scheduling", [True, False])

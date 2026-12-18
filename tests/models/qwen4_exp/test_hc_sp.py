@@ -215,14 +215,21 @@ def test_decoder_reduces_only_partial_outputs(monkeypatch, attention, partial_mo
     layer.aux_hidden_state_tap = False
     layer.layer_type = attention
     layer._sm70_hc_ll = layer._sm70_hc_ll_attn_partial = True
+    # The HC modules return the block input all-gathered (padded) when asked.
+    gathered = torch.nn.functional.pad(x, (0, 0, 0, 3))
+
+    def mix(h, *, hc_sp, gather):
+        assert hc_sp and gather
+        return h, gathered, h
+
     layer.attn_hyper_connection = SimpleNamespace(
-        mix=lambda h, **kw: (h, h, h), _sm70_hc_prefill_gathers=False
+        mix=mix, _sm70_hc_prefill_gathers=False
     )
 
-    def combine(h, block, injection, *, hc_sp):
-        assert hc_sp
+    def combine(h, block, injection, *, hc_sp, gather):
+        assert hc_sp and gather
         torch.testing.assert_close(block, sp.sp_shard(2 * x))
-        return h, h, injection
+        return h, gathered, injection
 
     layer.mlp_hyper_connection = SimpleNamespace(
         combine_and_mix=combine, _sm70_hc_prefill_gathers=False
@@ -258,9 +265,6 @@ def test_decoder_reduces_only_partial_outputs(monkeypatch, attention, partial_mo
         return value.chunk(TP)[3] * TP
 
     monkeypatch.setattr(sp, "tensor_model_parallel_reduce_scatter", reduce)
-    monkeypatch.setattr(
-        model, "sp_all_gather", lambda local: torch.nn.functional.pad(x, (0, 0, 0, 3))
-    )
     _, output, _ = layer(
         sp.sp_shard(x),
         None,

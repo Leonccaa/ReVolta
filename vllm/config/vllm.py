@@ -1489,8 +1489,10 @@ class VllmConfig:
         if prefill_lane_chunk_tokens(self) > 0:
             # The prefill lane changes compiled graphs (MTP hidden-state op,
             # PLE offload io inputs). Added only when on, so the key with the
-            # lane off stays what it was.
-            vllm_factors.append("prefill_lane")
+            # lane off stays what it was. The lane's communicator too: with
+            # peer-copy groups the HC gate mix gathers in place, a graph the
+            # NCCL backend could not run.
+            vllm_factors.append(f"prefill_lane:{self.prefill_lane_config.comm_backend}")
         if self.kv_transfer_config:
             vllm_factors.append(self.kv_transfer_config.compute_hash())
         else:

@@ -2625,6 +2625,18 @@ def test_comm_timer_splits_inside_and_between(monkeypatch):
     assert (timer.calls, timer.inside, timer.between) == (0, 0.0, 0.0)
 
 
+def test_comm_timer_times_the_in_place_gather(monkeypatch):
+    from vllm.v1.lane import prefill
+
+    clock = iter([0.0, 2.0])
+    monkeypatch.setattr(prefill.time, "perf_counter", lambda: next(clock))
+    comm = SimpleNamespace(all_gather_filled=lambda out: None)
+    timer = prefill._CommTimer([SimpleNamespace(device_communicator=comm)])
+    timer.start_chunk()
+    comm.all_gather_filled(None)
+    assert timer.take() == "; collectives 1 calls, 2.00 s inside, 0.00 s between"
+
+
 def test_comm_timer_reads_backend_counters():
     from vllm.v1.lane import prefill
 

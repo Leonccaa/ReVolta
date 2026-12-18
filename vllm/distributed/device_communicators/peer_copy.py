@@ -877,11 +877,12 @@ class PeerCopyCommunicator(DeviceCommunicatorBase):
                 self._sum(target, [theirs, mine] if upper else [mine, theirs])
                 distance = step
 
-    def _gather_pairwise(self, flat: torch.Tensor, out: torch.Tensor) -> None:
+    def _gather_pairwise(self, out: torch.Tensor) -> None:
         """Recursive doubling: in round ``d`` rank ``r`` trades the ``d`` rows
-        it has with rank ``r ^ d``."""
+        it has with rank ``r ^ d``. This rank's row of ``out`` holds its
+        input."""
         world = self.world_size
-        out[self.rank].copy_(flat)
+        flat = out[self.rank]
         # A round carries up to world / 2 rows of a piece.
         for lo, hi in self._pieces(flat.numel(), flat.element_size() * world // 2):
             distance = 1
@@ -942,17 +943,21 @@ class PeerCopyCommunicator(DeviceCommunicatorBase):
             return
         self._all_reduce_into(input_, out)
 
-    def _gather_rows(self, input_: torch.Tensor, out: torch.Tensor) -> None:
-        """Row ``r`` of ``out`` (contiguous) gets the input of rank ``r``."""
+    def _gather_rows(self, input_: torch.Tensor | None, out: torch.Tensor) -> None:
+        """Row ``r`` of ``out`` (contiguous) gets the input of rank ``r``.
+        ``input_`` None: this rank's row of ``out`` already holds its input."""
         world = self.world_size
-        flat = input_.reshape(-1)
-        out = out.view(world, flat.numel())
+        out = out.view(world, -1)
+        flat = out[self.rank] if input_ is None else input_.reshape(-1)
         if self._pairwise(out.numel() * out.element_size()):
-            self._gather_pairwise(flat, out)
+            if input_ is not None:
+                out[self.rank].copy_(flat)
+            self._gather_pairwise(out)
         else:
             for lo, hi in self._pieces(flat.numel(), flat.element_size()):
                 offset = self._exchange(flat[lo:hi])
-                out[self.rank, lo:hi].copy_(flat[lo:hi])
+                if input_ is not None:
+                    out[self.rank, lo:hi].copy_(flat[lo:hi])
                 self._pull(
                     [
                         (
@@ -1006,6 +1011,31 @@ class PeerCopyCommunicator(DeviceCommunicatorBase):
             )
             return
         self._gather_rows(input_, out)
+
+    def fills_in_place(self, nbytes: int) -> bool:
+        """Whether a caller that can write its own row of an all-gather's
+        output (``nbytes`` in all) should, and gather with
+        ``all_gather_filled``: only with device staging and the pairwise
+        exchange, the one case measured to gain steadily over gathering a
+        separate input in a pipelined lane job."""
+        return not self.host_staging and self._pairwise(nbytes)
+
+    @_collective()
+    def all_gather_filled(self, out: torch.Tensor) -> None:
+        """All-gather in place: ``out`` (contiguous) is viewed as one row per
+        rank, and this rank's row already holds its input; the other rows get
+        the peers' inputs. Saves the copy of the input into ``out``."""
+        if self.native:
+            self._call_native(
+                torch.ops._C.peer_copy_all_gather_filled,
+                self.pairwise_min_bytes,
+                self.concurrent_min_bytes,
+                self._staging,
+                self._side_stream_handles,
+                out,
+            )
+            return
+        self._gather_rows(None, out)
 
     def _exchange_parts(
         self, parts: torch.Tensor

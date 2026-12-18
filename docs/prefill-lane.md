@@ -10,7 +10,7 @@ From 0.3.0 the lane is on by default for Qwen4-35B-A3B and Qwen3.8 Flash-Next: n
 vllm serve <model> ... --prefill-lane-config '{"enabled": false}'
 ```
 
-At start-up the log says `Prefill lane ready: ...` when it runs, and one `Prefill lane job N: ...` line follows per long prompt.
+At start-up the log says `Prefill lane ready: ...` when it runs, and the server logs `Prefill lane job N: ...` for each completed lane job. A prompt can span several jobs.
 
 What happens when the lane cannot run depends on how it was turned on:
 
@@ -93,6 +93,14 @@ Where the lane does not run, images and video are encoded on the main path as wi
 - lane turned off after the KV cache is allocated: the main path encodes in the memory the lane gave back.
 
 With an [encoder instance](encoder-disaggregation.md), an `ec_consumer` server runs no local encoder: the ECCPUConnector keeps the outputs in host memory and copies each step's rows to the GPU, and the shared-directory `ECExampleConnector` loads them into a GPU encoder cache; both load them into the lane chunk by chunk. With another connector, prompts with images or video take the main path. On an `ec_both` instance the lane loads the outputs the connector has, encodes the rest and saves each output it encodes to the connector, so other instances can load it: once with the ECCPUConnector, whose entry being saved is not loaded or saved again; with the shared-directory connector two jobs or ranks may each write the same file, which is replaced whole. Only with the ECCPUConnector is the lane the instance's encoder as above; with the shared-directory connector, and without an encoder connector, the main path encodes the inputs it computes itself and keeps its own encoder reserve. Models with DeepStack features, or served with `disable_chunked_mm_input`, keep images and video on the main path. Limits are in [Known limits](known-limits.md).
+
+## Keeping the last full block off the decode path
+
+With MTP and Active Host KV, you can set `--prefill-lane-config '{"mtp_tail": true}'` to reduce pauses in an ongoing decode. The option is off by default. It applies to text prompts with synchronous scheduling and aligned state caching when the main path has a prefill pressure budget in effect. Leave `max_jobs` unset or at least as large as `--max-num-seqs`.
+
+The lane keeps the usual replay checkpoint and can then finish one more full block as a second job. For example, with 1,632-token blocks and a 65,536-token prompt, the first job stops at 63,648. The second job ends at 65,280, leaving 256 tokens for the main path. If pressure subsides or the lane cannot take the extra job, the main path handles the remainder as usual. The extra job borrows hot slots again and can reread the prompt history, delaying the long request's first token.
+
+A matching resend during the extra job waits to look up the prefix until that job settles. A resend during the first job can still recompute the prompt. Waiting does not reserve a running slot, so a resend can queue behind other requests when all slots are in use.
 
 ## Memory
 

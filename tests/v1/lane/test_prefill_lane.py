@@ -232,6 +232,7 @@ def test_a_finished_job_is_not_kept_while_the_lane_waits():
 
 
 def test_jobs_stopped_by_shutdown_are_not_errors(caplog_vllm):
+    caplog_vllm.set_level(logging.INFO, logger="vllm")
     rt = _runtime()
     started, stopped = threading.Event(), threading.Event()
 
@@ -3285,6 +3286,7 @@ def test_shutdown_fails_the_running_and_queued_jobs_on_every_rank():
 
 
 def test_a_rank_that_stops_before_receiving_the_voted_job_exits(caplog_vllm):
+    caplog_vllm.set_level(logging.INFO, logger="vllm")
     # Rank 0 has received job 2 and the ranks agreed on it, but rank 1's worker
     # shuts down before job 2 is submitted there: rank 1 must not wait for it.
     aborted, voted = threading.Event(), threading.Event()

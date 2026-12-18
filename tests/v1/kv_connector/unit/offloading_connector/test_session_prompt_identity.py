@@ -49,7 +49,11 @@ def test_same_length_session_rewrite_invalidates_prompt_identity(
     request.block_hashes.clear()
     request.num_computed_tokens = request.num_prompt_tokens
     request.status = RequestStatus.WAITING_FOR_STREAMING_REQ
-    scheduler = SimpleNamespace(num_waiting_for_streaming_input=1, log_stats=False)
+    scheduler = SimpleNamespace(
+        num_waiting_for_streaming_input=1,
+        log_stats=False,
+        kv_cache_manager=SimpleNamespace(hash_block_size=16),
+    )
     update = StreamingUpdate(None, [], 8, request.arrival_time, request.sampling_params)
     Scheduler._update_request_as_session(scheduler, request, update)
     assert request.num_prompt_tokens == 33

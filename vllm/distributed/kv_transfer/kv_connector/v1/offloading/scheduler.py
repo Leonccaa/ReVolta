@@ -537,20 +537,22 @@ class RequestOffloadState:
             )
 
     def update_offload_keys(self) -> None:
-        for group_config in self.config.kv_group_configs:
-            group_state = self.group_states[group_config.group_idx]
-            for block_idx in range(
-                group_config.hash_block_size_factor * len(group_state.offload_keys)
-                + group_config.hash_block_size_factor
-                - 1,
-                len(self.req.block_hashes),
-                group_config.hash_block_size_factor,
-            ):
-                group_state.offload_keys.append(
-                    make_offload_key(
-                        self.req.block_hashes[block_idx], group_config.group_idx
-                    )
-                )
+        hashes = self.req.block_hashes
+        for group in self.config.kv_group_configs:
+            keys = self.group_states[group.group_idx].offload_keys
+            factor = group.hash_block_size_factor
+            # A snapshot between streaming turns can include the last
+            # sampled token. It was never computed or stored, and the next
+            # input replaces it. Drop any derived key past the common prefix.
+            if self.req.resumable:
+                while keys and (
+                    len(keys) * factor > len(hashes)
+                    or get_offload_block_hash(keys[-1])
+                    != hashes[len(keys) * factor - 1]
+                ):
+                    keys.pop()
+            for idx in range((len(keys) + 1) * factor - 1, len(hashes), factor):
+                keys.append(make_offload_key(hashes[idx], group.group_idx))
 
     def update_block_id_groups(
         self, new_block_id_groups: tuple[list[int], ...] | None
@@ -1979,7 +1981,7 @@ class OffloadingConnectorScheduler:
         block_size_factor = self.config.block_size_factor
         store_jobs: dict[int, TransferJob] = {}
         # iterate over both new and cached requests
-        for req_id, new_block_id_groups, resumed in yield_req_data(scheduler_output):
+        for req_id, new_block_id_groups, full_table in yield_req_data(scheduler_output):
             skip_once = getattr(self, "_skip_external_once", None)
             if skip_once:
                 skip_once.discard(req_id)
@@ -1989,7 +1991,7 @@ class OffloadingConnectorScheduler:
             if self.config.cpu_draft_offload == "window":
                 self._prune_draft_history(req_status)
 
-            if resumed:
+            if full_table:
                 for group_state in req_status.group_states:
                     group_state.block_ids.clear()
 
@@ -2606,8 +2608,8 @@ class OffloadingConnectorScheduler:
         # Preview the same block mirror that _build_store_jobs will consume.
         # Do not advance its frontiers or retain any GPU source beyond this step.
         block_updates = {
-            rid: (groups, resumed)
-            for rid, groups, resumed in yield_req_data(scheduler_output)
+            rid: (groups, full_table)
+            for rid, groups, full_table in yield_req_data(scheduler_output)
         }
         for req_id, status in self._req_status.items():
             boundaries = {entry[2] for entry in status.pending_boundary_offloads}
@@ -2644,7 +2646,7 @@ class OffloadingConnectorScheduler:
             handoffs = {
                 (g, b) for g, source, b in status.pending_boundary_offloads if source
             }
-            groups, resumed = block_updates.get(req_id, (None, False))
+            groups, full_table = block_updates.get(req_id, (None, False))
             chain = chain_hash_from_request(
                 status.req.block_hashes, self._hash_block_size
             )
@@ -2683,7 +2685,7 @@ class OffloadingConnectorScheduler:
                         components.extend(keys[max(0, end - window) : end])
                         inventory_complete &= end <= len(keys)
                         state = status.group_states[group.group_idx]
-                        ids = [] if resumed else list(state.block_ids)
+                        ids = [] if full_table else list(state.block_ids)
                         if groups:
                             ids.extend(groups[group.group_idx])
                         factor = self.config.block_size_factor

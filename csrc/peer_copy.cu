@@ -759,6 +759,24 @@ void reduce_scatter_out(int64_t header, int64_t rank, double timeout_s,
   reduce_scatter_rows(g, parts, out, device_staging, rows);
 }
 
+// A round with no payload: on return every rank's work queued on its current
+// stream before the call has finished.
+void sync_round(int64_t header, int64_t rank, double timeout_s,
+                int64_t capacity, std::vector<torch::Tensor> staging) {
+  const std::vector<int64_t> no_side_streams;
+  const Group g{reinterpret_cast<char*>(header),
+                rank,
+                timeout_s,
+                capacity,
+                0,
+                -1,
+                -1,
+                staging,
+                no_side_streams};
+  const CallTimer timer{g.stats()};
+  exchange(g, g.staging[g.rank].narrow(0, 0, 0));
+}
+
 // Wait for this rank's queued work on staging memory and drop its event.
 void close_group(int64_t header, int64_t rank) {
   auto* event = reinterpret_cast<cudaEvent_t*>(reinterpret_cast<char*>(header) +
@@ -818,5 +836,9 @@ TORCH_LIBRARY_FRAGMENT(_C, m) {
       "Tensor[] staging, int[] side_streams, Tensor input, "
       "Tensor(a!) out, Tensor(b!)? work=None, bool device_staging=False) -> ()",
       &reduce_scatter_out);
+  m.def(
+      "peer_copy_sync(int header, int rank, float timeout_s, int capacity, "
+      "Tensor[] staging) -> ()",
+      &sync_round);
   m.def("peer_copy_close(int header, int rank) -> ()", &close_group);
 }

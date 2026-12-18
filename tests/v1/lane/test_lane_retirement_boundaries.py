@@ -78,12 +78,17 @@ def _lane(monkeypatch, placement, tmp_path):
     """An AsyncScheduler with the lane, a long prompt and a decode for the
     main path."""
     OPTConfig(architectures=["OPTForCausalLM"]).save_pretrained(tmp_path)
-    local = dict(model=str(tmp_path), skip_tokenizer_init=True)
+    model = str(tmp_path)
     if placement == "gpu":
         (decode,) = create_requests(1, num_tokens=10, max_tokens=100, req_ids=["d"])
-        return _scheduler(async_scheduling=True, **local), None, _long(), decode
+        scheduler = _scheduler(
+            async_scheduling=True, model=model, skip_tokenizer_init=True
+        )
+        return scheduler, None, _long(), decode
     monkeypatch.setattr(
-        capacity, "create_scheduler", partial(capacity.create_scheduler, **local)
+        capacity,
+        "create_scheduler",
+        partial(capacity.create_scheduler, model=model, skip_tokenizer_init=True),
     )
     build = admission.build
     monkeypatch.setattr(admission, "Scheduler", AsyncScheduler)

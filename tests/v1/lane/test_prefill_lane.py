@@ -2947,20 +2947,28 @@ def test_lane_runner_takes_its_own_sp_view(monkeypatch, main_sp, has_hook, expec
 
 @pytest.mark.parametrize("profile", [True, False])
 @pytest.mark.parametrize(
-    "sp, graphs, tokens, chunks",
+    "sp, graphs, sp_min, tokens, chunks",
     [
-        (True, False, 8192, [(8192, True), (4095, False)]),
-        (True, False, 4096, [(4096, True), (4095, False)]),
-        (True, False, 3264, [(3264, False)]),
-        (True, True, 8192, [(8192, True)]),
-        (False, False, 8192, [(8192, False)]),
+        (True, False, 4096, 8192, [(8192, True), (4095, False)]),
+        (True, False, 4096, 4096, [(4096, True), (4095, False)]),
+        (True, False, 4096, 3264, [(3264, False)]),
+        (True, False, 1632, 8192, [(8192, True), (1631, False)]),
+        (True, False, 1632, 3264, [(3264, True), (1631, False)]),
+        (True, False, 1632, 1632, [(1632, True), (1631, False)]),
+        (True, True, 1632, 8192, [(8192, True)]),
+        (False, False, 4096, 8192, [(8192, False)]),
     ],
 )
-def test_lane_warmup_covers_both_forward_paths(profile, sp, graphs, tokens, chunks):
+def test_lane_warmup_covers_both_forward_paths(
+    profile, sp, graphs, sp_min, tokens, chunks
+):
     from vllm.config.compilation import CUDAGraphMode
 
     runner = object.__new__(PrefillLaneRunner)
     runner._hc_sp_enabled = sp
+    runner.vllm_config = SimpleNamespace(
+        prefill_lane_config=SimpleNamespace(hc_sp_min_tokens=sp_min)
+    )
     runner.compilation_config = SimpleNamespace(static_forward_context={})
     runner.full_tier_mode = CUDAGraphMode.NONE if graphs else None
     seen = []
@@ -3019,6 +3027,47 @@ def test_lane_warmup_chunks_select_sp_before_and_after_the_kv_cache(
     )
 
 
+@pytest.mark.parametrize(
+    "sp_min, tokens, sharded",
+    [
+        (1632, 1631, False),
+        (1632, 1632, True),
+        (1632, 3264, True),
+        (4096, 3264, False),
+        (4096, 4095, False),
+        (4096, 4096, True),
+    ],
+)
+def test_lane_chunk_takes_the_sp_view_from_the_lane_threshold(sp_min, tokens, sharded):
+    # A real lane chunk: pure prefill, no draft tokens, no graph dispatch.
+    import numpy as np
+
+    from vllm.config.compilation import CUDAGraphMode
+    from vllm.v1.worker.gpu import model_runner
+
+    runner = object.__new__(PrefillLaneRunner)
+    runner._hc_sp_enabled = True
+    runner.full_tier_mode = None
+    runner.vllm_config = SimpleNamespace(
+        prefill_lane_config=SimpleNamespace(hc_sp_min_tokens=sp_min)
+    )
+    batch = SimpleNamespace(
+        num_tokens=tokens, num_draft_tokens=0, is_prefilling_np=np.ones(1, bool)
+    )
+    assert (
+        bool(
+            model_runner._should_use_hc_sp(
+                batch,
+                CUDAGraphMode.NONE,
+                runner.hc_sp_min_tokens,
+                skip_compiled=False,
+                profile_hc_sp=False,
+            )
+        )
+        is sharded
+    )
+
+
 def test_mtp_projection_counts_toward_activations_but_not_graph_pool(monkeypatch):
     from vllm.v1.lane import prefill
 
@@ -3051,14 +3100,18 @@ def test_mtp_projection_counts_toward_activations_but_not_graph_pool(monkeypatch
 
 
 @pytest.mark.parametrize("capture", [512, 8192])
-def test_lane_sp_threshold_ignores_the_main_paths_graphs(capture):
-    # The lane captures no CUDA graphs: one threshold before and after its
-    # KV cache, whatever the main path's capture sizes.
+@pytest.mark.parametrize("sp_min", [1632, 4096])
+def test_lane_sp_threshold_ignores_the_main_paths_graphs(capture, sp_min):
+    # The lane captures no CUDA graphs: its own threshold before and after
+    # its KV cache, whatever the main path's capture sizes.
     runner = object.__new__(PrefillLaneRunner)
     runner.compilation_config = SimpleNamespace(max_cudagraph_capture_size=capture)
     runner.cudagraph_manager = None
+    runner.vllm_config = SimpleNamespace(
+        prefill_lane_config=SimpleNamespace(hc_sp_min_tokens=sp_min)
+    )
     runner._hc_sp_enabled = True
-    assert runner.hc_sp_min_tokens == 4096
+    assert runner.hc_sp_min_tokens == sp_min
     runner._hc_sp_enabled = False
     assert runner.hc_sp_min_tokens is None
 

@@ -40,6 +40,8 @@ _BUILTIN_DEFAULTS = {
     "twin_pipeline": False,
     # None: half the text-only start-up activation peak per SM tier.
     "twin_reserve_mib": None,
+    # The main path's (vllm.v1.worker.gpu.model_runner.HC_SP_MIN_TOKENS).
+    "hc_sp_min_tokens": 4096,
 }
 
 
@@ -214,6 +216,13 @@ class PrefillLaneConfig:
     ``post_kv_reserve_mib`` (taken from the KV cache). None takes the model
     profile's value, else half the text-only start-up activation peak per SM
     tier (each tier's stream keeps its own pool)."""
+
+    hc_sp_min_tokens: int | None = Field(default=None, ge=MIN_LANE_CHUNK_TOKENS)
+    """Fewest tokens a lane chunk runs the HC sequence-parallel view with,
+    where the lane runs without CUDA graphs (smaller chunks run the plain
+    model); with ``cuda_graphs`` the full tier runs every chunk in the view.
+    Only for models with that view (``enable_hc_sp``). None takes the model
+    profile's value, else 4096 (HC_SP_MIN_TOKENS)."""
 
     cuda_graphs: bool | None = None
     """Capture the full-GPU tier's chunks as CUDA graphs, one per stretch between

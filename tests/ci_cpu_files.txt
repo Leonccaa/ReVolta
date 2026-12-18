@@ -19,6 +19,8 @@ tests/v1/core/test_host_kv_initialization.py
 tests/v1/core/test_prefix_hash_native.py
 tests/v1/executor/test_engine_exit_reaps_workers_cpu.py
 tests/v1/lane/test_lane_default_on.py
+tests/v1/lane/test_lane_job_switch.py
+tests/v1/lane/test_lane_retirement_boundaries.py
 tests/v1/lane/test_lane_sampler_seed.py
 tests/v1/lane/test_main_step.py
 tests/v1/lane/test_main_step_buffers.py

@@ -17,7 +17,7 @@ import torch
 
 import vllm.distributed as distributed
 from tests.v1.lane.test_lane_scheduler import _issue, _output, _scheduler
-from tests.v1.lane.test_prefill_lane import _FakeStream, _runtime
+from tests.v1.lane.test_prefill_lane import _FakeStream, _lane_on, _runtime
 from tests.v1.lane.test_prefill_lane import tp_groups as tp_groups
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading.common import (
     OffloadingWorkerMetadata,
@@ -164,8 +164,8 @@ def _lane_report(monkeypatch, job, rank, case):
     try:
         lane = object.__new__(PrefillLane)
         lane.runtime = runtime
-        lane.scope = runtime.scope
         lane.tiers = [SimpleNamespace(stream=_FakeStream(), sms=80)]
+        lane.scope = SimpleNamespace(stream=lane.tiers[0].stream)
         lane.chunk_limit, lane.full_chunk_limit = 512, 1024
         lane.main_load = 0
         lane._comm_timer = None
@@ -193,7 +193,7 @@ def _lane_report(monkeypatch, job, rank, case):
                 key, payload, torch.tensor(slots), key_scale=ks, value_scale=vs
             )
 
-        def run_chunk(_, lo, hi):
+        def run_chunk(_, lo, hi, fresh=False):
             assert (lo, hi) == (job.new_req.num_computed_tokens, job.end)
             write(view.layers[0], lane_value, [27, 28, 29])
             # The main window both opens and closes inside the lane window.
@@ -214,7 +214,12 @@ def _lane_report(monkeypatch, job, rank, case):
             enter_job=lambda job_id, hot_ids: None,
             end_job=lambda job_id: None,
             run_chunk=run_chunk,
-            _remove_request=lambda _: None,
+            graph_sizes=frozenset(),
+            hold_encoder_outputs=lambda job: None,
+            load_encoder_outputs=lambda job_id, hi: None,
+            save_encoder_outputs=lambda job_id: None,
+            free_encoder_outputs=lambda job_id, before=None: None,
+            _remove_request=lambda _: True,
         )
         monkeypatch.setattr(torch.cuda, "stream", lambda _: nullcontext())
         monkeypatch.setattr(
@@ -223,7 +228,7 @@ def _lane_report(monkeypatch, job, rank, case):
             lambda: SimpleNamespace(world_size=1),
         )
         monkeypatch.setattr(
-            distributed, "get_world_group", lambda: SimpleNamespace(rank_in_group=rank)
+            distributed.parallel_state, "_WORLD", SimpleNamespace(rank_in_group=rank)
         )
         lane.submit([job])
         # The runtime takes turns between jobs one forward at a time, so wait
@@ -305,7 +310,7 @@ def test_lane_replica_hashes(monkeypatch, caplog, case):
 
 @needs_triton
 @pytest.mark.parametrize("case", ["failed", "aborted"])
-def test_lane_unpaired_hashes_on_failure_or_same_step_abort(monkeypatch, caplog, case):
+def test_lane_replica_hashes_on_failure_or_same_step_abort(monkeypatch, caplog, case):
     scheduler = _scheduler()
     scheduler.lane.store_metrics = metrics = StoreMetrics()
     request, issued = _issue(scheduler)
@@ -344,11 +349,20 @@ def test_lane_unpaired_hashes_on_failure_or_same_step_abort(monkeypatch, caplog,
 
     engine.model_executor = SimpleNamespace(execute_model=execute_model)
     with caplog.at_level(logging.INFO):
-        engine.step()
-    if case == "aborted":
-        assert request.status == RequestStatus.FINISHED_ABORTED
-        assert job.job_id not in scheduler.lane.jobs
-    assert metrics.counters["host_kv_replica_unpaired"] == 12
+        if case == "failed":
+            # Failure stops the engine before replica settlement.
+            with pytest.raises(
+                RuntimeError, match=rf"^Prefill lane job failed: job {job.job_id} "
+            ):
+                engine.step()
+            assert scheduler.lane.stats.failed == 1
+            assert not scheduler.lane.jobs[job.job_id].settled
+            assert metrics.counters["host_kv_replica_unpaired"] == 0
+        else:
+            engine.step()
+            assert request.status == RequestStatus.FINISHED_ABORTED
+            assert job.job_id not in scheduler.lane.jobs
+            assert metrics.counters["host_kv_replica_unpaired"] == 12
     assert metrics.counters["host_kv_replica_matched"] == 0
     assert metrics.counters["host_kv_replica_mismatched"] == 0
     assert metrics.counters["host_kv_replica_dropped"] == 0
@@ -413,12 +427,14 @@ def test_lane_releases_replica_debug_on_disable_and_shutdown(monkeypatch):
     monkeypatch.setattr(torch.accelerator, "get_memory_info", lambda _: (1 << 30, 0))
     monkeypatch.setattr(torch.accelerator, "memory_reserved", lambda _: 1 << 20)
     monkeypatch.setattr(torch.accelerator, "memory_allocated", allocated)
-    monkeypatch.setattr("vllm.v1.lane.prefill._any_rank", lambda flag: flag)
-    monkeypatch.setattr("vllm.v1.lane.prefill._max_rank", lambda value: value)
+    monkeypatch.setattr("vllm.v1.lane.prefill._any_rank", lambda flag, config: flag)
+    monkeypatch.setattr("vllm.v1.lane.prefill._max_rank", lambda value, config: value)
 
     def check_shutdown(budget):
         lane = object.__new__(PrefillLane)
-        lane.main = SimpleNamespace(device=store.device, host_history=store)
+        lane.main = SimpleNamespace(
+            device=store.device, host_history=store, vllm_config=_lane_on()
+        )
         lane.runtime = _runtime()
         lane.scope = lane.runtime.scope
         lane.tiers = [

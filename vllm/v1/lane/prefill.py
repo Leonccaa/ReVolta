@@ -890,6 +890,10 @@ class PrefillLaneRunner(GPUModelRunner):
         even the smallest chunk uses the SP view.
         """
         if not profile:
+            view = self.host_history
+            if view is not None and view.active and self.twin_of is None:
+                table = self.block_tables.input_block_tables[self._host_write_group]
+                view.warmup_compact(table)  # type: ignore[attr-defined]
             # Prime the out-of-graph QSA kernels on each serving stream.
             # Dummy forwards keep the grouped reader and its indexer sizing.
             for layer in self.compilation_config.static_forward_context.values():

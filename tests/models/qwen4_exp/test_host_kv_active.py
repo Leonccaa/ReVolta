@@ -200,9 +200,13 @@ def test_dcp_subpages(dtype, layout, slots_per_block):
                     v.group_to_slot,
                     v.slot_owner,
                     v.age,
+                    v.clock,
+                    v.eviction_hand,
                 ]
                 before = [t.clone() for t in tensors]
-                v._warmup_compact()
+                v.indices[0].zero_()
+                v.warmup_compact(i32([[0, 0, 0]]))
+                assert (v.indices[0] == -1).all()
                 assert v.write_plan is None and not v.write_plan_all_prefill
                 assert all(torch.equal(t, old) for t, old in zip(tensors, before))
             v.begin_job([4, 6, 7, 8], [9, 2])

@@ -1340,8 +1340,6 @@ class HostHistoryRunnerView(_RunnerState):
             HostHistoryLayer(self, layer.index, layer.name, layer.host_slot)
             for layer in store.layers
         ]
-        if job_state_of is None and self.active and self.device.type == "cuda":
-            self._warmup_compact()
 
     def init_replica_debug(self, full_chunk_limit: int) -> None:
         from .replica_debug import ReplicaWriteDebug
@@ -1356,9 +1354,9 @@ class HostHistoryRunnerView(_RunnerState):
             draft_steps=0,
         )
 
-    def _warmup_compact(self) -> None:
-        # Dummy batches have no loan or staged prefill plan. Compile those
-        # kernels here, once on the primary view, before the first real job.
+    def warmup_compact(self, block_table: torch.Tensor) -> None:
+        # Dummy batches have no loan or staged prefill plan. Prime these on
+        # each serving stream, before the first real job.
         assert self.active is not None
         self.active.warmup(self)
         s = self.shape
@@ -1381,6 +1379,21 @@ class HostHistoryRunnerView(_RunnerState):
         self.write_plan = None
         self.write_plan_all_prefill = False
         self.write_plan_kind = "none"
+
+        # A union of eight rows may not fit a small loan. Prime the single-row
+        # fallback with padding: no valid token, tail, hot slot or host access.
+        # Odd layers and sliced rows have different Triton alignment keys.
+        selection = self.indices.new_full((2, s.selection_width), -1)
+        req = self.indices.new_zeros(2)
+        for layer in self.layers[:2]:
+            for row in range(2):
+                layer.gather(
+                    selection[row : row + 1],
+                    req[row : row + 1],
+                    block_table,
+                    req[:1],
+                )
+            layer.clock.zero_()
 
     def begin_job(
         self, hot_ids: Sequence[int], history_ids: Sequence[int] = ()

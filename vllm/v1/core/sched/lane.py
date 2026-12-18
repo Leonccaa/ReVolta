@@ -185,6 +185,18 @@ class PrefillLaneScheduler:
         self.mamba_align = mamba_align
         self.mamba_state_block_size = mamba_state_block_size
         self.use_eagle = use_eagle
+        # Don't use a separately limited lane slot for optional tail work.
+        self.mtp_tail = (
+            self.config.mtp_tail
+            and mamba_align
+            and use_eagle
+            and host_pool is not None
+            and self.max_jobs == max_num_seqs
+            and not vllm_config.scheduler_config.async_scheduling
+            and vllm_config.speculative_config is not None
+            and vllm_config.speculative_config.method == "mtp"
+        )
+        self.decode_pressure = False
         # Whether a job also reads the input at its end, for the drafter's
         # lookahead (set at start-up from the workers' drafter).
         self.reads_end_input = True
@@ -247,6 +259,32 @@ class PrefillLaneScheduler:
             end = min(end, checkpoint)
         return end
 
+    def _one_more_page(self, request: Request, position: int) -> bool:
+        """Keep the MTP resend checkpoint, then finish a page as a new job."""
+        return (
+            self.decode_pressure
+            and not request.mm_features
+            and request.num_tokens == request.num_prompt_tokens
+            and request.num_tokens - position > self.mamba_state_block_size
+        )
+
+    def finishing_prefix(self, request: Request, hash_size: int) -> bool:
+        """A full prefix that is still one MTP checkpoint short of a hit."""
+        for state in self.jobs.values():
+            if state.aborted or state.resume is not None:
+                continue
+            end = state.job.end
+            if end <= self.lane_end(state.request) or end >= request.num_tokens:
+                continue
+            # The prefix hash includes the salt. Look up only complete pages.
+            n, rem = divmod(end, hash_size)
+            other = state.request.block_hashes
+            if rem or n > min(len(request.block_hashes), len(other)):
+                continue
+            if request.block_hashes[n - 1] == other[n - 1]:
+                return True
+        return False
+
     def admit(self, request: Request, num_computed_tokens: int) -> int | None:
         """The lane's end for a plain WAITING request, or one back from a
         lane job (``returned``: from its end on); LANE_WAIT to keep it
@@ -267,7 +305,14 @@ class PrefillLaneScheduler:
         to_encode = _to_encode(request, num_computed_tokens) if self.multimodal else []
         encodes = bool(to_encode)
         end = self.lane_end(request)
-        if not encodes and end - num_computed_tokens < self.min_prompt_tokens:
+        tail = (
+            num_computed_tokens == end
+            and request.request_id in self.returned
+            and self._one_more_page(request, end)
+        )
+        if tail:
+            end += self.mamba_state_block_size
+        elif not encodes and end - num_computed_tokens < self.min_prompt_tokens:
             return None
         # Not supported in the lane yet: multimodal inputs without the
         # multimodal lane, prompt embeddings, pooling, prompt logprobs.
@@ -314,6 +359,8 @@ class PrefillLaneScheduler:
         ):
             return self._main_path(request, "no chunk plan")
         if self._full(encodes):
+            if tail:
+                return None
             # Long prompts always take the lane: one waits for a lane slot
             # beside the queue (deferred), so later requests are still
             # admitted while it waits; it keeps its place for the next step.
@@ -330,6 +377,8 @@ class PrefillLaneScheduler:
         if self.host_pool is not None:
             num_blocks = self._hot_blocks(request, end)
             if num_blocks is None:
+                if tail:
+                    return None
                 # The hot region cannot lend what the job needs now. Long
                 # prompts wait at the head of the queue for running lane
                 # jobs to return their IDs. While only the main path runs,
@@ -697,7 +746,9 @@ class PrefillLaneScheduler:
         if state.resume is None:
             kv_cache_manager.cache_blocks(request, state.job.end)
             request.num_computed_tokens = state.job.end
-            if state.job.end < self.lane_end(request):
+            if state.job.end < self.lane_end(request) or self._one_more_page(
+                request, state.job.end
+            ):
                 self.returned.add(request.request_id)
             if self.host_pool is not None:
                 # Every rank wrote the job's pages: other requests hit them

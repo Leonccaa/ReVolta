@@ -61,6 +61,7 @@ from vllm.v1.lane import (
     lane_takes_multimodal,
     lane_unsupported_reason,
     prefill_lane_chunk_limits,
+    twin_kv_off_reason,
 )
 from vllm.v1.lane import pipeline as lane_pipeline
 from vllm.v1.lane.jobs import (
@@ -560,19 +561,7 @@ def _twin_off_reason(main: GPUModelRunner, graph_sizes: Sequence[int]) -> str | 
             )
     if getattr(main, "_ple_offload_connector", None) is not None:
         return "PLE offload has one lane channel"
-    if main.vllm_config.cache_config.kv_cache_memory_bytes:
-        return "a fixed KV cache size"
-    long_context = main.vllm_config.kernel_config.long_context_kv
-    if long_context.enabled:
-        import vllm.envs as envs
-
-        if envs.VLLM_SM70_HOST_KV_COMPARE_REPLICAS:
-            return "host KV replica debug"
-        hot_mode = envs.VLLM_SM70_HOST_KV_HOT_MODE or long_context.host_hot_mode
-        if hot_mode == "shared":
-            # The twin's host KV view follows the lane view's own hot map.
-            return "the shared host KV hot map"
-    return None
+    return twin_kv_off_reason(main.vllm_config)
 
 
 class PrefillLaneRunner(GPUModelRunner):

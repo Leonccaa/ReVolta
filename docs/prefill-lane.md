@@ -50,7 +50,7 @@ Three limits decide where a prompt goes and how much each path takes per step. T
 | Limit | Option | Qwen4-35B | Flash-Next | What it does |
 |---|---|---|---|---|
 | Main path's step | `main_step_tokens` | 1200 | 1760 | The most tokens the main path runs in one step (decodes, short prompts and the tail a lane job leaves). Its memory profile runs a forward of this size, so the KV cache sets aside the main path's activations for it rather than for `--max-num-batched-tokens`. |
-| Lane's chunk | `chunk_tokens`, `chunk_tokens_full` | 8192, `--max-num-batched-tokens` | 8192, `--max-num-batched-tokens` | The most tokens the lane runs in one forward while the main path is busy, and while it is idle. Chunks follow the model's state blocks. |
+| Lane's chunk | `chunk_tokens`, `chunk_tokens_full` | 8192, `--max-num-batched-tokens` | [PCIe twin limits](#choosing-a-chunk-size), otherwise 8192, `--max-num-batched-tokens` | The most tokens the lane runs in one forward while the main path is busy, and while it is idle. Chunks follow the model's state blocks. |
 | Threshold | `min_prompt_tokens` | 2144 | 3264 | Prompts with at least this many tokens left after the prefix cache take the lane. |
 
 The profiles set the main step to one state block (1072 or 1632 tokens) beside 16 decodes with up to 7 draft tokens each, and the threshold to two blocks, so that a prompt under the threshold, and the one or two blocks a lane job leaves to the main path, take about two main steps; with more than 16 requests at once, raise `main_step_tokens` with `--max-num-seqs`. The threshold counts what the lane would run (up to the last state block before the prompt's end, one block earlier with a draft model), not the whole prompt, and the main step is shared with decodes and other prompts, so two steps is the aim, not a bound. A main step you set without a threshold sets the threshold to what the main path reads in two steps. A step or chunk you set above `--max-num-batched-tokens`, which sizes both paths' buffers, fails at start-up; a profile default above it is lowered to it. A smaller main step makes a long prompt that stays on the main path (see below) take more steps. While the main path still encodes images (the multimodal lane is off or does not take them), its profile also keeps the image encoder's peak, so a smaller main step saves little memory on a server with images enabled.
@@ -70,7 +70,9 @@ Long prompts that stay on the main path: prompts with images or video the lane d
 
 ### Choosing a chunk size
 
-For more KV cache, lower both lane limits. Setting only `chunk_tokens` can leave the full tier at 8192. The lane sizes shared buffers for the larger limit and warms up each tier at its configured limit. With 1632-token state blocks, try three blocks per forward:
+On four PCIe V100s with peer access, Flash-Next defaults to **4896 tokens on both tiers with INT8 KV** and **4992 with FP16 KV** when configured for the eager twin pipeline with peer-copy communication and automatic KV sizing. A shared Host KV hot map disables the twin pipeline and retains the single-runner limits. With automatic KV dtype selection the limits follow the chosen format, including FP16 when automatic quantization is off. These limits leave the main step, lane threshold and global token budget unchanged.
+
+Setting either chunk limit overrides this pair. Unset fields then keep the original defaults of 8192 on the restricted tier and `--max-num-batched-tokens` on the full tier. To adjust memory use, set both. The lane sizes shared buffers for the larger limit and warms up each tier at its configured limit. With 1632-token state blocks, use these settings for three blocks per forward.
 
 ```sh
 --prefill-lane-config '{"chunk_tokens": 4896, "chunk_tokens_full": 4896}'
@@ -79,7 +81,7 @@ For more KV cache, lower both lane limits. Setting only `chunk_tokens` can leave
 The state block size depends on the model, KV dtype, parallel layout and speculative decoding settings. For automatic alignment, look for `Setting attention block size to ... tokens` in the start-up log. For example, on Flash-Next with TP4/DCP2 and a maximum of five MTP draft tokens:
 
 - With 1632-token INT8 KV blocks, a limit of 8192 fits five whole blocks (8160 tokens). A limit of 4896 fits three.
-- With 832-token FP16 KV blocks, 8192 fits nine whole blocks (7488 tokens). Both 4896 and 4160 fit five, so 4160 can save memory without reducing the number of whole blocks per forward.
+- With 832-token FP16 KV blocks, 8192 fits nine whole blocks (7488 tokens) and 4992 fits six. Both 4896 and 4160 fit five, so 4160 can save memory without reducing the number of whole blocks per forward.
 
 On four PCIe V100s in the INT8 example (NVFP4 weights, Host KV and the twin pipeline), lowering both limits from 8192 to 4896 gave the KV cache 1036 MiB more per GPU. A 32K prompt generating one token took 6.85 s instead of 6.62 s. With four decodes running, the slower of two 64K prompts took 42.3–43.1 s instead of 39.5–39.6 s to return the first nonempty text, including reasoning. Compare `Available KV cache memory` in the start-up log and measure your own workload, especially on NVLink or with lane graphs.
 

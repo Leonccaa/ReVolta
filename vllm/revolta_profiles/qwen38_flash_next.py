@@ -69,12 +69,7 @@ class Qwen38FlashNextProfile(RevoltaModelProfile):
         # V100 (cuobjdump of csrc): the cooperative HC kernels (MTP draft HC at
         # 10 rows: 160 CTAs, 8 per SM; M = 1 up/mix push: 160 CTAs, 8 per SM)
         # take 20 SMs; the NVLink HC LL up kernels take at most 13.
-        # Restricted-tier chunks of 8192 tokens (planned as five 1632-token
-        # state blocks), as on Qwen4-35B. Against three (4896), on four PCIe V100s
-        # (TP4/DCP2 host KV, MTP, two long prefills and four decodes): long
-        # prefill 13% faster, a third fewer collectives per job, the worst
-        # request's time per output token 16% lower but the median 6%
-        # (1.5 ms) higher, memory the same.
+        # The PCIe twin limits depend on the resolved KV dtype (below).
         return {
             "enabled": True,
             "main_coresident_sms": 20,
@@ -97,7 +92,8 @@ class Qwen38FlashNextProfile(RevoltaModelProfile):
             # Chunks of one and two state blocks run the sequence-parallel
             # view too, as the larger ones do (else the plain model).
             "hc_sp_min_tokens": 1632,
-            # Four PCIe V100s, TP4/DCP2 host KV with MTP, max_num_seqs 16: the
+            # Four PCIe V100s, TP4/DCP2 host KV with MTP, 8192-token
+            # limits and max_num_seqs 16: the
             # twin runner (and its 756 MiB reserve) takes 0.89 GiB of KV cache
             # per GPU. An idle 32K prompt reached its first token 8.8% sooner
             # and a 124K prompt beside fifteen requests about 14% sooner, with
@@ -323,12 +319,37 @@ class Qwen38FlashNextProfile(RevoltaModelProfile):
     def apply_late_defaults(
         cls, vllm_config: "VllmConfig", topology_mode: "InterconnectMode | None"
     ) -> bool:
-        """The AWQ MTP4 wide verifier, once the KV connector is known."""
+        """Finalize the lane after PLE placement, then check the AWQ MTP4 verifier."""
         from vllm import revolta_profile
+        from vllm.model_executor.layers.ple_offload_layer import ple_offload_enabled
+        from vllm.v1.lane import twin_kv_off_reason
 
         model = vllm_config.model_config
         spec = vllm_config.speculative_config
         parallel = vllm_config.parallel_config
+        # Resolve after QSA has selected its KV dtype. On four PCIe V100s
+        # (TP4/DCP2, MTP5) these are three INT8 or six FP16 state blocks.
+        # Lower both tiers: the full tier sizes the shared buffers.
+        lane = vllm_config.prefill_lane_config
+        cache = vllm_config.cache_config
+        if (
+            parallel.sm70_tp4_pcie
+            and lane.enabled
+            and lane.twin_pipeline
+            and lane.comm_backend == "peer_copy"
+            and not lane.main_reserved_sms
+            and not lane.cuda_graphs
+            and twin_kv_off_reason(vllm_config) is None
+            and not (
+                getattr(model.hf_text_config, "ple_layer_ids", None)
+                and ple_offload_enabled(vllm_config)
+            )
+        ):
+            # Unquantized "auto" uses the model's FP16 dtype.
+            size = {"int8": 4896, "float16": 4992, "auto": 4992}.get(cache.cache_dtype)
+            if size is not None:
+                lane.set_default_chunk_limits(size)
+
         if (
             topology_mode != "pex_p2p"
             or spec is None

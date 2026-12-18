@@ -528,21 +528,31 @@ class ParallelConfig:
             self.dcp_comm_backend = comm_backend
 
     @cached_property
-    def sm70_tp4_topology(self) -> "InterconnectMode | None":
-        """Share one frontend decision across the MTP and model defaults."""
+    def _sm70_tp4_selection(self) -> "tuple[InterconnectMode | None, bool]":
+        """Share one frontend query. Older profiles use PCIe on probe failure."""
         from vllm.revolta_profile import (
-            frontend_interconnect_mode,
             local_tp4_device_ids,
+            probe_frontend_interconnect,
         )
 
         device_ids = local_tp4_device_ids(self)
         if not device_ids:
-            return None
-        return frontend_interconnect_mode(
+            return None, False
+        mode = probe_frontend_interconnect(
             tensor_parallel_size=self.tensor_parallel_size,
             disable_custom_all_reduce=self.disable_custom_all_reduce,
             device_ids=device_ids,
         )
+        return mode or "pex_p2p", mode is not None
+
+    @property
+    def sm70_tp4_topology(self) -> "InterconnectMode | None":
+        return self._sm70_tp4_selection[0]
+
+    @property
+    def sm70_tp4_pcie(self) -> bool:
+        """Use PCIe-specific lane settings only for a known local placement."""
+        return self._sm70_tp4_selection == ("pex_p2p", True)
 
     @property
     def world_size_across_dp(self) -> int:

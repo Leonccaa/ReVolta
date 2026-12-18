@@ -3681,6 +3681,136 @@ def test_lane_main_coresident_sms(profile_name, expected, tp, reserve, mode):
     assert profile[profile_name].prefill_lane_defaults(ctx) == lane
 
 
+@pytest.mark.parametrize(
+    "policy,switch,fail,confirmed",
+    [
+        ("auto", "auto", False, True),
+        ("auto", "auto", True, False),
+        ("pex", "auto", False, False),
+        ("auto", "1", False, False),
+    ],
+)
+def test_lane_pcie_requires_a_successful_probe(
+    monkeypatch, policy, switch, fail, confirmed
+):
+    from vllm import revolta_profile as profile
+    from vllm.config.parallel import ParallelConfig
+
+    parallel = object.__new__(ParallelConfig)
+    parallel.tensor_parallel_size = 4
+    parallel.disable_custom_all_reduce = False
+    monkeypatch.setenv("VLLM_SM70_INTERCONNECT", policy)
+    monkeypatch.setattr(profile.envs, "VLLM_SM70_PCIE_SWITCH_CUSTOM_AR", switch)
+    monkeypatch.setattr(profile, "local_tp4_device_ids", lambda _: (0, 1, 2, 3))
+    probe = Mock(return_value=SimpleNamespace(mode="pex_p2p"))
+    if fail:
+        probe.side_effect = RuntimeError("ambiguous device order")
+    monkeypatch.setattr(profile, "_select_sm70_interconnect", probe)
+    assert parallel.sm70_tp4_topology == "pex_p2p"
+    assert parallel.sm70_tp4_pcie is confirmed
+    assert probe.call_count == int(policy == "auto")
+
+
+@pytest.mark.parametrize(
+    "mode,dtype,options,expected",
+    [
+        ("pex_p2p", "int8", {}, (4896, 4896)),
+        ("pex_p2p", "int8", {"ple": True}, (8192, None)),
+        ("pex_p2p", "float16", {"cascade": True}, (8192, None)),
+        ("pex_p2p", "int8", {"topology": None}, (8192, None)),
+        ("pex_p2p", "float16", {"topology": None}, (8192, None)),
+        ("pex_p2p", "float16", {}, (4992, 4992)),
+        ("pex_p2p", "auto", {}, (4992, 4992)),
+        ("pex_p2p", "int8", {"hot_mode": "shared"}, (8192, None)),
+        ("pex_p2p", "float16", {"hot_override": "shared"}, (8192, None)),
+        ("pex_p2p", "int8", {"replica_debug": True}, (8192, None)),
+        ("pex_p2p", "int8", {"kv_cache_memory_bytes": 2**30}, (8192, None)),
+        ("pex_p2p", "int8", {"main_reserved_sms": 2}, (8192, None)),
+        (
+            "pex_p2p",
+            "int8",
+            {"comm_backend": "nccl", "main_reserved_sms": 0},
+            (8192, None),
+        ),
+        ("pex_p2p", "nvfp4", {}, (8192, None)),
+        ("nvlink", "int8", {}, (8192, None)),
+        ("no_p2p", "int8", {}, (8192, None)),
+        ("pex_p2p", "int8", {"enabled": False}, (8192, None)),
+        ("pex_p2p", "int8", {"twin_pipeline": False}, (8192, None)),
+        ("pex_p2p", "int8", {"cuda_graphs": True}, (8192, None)),
+        ("pex_p2p", "int8", {"chunk_tokens": 3264}, (3264, None)),
+        ("pex_p2p", "int8", {"chunk_tokens_full": 8192}, (8192, 8192)),
+        (
+            "pex_p2p",
+            "float16",
+            {"chunk_tokens": 4160, "chunk_tokens_full": 4160},
+            (4160, 4160),
+        ),
+    ],
+)
+def test_flash_next_twin_chunks(monkeypatch, mode, dtype, options, expected):
+    import vllm.envs as envs
+    from vllm.config.lane import PrefillLaneConfig
+    from vllm.models.qwen4_exp.common.kv_policy import resolve_qsa_auto_cache_dtype
+    from vllm.revolta_profiles import RevoltaProfileContext
+    from vllm.v1.lane import prefill_lane_chunk_limits
+
+    cls = qwen38_flash_next()
+    monkeypatch.setattr(cls, "apply_env_defaults", Mock())
+    ctx = RevoltaProfileContext(True, True, mode, True, 4)
+    options = options.copy()
+    topology = options.pop("topology", mode)
+    offload = options.pop("ple", False)
+    cascade = options.pop("cascade", False)
+    hot = options.pop("hot_mode", "lend")
+    monkeypatch.setattr(
+        envs, "VLLM_SM70_HOST_KV_HOT_MODE", options.pop("hot_override", "")
+    )
+    monkeypatch.setattr(
+        envs, "VLLM_SM70_HOST_KV_COMPARE_REPLICAS", options.pop("replica_debug", False)
+    )
+    fixed = options.pop("kv_cache_memory_bytes", None)
+    lane = PrefillLaneConfig(**options)
+    config = SimpleNamespace(
+        prefill_lane_config=lane,
+        cache_config=SimpleNamespace(cache_dtype=dtype, kv_cache_memory_bytes=fixed),
+        kernel_config=SimpleNamespace(
+            long_context_kv=SimpleNamespace(enabled=True, host_hot_mode=hot),
+            qsa_auto_e4m3=False,
+        ),
+        parallel_config=SimpleNamespace(
+            tensor_parallel_size=4,
+            enable_expert_parallel=False,
+            enable_dbo=False,
+            sm70_tp4_pcie=topology == "pex_p2p",
+        ),
+        scheduler_config=SimpleNamespace(
+            max_num_batched_tokens=8192, mixed_prefill_step_latency_ms=0
+        ),
+        model_config=model(),
+        speculative_config=None,
+    )
+    if dtype == "auto":
+        assert not resolve_qsa_auto_cache_dtype(config)
+    config.model_config.hf_text_config.ple_layer_ids = [2]
+    given = lane.given_limits()
+    for _ in range(2):
+        lane.resolve(cls.prefill_lane_defaults(ctx))
+        cls.refine_resolved_config(config, ctx)
+        monkeypatch.setattr(envs, "VLLM_PLE_CPU_OFFLOAD", offload)
+        config.kernel_config.ple_disk_cascade_active = cascade
+        cls.apply_late_defaults(config, topology)
+        assert (lane.chunk_tokens, lane.chunk_tokens_full) == expected
+        assert lane.given_limits() == given
+        assert (lane.main_step_tokens, lane.min_prompt_tokens) == (1760, 3264)
+        assert lane.hc_sp_min_tokens == 1632
+        assert prefill_lane_chunk_limits(config) == (expected[0], expected[1] or 8192)
+    if not given:
+        config.scheduler_config.max_num_batched_tokens = 4096
+        lane.check_given_limits(lane.given_limits(), 4096)
+        assert prefill_lane_chunk_limits(config) == (4096, 4096)
+
+
 @pytest.mark.parametrize("mode", ["pex_p2p", "no_p2p", "nvlink"])
 @pytest.mark.parametrize("given", [None, False, True])
 def test_lane_cuda_graphs_on_over_nvlink_unless_given(mode, given):

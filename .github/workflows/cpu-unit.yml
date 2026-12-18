@@ -33,10 +33,11 @@ jobs:
           python -m pip install uv==0.12.7
           uv venv "$RUNNER_TEMP/cpu-unit-venv"
           # Match the torch and torchvision versions in requirements/cuda.txt.
+          # Triton 3.6 converts one-element arrays to loop indices. NumPy 2.4 rejects this.
           uv pip install --python "$RUNNER_TEMP/cpu-unit-venv/bin/python" \
             --index https://download.pytorch.org/whl/cpu --index-strategy unsafe-best-match \
             -r requirements/common.txt 'torch==2.10.0+cpu' 'torchvision==0.25.0+cpu' \
-            triton==3.6.0 numba==0.67.0 pytest==9.2.0 tblib==3.2.2
+            triton==3.6.0 'numpy<2.4' numba==0.67.0 pytest==9.2.0 tblib==3.2.2
       - name: Run the CPU unit tests
         shell: bash
         run: |

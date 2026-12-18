@@ -70,17 +70,18 @@ Long prompts that stay on the main path: prompts with images or video the lane d
 
 ### Choosing a chunk size
 
-To trade some prefill speed for more KV cache, set both lane limits. For example, on Flash-Next with the twin pipeline and 1632-token state blocks, try three blocks per forward:
+For more KV cache, lower both lane limits. Setting only `chunk_tokens` can leave the full tier at 8192. The lane sizes shared buffers for the larger limit and warms up each tier at its configured limit. With 1632-token state blocks, try three blocks per forward:
 
 ```sh
 --prefill-lane-config '{"chunk_tokens": 4896, "chunk_tokens_full": 4896}'
 ```
 
-Setting only `chunk_tokens` leaves the idle tier at its own limit. The larger limit still sizes shared buffers. Leave `main_step_tokens`, `min_prompt_tokens` and `--max-num-batched-tokens` unchanged to compare chunk sizes.
+The state block size depends on the model, KV dtype, parallel layout and speculative decoding settings. For automatic alignment, look for `Setting attention block size to ... tokens` in the start-up log. For example, on Flash-Next with TP4/DCP2 and a maximum of five MTP draft tokens:
 
-Check the state block size for your model, KV dtype and parallel layout. On a block boundary, the largest whole-block forward fits `floor(limit / block_size)` blocks. For example, with TP4/DCP2 and an 8192-token limit, Flash-Next fits five 1632-token blocks (8160 tokens) with INT8 KV or nine 832-token blocks (7488 tokens) with FP16 KV. With FP16 KV, both 4896 and 4160 fit five blocks. The larger limit can still cost more at startup because the lane warms up and allocates buffers for the configured limit.
+- With 1632-token INT8 KV blocks, a limit of 8192 fits five whole blocks (8160 tokens). A limit of 4896 fits three.
+- With 832-token FP16 KV blocks, 8192 fits nine whole blocks (7488 tokens). Both 4896 and 4160 fit five, so 4160 can save memory without reducing the number of whole blocks per forward.
 
-On four PCIe V100s with Flash-Next NVFP4, INT8 Host KV, TP4/DCP2, MTP with up to five draft tokens and the twin pipeline, lowering both limits from 8192 to 4896 gave the KV cache 1036 MiB more per GPU. A single 32K prompt generating one token took 6.85 s instead of 6.62 s. With four decodes running, the slower of two 64K prompts produced its first visible text in 42.3–43.1 s instead of 39.5–39.6 s. Compare the startup KV budget and your own prompt mix before choosing a limit, especially on NVLink or with lane graphs.
+On four PCIe V100s in the INT8 example (NVFP4 weights, Host KV and the twin pipeline), lowering both limits from 8192 to 4896 gave the KV cache 1036 MiB more per GPU. A 32K prompt generating one token took 6.85 s instead of 6.62 s. With four decodes running, the slower of two 64K prompts took 42.3–43.1 s instead of 39.5–39.6 s to return the first nonempty text, including reasoning. Compare `Available KV cache memory` in the start-up log and measure your own workload, especially on NVLink or with lane graphs.
 
 ## Images and video
 

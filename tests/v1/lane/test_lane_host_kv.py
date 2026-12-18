@@ -21,8 +21,13 @@ PROMPT = 6000
 def _lane_scheduler(max_jobs=1, **kw):
     from tests.v1.core.test_history_shared_region import _host_scheduler
 
-    s = _host_scheduler(max_num_seqs=4, **kw)
-    config = PrefillLaneConfig(enabled=True, min_prompt_tokens=1000, max_jobs=max_jobs)
+    return _with_lane(_host_scheduler(max_num_seqs=4, **kw), max_jobs)
+
+
+def _with_lane(s, max_jobs, **options):
+    config = PrefillLaneConfig(
+        enabled=True, min_prompt_tokens=1000, max_jobs=max_jobs, **options
+    )
     config.resolve({})
     s.vllm_config.prefill_lane_config = config
     pool = s.host_history_pool
@@ -345,6 +350,84 @@ def test_planner_bills_the_lane_view_only_when_asked():
     assert plan_long_context_capacity(
         cfg, static, budget, 4, lane_chunk_tokens=2048
     ) == plan_long_context_capacity(cfg, static, budget, 4)
+
+
+@pytest.mark.parametrize(
+    "case", ["default", "decode", "idle", "busy", "abort", "one_slot", "overlap"]
+)
+def test_mtp_tail_keeps_the_resend_checkpoint(case):
+    from tests.v1.core.test_long_context_admission import build, make_requests, settings
+
+    s, pool = _with_lane(
+        build(
+            settings(main_kv_placement="host", hot_pool_gib="auto"),
+            max_num_seqs=4,
+            speculative_tokens=3,
+            speculative_method="mtp",
+        ),
+        max_jobs=1 if case == "one_slot" else 4,
+        **({} if case == "default" else {"mtp_tail": True}),
+    )
+    s.scheduler_config.prefill_pressure_token_budget = 1024
+    if case != "idle":
+        (decode,) = make_requests(1, 64, 32, tag="decode")
+        s.add_request(decode)
+        _step(s)
+
+    block = s.mamba_state_block_size
+    prompt, again = make_requests(2, 4 * block + 256, 1, same_prompt=True)
+    s.add_request(prompt)
+    (first,) = _step(s).lane_jobs
+    assert first.end == 3 * block
+    _step(s, LaneReport(finished={first.job_id}))
+    if case == "busy":
+        s.lane.host_spare = lambda request: 0
+    out = _step(s)
+    if case in ("default", "idle", "busy", "one_slot"):
+        assert not out.lane_jobs
+        if case != "idle":
+            assert out.num_scheduled_tokens[prompt.request_id] == 1024
+            out = _step(s)
+            assert out.num_scheduled_tokens[prompt.request_id] == block + 256 - 1024
+        else:
+            assert out.num_scheduled_tokens[prompt.request_id] == block + 256
+    else:
+        (last,) = out.lane_jobs
+        assert last.new_req.num_computed_tokens == first.end
+        assert last.end == 4 * block
+        if case == "abort":
+            s.finish_requests(prompt.request_id, RequestStatus.FINISHED_ABORTED)
+            assert pool.num_lane_lent() > 0
+        if case == "overlap":
+            # A fresh request behind the resend must still get a turn.
+            (short,) = make_requests(1, 64, 1, tag="other")
+            s.add_request(again)
+            s.add_request(short)
+            step = _step(s)
+            assert not step.lane_jobs
+            assert again.request_id not in step.num_scheduled_tokens
+            assert short.is_finished()
+        _step(s, LaneReport(finished={last.job_id}))
+        if case in ("decode", "overlap"):
+            out = _step(s)
+            assert out.num_scheduled_tokens[prompt.request_id] == 256
+    if case == "overlap":
+        # The normal cache lookup, after settlement, must find the old state.
+        assert not out.lane_jobs
+        work = out.num_scheduled_tokens.get(again.request_id, 0)
+        for _ in range(3):
+            if again.is_finished():
+                break
+            step = _step(s)
+            assert not step.lane_jobs
+            work += step.num_scheduled_tokens[again.request_id]
+        assert again.is_finished()
+        assert work == again.num_prompt_tokens - first.end
+    assert pool.num_lane_lent() == 0
+    assert not s.lane.returned
+    if case != "abort":
+        assert prompt.is_finished()
+        assert s.kv_cache_manager.get_computed_blocks(again)[1] == first.end
 
 
 def test_lane_blocks_wait_for_pending_stores():

@@ -106,6 +106,7 @@ class Qwen38FlashNextProfile(RevoltaModelProfile):
             # same, while the median gap between streamed MTP steps rose by
             # 10-16% and the largest gap fell.
             "twin_pipeline": True,
+            "compact_buffers": ctx.interconnect_mode == "pex_p2p",
         }
 
     @classmethod

@@ -32,6 +32,8 @@ from vllm.v1.core.long_context_kv import STATE as LC_STATE
 from vllm.v1.core.long_context_kv import (
     LongContextCapacityPlan,
     LongContextGeometry,
+    compact_lane_plan,
+    lane_twin_scratch_bytes,
     plan_long_context_capacity,
     union_gather_bytes,
     validate_long_context_plan,
@@ -3905,7 +3907,11 @@ def _plan_long_context_kv(
                 host_pool_tokens=None,
                 host_store_gib=legacy_bytes / (1 << 30),
             )
-    from vllm.v1.lane import prefill_lane_chunk_limits, prefill_lane_chunk_tokens
+    from vllm.v1.lane import (
+        compact_lane_buffers,
+        prefill_lane_chunk_limits,
+        prefill_lane_chunk_tokens,
+    )
 
     lane_config = vllm_config.prefill_lane_config
     lane_chunk_tokens = prefill_lane_chunk_tokens(vllm_config)
@@ -3931,6 +3937,17 @@ def _plan_long_context_kv(
         # not take what profiling left allocated.
         reader_reserved=not vllm_config.cache_config.kv_cache_memory_bytes,
     )
+    if plan.lane_view and compact_lane_buffers(vllm_config):
+        plan = compact_lane_plan(plan, lane_config.max_jobs or plan.max_num_seqs)
+        logger.info(
+            "Lane host directory: %s, rows=%d, jobs=%d, history IDs=%d "
+            "(including null), twin view %d bytes within the post-KV reserve.",
+            "compact" if plan.lane_active_rows else "dense",
+            plan.lane_active_rows or plan.gpu_history_blocks + 1,
+            plan.lane_active_jobs,
+            plan.gpu_history_blocks + 1,
+            lane_twin_scratch_bytes(plan),
+        )
     validate_long_context_plan(plan)
     return plan
 

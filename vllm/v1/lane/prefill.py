@@ -57,9 +57,11 @@ from vllm.v1.core.sched.output import (
 )
 from vllm.v1.kv_cache_interface import MambaSpec
 from vllm.v1.lane import (
+    compact_lane_buffers,
     lane_encodes_for_main,
     lane_takes_multimodal,
     lane_unsupported_reason,
+    overlay,
     prefill_lane_chunk_limits,
 )
 from vllm.v1.lane import pipeline as lane_pipeline
@@ -973,7 +975,9 @@ class PrefillLaneRunner(GPUModelRunner):
         after = torch.accelerator.memory_allocated(self.device)
         return torch.accelerator.max_memory_allocated(self.device) - after
 
-    def enter_job(self, job_id: int, hot_ids: Sequence[int]) -> None:
+    def enter_job(
+        self, job_id: int, hot_ids: Sequence[int], job: LaneJob | None = None
+    ) -> None:
         """Make job ``job_id``'s host-history state current, before each of
         its forwards (on that forward's stream). The lane takes turns between
         jobs: the job whose state is current is saved, and this one's is
@@ -985,7 +989,17 @@ class PrefillLaneRunner(GPUModelRunner):
             self._host_saved[self._host_job] = view.save_job()  # type: ignore[attr-defined]
         saved = self._host_saved.pop(job_id, None)
         if saved is None:
-            view.begin_job(hot_ids)  # type: ignore[attr-defined]
+            group = getattr(self, "_host_write_group", None)
+            if group is not None and view.active is not None:
+                assert job is not None
+                s = view.shape
+                span = (
+                    s.kernel_block_tokens * s.kernel_blocks_per_block * s.dcp_world_size
+                )
+                pages = job.new_req.block_ids[group]
+                view.begin_job(hot_ids, pages[: -(-job.end // span)])  # type: ignore[attr-defined]
+            else:
+                view.begin_job(hot_ids)  # type: ignore[attr-defined]
         else:
             view.restore_job(saved)  # type: ignore[attr-defined]
         self._host_job = job_id
@@ -1441,6 +1455,17 @@ class PrefillLane:
 
             for group in tp_lane_groups():
                 group.emit_out_ops = True
+        twin_requested = main.vllm_config.prefill_lane_config.twin_pipeline
+        compact = compact_lane_buffers(main.vllm_config)
+        shared_hidden = None
+        if compact:
+            # Check on the lane's TP group before either runner binds the
+            # hidden view. Reuse the same admission result below.
+            twin_off = self.runtime.call(_twin_off_reason, main, graph_sizes)
+            if twin_off is None:
+                tensors = overlay.prepare(main, tuple(tier.sms for tier in tiers))
+                if tensors is not None:
+                    shared_hidden = self.runtime.call(overlay.bind, self.scope, tensors)
         self.runner: PrefillLaneRunner = self.runtime.call(
             PrefillLaneRunner, main, graph_sizes
         )
@@ -1478,10 +1503,11 @@ class PrefillLane:
             tier_peaks += self.runtime.call(self._warm_restricted_tiers, True)
             self.activation_peak = max(tier_peaks)
         # prefill_lane_config.twin_pipeline: a second runner and thread.
-        if main.vllm_config.prefill_lane_config.twin_pipeline:
-            reason = self.runtime.call(_twin_off_reason, main, graph_sizes)
-            if reason is not None:
-                logger.info("Prefill lane twin runner off: %s.", reason)
+        if twin_requested:
+            if not compact:
+                twin_off = self.runtime.call(_twin_off_reason, main, graph_sizes)
+            if twin_off is not None:
+                logger.info("Prefill lane twin runner off: %s.", twin_off)
             else:
                 # The twin borrows the lane runner's scoped buffers (but
                 # those kept across collectives) and its workspace.
@@ -1534,6 +1560,13 @@ class PrefillLane:
                     "cache (runner inputs and state).",
                     format_gib(twin_bytes),
                 )
+        if shared_hidden is not None:
+            assert self.twin_runner is not None
+            assert (
+                getattr(self.runner.speculator, "hidden_states", None)
+                is getattr(self.twin_runner.speculator, "hidden_states", None)
+                is shared_hidden
+            ), "both seats must bind the shared MTP hidden view"
         # The twin runs text-only jobs: its reserve leaves the encoder out.
         text_peak_mib = -(-self.activation_peak >> 20)
         if lane_takes_multimodal(main.vllm_config) and main.supports_mm_inputs:
@@ -2232,7 +2265,7 @@ class PrefillLane:
                         stream.wait_stream(self.scope.stream)
                     # After the job's ready event (its first forward), on
                     # this forward's stream.
-                    runner.enter_job(job.job_id, job.host_hot_ids)
+                    runner.enter_job(job.job_id, job.host_hot_ids, job)
                     lo = chunks[i][0]
                     if debug is not None:
                         debug.begin_step()
@@ -2388,7 +2421,7 @@ class PrefillLane:
                 # forward that is not pipelined.
                 if stream is not self.scope.stream:
                     stream.wait_stream(self.scope.stream)
-                runner.enter_job(job.job_id, job.host_hot_ids)
+                runner.enter_job(job.job_id, job.host_hot_ids, job)
             if runner.host_history is not None:
                 assert twin.host_history is not None
                 twin.host_history.follow(runner.host_history)  # type: ignore[attr-defined]

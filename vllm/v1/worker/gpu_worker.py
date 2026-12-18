@@ -1545,12 +1545,15 @@ class Worker(WorkerBase):
         if self._prefill_lane is not None:
             self._main_path_encodes(self._prefill_lane)
 
-    def prefill_lane_running(self) -> tuple[bool, int | None]:
-        """Whether this worker's prefill lane started, and the main path's
-        step (max_num_scheduled_tokens), which a lane turned off before the
-        buffers were sized gave back (engine start-up RPC)."""
+    def prefill_lane_running(self) -> tuple[bool, int | None, bool]:
+        """Report the lane, effective main step and twin to the KV planner.
+
+        The main step can grow when the lane was disabled before sizing.
+        A running lane can still have declined the second seat.
+        """
         step = self.vllm_config.scheduler_config.max_num_scheduled_tokens
-        return self._prefill_lane is not None, step
+        lane = self._prefill_lane
+        return lane is not None, step, lane is not None and lane.twin is not None
 
     def prefill_lane_reads_end_input(self) -> bool:
         """Whether a lane job also reads the image or video at its end: the

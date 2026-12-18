@@ -195,3 +195,21 @@ def test_encode_only_job_does_not_open_host_history(lane_calls):
 
     assert calls.mock_calls == [call.encode(job.job_id)]
     assert lane.runner._host_job == 1 and not lane.runner._host_saved
+
+
+@pytest.mark.parametrize("end,expected", [(4896, [9, 4, 2]), (4897, [9, 4, 2, 8])])
+def test_compact_job_binds_cached_and_new_history_once(end, expected):
+    view = Mock(active=sentinel.directory)
+    view.shape = SimpleNamespace(
+        kernel_block_tokens=272, kernel_blocks_per_block=3, dcp_world_size=2
+    )
+    runner = _runner(view)
+    runner._host_write_group = 1
+    job = _job(0, 7, [15, 16])
+    job.new_req.num_computed_tokens = 1632
+    job.end = end
+    job.new_req.block_ids = ([22], [9, 4, 2, 8, 7])
+
+    for _ in range(2):
+        runner.enter_job(job.job_id, job.host_hot_ids, job)
+    view.begin_job.assert_called_once_with([15, 16], expected)

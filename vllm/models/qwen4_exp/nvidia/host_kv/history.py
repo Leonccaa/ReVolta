@@ -61,6 +61,7 @@ from vllm.v1.kv_offload.host.region import HostRegionLayout
 
 from . import history_kernels as hk
 from . import kernels
+from .active import ActiveDirectory
 from .budget import (
     HISTORY_METADATA,
     QSA_ROW_GROUPS,
@@ -473,34 +474,45 @@ class _RunnerState:
     layers: list[HostHistoryLayer]
     layer_index: dict[str, int]
 
-    def _init_runner_state(
-        self, shared_maps: tuple[torch.Tensor, ...] | None = None
-    ) -> None:
+    active: ActiveDirectory | None = None
+
+    def _init_runner_state(self, source: _RunnerState | None = None) -> None:
         s, device = self.shape, self.device
         layers, slots = s.num_layers, s.hot_slots
         h, d = s.kv_heads, s.head_dim
         i32 = dict(dtype=torch.int32, device=device)
         self.shared = s.hot_mode == "shared"
-        if shared_maps is None:
-            self.group_to_slot = torch.full((layers, s.num_groups), -1, **i32)
+        if source is None:
+            width = (
+                self.active.rows * s.groups_per_block if self.active else s.num_groups
+            )
+            self.group_to_slot = torch.full((layers, width), -1, **i32)
             self.slot_owner = torch.full((layers, slots), -1, **i32)
             # Shared region: the null ID's slots are never hot. Every other ID
             # starts DONATED, matching the scheduler's initial roles.
             self.slot_owner[:, : s.slots_per_block] = -2
             self.age = torch.zeros((layers, slots), dtype=torch.int64, device=device)
         else:
-            # host_hot_mode=shared: the lane view uses the store's hot map.
-            self.group_to_slot, self.slot_owner, self.age = shared_maps
+            self.group_to_slot = source.group_to_slot
+            self.slot_owner = source.slot_owner
+            self.age = source.age
         self.available_slots = slots - s.slots_per_block if s.slots_per_block else slots
         self.step_passes: list[tuple[int, int]] | None = None
-        self.clock = torch.zeros(layers, dtype=torch.int64, device=device)
-        self.eviction_hand = torch.zeros(layers, **i32)
+        # A twin shares the primary's LRU and gather marks. A lane sharing
+        # the main store's map still needs its own clock, hand and marks.
+        if source is None or self.shared:
+            self.clock = torch.zeros(layers, dtype=torch.int64, device=device)
+            self.eviction_hand = torch.zeros(layers, **i32)
+            self.wanted = torch.zeros(s.num_groups, **i32)
+            self.wanted_groups = torch.empty(slots, **i32)
+            self.wanted_count = torch.zeros((), **i32)
+        else:
+            self.clock, self.eviction_hand = source.clock, source.eviction_hand
+            self.wanted, self.wanted_groups = source.wanted, source.wanted_groups
+            self.wanted_count = source.wanted_count
         # Per-call scratch, shared by the layers (one stream, one call at
         # a time). The touched list bounds every count by the hot slots.
         self.max_misses = slots
-        self.wanted = torch.zeros(s.num_groups, **i32)
-        self.wanted_groups = torch.empty(slots, **i32)
-        self.wanted_count = torch.zeros((), **i32)
         self.miss_groups = torch.empty(slots, **i32)
         self.miss_slots = torch.empty(slots, **i32)
         self.miss_count = torch.zeros((), **i32)
@@ -1284,8 +1296,21 @@ class HostHistoryRunnerView(_RunnerState):
         store: HostHistoryStore,
         max_write_rows: int,
         job_state_of: HostHistoryRunnerView | None = None,
+        *,
+        active_rows: int | None = None,
     ) -> None:
         self.shape = replace(store.shape, max_write_rows=max_write_rows)
+        if job_state_of is not None:
+            self.active = job_state_of.active
+        elif active_rows is not None:
+            if (
+                self.shape.hot_mode != "lend"
+                or self.shape.planes != 2
+                or not self.shape.slots_per_block
+                or not self.shape.staged_writethrough
+            ):
+                raise ValueError("compact directory requires a QSA lane loan")
+            self.active = ActiveDirectory(self.shape, store.device, active_rows)
         self.device, self.debug = store.device, store.debug
         self.decode_fast = store.decode_fast
         self.union_modes_compiled = store.union_modes_compiled
@@ -1299,7 +1324,7 @@ class HostHistoryRunnerView(_RunnerState):
         if self.shape.hot_mode == "shared":
             # One hot map with the main store; this view owns the current
             # job's lent IDs (``part_mask``), its own clock, hand and scratch.
-            self._init_runner_state((store.group_to_slot, store.slot_owner, store.age))
+            self._init_runner_state(store)
             self.slot_version = store.slot_version
             self.lane_part = store.lane_part
             self.shared_stats = store.shared_stats
@@ -1308,22 +1333,15 @@ class HostHistoryRunnerView(_RunnerState):
             self.part_mask[0] = 0
             self.part_mine = 1
             self._job_ids: torch.Tensor | None = None
-        elif job_state_of is not None:
-            # A twin view (see ``twin``): the hot map and LRU are the other
-            # view's, and so are the gather's group marks with the list of
-            # those set (each fill clears the previous fill's marks by it).
-            v = job_state_of
-            self._init_runner_state((v.group_to_slot, v.slot_owner, v.age))
-            self.clock, self.eviction_hand = v.clock, v.eviction_hand
-            self.wanted, self.wanted_groups = v.wanted, v.wanted_groups
-            self.wanted_count = v.wanted_count
         else:
-            self._init_runner_state()
+            self._init_runner_state(job_state_of)
         self.layer_index = store.layer_index
         self.layers = [
             HostHistoryLayer(self, layer.index, layer.name, layer.host_slot)
             for layer in store.layers
         ]
+        if job_state_of is None and self.active and self.device.type == "cuda":
+            self._warmup_compact()
 
     def init_replica_debug(self, full_chunk_limit: int) -> None:
         from .replica_debug import ReplicaWriteDebug
@@ -1338,7 +1356,35 @@ class HostHistoryRunnerView(_RunnerState):
             draft_steps=0,
         )
 
-    def begin_job(self, hot_ids: Sequence[int]) -> None:
+    def _warmup_compact(self) -> None:
+        # Dummy batches have no loan or staged prefill plan. Compile those
+        # kernels here, once on the primary view, before the first real job.
+        assert self.active is not None
+        self.active.warmup(self)
+        s = self.shape
+        n = min(16, s.max_write_rows)
+        self.prepare_write([-1] * n)
+        self.write_plan_all_prefill = True
+        kv = torch.zeros(
+            (n, s.kv_heads, s.head_dim), dtype=torch.float16, device=self.device
+        )
+        scale = torch.ones(1, device=self.device)
+        self.layers[0].write(
+            kv,
+            kv,
+            torch.full_like(self.staging_slots[:n], -1),
+            s.layout_cache_dtype,
+            scale,
+            scale,
+            decode=False,
+        )
+        self.write_plan = None
+        self.write_plan_all_prefill = False
+        self.write_plan_kind = "none"
+
+    def begin_job(
+        self, hot_ids: Sequence[int], history_ids: Sequence[int] = ()
+    ) -> None:
         """Start a lane job whose hot slots are those of ``hot_ids``, the IDs
         the scheduler lent it: those slots free, every other slot reserved,
         no group resident. On the lane stream, after the main stream applied
@@ -1349,6 +1395,9 @@ class HostHistoryRunnerView(_RunnerState):
         their residents); groups in other jobs' IDs are copied like the main
         path's, so a settled job's IDs can return while others run."""
         s = self.shape
+        if self.active:
+            self.active.begin(self, hot_ids, history_ids)
+            return
         if self.shared:
             self._own(self._block_ids(list(hot_ids)), len(hot_ids) * s.slots_per_block)
             return
@@ -1380,6 +1429,8 @@ class HostHistoryRunnerView(_RunnerState):
         """The current job's state, on the host (the lane takes turns between
         jobs; each job's hot slots are its own, so their pages stay). With
         the shared map only its IDs: one lane clock and hand serve all jobs."""
+        if self.active:
+            return self.active.save(self)
         if self.shared:
             return (self._job_ids, self.available_slots)
         saved = tuple(
@@ -1390,6 +1441,9 @@ class HostHistoryRunnerView(_RunnerState):
     def restore_job(self, saved: tuple[Any, ...]) -> None:
         """Make a job's saved state current again. In place: the layers hold
         views of these tensors."""
+        if self.active:
+            self.active.restore(self, saved)
+            return
         if self.shared:
             self._own(*saved)
             return
@@ -1486,7 +1540,10 @@ class HostHistoryLayer:
         # Remaps read the stream's resolved slots with a shared map, which
         # the other stream may change during this stream's attention.
         self.read_map = self.group_to_slot
-        self._shared_write: dict[str, Any] = {}
+        self._address = (
+            dict(Loc=store.active.loc, GPB=s.groups_per_block) if store.active else {}
+        )
+        self._shared_write: dict[str, Any] = self._address
         if store.shared:
             self.slot_version = store.slot_version[index]
             self.read_map = store.resolved
@@ -1946,7 +2003,7 @@ class HostHistoryLayer:
         hk.remap_selection[grid](
             selection, token_to_req, block_table, seq_lens, self.read_map,
             out, selection.stride(0), block_table.stride(0), out.stride(0), width,
-            s.kernel_block_tokens, 128, *geometry, debug=store.debug,
+            s.kernel_block_tokens, 128, *geometry, debug=store.debug, **self._address,
         )  # fmt: skip
         return out
 
@@ -1967,6 +2024,8 @@ class HostHistoryLayer:
         store, s = self.store, self.store.shape
         m = store.max_misses
         shared: dict[str, Any] = {}
+        if store.active:
+            shared = dict(Part=store.active.mask, KPB=s.slots_per_block)
         if store.shared:
             shared = dict(
                 SHARED=True, Resolved=store.resolved, Part=store.part_mask,
@@ -1983,13 +2042,13 @@ class HostHistoryLayer:
             hk.collect_misses_classed[(triton.cdiv(m, 256),)](
                 store.wanted_groups, store.wanted_count, store.wanted,
                 self.group_to_slot, self.age, self.clock, store.miss_groups,
-                store.miss_count, m, 256, debug=store.debug,
+                store.miss_count, m, 256, debug=store.debug, **self._address,
             )  # fmt: skip
         else:
             kernels.collect_misses[(triton.cdiv(m, 256),)](
                 store.wanted_groups, store.wanted_count, self.group_to_slot,
                 self.age, self.clock, store.miss_groups, store.miss_count, m, 256,
-                debug=store.debug,
+                debug=store.debug, **self._address,
             )  # fmt: skip
         shadow = store.shadow if self.index == 0 else None
         if self.index == 0 and store.hot_metrics is not None:
@@ -2030,7 +2089,7 @@ class HostHistoryLayer:
                 self.group_to_slot, self.slot_owner, self.age, self.clock,
                 store.miss_groups, store.miss_slots, store.miss_count,
                 store.victim_slots, store.victim_slots, self.eviction_hand, m,
-                s.hot_slots, 256, False, debug=store.debug,
+                s.hot_slots, 256, False, debug=store.debug, **self._address,
             )  # fmt: skip
         if s.planes == 1:
             hk.gather_rows[(store.gather_workers,)](
@@ -2052,7 +2111,7 @@ class HostHistoryLayer:
                 Map=self.group_to_slot, Owner=self.slot_owner, Age=self.age,
                 Clock=self.clock, Victims=store.victim_slots, Hand=self.eviction_hand,
                 S=s.hot_slots, M=m, ALLOCATE=fast,
-                **self._copy_kwargs, **install,
+                **self._copy_kwargs, **install, **self._address,
             )  # fmt: skip
         if classed:
             assert counters is not None
@@ -2162,7 +2221,7 @@ class HostHistoryLayer:
         ](
             block_table, seq_lens, self.read_map, table, seq_lens.shape[0],
             block_table.stride(0), width, s.kernel_block_tokens, 256,
-            s.dcp_world_size, s.dcp_rank, s.interleave,
+            s.dcp_world_size, s.dcp_rank, s.interleave, **self._address,
         )  # fmt: skip
         return table
 

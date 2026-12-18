@@ -295,7 +295,7 @@ def test_jobs_select_only_captured_tiers_and_sizes(monkeypatch, shared):
         graph_sizes=frozenset(full_tier_chunk_sizes(8192, lane.chunk_limit, 1072)),
         full_tier_mode=None,
         run_chunk=run_chunk,
-        enter_job=lambda job_id, hot_ids: None,
+        enter_job=lambda job_id, hot_ids, job=None: None,
         end_job=lambda job_id: None,
         hold_encoder_outputs=lambda job: None,
         load_encoder_outputs=lambda job_id, hi: None,

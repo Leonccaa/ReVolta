@@ -472,9 +472,17 @@ class UnionEngine(Engine):
             # One owner per slot and a consistent map.
             owners = layer.slot_owner
             live = owners >= 0
-            assert owners[live].unique().numel() == int(live.sum())
+            if store.active:
+                live &= store.active.mask.bool().repeat_interleave(
+                    store.shape.slots_per_block
+                )
+            keys = owners[live].long()
+            assert keys.unique().numel() == int(live.sum())
             slots = torch.nonzero(live).flatten()
-            assert torch.equal(layer.group_to_slot[owners[live].long()].long(), slots)
+            if store.active:
+                g = store.shape.groups_per_block
+                keys = store.active.loc[keys // g] * g + keys % g
+            assert torch.equal(layer.group_to_slot[keys].long(), slots)
             p = self.plan(n)
             outs[0].copy_(
                 p.run(

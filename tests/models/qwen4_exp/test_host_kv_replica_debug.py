@@ -211,7 +211,7 @@ def _lane_report(monkeypatch, job, rank, case):
         lane.runner = SimpleNamespace(
             host_history=view,
             state_block_size=None,
-            enter_job=lambda job_id, hot_ids: None,
+            enter_job=lambda job_id, hot_ids, job=None: None,
             end_job=lambda job_id: None,
             run_chunk=run_chunk,
             graph_sizes=frozenset(),

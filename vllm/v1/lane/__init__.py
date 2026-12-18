@@ -141,3 +141,44 @@ def prefill_lane_chunk_limits(vllm_config) -> tuple[int, int]:
     config = vllm_config.prefill_lane_config
     chunk = min(config.chunk_tokens or max_tokens, max_tokens)
     return chunk, max(min(config.chunk_tokens_full or max_tokens, max_tokens), chunk)
+
+
+def compact_lane_buffers(vllm_config) -> bool:
+    """Shared configuration checks before profiling and in the KV planner."""
+    lane = vllm_config.prefill_lane_config
+    if (
+        not lane.compact_buffers
+        or not lane.enabled
+        or not lane.twin_pipeline
+        or lane.cuda_graphs
+        or lane.main_reserved_sms
+    ):
+        return False
+    import torch
+
+    from vllm.revolta_profile import has_nvfp4_weights
+    from vllm.revolta_profiles import Qwen38FlashNextProfile, get_revolta_model_profile
+
+    parallel = vllm_config.parallel_config
+    host = vllm_config.kernel_config.long_context_kv
+    cache = vllm_config.cache_config
+    restricted, full = prefill_lane_chunk_limits(vllm_config)
+    dtype = cache.cache_dtype
+    if dtype == "auto" and vllm_config.model_config.dtype == torch.float16:
+        dtype = "float16"
+    limits = {"int8": (3264, 4896, 6528, 8192), "float16": (4160, 4992)}
+    return (
+        restricted == full
+        and full in limits.get(dtype, ())
+        and parallel.tensor_parallel_size == 4
+        and parallel.decode_context_parallel_size == 2
+        and parallel.dcp_comm_backend == "a2a"
+        and not cache.kv_cache_memory_bytes
+        and host.enabled
+        and host.staged_writethrough
+        and (envs.VLLM_SM70_HOST_KV_HOT_MODE or host.host_hot_mode) == "lend"
+        and not envs.VLLM_SM70_HOST_KV_COMPARE_REPLICAS
+        and get_revolta_model_profile(vllm_config.model_config)
+        is Qwen38FlashNextProfile
+        and has_nvfp4_weights(vllm_config.model_config)
+    )

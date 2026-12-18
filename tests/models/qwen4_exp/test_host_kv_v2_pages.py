@@ -117,7 +117,8 @@ def test_constructor_failure_closes_local_mapping_but_owner_unlinks(
 
 
 @requires_cpu_history
-def test_close_releases_both_lane_views_before_unmapping():
+@pytest.mark.parametrize("active_rows", [None, 9])
+def test_close_releases_both_lane_views_before_unmapping(active_rows):
     shape = HostHistoryShape(
         num_blocks=8,
         kernel_blocks_per_block=1,
@@ -148,7 +149,7 @@ def test_close_releases_both_lane_views_before_unmapping():
         try:
             assert store.region is not None
             mapping = store.region.mmap_obj
-            store.lane_view = HostHistoryRunnerView(store, 4)
+            store.lane_view = HostHistoryRunnerView(store, 4, active_rows=active_rows)
             # Keep the twin alive so cyclic GC cannot mask a missed release.
             twin = store.lane_view.twin(store)
             assert twin.layers[0].host_view.data_ptr() == store.host.data_ptr()

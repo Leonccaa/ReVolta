@@ -59,8 +59,8 @@ class _Executor:
         # What drop_prefill_lane returns: each rank's KV cache memory without
         # the lane, profiled again.
         self.without_lane = without_lane
-        # What prefill_lane_running returns: each rank's lane and main step.
-        self.running = [(r, step) for r in running]
+        # What prefill_lane_running returns: lane, main step and twin.
+        self.running = [(r, step, r) for r in running]
         self.calls: list[str] = []
 
     def collective_rpc(self, method):
@@ -203,6 +203,34 @@ def _check_explicit_lane_error(monkeypatch, fixed, expected, error):
     assert tries == [[9, 9]]
 
 
+@pytest.mark.parametrize("second_twin", [False, True])
+def test_directory_follows_the_effective_twin_on_every_worker(monkeypatch, second_twin):
+    from vllm.config.lane import PrefillLaneConfig
+    from vllm.v1.engine import core
+
+    config = SimpleNamespace(
+        prefill_lane_config=PrefillLaneConfig(
+            enabled=True, twin_pipeline=True, compact_buffers=True
+        ),
+        model_config=SimpleNamespace(max_model_len=1024),
+    )
+    engine = object.__new__(core.EngineCore)
+    executor = _Executor(None)
+    executor.running[1] = (True, 1760, second_twin)
+    engine.model_executor = executor
+
+    def plan(cfg, specs, available):
+        assert cfg.prefill_lane_config.enabled
+        assert cfg.prefill_lane_config.compact_buffers == second_twin
+        return ["kv"]
+
+    monkeypatch.setattr(core, "get_kv_cache_configs", plan)
+    assert engine._kv_cache_configs_without_lane_if_needed(
+        config, [None, None], [200, 200]
+    ) == ["kv"]
+    assert executor.calls == ["prefill_lane_running"]
+
+
 def test_lane_missing_on_a_worker_is_dropped_before_planning(monkeypatch):
     # The workers found the lane unsupported (no peer access; every rank
     # decides alike): the KV cache is planned without it from the start, host
@@ -258,6 +286,8 @@ def test_kv_replan_profiles_the_main_path_again_as_if_lane_off(
     )
 
     class Lane:
+        twin = None
+
         def shutdown(self):
             events.append("lane freed")
 

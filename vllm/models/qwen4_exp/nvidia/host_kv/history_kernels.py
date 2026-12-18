@@ -16,6 +16,8 @@ import os
 
 from vllm.triton_utils import tl, triton
 
+from .kernels import map_key
+
 
 @triton.jit
 def local_length(length, WORLD: tl.constexpr, RANK: tl.constexpr, IL: tl.constexpr):
@@ -257,6 +259,8 @@ def write_slots(
     KPB: tl.constexpr = 1,
     MINE: tl.constexpr = 0,
     STATS: tl.constexpr = False,
+    Loc=None,
+    GPB: tl.constexpr = 1,
 ):
     """Copy one encoded row to its host page and, if resident, its hot group."""
     row = tl.program_id(0).to(tl.int64)
@@ -275,7 +279,9 @@ def write_slots(
     )
     tl.store(Host + host, key, lane)
     tl.store(Host + host + HS1, value, lane)
-    hot_slot = tl.load(Map + kernel_block * (KBS // 4) + offset // 4, valid, -1)
+    hot_slot = tl.load(
+        Map + map_key(kernel_block * (KBS // 4) + offset // 4, Loc, GPB), valid, -1
+    )
     if SHARED:
         hot_slot = _invalidate_foreign(
             Map, kernel_block * (KBS // 4) + offset // 4, hot_slot, valid, Part,
@@ -356,6 +362,8 @@ def stage_slots(
     KPB: tl.constexpr = 1,
     MINE: tl.constexpr = 0,
     STATS: tl.constexpr = False,
+    Loc=None,
+    GPB: tl.constexpr = 1,
 ):
     """Write planned rows to compact GPU storage, refresh hot, retain decode UVA."""
     row = tl.program_id(0).to(tl.int64)
@@ -379,7 +387,9 @@ def stage_slots(
     tl.store(Stage + v_target * (H * D) + x, value, lane & staged)
     tl.store(Host + host, key, lane & ~staged)
     tl.store(Host + host + HS1, value, lane & ~staged)
-    hot_slot = tl.load(Map + kernel_block * (KBS // 4) + offset // 4, valid, -1)
+    hot_slot = tl.load(
+        Map + map_key(kernel_block * (KBS // 4) + offset // 4, Loc, GPB), valid, -1
+    )
     if SHARED:
         hot_slot = _invalidate_foreign(
             Map, kernel_block * (KBS // 4) + offset // 4, hot_slot, valid, Part,
@@ -460,6 +470,8 @@ def write_slots_vector(
     KPB: tl.constexpr = 1,
     MINE: tl.constexpr = 0,
     STATS: tl.constexpr = False,
+    Loc=None,
+    GPB: tl.constexpr = 1,
 ):
     """All strides and W are in 8-byte words. One program = ROWS rows."""
     r = (tl.program_id(0) * ROWS + tl.arange(0, ROWS)).to(tl.int64)
@@ -490,7 +502,9 @@ def write_slots_vector(
         host_lane = lane & ~staged[:, None]
     tl.store(Host + base[:, None] + x[None, :], key, host_lane)
     tl.store(Host + (base + HS1)[:, None] + x[None, :], value, host_lane)
-    hot_slot = tl.load(Map + kb * (KBS // 4) + off // 4, valid, -1).to(tl.int64)
+    hot_slot = tl.load(
+        Map + map_key(kb * (KBS // 4) + off // 4, Loc, GPB), valid, -1
+    ).to(tl.int64)
     if SHARED:
         hot_slot = _invalidate_foreign(
             Map, kb * (KBS // 4) + off // 4, hot_slot, valid, Part, Stats, KPB, MINE,
@@ -909,6 +923,8 @@ def gather_groups(
     Resolved=None,
     Stats=None,
     STATS: tl.constexpr = False,
+    Loc=None,
+    GPB: tl.constexpr = 1,
 ):
     """Copy every committed row of each missed group (unready rows read 0).
 
@@ -940,8 +956,8 @@ def gather_groups(
                 tl.store(MissSlots + i, slot.to(tl.int32))
             else:
                 old = tl.load(Owner + slot)
-                tl.store(Map + tl.maximum(old, 0), -1, old >= 0)
-                tl.store(Map + gid, slot.to(tl.int32))
+                tl.store(Map + map_key(tl.maximum(old, 0), Loc, GPB), -1, old >= 0)
+                tl.store(Map + map_key(gid, Loc, GPB), slot.to(tl.int32))
                 tl.store(Owner + slot, gid.to(tl.int32))
                 tl.store(MissSlots + i, slot.to(tl.int32))
                 tl.store(Age + slot, tl.load(Clock))
@@ -1025,6 +1041,8 @@ def remap_selection(
     WORLD: tl.constexpr,
     RANK: tl.constexpr,
     IL: tl.constexpr,
+    Loc=None,
+    GPB: tl.constexpr = 1,
 ):
     """Rewrite local token IDs to hot-pool token IDs, column for column."""
     row = tl.program_id(0).to(tl.int64)
@@ -1035,7 +1053,11 @@ def remap_selection(
     valid = (col < W) & (token >= 0) & (token < length)
     safe = tl.maximum(token, 0)
     kernel_block = tl.load(Table + req * TS0 + safe // KBS, valid, 0).to(tl.int64)
-    slot = tl.load(Map + kernel_block * (KBS // 4) + (safe % KBS) // 4, valid, -1)
+    slot = tl.load(
+        Map + map_key(kernel_block * (KBS // 4) + (safe % KBS) // 4, Loc, GPB),
+        valid,
+        -1,
+    )
     tl.device_assert((~valid) | (slot >= 0), "selected KV has no hot slot")
     out = tl.where(valid & (slot >= 0), slot * 4 + safe % 4, -1)
     tl.store(Out + row * OS0 + col, out, col < W)
@@ -1299,6 +1321,8 @@ def collect_misses_classed(
     Count,
     M: tl.constexpr,
     B: tl.constexpr,
+    Loc=None,
+    GPB: tl.constexpr = 1,
 ):
     """``collect_misses``, except a hit only prefill rows want (class bits 1)
     keeps ``max(age, clock - 9)``: older ages drop to the old bucket, a page a
@@ -1306,7 +1330,7 @@ def collect_misses_classed(
     i = tl.program_id(0).to(tl.int64) * B + tl.arange(0, B)
     active = i < tl.load(WantedCount)
     gid = tl.load(Touched + i, active, 0)
-    slot = tl.load(Map + gid, active, -1)
+    slot = tl.load(Map + map_key(gid, Loc, GPB), active, -1)
     missing = active & (slot < 0)
     clock = tl.load(Clock)
     bits = tl.load(Wanted + gid, active, 0)
@@ -1365,6 +1389,8 @@ def build_microblock_table(
     WORLD: tl.constexpr,
     RANK: tl.constexpr,
     IL: tl.constexpr,
+    Loc=None,
+    GPB: tl.constexpr = 1,
 ):
     """Page-size-4 table: ``Out[q, m]`` is the hot slot of the group that
     holds local tokens ``[4m, 4m + 4)`` of request q, the same lookup
@@ -1377,7 +1403,7 @@ def build_microblock_table(
     valid = (m < WMB) & (m * 4 < length)
     gpk: tl.constexpr = KBS // 4
     kernel_block = tl.load(Table + req * TS0 + m // gpk, valid, 0).to(tl.int64)
-    slot = tl.load(Map + kernel_block * gpk + m % gpk, valid, -1)
+    slot = tl.load(Map + map_key(kernel_block * gpk + m % gpk, Loc, GPB), valid, -1)
     tl.store(Out + req * WMB + m, tl.where(valid, slot, -1), m < WMB)
 
 

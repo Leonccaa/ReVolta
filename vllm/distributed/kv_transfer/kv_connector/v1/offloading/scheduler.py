@@ -999,9 +999,11 @@ class OffloadingConnectorScheduler:
             result = self.manager.lookup(keys[idx], req_context)
             if result is None:
                 defer_lookup = True
-                # continue lookup to allow manager to kick-off async lookups
-                # for all blocks (until a hit is detected)
-                result = False
+                # Count a deferred block (e.g. a secondary-tier promotion) as
+                # a hit, as _maximal_prefix_lookup does, so that only the
+                # trailing window is promoted. Counting it as a miss would
+                # scan back to index 0 and promote every block on the way.
+                result = True
             if not result:
                 consecutive_hits = 0
             else:
@@ -1296,6 +1298,11 @@ class OffloadingConnectorScheduler:
                     "KV lookup failed for %s", request.request_id, exc_info=True
                 )
                 result = 0, False
+        if result[0] == 0:
+            # Every way to a miss ends here: drop what the lookup queued.
+            status = self._req_status.get(request.request_id)
+            if status is not None:
+                self.manager.cancel_pending_promotions(status.req_context)
         unified = getattr(self, "unified", None)
         if unified is not None:
             if result[0] is not None and result[0] > 0:

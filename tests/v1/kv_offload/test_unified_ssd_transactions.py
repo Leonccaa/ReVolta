@@ -1023,7 +1023,7 @@ def test_incremental_offload_keys_seek_only_new_hashes(factor, adapted):
     group = SimpleNamespace(group_idx=0, hash_block_size_factor=factor)
     group_state = SimpleNamespace(offload_keys=[])
     state = SimpleNamespace(
-        req=SimpleNamespace(block_hashes=hashes),
+        req=SimpleNamespace(block_hashes=hashes, resumable=False),
         config=SimpleNamespace(kv_group_configs=[group]),
         group_states=(group_state,),
     )

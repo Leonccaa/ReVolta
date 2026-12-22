@@ -464,12 +464,8 @@ def test_hidden_reasoning_still_guards_stop(tok):
     assert decoder.output_text == "STOP inside thought</think>answer "
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="literal function closer needs a separate structural recovery policy",
-)
 @pytest.mark.parametrize("streaming", [False, True])
-def test_literal_function_closer_known_limit(tok, streaming):
+def test_literal_function_closer(tok, streaming):
     value = 'example = "<function=x></function>"\nkeep this text'
     req = _request()
     parsed = Qwen3CoderToolParser(tok, tools=req.tools).extract_tool_calls(

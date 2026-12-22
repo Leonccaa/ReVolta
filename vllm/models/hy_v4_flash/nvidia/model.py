@@ -47,6 +47,7 @@ class HYV4FlashDecoderLayer(HYV4DecoderLayer):
         ihc_sequence_parallel: bool = False,
     ) -> None:
         from vllm.models.hy_v4_flash.sm70.attention import HYV4FlashAttention
+        from vllm.models.hy_v4_flash.sm70.skinny import install_skinny_projections
 
         super().__init__()
         self.layer_idx = int(prefix.rsplit(".", 1)[1])
@@ -70,13 +71,24 @@ class HYV4FlashDecoderLayer(HYV4DecoderLayer):
         self.hc_mlp_layer = HYV4HCLayer(
             config, self.layer_idx, prefix=f"{prefix}.hc_mlp_layer"
         )
+        install_skinny_projections(self.self_attn.attn.prefix, *self.modules())
 
 
 class HYV4FlashModel(HYV4Model):
     decoder_layer_cls = HYV4FlashDecoderLayer
 
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = "") -> None:
+        from vllm.models.hy_v4_flash.sm70.attention import bind_decode_rope
+
         super().__init__(vllm_config=vllm_config, prefix=prefix)
+        bind_decode_rope(
+            (
+                layer.self_attn
+                for layer in self.layers[self.start_layer : self.end_layer]
+            ),
+            vllm_config,
+            self.topk_indices_buffer.device,
+        )
         self._init_expert_mapping()
         self.engram_hash = None
         self.engram_indices = {
@@ -213,9 +225,22 @@ class HYV4FlashModel(HYV4Model):
 class HYV4FlashForCausalLM(HYV4ForCausalLM):
     model_cls = HYV4FlashModel
     requires_raw_input_tokens = True
-    packed_modules_mapping = {"gate_up_proj": ["gate_proj", "up_proj"]}
+    packed_modules_mapping = {
+        "gate_up_proj": ["gate_proj", "up_proj"],
+        "fused_qkv_a_proj": ["q_a_proj", "kv_a_proj_with_mqa"],
+    }
     hf_to_vllm_mapper = WeightsMapper(
         orig_to_new_stacked={
+            ".self_attn.q_a_proj.": (".self_attn.fused_qkv_a_proj.", 0),
+            ".self_attn.kv_a_proj_with_mqa.": (".self_attn.fused_qkv_a_proj.", 1),
+            ".self_attn.indexer.token_key_projection.": (
+                ".self_attn.fused_qkv_a_proj.",
+                2,
+            ),
+            ".self_attn.indexer.head_weight_projection.": (
+                ".self_attn.fused_qkv_a_proj.",
+                3,
+            ),
             ".mlp.gate_proj": (".mlp.gate_up_proj", 0),
             ".mlp.up_proj": (".mlp.gate_up_proj", 1),
             ".shared_experts.gate_proj": (".shared_experts.gate_up_proj", 0),

@@ -29,7 +29,7 @@ from .kernels import (
     index_prefill_scores,
     index_scores,
 )
-from .rotary import apply_rotary, rotary_phases
+from .rotary import DecodeRotaryRows, apply_rotary, rotary_phases
 
 
 def pool_page_ids(
@@ -71,6 +71,10 @@ def expand_groups(
 class FlashCompressedIndexer(nn.Module):
     """Coarse-only Hy4 IndexPool with FP16 pages and an open-group raw ring."""
 
+    decode_token_rope: DecodeRotaryRows
+    decode_group_rope: DecodeRotaryRows
+    prepare_decode_rope: bool
+
     def __init__(self, vllm_config: VllmConfig, config, prefix: str, block_size: int):
         super().__init__()
         self.dcp_world = vllm_config.parallel_config.decode_context_parallel_size
@@ -108,22 +112,13 @@ class FlashCompressedIndexer(nn.Module):
         )
         self.max_local_groups = cdiv(self.max_model_len, self.ratio * self.dcp_world)
         self.logits_budget = envs.VLLM_SPARSE_INDEXER_MAX_LOGITS_MB * 1024 * 1024 // 4
-        for name, in_dim, out_dim in (
-            ("query_projection", config.q_lora_rank, self.num_heads * self.dim),
-            ("head_weight_projection", config.hidden_size, self.num_heads),
-            ("token_key_projection", config.hidden_size, self.dim),
-        ):
-            setattr(
-                self,
-                name,
-                ReplicatedLinear(
-                    in_dim,
-                    out_dim,
-                    bias=False,
-                    quant_config=vllm_config.quant_config,
-                    prefix=f"{prefix}.{name}",
-                ),
-            )
+        self.query_projection = ReplicatedLinear(
+            config.q_lora_rank,
+            self.num_heads * self.dim,
+            bias=False,
+            quant_config=vllm_config.quant_config,
+            prefix=f"{prefix}.query_projection",
+        )
         self.token_key_norm = RMSNorm(self.dim, self.eps)
         self.key_value_projection = nn.Linear(
             self.dim, self.dim, bias=False, dtype=torch.float32
@@ -178,12 +173,11 @@ class FlashCompressedIndexer(nn.Module):
 
     def decode_groups(
         self,
-        hidden: torch.Tensor,
+        token_keys: torch.Tensor,
+        head_weights: torch.Tensor,
         q_c: torch.Tensor,
         rope_positions: torch.Tensor,
         inv_freq: torch.Tensor,
-        cos: torch.Tensor,
-        sin: torch.Tensor,
         metadata: FlashMetadata,
         tail_metadata: FlashMetadata,
         slots: torch.Tensor,
@@ -191,7 +185,7 @@ class FlashCompressedIndexer(nn.Module):
         """Update the decode caches and return the sorted history group IDs."""
         workspace = metadata.index_workspace
         assert workspace is not None
-        keys = self.token_key_norm(self.token_key_projection(hidden)[0])
+        keys = self.token_key_norm(token_keys)
         rows = keys.shape[0]
         pool, tail = self.k_cache.kv_cache, self.tail_cache.kv_cache
         page = pool.shape[1]
@@ -231,17 +225,25 @@ class FlashCompressedIndexer(nn.Module):
             self.ratio,
             self.dim,
             self.ring,
+            WRITE_GROUP_POSITIONS=not keys.is_cuda or self.prepare_decode_rope,
         )
         values = self.key_value_projection(raw)
         gates = self.key_gate_projection(raw) + self.intra_group_ape
         pooled = self.key_norm((values * gates.softmax(dim=1)).sum(dim=1)).to(
             keys.dtype
         )
-        if rope_positions.ndim == 1:
-            group_positions = group_positions[0]
-        group_cos, group_sin = rotary_phases(group_positions, inv_freq)
+        if keys.is_cuda:
+            if self.prepare_decode_rope:
+                # All sparse rings record the same coordinates for each logical key.
+                self.decode_group_rope.prepare(group_positions, inv_freq)
+            self.decode_group_rope.apply_(pooled[..., -self.rope_dim :])
+        else:
+            if rope_positions.ndim == 1:
+                group_positions = group_positions[0]
+            group_cos, group_sin = rotary_phases(group_positions, inv_freq)
+            pooled = self._rotate(pooled, group_cos, group_sin)
         store_decode_group[(rows,)](
-            self._rotate(pooled, group_cos, group_sin),
+            pooled,
             metadata.seq_lens,
             slots,
             table,
@@ -271,9 +273,12 @@ class FlashCompressedIndexer(nn.Module):
         elif groups == 0:
             return None
         query = self.query_projection(q_c)[0].view(rows, self.num_heads, self.dim)
-        query = self._rotate(query, cos[:, None], sin[:, None])
-        weights = self.head_weight_projection(hidden)[0].float()
-        weights *= self.num_heads**-0.5 * self.dim**-0.5
+        if keys.is_cuda:
+            self.decode_token_rope.apply_(query[..., -self.rope_dim :])
+        else:
+            cos, sin = rotary_phases(rope_positions, inv_freq)
+            query = self._rotate(query, cos[:, None], sin[:, None])
+        weights = head_weights.float() * (self.num_heads**-0.5 * self.dim**-0.5)
         if self.volta_score:
             from .index_scores_tc import index_scores_tc
 
@@ -415,7 +420,8 @@ class FlashCompressedIndexer(nn.Module):
 
     def forward(
         self,
-        hidden: torch.Tensor,
+        token_keys: torch.Tensor,
+        head_weights: torch.Tensor,
         q_c: torch.Tensor,
         rope_positions: torch.Tensor,
         inv_freq: torch.Tensor,
@@ -425,7 +431,7 @@ class FlashCompressedIndexer(nn.Module):
         tail_metadata: FlashMetadata,
         output: torch.Tensor,
     ) -> None:
-        keys = self.token_key_norm(self.token_key_projection(hidden)[0])
+        keys = self.token_key_norm(token_keys)
         pool = self.k_cache.kv_cache
         page = pool.shape[1]
         pages_per_block = self.k_cache.spec.storage_block_size // page
@@ -457,8 +463,9 @@ class FlashCompressedIndexer(nn.Module):
             query = self._rotate(
                 query, cos[full_end:end, None], sin[full_end:end, None]
             )
-            weights = self.head_weight_projection(hidden[full_end:end])[0].float()
-            weights *= self.num_heads**-0.5 * self.dim**-0.5
+            weights = head_weights[full_end:end].float() * (
+                self.num_heads**-0.5 * self.dim**-0.5
+            )
             first = prefix + full_end - begin
             groups = cdiv(length, self.ratio * self.dcp_world)
             chunk = max(1, self.logits_budget // groups)

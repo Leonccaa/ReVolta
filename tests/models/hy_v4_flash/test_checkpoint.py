@@ -279,6 +279,10 @@ def test_real_index_maps_exactly(
             )
         elif name.endswith(w2_suffixes):
             expected.update((name, "w2", expert) for expert in range(512))
+        elif name.endswith(".fused_qkv_a_proj.weight"):
+            layer_idx = int(name.split(".")[2])
+            sparse = candidate.model.config.layer_types[layer_idx] == SPARSE_ATTENTION
+            expected.update((name, shard, None) for shard in range(4 if sparse else 2))
         elif name.endswith(".gate_up_proj.weight"):
             expected.update((name, shard, None) for shard in (0, 1))
         else:

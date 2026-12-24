@@ -12,7 +12,7 @@ Terms used in the tables:
 
 <a id="settings-used-by-the-reference-deployment"></a>
 
-The engine turns on the ReVolta profile when all of these hold: every visible GPU is SM70 (V100), `--tensor-parallel-size 4` (Qwen4-35B-A3B also 2 and 1), the model has QSA selector metadata (Qwen3.8 Flash-Next or Hy4-flash) and `--dtype half`. Hy4-flash gets its own, smaller set of values; see [Hy4-flash](hy4-flash.md#default-configuration). The profile then sets tuned kernel switches and serving defaults for that server. A value you set yourself, as an environment variable or a launch option, always takes precedence.
+The engine turns on the ReVolta profile when all of these hold: every visible GPU is SM70 (V100), `--tensor-parallel-size 4` (Qwen4-35B-A3B and Muse Glimmer also 2 and 1), the model has QSA selector metadata (Qwen3.8 Flash-Next or Hy4-flash) or is Muse Glimmer, and `--dtype half`. Hy4-flash and Muse Glimmer get their own, smaller sets of values; see [Hy4-flash](hy4-flash.md#default-configuration) and [Muse Glimmer 1.5](muse-glimmer.md#launch). The profile then sets tuned kernel switches and serving defaults for that server. A value you set yourself, as an environment variable or a launch option, always takes precedence.
 
 To check it, look for `ReVolta profile {"enabled": true, ...}` in the startup log. The line lists the audited settings with their values and sources (`profile`, `environment` or `upstream_default`); not every setting the profile applies is in that list.
 
@@ -192,6 +192,7 @@ Model Runner V2 cannot measure CUDA graph memory before it sizes the KV cache, s
 | DFlash2, AWQ | Planar | 1000 MiB (1150 MiB with a positive `--mixed-prefill-step-latency-ms`) |
 | DFlash2, NVFP4 or FP8 | Planar | 1024 MiB (FP8 takes the NVFP4 value; not measured with FP8) |
 | DFlash2 | Scalar E4M3 or FP16 | 1200 MiB |
+| DFlash2, Muse Glimmer | Any | 1000 MiB |
 
 With DFlash2 the profile also turns off the single-request verifier tail graphs. An explicit `VLLM_V2_CUDAGRAPH_MEM_MIB` takes precedence.
 

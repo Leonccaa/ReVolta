@@ -51,6 +51,7 @@ These are the 0.2.0 measurements; the 0.3.0 release did not repeat this table. S
 | --- | --- | --- | --- | --- |
 | Qwen3.8 Flash-Next (text, image, video) | Supported; the release tests run on it | AWQ g32, NVFP4 (standard, NVIDIA FP4-Local) | MTP or DFlash2, with dynamic draft length | 4 × V100 32 GB, TP4 |
 | Hy4-flash (text, image, video) | Supported since 0.2.1 | AWQ, NVFP4 | DFly2 | 4 × V100 32 GB, TP4 |
+| Muse Glimmer 1.5 30B (text, image; video off by default) | Supported since 0.3.3 | NVFP4 | DFlash2, with dynamic draft length | 4 × V100 32 GB, TP4 |
 | Qwen4-35B-A3B (text, image) | Experimental | FP8, NVFP4 | MTP or DFlash2 | TP4; also TP2, and NVFP4 on one 32 GB card |
 
 KV cache: GPU KV in INT8 by default, optionally with CPU memory and an SSD for evicted prefixes, or Host KV. The exact tested combinations, and what is not tested, are in [Support and known limits](https://github.com/Leonccaa/ReVolta/blob/main/docs/known-limits.md).
@@ -97,7 +98,7 @@ For another checkpoint, follow its [preparation guide](https://github.com/Leoncc
 | Check the support scope and known limitations | [Known limits](https://github.com/Leonccaa/ReVolta/blob/main/docs/known-limits.md) |
 | Set image and video limits, or run the vision encoder separately | [Images and video](https://github.com/Leonccaa/ReVolta/blob/main/docs/multimodal.md), [Separate vision encoder](https://github.com/Leonccaa/ReVolta/blob/main/docs/encoder-disaggregation.md) |
 | Understand the prefill lane | [Prefill lane](https://github.com/Leonccaa/ReVolta/blob/main/docs/prefill-lane.md) |
-| Run Hy4-flash or Qwen4-35B-A3B | [Hy4-flash](https://github.com/Leonccaa/ReVolta/blob/main/docs/hy4-flash.md), [Qwen4-35B-A3B](https://github.com/Leonccaa/ReVolta/blob/main/docs/qwen4-35b-a3b.md) |
+| Run Hy4-flash, Muse Glimmer 1.5 or Qwen4-35B-A3B | [Hy4-flash](https://github.com/Leonccaa/ReVolta/blob/main/docs/hy4-flash.md), [Muse Glimmer 1.5](https://github.com/Leonccaa/ReVolta/blob/main/docs/muse-glimmer.md), [Qwen4-35B-A3B](https://github.com/Leonccaa/ReVolta/blob/main/docs/qwen4-35b-a3b.md) |
 | Watch a running service, or see what the anonymous usage report contains | [Dashboard](https://github.com/Leonccaa/ReVolta/blob/main/docs/dashboard.md), [Usage statistics](https://github.com/Leonccaa/ReVolta/blob/main/docs/usage-stats.md) |
 
 ## Known limits

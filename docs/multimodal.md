@@ -82,7 +82,7 @@ Operator and request `mm_processor_kwargs` are merged as in upstream vLLM ([#563
 
 ## Item counts per request
 
-On CUDA and on a CPU encoder-only instance, Flash-Next and Qwen4-35B-A3B allow 128 images and Hy4-flash 16 images, each with 1 video, per request unless you set `--limit-mm-per-prompt` (see [above](#defaults-and-overrides)).
+On CUDA and on a CPU encoder-only instance, Flash-Next and Qwen4-35B-A3B allow 128 images and Hy4-flash 16 images, each with 1 video, and Muse Glimmer 16 images and no video, per request unless you set `--limit-mm-per-prompt` (see [above](#defaults-and-overrides)).
 
 The count is checked when the request arrives, and it is the loosest of the limits on a request with many images:
 

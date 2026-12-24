@@ -1,0 +1,373 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+"""tool_choice="required" and named tools in the models' own call formats."""
+
+import json
+from dataclasses import dataclass, replace
+
+import pytest
+import regex as re
+import xgrammar as xgr
+
+from vllm.entrypoints.openai.chat_completion.protocol import ChatCompletionRequest
+from vllm.entrypoints.openai.responses.protocol import ResponsesRequest
+from vllm.parser.abstract_parser import _WrappedParser
+from vllm.reasoning import ReasoningParserManager
+from vllm.tool_parsers import ToolParserManager
+
+pytestmark = pytest.mark.cpu_test
+
+
+@dataclass
+class Format:
+    tool_parser: str
+    reasoning_parser: str
+    markers: list[str]
+    call: str
+    argument: str
+    separator: str = ""
+    block: str = "{}"
+    prompt: str = "<think>"
+    reasoning: str = "Hm.</think>"
+    constrains_reasoning: bool = False
+
+    def render(self, *calls):
+        return self.block.format(
+            self.separator.join(
+                self.call.format(
+                    name=name,
+                    arguments="".join(
+                        self.argument.format(key=key, value=value)
+                        for key, value in arguments.items()
+                    ),
+                )
+                for name, arguments in calls
+            )
+        )
+
+
+THINK = ["<think>", "</think>"]
+QWEN = Format(
+    "qwen3_coder",
+    "qwen3",
+    [*THINK, "<tool_call>", "</tool_call>"],
+    "<tool_call>\n<function={name}>\n{arguments}\n</function>\n</tool_call>",
+    "<parameter={key}>\n{value}\n</parameter>",
+    separator="\n",
+)
+FORMATS = {
+    "glm47": Format(
+        "glm47",
+        "glm45",
+        [*THINK, "<tool_call>", "</tool_call>"],
+        "<tool_call>{name}{arguments}</tool_call>",
+        "<arg_key>{key}</arg_key><arg_value>{value}</arg_value>",
+    ),
+    "hy_v4": Format(
+        "hy_v4",
+        "hy_v4",
+        [
+            *THINK,
+            *("<tool_calls>", "</tool_calls>", "<tool_call>", "</tool_call>"),
+            *("<arg_key>", "</arg_key>", "<arg_value>", "</arg_value>"),
+        ],
+        "<tool_call>{name}{arguments}</tool_call>",
+        "<arg_key>{key}</arg_key><arg_value>{value}</arg_value>",
+        block="<tool_calls>{}</tool_calls>",
+    ),
+    "qwen3_coder": QWEN,
+    "qwen4": replace(QWEN, tool_parser="qwen4", reasoning_parser="qwen4"),
+    "muse_glimmer": Format(
+        "muse_glimmer",
+        "muse_glimmer",
+        ["<|start|>", "<|message|>", "<|eom|>", "<|eot|>"],
+        ' to={name}<|message|><atem:function_calls>\n<atem:invoke name="{name}">\n'
+        "{arguments}</atem:invoke>\n</atem:function_calls>",
+        '<atem:parameter name="{key}">{value}</atem:parameter>\n',
+        separator="<|eom|><|start|>assistant",
+        prompt="<|start|>assistant",
+        reasoning=" to=self<|message|>Hm.<|eom|><|start|>assistant",
+        constrains_reasoning=True,
+    ),
+}
+
+
+class CharTokenizer:
+    """One token per marker, one per ASCII character, and an EOS token."""
+
+    all_special_ids: list[int] = []
+    is_fast = False
+
+    def __init__(self, markers):
+        self.tokens = [*markers, *map(chr, range(128)), "<eos>"]
+        self.eos_token_id = len(self.tokens) - 1
+        self.pattern = re.compile("|".join(map(re.escape, markers)) + "|.", re.S)
+
+    def get_vocab(self):
+        return {token: index for index, token in enumerate(self.tokens)}
+
+    def encode(self, text, **kwargs):
+        vocab = self.get_vocab()
+        return [vocab[piece] for piece in self.pattern.findall(text)]
+
+    def decode(self, ids, **kwargs):
+        return "".join(self.tokens[i] for i in ids)
+
+    def get_added_vocab(self):
+        return {}
+
+    def convert_ids_to_tokens(self, ids, **kwargs):
+        return [self.tokens[i] for i in ids]
+
+    def convert_tokens_to_string(self, tokens):
+        return "".join(tokens)
+
+
+WEATHER = {
+    "type": "object",
+    "properties": {
+        "city": {"type": "string"},
+        "days": {"type": "integer"},
+        "unit": {"type": "string", "enum": ["C", "F"]},
+    },
+    "required": ["city"],
+}
+TOOLS = {
+    "get_weather": WEATHER,
+    "get_weather_map": {"type": "object", "properties": {"zoom": {"type": "number"}}},
+}
+ROME = ("get_weather", {"city": "Rome"})
+FULL = ("get_weather", {"city": "a < b\n</tool", "days": 3, "unit": "C"})
+MAP = ("get_weather_map", {"zoom": 1.5})
+NO_ARGUMENTS: tuple[str, dict] = ("get_weather_map", {})
+
+
+def make_request(api, choice, tools=TOOLS, **kwargs):
+    named = choice not in ("auto", "required")
+    functions = [{"name": n, "parameters": p} for n, p in tools.items()]
+    if api == "chat":
+        return ChatCompletionRequest(
+            model="m",
+            messages=[{"role": "user", "content": "Hi"}],
+            tools=[{"type": "function", "function": f} for f in functions],
+            tool_choice={"type": "function", "function": {"name": choice}}
+            if named
+            else choice,
+            **kwargs,
+        )
+    return ResponsesRequest(
+        model="m",
+        input="Hi",
+        tools=[{"type": "function", **f} for f in functions],
+        tool_choice={"type": "function", "name": choice} if named else choice,
+        **kwargs,
+    )
+
+
+class Model:
+    """The parsers and the grammar of one request, wired like the server does."""
+
+    def __init__(self, format_name, request):
+        self.format = FORMATS[format_name]
+        self.tokenizer = CharTokenizer(self.format.markers)
+
+        class Parser(_WrappedParser):
+            reasoning_parser_cls = ReasoningParserManager.get_reasoning_parser(
+                self.format.reasoning_parser
+            )
+            tool_parser_cls = ToolParserManager.get_tool_parser(self.format.tool_parser)
+
+        self.parser_cls = Parser
+        self.request = self.new_parser(request).adjust_request(request)
+        params = self.request.to_sampling_params(100, {}).structured_outputs
+        self.tag = params and params.structural_tag
+        if self.tag:
+            info = xgr.TokenizerInfo(
+                self.tokenizer.tokens, stop_token_ids=[self.tokenizer.eos_token_id]
+            )
+            self.grammar = xgr.GrammarCompiler(info).compile_structural_tag(self.tag)
+
+    def new_parser(self, request):
+        return self.parser_cls(
+            self.tokenizer,
+            request.tools,
+            chat_template_kwargs={"enable_thinking": True, "reasoning_effort": "high"},
+        )
+
+    def accepts(self, text_or_ids):
+        ids = text_or_ids
+        if isinstance(ids, str):
+            ids = self.tokenizer.encode(ids)
+        matcher = xgr.GrammarMatcher(self.grammar)
+        return all(map(matcher.accept_token, [*ids, self.tokenizer.eos_token_id]))
+
+    def stream(self, text, size):
+        parser = self.new_parser(self.request)
+        ids = self.tokenizer.encode(text)
+        content = ""
+        calls: list[list[str]] = []
+        for start in range(0, len(ids), size):
+            delta_ids = ids[start : start + size]
+            delta = parser.parse_delta(
+                self.tokenizer.decode(delta_ids),
+                delta_ids,
+                self.request,
+                prompt_token_ids=self.tokenizer.encode(self.format.prompt),
+                finished=start + size >= len(ids),
+            )
+            content += delta and delta.content or ""
+            for item in delta.tool_calls if delta else []:
+                if item.function.name:
+                    calls.append([item.function.name, ""])
+                calls[item.index][1] += item.function.arguments or ""
+        return content, [(name, json.loads(arguments)) for name, arguments in calls]
+
+
+@pytest.mark.parametrize("api", ["chat", "responses"])
+@pytest.mark.parametrize("name", FORMATS)
+def test_required(name, api):
+    model = Model(name, make_request(api, "required"))
+    render = model.format.render
+    for calls in ([ROME], [FULL], [MAP], [ROME, MAP], [NO_ARGUMENTS]):
+        assert model.accepts(render(*calls)), calls
+    for rejected in (
+        "It is sunny.",
+        "",
+        "It is sunny." + render(ROME),
+        render(("get_time", {})),
+        render(("get_weather", {})),
+        render(("get_weather", {"city": "Rome", "days": "three"})),
+        render(("get_weather", {"city": "Rome", "unit": "K"})),
+        render(("get_weather", {"city": "Rome", "zoom": 1})),
+        render(ROME)[:-1],
+    ):
+        assert not model.accepts(rejected), rejected
+
+
+@pytest.mark.parametrize("api", ["chat", "responses"])
+@pytest.mark.parametrize("name", FORMATS)
+def test_named(name, api):
+    model = Model(name, make_request(api, "get_weather"))
+    render = model.format.render
+    assert model.accepts(render(ROME))
+    assert not model.accepts(render(MAP))
+    assert not model.accepts(render(ROME, ROME))
+
+
+@pytest.mark.parametrize("name", FORMATS)
+def test_parallel_calls_can_be_disabled(name):
+    request = make_request("chat", "required", parallel_tool_calls=False)
+    model = Model(name, request)
+    assert model.accepts(model.format.render(ROME))
+    assert not model.accepts(model.format.render(ROME, MAP))
+
+
+@pytest.mark.parametrize("size", [1, 7, 1000])
+@pytest.mark.parametrize("name", FORMATS)
+def test_accepted_output_is_parsed_as_calls(name, size):
+    model = Model(name, make_request("chat", "required"))
+    calls = [FULL, NO_ARGUMENTS, MAP]
+    text = model.format.reasoning + model.format.render(*calls)
+    assert model.stream(text, size) == ("", calls)
+
+
+@pytest.mark.parametrize("name", FORMATS)
+def test_numbers_can_be_written_with_trailing_zeros(name):
+    model = Model(name, make_request("chat", "required"))
+    text = model.format.render(("get_weather_map", {"zoom": "19.90"}))
+    assert model.accepts(text)
+    calls = [("get_weather_map", {"zoom": 19.9})]
+    assert model.stream(model.format.reasoning + text, 1) == ("", calls)
+
+
+@pytest.mark.parametrize("name", FORMATS)
+def test_auto_is_not_constrained(name):
+    assert Model(name, make_request("chat", "auto")).tag is None
+    assert Model(name, make_request("responses", "auto")).tag is None
+
+
+@pytest.mark.parametrize("name", FORMATS)
+def test_answer_format_does_not_apply_to_a_forced_call(name):
+    schema = {"name": "answer", "schema": {"type": "object"}}
+    chat = make_request(
+        "chat",
+        "required",
+        response_format={"type": "json_schema", "json_schema": schema},
+    )
+    responses = make_request(
+        "responses", "required", text={"format": {"type": "json_schema", **schema}}
+    )
+    assert Model(name, chat).tag == Model(name, responses).tag is not None
+
+
+@pytest.mark.parametrize("name", FORMATS)
+def test_schemas_without_plain_properties(name):
+    tools = {
+        "no_parameters": None,
+        "reference": {"$ref": "#/$defs/A", "$defs": {"A": WEATHER}},
+        "lookahead": {
+            "type": "object",
+            "properties": {"code": {"type": "string", "pattern": "(?=a)b"}},
+        },
+    }
+    model = Model(name, make_request("chat", "required", tools))
+    for call in [("reference", {"city": "Rome"}), ("lookahead", {"code": "x"})]:
+        assert model.accepts(model.format.render(call)), call
+    assert not model.accepts(model.format.render(("other", {})))
+
+
+@pytest.mark.parametrize("name", ["glm47", "hy_v4"])
+def test_values_cannot_contain_markers(name):
+    """The parsers could not tell them from the ones around the value."""
+    model = Model(name, make_request("chat", "required"))
+    for marker in model.format.markers:
+        if marker not in THINK and marker != "</arg_value>":
+            call = ("get_weather", {"city": f"a {marker} b"})
+            assert not model.accepts(model.format.render(call)), marker
+
+
+@pytest.mark.parametrize("name", ["hy_v4", "qwen3_coder", "qwen4"])
+def test_opening_marker_must_be_the_control_token(name):
+    """The streaming parsers look for its ID, not for its text."""
+    model = Model(name, make_request("chat", "required"))
+    text = model.format.render(ROME)
+    marker, rest = text[: text.index(">") + 1], text[text.index(">") + 1 :]
+    spelled = [model.tokenizer.encode(char)[0] for char in marker]
+    assert not model.accepts(spelled + model.tokenizer.encode(rest))
+
+
+@pytest.mark.parametrize("name", FORMATS)
+def test_grammar_and_reasoning(name, monkeypatch):
+    """Muse Glimmer picks the tool before its reasoning parser reports an end."""
+    request = make_request("chat", "required")
+    model = Model(name, request)
+    output = model.format.reasoning + model.format.render(ROME)
+    assert request._grammar_covers_reasoning is model.format.constrains_reasoning
+    assert model.accepts(output) is model.format.constrains_reasoning
+
+    monkeypatch.setattr(
+        "vllm.tool_parsers.structural_tag_registry"
+        "._enable_structured_outputs_in_reasoning",
+        True,
+    )
+    model = Model(name, make_request("chat", "required"))
+    if name.startswith("qwen"):
+        output = output.replace("</think>", "</think>\n\n")
+    assert model.accepts(output)
+    assert not model.accepts(model.format.reasoning + "It is sunny.")
+
+
+@pytest.mark.parametrize("size", [1, 7, 1000])
+@pytest.mark.parametrize("name", ["qwen3_coder", "qwen4"])
+def test_qwen_opener_inside_the_reasoning(name, size):
+    """The engine ends the reasoning at this opener and applies the grammar to
+    the text after it, which then starts with an opener again."""
+    model = Model(name, make_request("chat", "required"))
+    text = "Hm.<tool_call>" + model.format.render(ROME)
+    assert model.stream(text, size) == ("", [ROME])
+    parser = model.new_parser(model.request)
+    ids = model.tokenizer.encode(text)
+    reasoning, content = parser.reasoning_parser.extract_reasoning_with_token_ids(
+        text, ids, model.request
+    )
+    assert (reasoning, content) == ("Hm.", model.format.render(ROME))

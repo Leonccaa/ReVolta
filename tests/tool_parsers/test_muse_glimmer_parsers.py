@@ -11,7 +11,7 @@ from vllm.entrypoints.openai.chat_completion.protocol import ChatCompletionReque
 from vllm.entrypoints.openai.responses.protocol import ResponsesRequest
 from vllm.parser.abstract_parser import _WrappedParser
 from vllm.reasoning import ReasoningParserManager
-from vllm.tool_parsers import ToolParser, ToolParserManager
+from vllm.tool_parsers import ToolParserManager
 
 pytestmark = pytest.mark.cpu_test
 
@@ -228,7 +228,7 @@ def test_disallowed_call_is_content(req, size):
 NAMED = {"type": "function", "name": "get_weather"}
 
 
-def parse_responses(content, tool_choice, constrain=False, **kwargs):
+def parse_responses(content, tool_choice, **kwargs):
     recipient = "get_weather" if content.startswith("<") else "user"
     req = ResponsesRequest(
         model="m",
@@ -239,9 +239,6 @@ def parse_responses(content, tool_choice, constrain=False, **kwargs):
     )
     parser = Parser(TOKENIZER, req.tools)
     req = parser.adjust_request(req)
-    if constrain:
-        # Some parsers without JSON calls still get the base class constraint.
-        req = ToolParser.adjust_request(parser._tool_parser, req)
     text = f" to={recipient}<|message|>{content}<|eot|>"
     _, content = parser.extract_reasoning(text, req)
     calls, rest = parser._parse_tool_calls(
@@ -275,9 +272,7 @@ def test_responses_forced_choice_reads_native_calls(tool_choice, kwargs):
         (NAMED, '{"city": "Rome"}'),
     ],
 )
-def test_responses_forced_choice_reads_json_only_when_constrained(tool_choice, content):
-    expected = ([("get_weather", {"city": "Rome"})], None)
-    assert parse_responses(content, tool_choice, constrain=True) == expected
+def test_responses_forced_choice_does_not_read_json(tool_choice, content):
     assert parse_responses(content, tool_choice) == ([], content)
 
 
@@ -337,18 +332,14 @@ def test_ambiguous_tool_suffix_is_kept():
     assert parse(text, request(tools)) == (None, None, [("weather.later", {})])
 
 
-@pytest.mark.parametrize(
-    "tool_choice",
-    ["auto", "required", {"type": "function", "function": {"name": "get_weather"}}],
-)
-def test_requests_keep_markers_without_json_grammar(tool_choice):
+@pytest.mark.parametrize("tool_choice", ["auto", "required"])
+def test_requests_keep_markers(tool_choice):
     req = request(tool_choice=tool_choice)
     parser = Parser(TOKENIZER, req.tools)
     req = parser._tool_parser.adjust_request(
         parser._reasoning_parser.adjust_request(req)
     )
     assert req.skip_special_tokens is False
-    assert req.structured_outputs is None
 
 
 def test_structured_output_starts_at_the_answer():

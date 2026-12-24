@@ -13,11 +13,21 @@ This parser overrides the parent regex patterns to handle both formats.
 """
 
 import regex as re
+from xgrammar.structural_tag import StructuralTag, TagFormat
 
+from vllm.entrypoints.openai.chat_completion.protocol import ChatCompletionRequest
+from vllm.entrypoints.openai.responses.protocol import ResponsesRequest
 from vllm.logger import init_logger
 from vllm.tokenizers import TokenizerLike
 from vllm.tool_parsers.abstract_tool_parser import Tool
 from vllm.tool_parsers.glm4_moe_tool_parser import Glm4MoeModelToolParser
+from vllm.tool_parsers.structural_tag_registry import (
+    build_forced_calls,
+    build_markup_arguments,
+    get_forced_tools,
+    is_forced_tool_choice,
+    skip_reasoning,
+)
 
 logger = init_logger(__name__)
 
@@ -37,4 +47,27 @@ class Glm47MoeModelToolParser(Glm4MoeModelToolParser):
         self.func_arg_regex = re.compile(
             r"<arg_key>(.*?)</arg_key>\s*<arg_value>(.*?)</arg_value>",
             re.DOTALL,
+        )
+
+    def get_structural_tag(
+        self, request: ChatCompletionRequest | ResponsesRequest
+    ) -> StructuralTag | None:
+        if not is_forced_tool_choice(request.tool_choice):
+            return None
+        calls = [
+            TagFormat(
+                begin=f"<tool_call>{name}",
+                content=build_markup_arguments(
+                    parameters,
+                    begin="<arg_key>{}</arg_key><arg_value>",
+                    end="</arg_value>",
+                    excludes=["<tool_call>", "</tool_call>"],
+                    value_excludes=["<arg_key>", "</arg_key>", "<arg_value>"],
+                ),
+                end="</tool_call>",
+            )
+            for name, parameters in get_forced_tools(request)
+        ]
+        return StructuralTag(
+            format=skip_reasoning(build_forced_calls(request, calls), "</think>")
         )

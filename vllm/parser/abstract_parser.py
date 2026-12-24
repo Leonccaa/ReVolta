@@ -474,11 +474,8 @@ class DelegatingParser(Parser):
             (ToolChoiceFunction, ChatCompletionNamedToolChoiceParam),
         )
 
-        # The other parsers get JSON only if adjust_request() asked for it.
         is_json = (
-            self._tool_parser is None
-            or self._tool_parser.supports_required_and_named
-            or self._tool_parser.has_json_tool_constraint(request)
+            self._tool_parser is None or self._tool_parser.supports_required_and_named
         )
 
         if is_named and is_json:

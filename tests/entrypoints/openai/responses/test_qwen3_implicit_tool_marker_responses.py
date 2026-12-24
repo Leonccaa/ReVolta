@@ -1,8 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Responses API: an implicit <tool_call> reasoning end under a JSON grammar.
+"""Responses API: an implicit <tool_call> reasoning end under a grammar.
 
-The Responses API keeps the tool_choice="required"/named grammar on
+The Responses API keeps the JSON grammar of tool_choice="required"/named on
 ``request.text`` (json_schema) instead of ``request.structured_outputs``.
 """
 
@@ -16,6 +16,7 @@ from vllm.entrypoints.openai.responses.protocol import ResponsesRequest
 from vllm.parser.abstract_parser import _WrappedParser
 from vllm.reasoning.qwen3_reasoning_parser import Qwen3ReasoningParser
 from vllm.tool_parsers.qwen3coder_tool_parser import Qwen3CoderToolParser
+from vllm.tool_parsers.qwen3xml_tool_parser import Qwen3XMLToolParser
 
 TOOL = FunctionTool(
     type="function",
@@ -40,11 +41,11 @@ def wrapped_parser(monkeypatch):
     monkeypatch.setattr(_WrappedParser, "reasoning_parser_cls", Qwen3ReasoningParser)
 
 
-def _request(tok, tool_choice):
+def _request(tok, tool_choice, parser_cls=Qwen3CoderToolParser):
     request = ResponsesRequest(
         model="test", input="call f", tools=[TOOL], tool_choice=tool_choice
     )
-    return Qwen3CoderToolParser(tok, request.tools).adjust_request(request)
+    return parser_cls(tok, request.tools).adjust_request(request)
 
 
 def _outputs(tok, request, text):
@@ -61,14 +62,19 @@ def _outputs(tok, request, text):
 
 
 @pytest.mark.parametrize(
-    "tool_choice, grammar_output",
+    "parser_cls, tool_choice, grammar_output",
     [
-        ("required", '[{"name": "f", "parameters": {"x": "v"}}]'),
-        ({"type": "function", "name": "f"}, '{"x": "v"}'),
+        (Qwen3XMLToolParser, "required", '[{"name": "f", "parameters": {"x": "v"}}]'),
+        (Qwen3XMLToolParser, {"type": "function", "name": "f"}, '{"x": "v"}'),
+        (Qwen3CoderToolParser, "required", XML_CALL),
+        (Qwen3CoderToolParser, {"type": "function", "name": "f"}, XML_CALL),
     ],
 )
-def test_responses_json_grammar_after_implicit_marker(tok, tool_choice, grammar_output):
-    request = _request(tok, tool_choice)
+def test_responses_grammar_after_implicit_marker(
+    tok, monkeypatch, parser_cls, tool_choice, grammar_output
+):
+    monkeypatch.setattr(_WrappedParser, "tool_parser_cls", parser_cls)
+    request = _request(tok, tool_choice, parser_cls)
     items = _outputs(tok, request, REASONING + "<tool_call>" + grammar_output)
     calls = [item for item in items if item.type == "function_call"]
     assert [(c.name, c.arguments) for c in calls] == [("f", '{"x": "v"}')]

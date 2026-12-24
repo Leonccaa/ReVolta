@@ -5,14 +5,19 @@
 # builtin structural tag implementations:
 # https://github.com/mlc-ai/xgrammar/blob/main/python/xgrammar/builtin_structural_tag.py
 
+import json
 from collections.abc import Callable
 from typing import Any, Literal
 
+from openai.types.responses import FunctionTool, ToolChoiceFunction
 from xgrammar import StructuralTag
 from xgrammar.structural_tag import (
     AnyTextFormat,
     ConstStringFormat,
+    Format,
     JSONSchemaFormat,
+    OptionalFormat,
+    OrFormat,
     SequenceFormat,
     TagFormat,
     TagsWithSeparatorFormat,
@@ -21,8 +26,11 @@ from xgrammar.structural_tag import (
 
 from vllm.entrypoints.openai.chat_completion.protocol import (
     ChatCompletionNamedToolChoiceParam,
+    ChatCompletionRequest,
     ChatCompletionToolsParam,
 )
+from vllm.entrypoints.openai.responses.protocol import ResponsesRequest
+from vllm.tool_parsers.utils import _extract_tool_info
 
 SimplifiedToolChoice = Literal["auto", "required", "forced"]
 ToolChoice = (
@@ -132,6 +140,124 @@ def get_enable_structured_outputs_in_reasoning() -> bool:
     """
 
     return _enable_structured_outputs_in_reasoning
+
+
+def is_forced_tool_choice(tool_choice: Any) -> bool:
+    """Whether the response has to call a tool."""
+    return tool_choice == "required" or isinstance(
+        tool_choice, (ChatCompletionNamedToolChoiceParam, ToolChoiceFunction)
+    )
+
+
+def get_forced_tools(
+    request: ChatCompletionRequest | ResponsesRequest,
+) -> list[tuple[str, dict[str, Any] | None]]:
+    """Return the name and parameters of each tool a forced choice allows."""
+    tools = [
+        _extract_tool_info(tool)
+        for tool in request.tools or []
+        if isinstance(tool, (ChatCompletionToolsParam, FunctionTool))
+    ]
+    choice = request.tool_choice
+    if choice == "required":
+        return tools
+    if isinstance(choice, ChatCompletionNamedToolChoiceParam):
+        name = choice.function.name
+    else:
+        assert isinstance(choice, ToolChoiceFunction)
+        name = choice.name
+    tools = [tool for tool in tools if tool[0] == name]
+    if not tools:
+        raise ValueError(f"Tool '{name}' has not been passed in `tools`.")
+    return tools
+
+
+def build_forced_calls(
+    request: ChatCompletionRequest | ResponsesRequest,
+    calls: list[TagFormat],
+    separator: str = "",
+) -> TagsWithSeparatorFormat:
+    """Require one of ``calls``, or several if the request allows that."""
+    return TagsWithSeparatorFormat(
+        tags=calls,
+        separator=separator,
+        at_least_one=True,
+        stop_after_first=request.tool_choice != "required"
+        or request.parallel_tool_calls is False,
+    )
+
+
+def skip_reasoning(format: Format, think_end: str, suffix: str = "") -> Format:
+    """Let ``format`` follow the reasoning if the grammar covers that too."""
+    if not get_enable_structured_outputs_in_reasoning():
+        return format
+    reasoning = TagFormat(begin="", content=AnyTextFormat(), end=think_end)
+    return SequenceFormat(elements=[reasoning, ConstStringFormat(value=suffix), format])
+
+
+_JSON_SCALAR_TYPES = frozenset({"integer", "number", "boolean", "null"})
+
+
+def _markup_value(schema: Any, excludes: list[str]) -> Format:
+    schema = schema if isinstance(schema, dict) else {}
+    if schema.get("enum"):
+        return OrFormat(
+            elements=[
+                ConstStringFormat(value=v if isinstance(v, str) else json.dumps(v))
+                for v in schema["enum"]
+            ]
+        )
+    types = schema.get("type")
+    types = types if isinstance(types, list) else [types]
+    if types and _JSON_SCALAR_TYPES.issuperset(types):
+        return OrFormat(
+            elements=[JSONSchemaFormat(json_schema={"type": t}) for t in types]
+        )
+    # Arrays and objects stay raw text as well: a JSON grammar would force
+    # escapes on models that write bare backslashes, e.g. in a Windows path.
+    return AnyTextFormat(excludes=excludes)
+
+
+def build_markup_arguments(
+    parameters: dict[str, Any] | None,
+    begin: str,
+    end: str,
+    excludes: list[str],
+    value_excludes: list[str] | None = None,
+) -> Format:
+    """Constrain arguments that are written as one marked-up value per key.
+
+    Follows the shallow GLM-4.7 tag of upstream vLLM: it pins the keys, their
+    declared order, the required ones and scalar values. ``begin`` contains
+    ``{}`` for the key. ``excludes`` lists the strings that delimit calls for
+    the tool parser and ``value_excludes`` those that delimit arguments. It
+    could not read a value that contains one.
+    """
+    parameters = parameters or {"properties": {}}
+    properties = parameters.get("properties")
+    required = parameters.get("required") or []
+    if (
+        not isinstance(properties, dict)
+        or parameters.get("additionalProperties") is True
+        or not properties.keys() >= set(required)
+        or any(
+            key in parameters
+            for key in ("$ref", "allOf", "anyOf", "oneOf", "patternProperties")
+        )
+    ):
+        # The keys are not listed in one place, so leave the arguments free.
+        return AnyTextFormat(excludes=excludes)
+    elements: list[Format] = [ConstStringFormat(value="")]
+    for key, schema in properties.items():
+        argument = TagFormat(
+            begin=begin.format(key),
+            content=_markup_value(schema, excludes + (value_excludes or [])),
+            end=end,
+        )
+        elements.append(
+            argument if key in required else OptionalFormat(content=argument)
+        )
+    return SequenceFormat(elements=elements)
 
 
 @register_model_structural_tag("deepseek_v4")

@@ -8,7 +8,7 @@ import pytest
 
 from vllm.entrypoints.openai.chat_completion.protocol import ChatCompletionRequest
 from vllm.parser.abstract_parser import _WrappedParser
-from vllm.tool_parsers.qwen3coder_tool_parser import Qwen3CoderToolParser
+from vllm.tool_parsers.qwen3xml_tool_parser import Qwen3XMLToolParser
 from vllm.tool_parsers.streaming import extract_required_tool_call_streaming
 
 
@@ -81,8 +81,8 @@ def test_required_multiple_calls_keep_exact_arguments(chunk_size, id_type):
 
 
 @pytest.mark.parametrize("split", [False, True])
-def test_qwen3_coder_required_counts_every_header(monkeypatch, split):
-    monkeypatch.setattr(_WrappedParser, "tool_parser_cls", Qwen3CoderToolParser)
+def test_qwen3_xml_required_counts_every_header(monkeypatch, split):
+    monkeypatch.setattr(_WrappedParser, "tool_parser_cls", Qwen3XMLToolParser)
     monkeypatch.setattr(_WrappedParser, "reasoning_parser_cls", None)
     tokenizer = MagicMock()
     tokenizer.get_vocab.return_value = {"<tool_call>": 1, "</tool_call>": 2}

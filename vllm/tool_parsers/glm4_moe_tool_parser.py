@@ -20,7 +20,6 @@ import regex as re
 
 from vllm.entrypoints.chat_utils import make_tool_call_id
 from vllm.entrypoints.openai.chat_completion.protocol import (
-    ChatCompletionNamedToolChoiceParam,
     ChatCompletionRequest,
 )
 from vllm.entrypoints.openai.engine.protocol import (
@@ -149,25 +148,7 @@ class Glm4MoeModelToolParser(ToolParser):
     def adjust_request(
         self, request: ChatCompletionRequest | ResponsesRequest
     ) -> ChatCompletionRequest | ResponsesRequest:
-        """Adjust request parameters for tool call token handling.
-
-        For required/named tool_choice, skip setting structured_outputs
-        because GLM models output tool calls in XML format (per chat
-        template).  Guided decoding would force JSON output, conflicting
-        with the XML format and causing parsing failures.
-        """
-        if request.tools:
-            tc = request.tool_choice
-            if tc == "required" or isinstance(tc, ChatCompletionNamedToolChoiceParam):
-                # Do NOT call super().adjust_request() for required/named,
-                # because it would set structured_outputs and force JSON
-                # output via guided decoding.  GLM models use XML tool-call
-                # syntax (defined in the chat template), so guided decoding
-                # must be skipped to let the model output XML freely.
-                # The tool_parser handles extraction from XML output.
-                if request.tool_choice != "none":
-                    request.skip_special_tokens = False
-                return request
+        """Adjust request parameters for tool call token handling."""
         request = super().adjust_request(request)
         if request.tools and request.tool_choice != "none":
             # Ensure tool call tokens (<tool_call>, </tool_call>) are not skipped
@@ -394,9 +375,8 @@ class Glm4MoeModelToolParser(ToolParser):
                     escaped = self._json_escape_string_content(partial_content)
                     # Open quote but no close — more content may arrive
                     parts.append(f'{key_json}: "{escaped}')
-                else:
-                    # Non-string partial: include raw content, no wrapping
-                    parts.append(f"{key_json}: {partial_content}")
+                # Other values wait for </arg_value>: their JSON can differ
+                # from the raw text, e.g. 19.90 becomes 19.9.
 
         if not parts:
             return "{}" if is_complete else ""
@@ -450,6 +430,9 @@ class Glm4MoeModelToolParser(ToolParser):
 
             # Extract tool name
             tool_name = self._extract_tool_name_from_region(inner_text)
+            if not tool_name and is_complete:
+                # GLM-4.7 writes a call without arguments on one line.
+                tool_name = inner_text.strip()
             if not tool_name:
                 break
 

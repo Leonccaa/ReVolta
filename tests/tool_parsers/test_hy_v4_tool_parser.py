@@ -26,7 +26,6 @@ from tests.tool_parsers.hy_v4_utils import (
     tool,
 )
 from vllm.tool_parsers import ToolParserManager
-from vllm.tool_parsers.abstract_tool_parser import ToolParser
 from vllm.tool_parsers.hy_v4_tool_parser import HYV4ToolParser
 
 pytestmark = pytest.mark.skip_global_cleanup
@@ -354,9 +353,7 @@ class TestAdjustRequest:
     def test_required_and_named_are_not_json_constrained(self, parser, tool_choice):
         """JSON guided decoding would hide the calls from this parser."""
         request = make_request([], tool_choice=tool_choice)
-        assert parser.adjust_request(request).structured_outputs is None
+        params = parser.adjust_request(request).structured_outputs
+        assert params.json is None
+        assert params.structural_tag is not None
         assert HYV4ToolParser.supports_required_and_named is False
-
-    def test_base_class_would_constrain_required(self, parser):
-        request = make_request([], tool_choice="required")
-        assert ToolParser.adjust_request(parser, request).structured_outputs

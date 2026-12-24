@@ -32,6 +32,7 @@ from vllm.sampling_params import (
     StructuredOutputsParams,
 )
 from vllm.tokenizers import TokenizerLike
+from vllm.tool_parsers.structural_tag_registry import is_forced_tool_choice
 from vllm.tool_parsers.utils import (
     EMPTY_TOOL_PARAMETERS,
     Tool,
@@ -46,10 +47,6 @@ if TYPE_CHECKING:
 __all__ = ["Tool"]
 
 logger = init_logger(__name__)
-
-# Marks of the constraints that adjust_request() derives from the tools.
-EMPTY_ARGUMENTS_REGEX = r"\{\}"
-TOOL_JSON_FORMAT_NAME = "tool_calling_response"
 
 
 class ToolParser:
@@ -67,7 +64,8 @@ class ToolParser:
     # their model's output format (e.g. GLM models that use XML).  When
     # False, the serving layer falls back to the tool_parser's
     # extract_tool_calls / extract_tool_calls_streaming methods for
-    # required/named tool_choice, treating them the same as "auto".
+    # required/named tool_choice, treating them the same as "auto". The
+    # output is then constrained by get_structural_tag(), never to JSON.
     supports_required_and_named: bool = True
 
     def __init__(
@@ -97,23 +95,28 @@ class ToolParser:
         # whereas all tokenizers have .get_vocab()
         return self.model_tokenizer.get_vocab()
 
-    @staticmethod
-    def has_json_tool_constraint(request: ResponsesRequest) -> bool:
-        """Whether adjust_request() below constrained the output to tool JSON.
-
-        A user's own answer format does not count.
-        """
-        if request.structured_outputs is not None:
-            return request.structured_outputs.regex == EMPTY_ARGUMENTS_REGEX
-        text_format = request.text and request.text.format
-        return getattr(text_format, "name", None) == TOOL_JSON_FORMAT_NAME
-
     def adjust_request(
         self,
         request: ChatCompletionRequest | ResponsesRequest,
     ) -> ChatCompletionRequest | ResponsesRequest:
         # If there are no tools, return the request as is.
         if not request.tools:
+            return request
+
+        # A forced call in the model's own format needs a matching grammar.
+        if not self.supports_required_and_named and is_forced_tool_choice(
+            request.tool_choice
+        ):
+            structure_tag = self.get_structural_tag(request)
+            if structure_tag is not None:
+                # Like the JSON schema below, it replaces any answer format.
+                request.structured_outputs = StructuredOutputsParams(
+                    structural_tag=json.dumps(structure_tag.model_dump())
+                )
+                if isinstance(request, ChatCompletionRequest):
+                    request.response_format = None
+                elif request.text is not None:
+                    request.text = request.text.model_copy(update={"format": None})
             return request
 
         # Step 1 (highest priority for ChatCompletionRequest): apply
@@ -150,9 +153,7 @@ class ToolParser:
         if json_schema_from_tool == EMPTY_TOOL_PARAMETERS:
             # Constrain the complete arguments to {} even with a grammar
             # backend that permits arbitrary whitespace in JSON schemas.
-            request.structured_outputs = StructuredOutputsParams(
-                regex=EMPTY_ARGUMENTS_REGEX
-            )
+            request.structured_outputs = StructuredOutputsParams(regex=r"\{\}")
             if isinstance(request, ChatCompletionRequest):
                 request.response_format = None
             elif request.text is not None:
@@ -178,7 +179,7 @@ class ToolParser:
                 request.text = ResponseTextConfig(
                     format=ResponseFormatTextJSONSchemaConfig(
                         type="json_schema",
-                        name=TOOL_JSON_FORMAT_NAME,
+                        name="tool_calling_response",
                         schema=json_schema_from_tool,
                         strict=True,
                     )
@@ -186,7 +187,8 @@ class ToolParser:
 
         return request
 
-    def get_structural_tag(self, request: ChatCompletionRequest):
+    def get_structural_tag(self, request: ChatCompletionRequest | ResponsesRequest):
+        """Return the grammar of the model's own tool-call format, if any."""
         return None
 
     def finish_streaming(self) -> DeltaMessage | None:

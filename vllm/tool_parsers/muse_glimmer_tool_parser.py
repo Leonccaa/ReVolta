@@ -20,11 +20,18 @@ from collections.abc import Iterable, Sequence
 from typing import Any
 
 import regex as re
-from openai.types.responses import ToolChoiceFunction
+from xgrammar.structural_tag import (
+    AnyTextFormat,
+    ConstStringFormat,
+    OptionalFormat,
+    SequenceFormat,
+    StarFormat,
+    StructuralTag,
+    TagFormat,
+)
 
 from vllm.entrypoints.chat_utils import make_tool_call_id
 from vllm.entrypoints.openai.chat_completion.protocol import (
-    ChatCompletionNamedToolChoiceParam,
     ChatCompletionRequest,
 )
 from vllm.entrypoints.openai.engine.protocol import (
@@ -39,13 +46,23 @@ from vllm.entrypoints.openai.responses.protocol import ResponsesRequest
 from vllm.logger import init_logger
 from vllm.reasoning.muse_glimmer_reasoning_parser import (
     CONTENT_RECIPIENTS,
+    EOM,
+    EOT,
+    MESSAGE,
     REASONING_RECIPIENT,
+    START,
     TOOL_CALL_END,
     ChannelText,
     MuseGlimmerChannelSplitter,
 )
 from vllm.tokenizers import TokenizerLike
 from vllm.tool_parsers.abstract_tool_parser import Tool, ToolParser
+from vllm.tool_parsers.structural_tag_registry import (
+    build_forced_calls,
+    build_markup_arguments,
+    get_forced_tools,
+    is_forced_tool_choice,
+)
 from vllm.tool_parsers.utils import (
     _extract_tool_info,
     coerce_to_schema_type,
@@ -117,13 +134,51 @@ class MuseGlimmerToolParser(ToolParser):
         self, request: ChatCompletionRequest | ResponsesRequest
     ) -> ChatCompletionRequest | ResponsesRequest:
         request.skip_special_tokens = False
-        if request.tool_choice == "required" or isinstance(
-            request.tool_choice,
-            (ChatCompletionNamedToolChoiceParam, ToolChoiceFunction),
-        ):
-            # The base class would constrain the output to JSON.
-            return request
         return super().adjust_request(request)
+
+    def get_structural_tag(
+        self, request: ChatCompletionRequest | ResponsesRequest
+    ) -> StructuralTag | None:
+        """Allow reasoning, then require the calls, from the first token on.
+
+        The tool is chosen in the header of a message, before the reasoning
+        parser could tell the engine to start applying a grammar.
+        """
+        if not is_forced_tool_choice(request.tool_choice) or getattr(
+            request, "continue_final_message", False
+        ):
+            return None
+        markers = [START, MESSAGE, EOM, EOT]
+        next_message = f"{EOM}{START}assistant"
+        reasoning = TagFormat(
+            begin=f" to={REASONING_RECIPIENT}{MESSAGE}",
+            content=AnyTextFormat(excludes=markers),
+            end=next_message,
+        )
+        calls = [
+            TagFormat(
+                begin=f" to={name}{MESSAGE}<atem:function_calls>\n"
+                f'<atem:invoke name="{name}">\n',
+                content=build_markup_arguments(
+                    parameters,
+                    begin='<atem:parameter name="{}">',
+                    end="</atem:parameter>\n",
+                    excludes=[*markers, TOOL_CALL_END],
+                ),
+                end=f"{TOOL_CALL_END}\n</atem:function_calls>",
+            )
+            for name, parameters in get_forced_tools(request)
+        ]
+        request._grammar_covers_reasoning = True
+        return StructuralTag(
+            format=SequenceFormat(
+                elements=[
+                    StarFormat(content=reasoning),
+                    build_forced_calls(request, calls, separator=next_message),
+                    OptionalFormat(content=ConstStringFormat(value=EOT)),
+                ]
+            )
+        )
 
     def _registered_name(self, name: str) -> str:
         """Map ``tool.suffix`` back to a tool registered as ``tool``.

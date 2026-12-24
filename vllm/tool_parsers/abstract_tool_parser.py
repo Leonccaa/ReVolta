@@ -47,6 +47,10 @@ __all__ = ["Tool"]
 
 logger = init_logger(__name__)
 
+# Marks of the constraints that adjust_request() derives from the tools.
+EMPTY_ARGUMENTS_REGEX = r"\{\}"
+TOOL_JSON_FORMAT_NAME = "tool_calling_response"
+
 
 class ToolParser:
     """
@@ -93,6 +97,17 @@ class ToolParser:
         # whereas all tokenizers have .get_vocab()
         return self.model_tokenizer.get_vocab()
 
+    @staticmethod
+    def has_json_tool_constraint(request: ResponsesRequest) -> bool:
+        """Whether adjust_request() below constrained the output to tool JSON.
+
+        A user's own answer format does not count.
+        """
+        if request.structured_outputs is not None:
+            return request.structured_outputs.regex == EMPTY_ARGUMENTS_REGEX
+        text_format = request.text and request.text.format
+        return getattr(text_format, "name", None) == TOOL_JSON_FORMAT_NAME
+
     def adjust_request(
         self,
         request: ChatCompletionRequest | ResponsesRequest,
@@ -135,7 +150,9 @@ class ToolParser:
         if json_schema_from_tool == EMPTY_TOOL_PARAMETERS:
             # Constrain the complete arguments to {} even with a grammar
             # backend that permits arbitrary whitespace in JSON schemas.
-            request.structured_outputs = StructuredOutputsParams(regex=r"\{\}")
+            request.structured_outputs = StructuredOutputsParams(
+                regex=EMPTY_ARGUMENTS_REGEX
+            )
             if isinstance(request, ChatCompletionRequest):
                 request.response_format = None
             elif request.text is not None:
@@ -161,7 +178,7 @@ class ToolParser:
                 request.text = ResponseTextConfig(
                     format=ResponseFormatTextJSONSchemaConfig(
                         type="json_schema",
-                        name="tool_calling_response",
+                        name=TOOL_JSON_FORMAT_NAME,
                         schema=json_schema_from_tool,
                         strict=True,
                     )

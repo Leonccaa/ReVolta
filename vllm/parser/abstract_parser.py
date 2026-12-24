@@ -478,9 +478,7 @@ class DelegatingParser(Parser):
         is_json = (
             self._tool_parser is None
             or self._tool_parser.supports_required_and_named
-            or request.structured_outputs is not None
-            or getattr(getattr(request.text, "format", None), "type", None)
-            == "json_schema"
+            or self._tool_parser.has_json_tool_constraint(request)
         )
 
         if is_named and is_json:

@@ -233,6 +233,7 @@ Image resizing, video frames and per-request media budgets are in [Multimodal in
 - `qwen3_coder` and `qwen4` follow the parameter schema. If xgrammar cannot compile the schema of a tool, the server logs a warning and leaves the arguments of that tool free.
 - `glm47`, `hy_v4` and `muse_glimmer` fix the parameter names, their order, the required ones, `enum` and number or boolean values. Strings, arrays and objects are free text. A schema that uses `anyOf` or similar at its top level leaves the parameter names free as well. If it allows additional properties, their names are not checked against the declared ones. Validate the arguments before you use them.
 - A call that `max_tokens` cuts off is incomplete.
+- The rules apply after the reasoning, also with `enable_in_reasoning`. `glm47` and `hy_v4` return no call if the model writes one inside its reasoning and then ends the turn. `muse_glimmer` constrains the reasoning as well.
 - `muse_glimmer` does not constrain a request that continues the last assistant message.
 - These parsers need the `xgrammar` backend. Start the server with `--structured-outputs-config '{"backend": "xgrammar"}'`: with `auto`, a first request that falls back to another backend makes later forced calls fail.
 

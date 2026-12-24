@@ -148,7 +148,8 @@ class Qwen3ReasoningParser(BaseThinkingReasoningParser):
                 ):
                     continue
                 return True
-        return False
+        # Some templates write no marker when thinking is off.
+        return not self.thinking_enabled
 
     def is_reasoning_end_streaming(
         self, input_ids: Sequence[int], delta_ids: Iterable[int]

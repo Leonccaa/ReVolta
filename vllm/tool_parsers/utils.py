@@ -156,6 +156,29 @@ def _extract_tool_info(
         raise TypeError(f"Unsupported tool type: {type(tool)}")
 
 
+def _merge_schemas(target: dict[str, Any], local: dict[str, Any]) -> dict[str, Any]:
+    """Combine a referenced schema with the keywords next to the reference.
+
+    Both apply, so a keyword that both have narrows the other one.
+    """
+    if "type" in local:
+        # The local type already selects from a referenced union of types.
+        target = {k: v for k, v in target.items() if k not in ("anyOf", "oneOf")}
+    merged = target | local
+    for key in target.keys() & local.keys():
+        ours, theirs = target[key], local[key]
+        if key == "properties" and ours and theirs:
+            merged[key] = ours | theirs
+        elif key == "required" and ours and theirs:
+            merged[key] = [*ours, *(name for name in theirs if name not in ours)]
+        elif key in ("type", "enum"):
+            ours = ours if isinstance(ours, list) else [ours]
+            theirs = theirs if isinstance(theirs, list) else [theirs]
+            both = [value for value in ours if value in theirs] or ours
+            merged[key] = both[0] if key == "type" and len(both) == 1 else both
+    return merged
+
+
 def resolve_refs(schema: Any, root: Any, hops: int = 8) -> Any:
     """Replace the local references that decide the type of a parameter."""
     if not isinstance(schema, dict):
@@ -166,9 +189,8 @@ def resolve_refs(schema: Any, root: Any, hops: int = 8) -> Any:
             key = key.replace("~1", "/").replace("~0", "~")
             target = target.get(key) if isinstance(target, dict) else None
         if isinstance(target, dict):
-            # Keywords next to the reference apply as well.
-            siblings = {k: v for k, v in schema.items() if k != "$ref"}
-            return resolve_refs(target | siblings, root, hops - 1)
+            local = {k: v for k, v in schema.items() if k != "$ref"}
+            return resolve_refs(_merge_schemas(target, local), root, hops - 1)
         if target is not None:
             return target
     return {
@@ -177,6 +199,18 @@ def resolve_refs(schema: Any, root: Any, hops: int = 8) -> Any:
         else value
         for key, value in schema.items()
     }
+
+
+def resolve_parameters(parameters: dict[str, Any] | None) -> dict[str, Any]:
+    """Replace the references of the parameters and of each property."""
+    resolved = resolve_refs(parameters or {}, parameters)
+    if not isinstance(resolved, dict):
+        return {}
+    if isinstance(properties := resolved.get("properties"), dict):
+        resolved["properties"] = {
+            key: resolve_refs(schema, parameters) for key, schema in properties.items()
+        }
+    return resolved
 
 
 def find_tool_properties(
@@ -189,8 +223,7 @@ def find_tool_properties(
     for tool in tools:
         name, params = _extract_tool_info(tool)
         if name == tool_name:
-            properties = resolve_refs(params or {}, params).get("properties") or {}
-            return {k: resolve_refs(v, params) for k, v in properties.items()}
+            return resolve_parameters(params).get("properties") or {}
     return {}
 
 

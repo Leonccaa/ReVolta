@@ -34,7 +34,7 @@ from vllm.entrypoints.openai.responses.protocol import ResponsesRequest
 from vllm.tool_parsers.utils import (
     EMPTY_TOOL_PARAMETERS,
     _extract_tool_info,
-    resolve_refs,
+    resolve_parameters,
 )
 
 SimplifiedToolChoice = Literal["auto", "required", "forced"]
@@ -228,8 +228,7 @@ def build_markup_arguments(
     ``{}`` for the key. ``excludes`` lists the markers of the call format: the
     tool parser could not read a key or value that contains one.
     """
-    root = parameters
-    parameters = resolve_refs(parameters, root)
+    parameters = resolve_parameters(parameters)
     properties = parameters.get("properties")
     if properties is None and parameters.get("additionalProperties") is False:
         properties = {}
@@ -259,7 +258,7 @@ def build_markup_arguments(
     for key, schema in properties.items():
         argument = TagFormat(
             begin=begin.format(key),
-            content=_markup_value(resolve_refs(schema, root), excludes),
+            content=_markup_value(schema, excludes),
             end=end,
         )
         elements.append(

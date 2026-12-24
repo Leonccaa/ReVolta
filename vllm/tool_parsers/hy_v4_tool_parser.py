@@ -41,7 +41,11 @@ from vllm.tool_parsers.structural_tag_registry import (
     build_forced_calls,
     build_markup_arguments,
 )
-from vllm.tool_parsers.utils import _extract_tool_info, partial_tag_overlap
+from vllm.tool_parsers.utils import (
+    _extract_tool_info,
+    partial_tag_overlap,
+    resolve_parameters,
+)
 
 logger = init_logger(__name__)
 
@@ -1136,7 +1140,7 @@ def _tools_to_plain(tools) -> list[ToolSchema] | None:
         return None
     # Chat Completions and Responses requests carry different tool types.
     return [
-        ToolSchema(name=name, parameters=parameters)
+        ToolSchema(name=name, parameters=resolve_parameters(parameters))
         for name, parameters in (
             _extract_tool_info(t)
             for t in tools

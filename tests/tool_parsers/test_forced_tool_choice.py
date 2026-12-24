@@ -372,26 +372,69 @@ def test_referenced_types(name):
         assert model.stream(model.format.reasoning + text, size) == ("", calls)
 
 
+DEFS = {
+    "F": {
+        "type": "object",
+        "properties": {"city": {"type": "string"}, "days": {"type": "integer"}},
+        "required": ["city"],
+    },
+    "Id": {"type": ["integer", "string"]},
+    "AnyId": {"anyOf": [{"type": "integer"}, {"type": "string"}]},
+    "Name": {"type": "string"},
+    "Unit": {"type": "string", "enum": ["C", "F"]},
+}
+
+
 @pytest.mark.parametrize("name", FORMATS)
-def test_reference_with_other_keywords(name):
-    """The whole schema is a reference, and a property narrows its own."""
+@pytest.mark.parametrize(
+    "extra, valid, invalid",
+    [
+        ({}, {"city": "Rome", "days": 3}, {"days": 3}),
+        ({"required": ["days"]}, {"city": "Rome", "days": 3}, {"city": "Rome"}),
+        (
+            {"properties": {"unit": {"type": "string"}}, "required": ["unit"]},
+            {"city": "Rome", "unit": "C"},
+            {"unit": "C"},
+        ),
+    ],
+)
+def test_reference_at_the_top_level(name, extra, valid, invalid):
+    schema = {"$ref": "#/$defs/F", "$defs": DEFS, **extra}
+    model = Model(name, make_request("chat", "required", {"f": schema}))
+    text = model.format.render(("f", valid))
+    assert model.accepts(text)
+    assert not model.accepts(model.format.render(("f", invalid)))
+    for size in (1, 1000):
+        stream = model.stream(model.format.reasoning + text, size)
+        assert stream == ("", [("f", valid)])
+
+
+@pytest.mark.parametrize("name", FORMATS)
+@pytest.mark.parametrize(
+    "target, local, valid, invalid",
+    [
+        ("Id", {"type": "string"}, "00123", None),
+        ("AnyId", {"type": "string"}, "00123", None),
+        ("Name", {"type": ["string", "integer"]}, "00123", None),
+        ("Name", {"enum": ["C", "F"]}, "C", "K"),
+        ("Unit", {"enum": ["C", "K"]}, "C", "K"),
+    ],
+)
+def test_keywords_next_to_a_reference(name, target, local, valid, invalid):
     schema = {
-        "$ref": "#/$defs/F",
-        "$defs": {
-            "F": {
-                "type": "object",
-                "properties": {"id": {"$ref": "#/$defs/Id", "type": "string"}},
-                "required": ["id"],
-            },
-            "Id": {"type": ["integer", "string"]},
-        },
+        "type": "object",
+        "properties": {"x": {"$ref": f"#/$defs/{target}", **local}},
+        "required": ["x"],
+        "$defs": DEFS,
     }
     model = Model(name, make_request("chat", "required", {"f": schema}))
-    calls = [("f", {"id": "00123"})]
-    text = model.format.render(calls[0])
+    text = model.format.render(("f", {"x": valid}))
     assert model.accepts(text)
     for size in (1, 1000):
-        assert model.stream(model.format.reasoning + text, size) == ("", calls)
+        stream = model.stream(model.format.reasoning + text, size)
+        assert stream == ("", [("f", {"x": valid})])
+    if invalid:
+        assert not model.accepts(model.format.render(("f", {"x": invalid})))
 
 
 @pytest.mark.parametrize("name", ["glm47", "hy_v4"])

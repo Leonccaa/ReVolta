@@ -375,6 +375,17 @@ def test_reasoning_thinking_disabled(
     assert content == expected_content
 
 
+@pytest.mark.parametrize("enable_thinking", [True, False])
+def test_reasoning_end_without_markers(enable_thinking, qwen3_tokenizer):
+    """Qwen3 Coder templates write no thinking markers into the prompt."""
+    parser: ReasoningParser = ReasoningParserManager.get_reasoning_parser(parser_name)(
+        qwen3_tokenizer,
+        chat_template_kwargs={"enable_thinking": enable_thinking},
+    )
+    ids = qwen3_tokenizer.encode("<|im_start|>assistant\n")
+    assert parser.is_reasoning_end(ids) is not enable_thinking
+
+
 @pytest.mark.parametrize("prefix", ["", "Check the format. ", "\n", "  "])
 def test_think_opener_only_at_output_start(prefix):
     tokenizer = AutoTokenizer.from_pretrained("Qwen/Qwen3-0.6B")

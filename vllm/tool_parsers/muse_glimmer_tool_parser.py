@@ -66,7 +66,7 @@ from vllm.tool_parsers.utils import (
     _extract_tool_info,
     coerce_to_schema_type,
     extract_types_from_schema,
-    resolve_refs,
+    resolve_parameters,
 )
 
 logger = init_logger(__name__)
@@ -189,17 +189,10 @@ class MuseGlimmerToolParser(ToolParser):
         if match is None:
             return None
         name = self._registered_name(match.group(1))
-        root = self._parameters.get(name)
-        properties: dict[str, Any] = {}
-        for schema in (resolve_refs(root, root), root):
-            if isinstance(schema, dict):
-                for key, value in (schema.get("properties") or {}).items():
-                    known = properties.get(key)
-                    if isinstance(known, dict) and isinstance(value, dict):
-                        value = known | value
-                    properties[key] = value
+        parameters = resolve_parameters(self._parameters.get(name))
+        properties = parameters.get("properties") or {}
         arguments = {
-            key: _convert_value(raw, resolve_refs(properties.get(key), root))
+            key: _convert_value(raw, properties.get(key))
             for key, raw in _PARAMETER_RE.findall(invoke)
         }
         return FunctionCall(

@@ -50,6 +50,7 @@ from vllm.tool_parsers.utils import (
     coerce_to_schema_type,
     extract_types_from_schema,
     find_tool_properties,
+    resolve_parameters,
 )
 
 logger = init_logger(__name__)
@@ -1739,6 +1740,8 @@ class Qwen3CoderToolParser(ToolParser):
     ) -> StructuralTag:
         allowed: list[tuple[str, dict[str, Any] | None]] = []
         for name, parameters in tools:
+            # xgrammar ignores the keywords next to a reference.
+            parameters = resolve_parameters(parameters)
             tag = self._forced_calls_tag(request, [(name, parameters)])
             if error := compile_error(json.dumps(tag.model_dump())):
                 logger.warning(

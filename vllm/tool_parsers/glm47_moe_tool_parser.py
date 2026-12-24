@@ -26,7 +26,6 @@ from vllm.tool_parsers.glm4_moe_tool_parser import Glm4MoeModelToolParser
 from vllm.tool_parsers.structural_tag_registry import (
     build_forced_calls,
     build_markup_arguments,
-    skip_reasoning,
 )
 
 logger = init_logger(__name__)
@@ -73,8 +72,4 @@ class Glm47MoeModelToolParser(Glm4MoeModelToolParser):
             )
             for name, parameters in tools
         ]
-        return StructuralTag(
-            format=skip_reasoning(
-                build_forced_calls(request, calls), "</think>", "<tool_call>"
-            )
-        )
+        return StructuralTag(format=build_forced_calls(request, calls))

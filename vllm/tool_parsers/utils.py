@@ -165,8 +165,12 @@ def resolve_refs(schema: Any, root: Any, hops: int = 8) -> Any:
         for key in schema["$ref"][2:].split("/"):
             key = key.replace("~1", "/").replace("~0", "~")
             target = target.get(key) if isinstance(target, dict) else None
+        if isinstance(target, dict):
+            # Keywords next to the reference apply as well.
+            siblings = {k: v for k, v in schema.items() if k != "$ref"}
+            return resolve_refs(target | siblings, root, hops - 1)
         if target is not None:
-            return resolve_refs(target, root, hops - 1)
+            return target
     return {
         key: [resolve_refs(item, root, hops - 1) for item in value]
         if hops and key in ("anyOf", "oneOf", "allOf")
@@ -185,7 +189,7 @@ def find_tool_properties(
     for tool in tools:
         name, params = _extract_tool_info(tool)
         if name == tool_name:
-            properties = (params or {}).get("properties") or {}
+            properties = resolve_refs(params or {}, params).get("properties") or {}
             return {k: resolve_refs(v, params) for k, v in properties.items()}
     return {}
 

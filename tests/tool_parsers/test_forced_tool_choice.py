@@ -306,6 +306,7 @@ def test_schemas_without_plain_properties(name):
     tools = {
         "no_parameters": None,
         "reference": {"$ref": "#/$defs/A", "$defs": {"A": WEATHER}},
+        "closed": {"type": "object", "additionalProperties": False},
         "mapping": {"type": "object", "additionalProperties": {"type": "string"}},
         "lookahead": {
             "type": "object",
@@ -323,6 +324,7 @@ def test_schemas_without_plain_properties(name):
         ("other", {}),
         ("reference_two", {"city": "Rome"}),
         ("no_parameters", {"city": "Rome"}),
+        ("closed", {"city": "Rome"}),
     ]:
         assert not model.accepts(model.format.render(call)), call
 
@@ -370,6 +372,28 @@ def test_referenced_types(name):
         assert model.stream(model.format.reasoning + text, size) == ("", calls)
 
 
+@pytest.mark.parametrize("name", FORMATS)
+def test_reference_with_other_keywords(name):
+    """The whole schema is a reference, and a property narrows its own."""
+    schema = {
+        "$ref": "#/$defs/F",
+        "$defs": {
+            "F": {
+                "type": "object",
+                "properties": {"id": {"$ref": "#/$defs/Id", "type": "string"}},
+                "required": ["id"],
+            },
+            "Id": {"type": ["integer", "string"]},
+        },
+    }
+    model = Model(name, make_request("chat", "required", {"f": schema}))
+    calls = [("f", {"id": "00123"})]
+    text = model.format.render(calls[0])
+    assert model.accepts(text)
+    for size in (1, 1000):
+        assert model.stream(model.format.reasoning + text, size) == ("", calls)
+
+
 @pytest.mark.parametrize("name", ["glm47", "hy_v4"])
 def test_values_cannot_contain_markers(name):
     """The parsers could not tell them from the ones around the value."""
@@ -391,28 +415,15 @@ def test_opening_marker_must_be_the_control_token(name):
 
 
 @pytest.mark.parametrize("name", FORMATS)
-def test_grammar_and_reasoning(name, monkeypatch):
+def test_grammar_and_reasoning(name):
     """Muse Glimmer picks the tool before its reasoning parser reports an end."""
     request = make_request("chat", "required")
     model = Model(name, request)
+    covers = model.format.constrains_reasoning
+    assert request._grammar_covers_reasoning is covers
+    assert request.structured_outputs._after_reasoning is not covers
     output = model.format.reasoning + model.format.render(ROME)
-    assert request._grammar_covers_reasoning is model.format.constrains_reasoning
-    assert model.accepts(output) is model.format.constrains_reasoning
-
-    monkeypatch.setattr(
-        "vllm.tool_parsers.structural_tag_registry"
-        "._enable_structured_outputs_in_reasoning",
-        True,
-    )
-    model = Model(name, make_request("chat", "required"))
-    if name.startswith("qwen"):
-        output = output.replace("</think>", "</think>\n\n")
-    assert model.accepts(output)
-    assert model.accepts(model.format.render(ROME)), "thinking is off"
-    assert not model.accepts(model.format.reasoning + "It is sunny.")
-    if not model.format.constrains_reasoning:
-        # The first call would be the answer when thinking is off.
-        assert not model.accepts(model.format.render(MAP) + output)
+    assert model.accepts(output) is covers
 
 
 def test_builtin_tools_alone_are_not_constrained():

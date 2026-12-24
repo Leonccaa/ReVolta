@@ -508,12 +508,13 @@ class OpenAIServingResponses(OpenAIServing):
                     )
                     and struct_out.all_non_structural_tag_constraints_none()
                 ):
-                    sampling_params.structured_outputs = replace(
-                        struct_out,
-                        structural_tag=reasoning_parser.prepare_structured_tag(
-                            struct_out.structural_tag, self.tool_server
-                        ),
+                    tag = reasoning_parser.prepare_structured_tag(
+                        struct_out.structural_tag, self.tool_server
                     )
+                    if tag != struct_out.structural_tag:
+                        sampling_params.structured_outputs = replace(
+                            struct_out, structural_tag=tag
+                        )
             generator = self._generate_with_builtin_tools(
                 request_id=request.request_id,
                 engine_input=engine_input,

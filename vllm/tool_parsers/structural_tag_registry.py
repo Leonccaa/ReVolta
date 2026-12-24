@@ -195,23 +195,6 @@ def build_forced_calls(
     )
 
 
-def skip_reasoning(
-    format: Format, think_end: str, call_begin: str, suffix: str = ""
-) -> Format:
-    """Let ``format`` follow the reasoning if the grammar covers that too.
-
-    The reasoning is optional, because the prompt closes it when thinking is
-    off, and it cannot contain a call, which would then be read as the answer.
-    """
-    if not get_enable_structured_outputs_in_reasoning():
-        return format
-    reasoning = TagFormat(
-        begin="", content=AnyTextFormat(excludes=[call_begin]), end=think_end
-    )
-    closed = SequenceFormat(elements=[reasoning, ConstStringFormat(value=suffix)])
-    return SequenceFormat(elements=[OptionalFormat(content=closed), format])
-
-
 _JSON_SCALAR_TYPES = frozenset({"integer", "number", "boolean", "null"})
 
 
@@ -245,7 +228,11 @@ def build_markup_arguments(
     ``{}`` for the key. ``excludes`` lists the markers of the call format: the
     tool parser could not read a key or value that contains one.
     """
+    root = parameters
+    parameters = resolve_refs(parameters, root)
     properties = parameters.get("properties")
+    if properties is None and parameters.get("additionalProperties") is False:
+        properties = {}
     required = parameters.get("required") or []
     key_begin, key_end = begin.split("{}")
     any_argument = SequenceFormat(
@@ -272,7 +259,7 @@ def build_markup_arguments(
     for key, schema in properties.items():
         argument = TagFormat(
             begin=begin.format(key),
-            content=_markup_value(resolve_refs(schema, parameters), excludes),
+            content=_markup_value(resolve_refs(schema, root), excludes),
             end=end,
         )
         elements.append(

@@ -40,7 +40,6 @@ from vllm.tool_parsers.abstract_tool_parser import ToolParser
 from vllm.tool_parsers.structural_tag_registry import (
     build_forced_calls,
     build_markup_arguments,
-    skip_reasoning,
 )
 from vllm.tool_parsers.utils import _extract_tool_info, partial_tag_overlap
 
@@ -1208,10 +1207,7 @@ class HYV4ToolParser(ToolParser):
                 ConstStringFormat(value=extractor.tool_calls_end_token),
             ]
         )
-        think_end = f"</think{detect_token_suffix(self.model_tokenizer)}>"
-        return StructuralTag(
-            format=skip_reasoning(block, think_end, extractor.tool_calls_start_token)
-        )
+        return StructuralTag(format=block)
 
     def _mirror_state(self) -> None:
         # Alias the SAME list objects the extractor appends to, so the serving

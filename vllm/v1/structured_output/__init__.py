@@ -406,12 +406,19 @@ class StructuredOutputManager:
         # and deserialization when sending this to the GPU workers.
         return bitmask_tensor.numpy()
 
+    def _constrains_reasoning(self, request: "Request") -> bool:
+        structured_req = request.structured_output_request
+        return self.enable_in_reasoning and not (
+            structured_req is not None
+            and structured_req.params._after_reasoning is True
+        )
+
     def should_fill_bitmask(self, request: "Request") -> bool:
         # NOTE (Hanchen) if enable_in_reasoning is True, it means that
         # the model needs to be constrained in reasoning. So we should always
         # enable the bitmask filling.
         structured_req = request.structured_output_request
-        if self.enable_in_reasoning or (
+        if self._constrains_reasoning(request) or (
             structured_req is not None and structured_req.reasoning_ended is True
         ):
             return True
@@ -444,7 +451,7 @@ class StructuredOutputManager:
             assert request.structured_output_request is not None
             assert request.structured_output_request.grammar is not None
         structured_req = request.structured_output_request
-        if self.enable_in_reasoning or (
+        if self._constrains_reasoning(request) or (
             structured_req is not None and structured_req.reasoning_ended is True
         ):
             return True

@@ -92,6 +92,8 @@ def test_grammar_reaches_the_engine(name, api):
     assert seen["params"].structured_outputs.structural_tag
     # The other grammars wait until the engine sees the end of the reasoning.
     assert bool(seen["reasoning_ended"]) is FORMATS[name].constrains_reasoning
+    after_reasoning = seen["params"].structured_outputs._after_reasoning
+    assert after_reasoning is not FORMATS[name].constrains_reasoning
     if api == "chat":
         (call,) = response.choices[0].message.tool_calls
         call = call.function

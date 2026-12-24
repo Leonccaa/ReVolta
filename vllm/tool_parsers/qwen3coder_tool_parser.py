@@ -43,7 +43,6 @@ from vllm.tool_parsers.structural_tag_registry import (
     build_forced_calls,
     get_enable_structured_outputs_in_reasoning,
     get_model_structural_tag,
-    skip_reasoning,
 )
 from vllm.tool_parsers.utils import (
     _TYPE_ALIASES,
@@ -1731,14 +1730,7 @@ class Qwen3CoderToolParser(ToolParser):
             )
             for name, parameters in tools
         ]
-        return StructuralTag(
-            format=skip_reasoning(
-                build_forced_calls(request, calls, separator="\n"),
-                "</think>",
-                self.tool_call_start_token,
-                suffix="\n\n",
-            )
-        )
+        return StructuralTag(format=build_forced_calls(request, calls, separator="\n"))
 
     def get_forced_calls_tag(
         self,

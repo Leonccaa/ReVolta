@@ -114,12 +114,11 @@ class ToolParser:
             tools = get_forced_tools(request)
             tag = self.get_forced_calls_tag(request, tools) if tools else None
             if tag is not None:
-                self._replace_answer_format(
-                    request,
-                    StructuredOutputsParams(
-                        structural_tag=json.dumps(tag.model_dump())
-                    ),
+                params = StructuredOutputsParams(
+                    structural_tag=json.dumps(tag.model_dump())
                 )
+                params._after_reasoning = not request._grammar_covers_reasoning
+                self._replace_answer_format(request, params)
             return request
 
         # Step 1 (highest priority for ChatCompletionRequest): apply

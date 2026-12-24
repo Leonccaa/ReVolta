@@ -376,13 +376,14 @@ def test_reasoning_thinking_disabled(
 
 
 @pytest.mark.parametrize("enable_thinking", [True, False])
-def test_reasoning_end_without_markers(enable_thinking, qwen3_tokenizer):
+@pytest.mark.parametrize("message", ["Hi", "What does <think> mean?"])
+def test_reasoning_end_without_markers(message, enable_thinking, qwen3_tokenizer):
     """Qwen3 Coder templates write no thinking markers into the prompt."""
     parser: ReasoningParser = ReasoningParserManager.get_reasoning_parser(parser_name)(
         qwen3_tokenizer,
         chat_template_kwargs={"enable_thinking": enable_thinking},
     )
-    ids = qwen3_tokenizer.encode("<|im_start|>assistant\n")
+    ids = qwen3_tokenizer.encode(f"{message}<|im_end|>\n<|im_start|>assistant\n")
     assert parser.is_reasoning_end(ids) is not enable_thinking
 
 

@@ -193,12 +193,18 @@ def resolve_refs(schema: Any, root: Any, hops: int = 8) -> Any:
             return resolve_refs(_merge_schemas(target, local), root, hops - 1)
         if target is not None:
             return target
-    return {
+    resolved = {
         key: [resolve_refs(item, root, hops - 1) for item in value]
         if hops and key in ("anyOf", "oneOf", "allOf")
         else value
         for key, value in schema.items()
     }
+    # Pydantic v1 wraps a reference like this to add a description.
+    match resolved.get("allOf"):
+        case [dict(target)]:
+            local = {k: v for k, v in resolved.items() if k != "allOf"}
+            return _merge_schemas(target, local)
+    return resolved
 
 
 def resolve_parameters(parameters: dict[str, Any] | None) -> dict[str, Any]:

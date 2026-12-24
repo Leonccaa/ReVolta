@@ -126,6 +126,9 @@ class Qwen3ReasoningParser(BaseThinkingReasoningParser):
         return None
 
     def is_reasoning_end(self, input_ids: Sequence[int]) -> bool:
+        if not self.thinking_enabled:
+            # The template may write no marker, or an old message may hold one.
+            return True
         start_token_id = self.start_token_id
         end_token_id = self.end_token_id
         tool_call_token_id = self._tool_call_token_id
@@ -148,8 +151,7 @@ class Qwen3ReasoningParser(BaseThinkingReasoningParser):
                 ):
                     continue
                 return True
-        # Some templates write no marker when thinking is off.
-        return not self.thinking_enabled
+        return False
 
     def is_reasoning_end_streaming(
         self, input_ids: Sequence[int], delta_ids: Iterable[int]

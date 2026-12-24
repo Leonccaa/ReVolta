@@ -38,7 +38,12 @@ class Format:
                 self.call.format(
                     name=name,
                     arguments="".join(
-                        self.argument.format(key=key, value=value)
+                        self.argument.format(
+                            key=key,
+                            value=value
+                            if isinstance(value, str)
+                            else json.dumps(value),
+                        )
                         for key, value in arguments.items()
                     ),
                 )
@@ -382,6 +387,8 @@ DEFS = {
     "AnyId": {"anyOf": [{"type": "integer"}, {"type": "string"}]},
     "Name": {"type": "string"},
     "Unit": {"type": "string", "enum": ["C", "F"]},
+    "Priority": {"type": "integer", "enum": [1, 2]},
+    "Point": {"type": "object", "properties": {"x": {"type": "integer"}}},
 }
 
 
@@ -410,6 +417,7 @@ def test_reference_at_the_top_level(name, extra, valid, invalid):
 
 
 @pytest.mark.parametrize("name", FORMATS)
+@pytest.mark.parametrize("wrapped", [False, True])
 @pytest.mark.parametrize(
     "target, local, valid, invalid",
     [
@@ -418,12 +426,17 @@ def test_reference_at_the_top_level(name, extra, valid, invalid):
         ("Name", {"type": ["string", "integer"]}, "00123", None),
         ("Name", {"enum": ["C", "F"]}, "C", "K"),
         ("Unit", {"enum": ["C", "K"]}, "C", "K"),
+        ("Priority", {"description": "Urgency"}, 2, 3),
+        ("Point", {"description": "Place"}, {"x": 1}, None),
     ],
 )
-def test_keywords_next_to_a_reference(name, target, local, valid, invalid):
+def test_keywords_next_to_a_reference(name, wrapped, target, local, valid, invalid):
+    """``wrapped`` is how Pydantic v1 adds a description to a reference."""
+    reference: dict[str, object] = {"$ref": f"#/$defs/{target}"}
+    reference = {"allOf": [reference]} if wrapped else reference
     schema = {
         "type": "object",
-        "properties": {"x": {"$ref": f"#/$defs/{target}", **local}},
+        "properties": {"x": {**reference, **local}},
         "required": ["x"],
         "$defs": DEFS,
     }
@@ -507,3 +520,28 @@ def test_qwen_opener_inside_the_reasoning(name, size):
         text, ids, model.request
     )
     assert (reasoning, content) == ("Hm.", model.format.render(ROME))
+
+
+@pytest.mark.parametrize("name", FORMATS)
+def test_optional_values(name):
+    """Pydantic writes ``Priority | None`` and ``int | None`` like this."""
+    null = {"type": "null"}
+    schema = {
+        "type": "object",
+        "properties": {
+            "priority": {"anyOf": [{"$ref": "#/$defs/Priority"}, null]},
+            "count": {"anyOf": [{"type": "integer"}, null]},
+            "note": {"anyOf": [{"type": "string"}, null]},
+        },
+        "required": ["priority", "count", "note"],
+        "$defs": DEFS,
+    }
+    model = Model(name, make_request("chat", "required", {"f": schema}))
+    valid = {"priority": 2, "count": None, "note": "Call back"}
+    text = model.format.render(("f", valid))
+    assert model.accepts(text)
+    for size in (1, 1000):
+        stream = model.stream(model.format.reasoning + text, size)
+        assert stream == ("", [("f", valid)])
+    for wrong in ({"priority": 3}, {"priority": 1.5}, {"count": 1.5}):
+        assert not model.accepts(model.format.render(("f", valid | wrong))), wrong

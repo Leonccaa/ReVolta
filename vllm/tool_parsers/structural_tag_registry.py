@@ -207,6 +207,8 @@ def _markup_value(schema: Any, excludes: list[str]) -> Format:
                 for v in schema["enum"]
             ]
         )
+    if (union := schema.get("anyOf") or schema.get("oneOf")) and "type" not in schema:
+        return OrFormat(elements=[_markup_value(item, excludes) for item in union])
     types = schema.get("type")
     types = types if isinstance(types, list) else [types]
     if types and _JSON_SCALAR_TYPES.issuperset(types):

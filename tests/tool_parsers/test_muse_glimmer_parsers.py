@@ -315,6 +315,7 @@ CITY = {"city": {"$ref": "#/$defs/City"}}
         ({"properties": CITY}, {}),
         ({"properties": {"days": {"type": "integer"}}}, {"properties": CITY}),
         (True, {"properties": CITY}),
+        ({"properties": CITY}, {"properties": {"city": {"description": "A code"}}}),
     ],
 )
 def test_parameters_defined_by_reference_keep_their_types(args, own):

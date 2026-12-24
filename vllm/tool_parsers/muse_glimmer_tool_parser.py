@@ -152,7 +152,11 @@ class MuseGlimmerToolParser(ToolParser):
         properties: dict[str, Any] = {}
         for schema in (_resolve_refs(root, root), root):
             if isinstance(schema, dict):
-                properties |= schema.get("properties") or {}
+                for key, value in (schema.get("properties") or {}).items():
+                    known = properties.get(key)
+                    if isinstance(known, dict) and isinstance(value, dict):
+                        value = known | value
+                    properties[key] = value
         arguments = {
             key: _convert_value(raw, _resolve_refs(properties.get(key), root))
             for key, raw in _PARAMETER_RE.findall(invoke)

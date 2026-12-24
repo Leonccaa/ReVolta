@@ -1908,6 +1908,7 @@ def test_top_level_noncausal_override_wins_over_sliding_layer_default():
 def test_aux_hidden_states_follow_loaded_draft_projection_dtype():
     fc = torch.nn.Linear(10, 2, bias=False, dtype=torch.float16)
     fc.input_size = 10
+    fc.params_dtype = torch.float16
     model = SimpleNamespace(use_aux_hidden_state=True, fc=fc)
     outer = SimpleNamespace(model=model)
     hidden_states = torch.randn(3, 10, dtype=torch.float32)

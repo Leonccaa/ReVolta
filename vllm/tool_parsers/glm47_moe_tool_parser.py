@@ -12,6 +12,8 @@ GLM-4.7 uses a slightly different tool call format compared to GLM-4.5:
 This parser overrides the parent regex patterns to handle both formats.
 """
 
+from typing import Any
+
 import regex as re
 from xgrammar.structural_tag import StructuralTag, TagFormat
 
@@ -24,8 +26,6 @@ from vllm.tool_parsers.glm4_moe_tool_parser import Glm4MoeModelToolParser
 from vllm.tool_parsers.structural_tag_registry import (
     build_forced_calls,
     build_markup_arguments,
-    get_forced_tools,
-    is_forced_tool_choice,
     skip_reasoning,
 )
 
@@ -49,11 +49,11 @@ class Glm47MoeModelToolParser(Glm4MoeModelToolParser):
             re.DOTALL,
         )
 
-    def get_structural_tag(
-        self, request: ChatCompletionRequest | ResponsesRequest
-    ) -> StructuralTag | None:
-        if not is_forced_tool_choice(request.tool_choice):
-            return None
+    def get_forced_calls_tag(
+        self,
+        request: ChatCompletionRequest | ResponsesRequest,
+        tools: list[tuple[str, dict[str, Any]]],
+    ) -> StructuralTag:
         calls = [
             TagFormat(
                 begin=f"<tool_call>{name}",
@@ -61,13 +61,20 @@ class Glm47MoeModelToolParser(Glm4MoeModelToolParser):
                     parameters,
                     begin="<arg_key>{}</arg_key><arg_value>",
                     end="</arg_value>",
-                    excludes=["<tool_call>", "</tool_call>"],
-                    value_excludes=["<arg_key>", "</arg_key>", "<arg_value>"],
+                    excludes=[
+                        "<tool_call>",
+                        "</tool_call>",
+                        "<arg_key>",
+                        "</arg_key>",
+                        "<arg_value>",
+                    ],
                 ),
                 end="</tool_call>",
             )
-            for name, parameters in get_forced_tools(request)
+            for name, parameters in tools
         ]
         return StructuralTag(
-            format=skip_reasoning(build_forced_calls(request, calls), "</think>")
+            format=skip_reasoning(
+                build_forced_calls(request, calls), "</think>", "<tool_call>"
+            )
         )

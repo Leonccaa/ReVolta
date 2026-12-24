@@ -336,24 +336,3 @@ class TestStreaming:
             parser, tokenizer, block(call("get_weather", city="1", days="3")), 1
         )
         assert json.loads(calls[0]["args"]) == {"city": "1", "days": "3"}
-
-
-class TestAdjustRequest:
-    def test_auto_is_untouched(self, parser):
-        request = make_request([])
-        assert parser.adjust_request(request).structured_outputs is None
-
-    @pytest.mark.parametrize(
-        "tool_choice",
-        [
-            "required",
-            {"type": "function", "function": {"name": "get_time"}},
-        ],
-    )
-    def test_required_and_named_are_not_json_constrained(self, parser, tool_choice):
-        """JSON guided decoding would hide the calls from this parser."""
-        request = make_request([], tool_choice=tool_choice)
-        params = parser.adjust_request(request).structured_outputs
-        assert params.json is None
-        assert params.structural_tag is not None
-        assert HYV4ToolParser.supports_required_and_named is False

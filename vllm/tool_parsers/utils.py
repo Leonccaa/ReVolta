@@ -156,6 +156,25 @@ def _extract_tool_info(
         raise TypeError(f"Unsupported tool type: {type(tool)}")
 
 
+def resolve_refs(schema: Any, root: Any, hops: int = 8) -> Any:
+    """Replace the local references that decide the type of a parameter."""
+    if not isinstance(schema, dict):
+        return schema
+    if hops and str(schema.get("$ref")).startswith("#/"):
+        target = root
+        for key in schema["$ref"][2:].split("/"):
+            key = key.replace("~1", "/").replace("~0", "~")
+            target = target.get(key) if isinstance(target, dict) else None
+        if target is not None:
+            return resolve_refs(target, root, hops - 1)
+    return {
+        key: [resolve_refs(item, root, hops - 1) for item in value]
+        if hops and key in ("anyOf", "oneOf", "allOf")
+        else value
+        for key, value in schema.items()
+    }
+
+
 def find_tool_properties(
     tools: list[Tool] | None,
     tool_name: str,
@@ -166,7 +185,8 @@ def find_tool_properties(
     for tool in tools:
         name, params = _extract_tool_info(tool)
         if name == tool_name:
-            return (params or {}).get("properties", {})
+            properties = (params or {}).get("properties") or {}
+            return {k: resolve_refs(v, params) for k, v in properties.items()}
     return {}
 
 

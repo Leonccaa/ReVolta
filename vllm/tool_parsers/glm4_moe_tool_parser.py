@@ -291,6 +291,7 @@ class Glm4MoeModelToolParser(ToolParser):
         The name is everything before the first ``\\n`` or ``<arg_key>``.
         Returns ``None`` if the name hasn't fully arrived yet.
         """
+        inner_text = inner_text.lstrip()
         nl = inner_text.find("\n")
         ak = inner_text.find(self.arg_key_start)
         candidates = [i for i in [nl, ak] if i != -1]

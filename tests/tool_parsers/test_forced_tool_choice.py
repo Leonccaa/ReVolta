@@ -8,6 +8,7 @@ from dataclasses import dataclass, replace
 import pytest
 import regex as re
 import xgrammar as xgr
+from openai.types.responses import ResponseOutputMessage, WebSearchPreviewTool
 
 from vllm.entrypoints.openai.chat_completion.protocol import ChatCompletionRequest
 from vllm.entrypoints.openai.responses.protocol import ResponsesRequest
@@ -305,15 +306,68 @@ def test_schemas_without_plain_properties(name):
     tools = {
         "no_parameters": None,
         "reference": {"$ref": "#/$defs/A", "$defs": {"A": WEATHER}},
+        "mapping": {"type": "object", "additionalProperties": {"type": "string"}},
         "lookahead": {
             "type": "object",
             "properties": {"code": {"type": "string", "pattern": "(?=a)b"}},
         },
     }
     model = Model(name, make_request("chat", "required", tools))
-    for call in [("reference", {"city": "Rome"}), ("lookahead", {"code": "x"})]:
+    for call in [
+        ("reference", {"city": "Rome"}),
+        ("mapping", {"any": "x"}),
+        ("lookahead", {"code": "x"}),
+    ]:
         assert model.accepts(model.format.render(call)), call
-    assert not model.accepts(model.format.render(("other", {})))
+    for call in [
+        ("other", {}),
+        ("reference_two", {"city": "Rome"}),
+        ("no_parameters", {"city": "Rome"}),
+    ]:
+        assert not model.accepts(model.format.render(call)), call
+
+
+@pytest.mark.parametrize("name", FORMATS)
+def test_additional_properties_keep_the_declared_ones(name):
+    model = Model(
+        name,
+        make_request(
+            "chat",
+            "required",
+            {
+                "f": {
+                    "type": "object",
+                    "properties": {"x": {"type": "integer"}},
+                    "required": ["x"],
+                    "additionalProperties": True,
+                }
+            },
+        ),
+    )
+    assert model.accepts(model.format.render(("f", {"x": 1})))
+    assert model.accepts(model.format.render(("f", {"x": 1, "y": "z"})))
+    assert not model.accepts(model.format.render(("f", {})))
+    assert not model.accepts(model.format.render(("f", {"x": "one"})))
+
+
+@pytest.mark.parametrize("name", FORMATS)
+def test_referenced_types(name):
+    parameters = {
+        "type": "object",
+        "properties": {"count": {"$ref": "#/$defs/N"}, "place": {"$ref": "#/$defs/P"}},
+        "required": ["count", "place"],
+        "$defs": {
+            "N": {"type": "integer"},
+            "P": {"type": "object", "properties": {"city": {"type": "string"}}},
+        },
+    }
+    model = Model(name, make_request("chat", "required", {"f": parameters}))
+    text = model.format.render(("f", {"count": 42, "place": '{"city": "Rome"}'}))
+    assert model.accepts(text)
+    assert not model.accepts(text.replace("42", "many"))
+    calls = [("f", {"count": 42, "place": {"city": "Rome"}})]
+    for size in (1, 1000):
+        assert model.stream(model.format.reasoning + text, size) == ("", calls)
 
 
 @pytest.mark.parametrize("name", ["glm47", "hy_v4"])
@@ -354,7 +408,35 @@ def test_grammar_and_reasoning(name, monkeypatch):
     if name.startswith("qwen"):
         output = output.replace("</think>", "</think>\n\n")
     assert model.accepts(output)
+    assert model.accepts(model.format.render(ROME)), "thinking is off"
     assert not model.accepts(model.format.reasoning + "It is sunny.")
+    if not model.format.constrains_reasoning:
+        # The first call would be the answer when thinking is off.
+        assert not model.accepts(model.format.render(MAP) + output)
+
+
+def test_builtin_tools_alone_are_not_constrained():
+    request = make_request("responses", "required")
+    request.tools = [WebSearchPreviewTool(type="web_search_preview")]
+    assert Model("glm47", request).tag is None
+
+
+@pytest.mark.parametrize("api", ["chat", "responses"])
+def test_muse_glimmer_continues_a_message(api):
+    request = make_request(api, "required")
+    if api == "chat":
+        request.continue_final_message = True
+    else:
+        request.input = [
+            ResponseOutputMessage(
+                id="m",
+                type="message",
+                role="assistant",
+                status="in_progress",
+                content=[],
+            )
+        ]
+    assert Model("muse_glimmer", request).tag is None
 
 
 @pytest.mark.parametrize("size", [1, 7, 1000])

@@ -43,6 +43,7 @@ from vllm.entrypoints.openai.engine.protocol import (
     ToolCall,
 )
 from vllm.entrypoints.openai.responses.protocol import ResponsesRequest
+from vllm.entrypoints.openai.responses.utils import should_continue_final_message
 from vllm.logger import init_logger
 from vllm.reasoning.muse_glimmer_reasoning_parser import (
     CONTENT_RECIPIENTS,
@@ -60,13 +61,12 @@ from vllm.tool_parsers.abstract_tool_parser import Tool, ToolParser
 from vllm.tool_parsers.structural_tag_registry import (
     build_forced_calls,
     build_markup_arguments,
-    get_forced_tools,
-    is_forced_tool_choice,
 )
 from vllm.tool_parsers.utils import (
     _extract_tool_info,
     coerce_to_schema_type,
     extract_types_from_schema,
+    resolve_refs,
 )
 
 logger = init_logger(__name__)
@@ -77,25 +77,6 @@ _PARAMETER_RE = re.compile(
     r'<atem:parameter\b[^<>]*?\bname="([^"]+)"[^<>]*?>(.*?)</atem:parameter>',
     re.DOTALL,
 )
-
-
-def _resolve_refs(schema: Any, root: Any, hops: int = 8) -> Any:
-    """Replace the local references that decide the type of a parameter."""
-    if not isinstance(schema, dict):
-        return schema
-    if hops and str(schema.get("$ref")).startswith("#/"):
-        target = root
-        for key in schema["$ref"][2:].split("/"):
-            key = key.replace("~1", "/").replace("~0", "~")
-            target = target.get(key) if isinstance(target, dict) else None
-        if target is not None:
-            return _resolve_refs(target, root, hops - 1)
-    return {
-        key: [_resolve_refs(item, root, hops - 1) for item in value]
-        if hops and key in ("anyOf", "oneOf", "allOf")
-        else value
-        for key, value in schema.items()
-    }
 
 
 def _type_is_known(schema: Any) -> bool:
@@ -136,17 +117,22 @@ class MuseGlimmerToolParser(ToolParser):
         request.skip_special_tokens = False
         return super().adjust_request(request)
 
-    def get_structural_tag(
-        self, request: ChatCompletionRequest | ResponsesRequest
+    def get_forced_calls_tag(
+        self,
+        request: ChatCompletionRequest | ResponsesRequest,
+        tools: list[tuple[str, dict[str, Any]]],
     ) -> StructuralTag | None:
         """Allow reasoning, then require the calls, from the first token on.
 
         The tool is chosen in the header of a message, before the reasoning
         parser could tell the engine to start applying a grammar.
         """
-        if not is_forced_tool_choice(request.tool_choice) or getattr(
-            request, "continue_final_message", False
-        ):
+        if isinstance(request, ResponsesRequest):
+            continues = should_continue_final_message(request.input)
+        else:
+            continues = request.continue_final_message
+        if continues:
+            # The header of the message is already in the prompt.
             return None
         markers = [START, MESSAGE, EOM, EOT]
         next_message = f"{EOM}{START}assistant"
@@ -167,7 +153,7 @@ class MuseGlimmerToolParser(ToolParser):
                 ),
                 end=f"{TOOL_CALL_END}\n</atem:function_calls>",
             )
-            for name, parameters in get_forced_tools(request)
+            for name, parameters in tools
         ]
         request._grammar_covers_reasoning = True
         return StructuralTag(
@@ -205,7 +191,7 @@ class MuseGlimmerToolParser(ToolParser):
         name = self._registered_name(match.group(1))
         root = self._parameters.get(name)
         properties: dict[str, Any] = {}
-        for schema in (_resolve_refs(root, root), root):
+        for schema in (resolve_refs(root, root), root):
             if isinstance(schema, dict):
                 for key, value in (schema.get("properties") or {}).items():
                     known = properties.get(key)
@@ -213,7 +199,7 @@ class MuseGlimmerToolParser(ToolParser):
                         value = known | value
                     properties[key] = value
         arguments = {
-            key: _convert_value(raw, _resolve_refs(properties.get(key), root))
+            key: _convert_value(raw, resolve_refs(properties.get(key), root))
             for key, raw in _PARAMETER_RE.findall(invoke)
         }
         return FunctionCall(

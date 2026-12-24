@@ -19,6 +19,7 @@ from xgrammar.structural_tag import (
     OptionalFormat,
     OrFormat,
     SequenceFormat,
+    StarFormat,
     TagFormat,
     TagsWithSeparatorFormat,
     TriggeredTagsFormat,
@@ -30,7 +31,11 @@ from vllm.entrypoints.openai.chat_completion.protocol import (
     ChatCompletionToolsParam,
 )
 from vllm.entrypoints.openai.responses.protocol import ResponsesRequest
-from vllm.tool_parsers.utils import _extract_tool_info
+from vllm.tool_parsers.utils import (
+    EMPTY_TOOL_PARAMETERS,
+    _extract_tool_info,
+    resolve_refs,
+)
 
 SimplifiedToolChoice = Literal["auto", "required", "forced"]
 ToolChoice = (
@@ -151,12 +156,15 @@ def is_forced_tool_choice(tool_choice: Any) -> bool:
 
 def get_forced_tools(
     request: ChatCompletionRequest | ResponsesRequest,
-) -> list[tuple[str, dict[str, Any] | None]]:
+) -> list[tuple[str, dict[str, Any]]]:
     """Return the name and parameters of each tool a forced choice allows."""
     tools = [
-        _extract_tool_info(tool)
-        for tool in request.tools or []
-        if isinstance(tool, (ChatCompletionToolsParam, FunctionTool))
+        (name, EMPTY_TOOL_PARAMETERS if parameters is None else parameters)
+        for name, parameters in (
+            _extract_tool_info(tool)
+            for tool in request.tools or []
+            if isinstance(tool, (ChatCompletionToolsParam, FunctionTool))
+        )
     ]
     choice = request.tool_choice
     if choice == "required":
@@ -187,12 +195,21 @@ def build_forced_calls(
     )
 
 
-def skip_reasoning(format: Format, think_end: str, suffix: str = "") -> Format:
-    """Let ``format`` follow the reasoning if the grammar covers that too."""
+def skip_reasoning(
+    format: Format, think_end: str, call_begin: str, suffix: str = ""
+) -> Format:
+    """Let ``format`` follow the reasoning if the grammar covers that too.
+
+    The reasoning is optional, because the prompt closes it when thinking is
+    off, and it cannot contain a call, which would then be read as the answer.
+    """
     if not get_enable_structured_outputs_in_reasoning():
         return format
-    reasoning = TagFormat(begin="", content=AnyTextFormat(), end=think_end)
-    return SequenceFormat(elements=[reasoning, ConstStringFormat(value=suffix), format])
+    reasoning = TagFormat(
+        begin="", content=AnyTextFormat(excludes=[call_begin]), end=think_end
+    )
+    closed = SequenceFormat(elements=[reasoning, ConstStringFormat(value=suffix)])
+    return SequenceFormat(elements=[OptionalFormat(content=closed), format])
 
 
 _JSON_SCALAR_TYPES = frozenset({"integer", "number", "boolean", "null"})
@@ -219,44 +236,50 @@ def _markup_value(schema: Any, excludes: list[str]) -> Format:
 
 
 def build_markup_arguments(
-    parameters: dict[str, Any] | None,
-    begin: str,
-    end: str,
-    excludes: list[str],
-    value_excludes: list[str] | None = None,
+    parameters: dict[str, Any], begin: str, end: str, excludes: list[str]
 ) -> Format:
     """Constrain arguments that are written as one marked-up value per key.
 
     Follows the shallow GLM-4.7 tag of upstream vLLM: it pins the keys, their
     declared order, the required ones and scalar values. ``begin`` contains
-    ``{}`` for the key. ``excludes`` lists the strings that delimit calls for
-    the tool parser and ``value_excludes`` those that delimit arguments. It
-    could not read a value that contains one.
+    ``{}`` for the key. ``excludes`` lists the markers of the call format: the
+    tool parser could not read a key or value that contains one.
     """
-    parameters = parameters or {"properties": {}}
     properties = parameters.get("properties")
     required = parameters.get("required") or []
+    key_begin, key_end = begin.split("{}")
+    any_argument = SequenceFormat(
+        elements=[
+            TagFormat(
+                begin=key_begin,
+                content=AnyTextFormat(excludes=[*excludes, end]),
+                end=key_end,
+            ),
+            TagFormat(begin="", content=AnyTextFormat(excludes=excludes), end=end),
+        ]
+    )
     if (
         not isinstance(properties, dict)
-        or parameters.get("additionalProperties") is True
         or not properties.keys() >= set(required)
         or any(
             key in parameters
             for key in ("$ref", "allOf", "anyOf", "oneOf", "patternProperties")
         )
     ):
-        # The keys are not listed in one place, so leave the arguments free.
-        return AnyTextFormat(excludes=excludes)
+        # The keys are not listed in one place, so allow any.
+        return StarFormat(content=any_argument)
     elements: list[Format] = [ConstStringFormat(value="")]
     for key, schema in properties.items():
         argument = TagFormat(
             begin=begin.format(key),
-            content=_markup_value(schema, excludes + (value_excludes or [])),
+            content=_markup_value(resolve_refs(schema, parameters), excludes),
             end=end,
         )
         elements.append(
             argument if key in required else OptionalFormat(content=argument)
         )
+    if parameters.get("additionalProperties") not in (None, False):
+        elements.append(StarFormat(content=any_argument))
     return SequenceFormat(elements=elements)
 
 

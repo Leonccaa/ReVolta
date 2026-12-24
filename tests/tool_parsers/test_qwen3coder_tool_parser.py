@@ -11,8 +11,6 @@ from openai.types.responses.function_tool import FunctionTool
 from xgrammar import StructuralTag
 
 from vllm.entrypoints.openai.chat_completion.protocol import (
-    ChatCompletionNamedFunction,
-    ChatCompletionNamedToolChoiceParam,
     ChatCompletionRequest,
     ChatCompletionToolsParam,
 )
@@ -1774,28 +1772,6 @@ def test_get_vllm_registry_structural_tag_returns_structural_tag(
     tag = qwen3_tool_parser.get_structural_tag(req)
     assert isinstance(tag, StructuralTag)
 
-    req = ChatCompletionRequest(
-        messages=[],
-        model="m",
-        tools=request_tools,
-        tool_choice="required",
-    )
-    tag = qwen3_tool_parser.get_structural_tag(req)
-    assert isinstance(tag, StructuralTag)
-
-    if request_tools:
-        tool = request_tools[0]
-        req = ChatCompletionRequest(
-            messages=[],
-            model="m",
-            tools=request_tools,
-        )
-        req.tool_choice = ChatCompletionNamedToolChoiceParam(
-            function=ChatCompletionNamedFunction(name=tool.function.name)
-        )
-        tag = qwen3_tool_parser.get_structural_tag(req)
-        assert isinstance(tag, StructuralTag)
-
 
 @pytest.mark.parametrize("include_reasoning", [True, False])
 def test_adjust_request_auto_uses_vllm_registry_structural_tag(
@@ -1822,27 +1798,6 @@ def test_adjust_request_auto_uses_vllm_registry_structural_tag(
     assert isinstance(out.structured_outputs.structural_tag, str)
     loaded = json.loads(out.structured_outputs.structural_tag)
     assert isinstance(loaded, dict)
-
-
-def test_adjust_request_required_prefers_structural_tag(
-    monkeypatch: pytest.MonkeyPatch,
-    qwen3_tool_parser: Qwen3CoderToolParser,
-    sample_tools: list[ChatCompletionToolsParam],
-) -> None:
-    monkeypatch.setattr(
-        "vllm.tool_parsers.abstract_tool_parser.VLLM_ENFORCE_STRICT_TOOL_CALLING",
-        True,
-    )
-    request_tools = _as_chat_completion_tools(sample_tools)
-    req = ChatCompletionRequest(
-        messages=[],
-        model="m",
-        tools=request_tools,
-        tool_choice="required",
-    )
-    out = qwen3_tool_parser.adjust_request(req)
-    assert out.structured_outputs is not None
-    assert out.structured_outputs.structural_tag is not None
 
 
 _WEATHER_CALL = (

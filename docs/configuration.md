@@ -230,9 +230,10 @@ Image resizing, video frames and per-request media budgets are in [Multimodal in
 | `glm45` | Not enforced: the model can answer in text or call another function |
 
 - The function name is always one the request allows. A named choice, or `parallel_tool_calls: false`, gives exactly one call.
-- `qwen3_coder` and `qwen4` follow the parameter schema. If xgrammar cannot compile a schema, the server logs a warning and leaves the arguments free.
-- `glm47`, `hy_v4` and `muse_glimmer` fix the parameter names, their order, the required ones, `enum` and number or boolean values. Strings, arrays and objects are free text, and so are all arguments of a schema that uses `$ref`, `anyOf` or similar at its top level. Validate the arguments before you use them.
+- `qwen3_coder` and `qwen4` follow the parameter schema. If xgrammar cannot compile the schema of a tool, the server logs a warning and leaves the arguments of that tool free.
+- `glm47`, `hy_v4` and `muse_glimmer` fix the parameter names, their order, the required ones, `enum` and number or boolean values. Strings, arrays and objects are free text. A schema that uses `$ref`, `anyOf` or similar at its top level leaves the parameter names free as well. Validate the arguments before you use them.
 - A call that `max_tokens` cuts off is incomplete.
+- `muse_glimmer` does not constrain a request that continues the last assistant message.
 - These parsers need the `xgrammar` backend. Start the server with `--structured-outputs-config '{"backend": "xgrammar"}'`: with `auto`, a first request that falls back to another backend makes later forced calls fail.
 
 ### Chat control tokens and the reasoning end-of-turn mask

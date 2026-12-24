@@ -42,9 +42,7 @@ from vllm.tool_parsers.qwen_xml_tool_grammar import (
 from vllm.tool_parsers.structural_tag_registry import (
     build_forced_calls,
     get_enable_structured_outputs_in_reasoning,
-    get_forced_tools,
     get_model_structural_tag,
-    is_forced_tool_choice,
     skip_reasoning,
 )
 from vllm.tool_parsers.utils import (
@@ -1737,24 +1735,30 @@ class Qwen3CoderToolParser(ToolParser):
             format=skip_reasoning(
                 build_forced_calls(request, calls, separator="\n"),
                 "</think>",
+                self.tool_call_start_token,
                 suffix="\n\n",
             )
         )
 
-    def get_structural_tag(
-        self, request: ChatCompletionRequest | ResponsesRequest
-    ) -> StructuralTag | None:
-        if is_forced_tool_choice(request.tool_choice):
-            tools = get_forced_tools(request)
-            tag = self._forced_calls_tag(request, tools)
+    def get_forced_calls_tag(
+        self,
+        request: ChatCompletionRequest | ResponsesRequest,
+        tools: list[tuple[str, dict[str, Any]]],
+    ) -> StructuralTag:
+        allowed: list[tuple[str, dict[str, Any] | None]] = []
+        for name, parameters in tools:
+            tag = self._forced_calls_tag(request, [(name, parameters)])
             if error := compile_error(json.dumps(tag.model_dump())):
                 logger.warning(
-                    "The tool schemas are not xgrammar-compatible (%s); "
-                    "leaving the arguments unconstrained.",
+                    "The schema of tool %s is not xgrammar-compatible (%s); "
+                    "leaving its arguments unconstrained.",
+                    name,
                     error,
                 )
-                tag = self._forced_calls_tag(request, [(n, None) for n, _ in tools])
-            return tag
+            allowed.append((name, None if error else parameters))
+        return self._forced_calls_tag(request, allowed)
+
+    def get_structural_tag(self, request: ChatCompletionRequest):
         return get_model_structural_tag(
             model="qwen_3_5",
             tools=request.tools,

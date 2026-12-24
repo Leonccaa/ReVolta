@@ -40,8 +40,6 @@ from vllm.tool_parsers.abstract_tool_parser import ToolParser
 from vllm.tool_parsers.structural_tag_registry import (
     build_forced_calls,
     build_markup_arguments,
-    get_forced_tools,
-    is_forced_tool_choice,
     skip_reasoning,
 )
 from vllm.tool_parsers.utils import _extract_tool_info, partial_tag_overlap
@@ -1172,11 +1170,11 @@ class HYV4ToolParser(ToolParser):
         self._extractor = build_tool_extractor(tokenizer, strict=True)
         self._mirror_state()
 
-    def get_structural_tag(
-        self, request: ChatCompletionRequest | ResponsesRequest
-    ) -> StructuralTag | None:
-        if not is_forced_tool_choice(request.tool_choice):
-            return None
+    def get_forced_calls_tag(
+        self,
+        request: ChatCompletionRequest | ResponsesRequest,
+        tools: list[tuple[str, dict[str, Any]]],
+    ) -> StructuralTag:
         extractor = self._extractor
         calls = [
             TagFormat(
@@ -1188,14 +1186,11 @@ class HYV4ToolParser(ToolParser):
                     + extractor.arg_key_end_token
                     + extractor.arg_value_start_token,
                     end=extractor.arg_value_end_token,
-                    # The parser counts these markers in the whole block.
                     excludes=[
                         extractor.tool_calls_start_token,
                         extractor.tool_calls_end_token,
                         extractor.tool_call_start_token,
                         extractor.tool_call_end_token,
-                    ],
-                    value_excludes=[
                         extractor.arg_key_start_token,
                         extractor.arg_key_end_token,
                         extractor.arg_value_start_token,
@@ -1203,7 +1198,7 @@ class HYV4ToolParser(ToolParser):
                 ),
                 end=extractor.tool_call_end_token,
             )
-            for name, parameters in get_forced_tools(request)
+            for name, parameters in tools
         ]
         block = SequenceFormat(
             elements=[
@@ -1214,7 +1209,9 @@ class HYV4ToolParser(ToolParser):
             ]
         )
         think_end = f"</think{detect_token_suffix(self.model_tokenizer)}>"
-        return StructuralTag(format=skip_reasoning(block, think_end))
+        return StructuralTag(
+            format=skip_reasoning(block, think_end, extractor.tool_calls_start_token)
+        )
 
     def _mirror_state(self) -> None:
         # Alias the SAME list objects the extractor appends to, so the serving

@@ -74,6 +74,8 @@ def _int8_sparse_kernel(
     SEQLENS=None,
     CAUSAL: tl.constexpr = True,
     SKIP_EMPTY_SPLITS: tl.constexpr = False,
+    WINDOW_LEFT: tl.constexpr = -1,
+    WINDOW_RIGHT: tl.constexpr = 0,
 ) -> None:
     row = tl.program_id(0)
     kv_head = tl.program_id(1)
@@ -97,10 +99,17 @@ def _int8_sparse_kernel(
     accumulator = tl.zeros((BLOCK_M, HEAD_DIM), dtype=tl.float32)
     softmax_scale_log2: tl.constexpr = HEAD_DIM ** (-0.5) * 1.4426950408889634
     qk_scale_log2 = softmax_scale_log2 * k_scale
+    first_token = 0
     if DENSE:
         live_length = tl.load(SEQLENS + safe_request)
         if CAUSAL:
             live_length = tl.minimum(live_length, tl.load(POSITIONS + row) + 1)
+        if WINDOW_LEFT >= 0:
+            # Row at position p reads tokens p - left .. p + right only.
+            position = tl.load(POSITIONS + row)
+            first_token = tl.maximum(position - WINDOW_LEFT, 0)
+            live_length = tl.minimum(live_length, position + WINDOW_RIGHT + 1)
+            live_length -= first_token
         live_tiles = tl.cdiv(tl.maximum(live_length, 0), BLOCK_N)
         split_tile_start = split_id * live_tiles // NUM_SPLITS
         split_tile_end = (split_id + 1) * live_tiles // NUM_SPLITS
@@ -117,9 +126,7 @@ def _int8_sparse_kernel(
     for tile in range(split_tile_start, split_tile_end):
         columns = tile * BLOCK_N + column_offsets
         if DENSE:
-            seq_len = tl.load(SEQLENS + safe_request)
-            limit = tl.load(POSITIONS + row) + 1 if CAUSAL else seq_len
-            logical_token = tl.where(columns < tl.minimum(limit, seq_len), columns, -1)
+            logical_token = tl.where(columns < live_length, first_token + columns, -1)
         else:
             logical_token = tl.load(
                 indices_ptr + row * stride_indices_row + columns,
@@ -397,6 +404,7 @@ def triton_attention(
     softmax_scale=None,
     codec=INT8,
     compacted_indices=False,
+    window=(-1, 0),
 ):
     """FP32 late-scale reference/fallback; never expands the KV cache to Half."""
     validate_planes(q, k, v, sk, sv, codec)
@@ -406,7 +414,10 @@ def triton_attention(
     if dense:
         block_n = 32
         tiles = triton.cdiv(width, block_n)
-        splits = min(32, max(1, tiles))
+        # The kernel reads its range from the metadata. Constants that follow
+        # the sequence length would compile one kernel per length.
+        splits = 1 << (min(32, max(1, tiles)).bit_length() - 1)
+        width = tiles = 0
         warps = 4
     else:
         from .qsa import _qsa_sparse_launch_profile
@@ -484,6 +495,8 @@ def triton_attention(
             and rows <= 48
             and current_platform.is_device_capability(70)
         ),
+        WINDOW_LEFT=window[0],
+        WINDOW_RIGHT=window[1],
         num_warps=warps,
     )
     if splits == 1:

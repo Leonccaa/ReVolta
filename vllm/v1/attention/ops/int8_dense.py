@@ -33,7 +33,6 @@ def forward_int8_dense(
         or impl.alibi_slopes is not None
         or impl.logits_soft_cap
         or impl.sinks is not None
-        or impl.sliding_window != (-1, -1)
         or output_scale is not None
         or output_block_scale is not None
     ):
@@ -64,6 +63,7 @@ def forward_int8_dense(
     )
     # The dense specialization does not dereference this placeholder.
     dummy_indices = requests[:, None]
+    window = impl._flash_v100_window_size(metadata.causal)
     # Bound FP32 partials during long draft prefill; no full-cache Half bridge.
     splits = min(32, max(1, triton.cdiv(metadata.max_seq_len, 32)))
     rows_per_chunk = max(
@@ -87,6 +87,7 @@ def forward_int8_dense(
             max_seq_len=metadata.max_seq_len,
             causal=metadata.causal,
             softmax_scale=impl.scale,
+            window=window,
         )
     return output
 

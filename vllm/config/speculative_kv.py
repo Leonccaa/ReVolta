@@ -48,8 +48,8 @@ def validate_speculative_kv_cache_dtype(config: "VllmConfig") -> None:
         from vllm.v1.attention.backends.registry import AttentionBackendEnum
 
         # Auto selection can use Flash-V100, the in-tree backend admitting
-        # planar INT8. Its dense reader cannot handle sliding windows or sinks;
-        # non-causal full attention alone is supported by that reader.
+        # planar INT8. Its dense reader has no attention sinks, and draft
+        # windows are not qualified with it; full attention is supported.
         if spec.attention_backend in (None, AttentionBackendEnum.FLASH_ATTN_V100):
             draft = spec.draft_model_config
             hf_config = getattr(draft, "hf_config", None)

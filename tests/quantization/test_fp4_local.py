@@ -51,6 +51,7 @@ def test_mxfp8_e8m0_reference_and_invalid():
 def test_sm70_mxfp8_converts_and_discards_scales():
     method = modelopt.ModelOptMxFp8SM70LinearMethod()
     layer = torch.nn.Module()
+    layer.params_dtype = torch.float16
     import vllm.model_executor.parameter as parameters
 
     with (

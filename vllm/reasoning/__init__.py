@@ -88,6 +88,10 @@ _REASONING_PARSERS_TO_REGISTER = {
         "qwen3_reasoning_parser",
         "Qwen3ReasoningParser",
     ),
+    "muse_glimmer": (
+        "muse_glimmer_reasoning_parser",
+        "MuseGlimmerReasoningParser",
+    ),
     "minimax_m2": (
         "minimax_m2_reasoning_parser",
         "MiniMaxM2ReasoningParser",

@@ -93,7 +93,10 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import (
 from vllm.model_executor.layers.quantization.utils.w8a8_utils import (
     requantize_with_max_scale,
 )
-from vllm.model_executor.layers.vocab_parallel_embedding import ParallelLMHead
+from vllm.model_executor.layers.vocab_parallel_embedding import (
+    ParallelLMHead,
+    VocabParallelEmbedding,
+)
 from vllm.model_executor.parameter import (
     BlockQuantScaleParameter,
     ChannelQuantScaleParameter,
@@ -102,6 +105,7 @@ from vllm.model_executor.parameter import (
     PerTensorScaleParameter,
 )
 from vllm.model_executor.utils import replace_parameter, set_weight_attrs
+from vllm.triton_utils import HAS_TRITON, tl, triton
 
 if TYPE_CHECKING:
     from vllm.model_executor.models.utils import WeightsMapper
@@ -338,8 +342,9 @@ class ModelOptQuantConfigBase(QuantizationConfig):
             else:
                 kv_cache_quant_method = None
 
-            # "ignore" is the key in config.json
-            exclude_modules = config.get("ignore", [])
+            # "ignore" is the key in config.json; some ModelOpt exports keep the
+            # hf_quant_config.json key "exclude_modules" there instead.
+            exclude_modules = config.get("ignore", config.get("exclude_modules", []))
             group_size_raw = config.get("group_size")
 
         if not quant_method:
@@ -1622,6 +1627,177 @@ class ModelOptNvFp4W4A16LinearMethod(LinearMethodBase):
         return self.kernel.apply_weights(layer=layer, x=x, bias=bias)
 
 
+@register_weight_loader_v2_supported_method
+class ModelOptNvFp4SM70DenseLinearMethod(ModelOptNvFp4W4A16LinearMethod):
+    """Expand W4A16 weights to dense for layers that do not compute in FP16.
+
+    The TurboMind kernels take FP16 activations only. A vision tower whose
+    residual stream overflows FP16 is built in FP32 and lands here.
+    """
+
+    def __init__(self, quant_config: ModelOptNvFp4Config) -> None:
+        self.quant_config = quant_config
+        self.unquantized = UnquantizedLinearMethod()
+
+    def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
+        from vllm.model_executor.layers.quantization.utils.fp4_local import (
+            dequantize_nvfp4_cpu,
+        )
+
+        # Each fused projection keeps its own global scale.
+        weight = torch.cat(
+            [
+                dequantize_nvfp4_cpu(*tensors, dtype=layer.params_dtype)
+                for tensors in zip(
+                    layer.weight.split(layer.logical_widths),
+                    layer.weight_scale.split(layer.logical_widths),
+                    layer.weight_scale_2,
+                    strict=True,
+                )
+            ]
+        )
+        replace_parameter(layer, "weight", weight.to(layer.weight.device))
+        del layer.weight_scale
+        del layer.weight_scale_2
+        del layer.input_scale
+        self.unquantized.process_weights_after_loading(layer)
+        layer.quant_method = self.unquantized
+
+
+@triton.jit
+def _nvfp4_embedding_kernel(
+    ids_ptr,
+    packed_ptr,
+    scale_ptr,
+    global_scale_ptr,
+    out_ptr,
+    hidden,
+    packed_stride,
+    scale_stride,
+    BLOCK: tl.constexpr,
+):
+    """Gather NVFP4 rows by token id and dequantize them in one pass."""
+    row = tl.program_id(0)
+    col = tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)
+    mask = col < hidden
+    tid = tl.load(ids_ptr + row).to(tl.int64)
+
+    byte = tl.load(packed_ptr + tid * packed_stride + col // 2, mask=mask, other=0)
+    code = (byte.to(tl.int32) >> ((col % 2) * 4)) & 0xF
+    # e2m1: exponent bits 2:1, mantissa bit 0, bias 1; exponent 0 is subnormal.
+    exp = (code >> 1) & 0x3
+    man = (code & 0x1).to(tl.float32)
+    pow2 = ((exp + 126) << 23).to(tl.float32, bitcast=True)
+    value = tl.where(exp == 0, man * 0.5, (1.0 + man * 0.5) * pow2)
+    value = tl.where(code >= 8, -value, value)
+
+    # e4m3fn block scale, decoded by hand so pre-fp8 GPUs work too.
+    s = tl.load(scale_ptr + tid * scale_stride + col // 16, mask=mask, other=0)
+    s = s.to(tl.int32)
+    s_exp = (s >> 3) & 0xF
+    s_man = (s & 0x7).to(tl.float32)
+    s_pow2 = ((s_exp + 120) << 23).to(tl.float32, bitcast=True)
+    scale = tl.where(s_exp == 0, s_man * 0.001953125, (1.0 + s_man * 0.125) * s_pow2)
+    scale = tl.where((s & 0x80) != 0, -scale, scale)
+
+    scale = scale * tl.load(global_scale_ptr)
+    out = value * scale
+    tl.store(out_ptr + row * hidden + col, out.to(out_ptr.dtype.element_ty), mask=mask)
+
+
+def _nvfp4_embedding_triton(
+    layer: torch.nn.Module, ids: torch.Tensor, hidden: int
+) -> torch.Tensor:
+    out = torch.empty(ids.numel(), hidden, dtype=layer.output_dtype, device=ids.device)
+    if ids.numel() == 0:
+        return out
+    block = min(triton.next_power_of_2(hidden), 1024)
+    _nvfp4_embedding_kernel[(ids.numel(), triton.cdiv(hidden, block))](
+        ids,
+        layer.weight,
+        layer.weight_scale.view(torch.uint8),
+        layer.weight_scale_2,
+        out,
+        hidden,
+        layer.weight.stride(0),
+        layer.weight_scale.stride(0),
+        BLOCK=block,
+    )
+    return out
+
+
+class ModelOptNvFp4EmbeddingMethod(QuantizeMethodBase):
+    """W4A16 NVFP4 token embedding.
+
+    Weights use the ModelOpt NVFP4 layout: two e2m1 values per byte (low nibble
+    first), one e4m3 scale per 16 values and a per-tensor fp32 scale. A lookup
+    gathers the packed rows and dequantizes only those.
+    """
+
+    def create_weights(
+        self,
+        layer: torch.nn.Module,
+        input_size_per_partition: int,
+        output_partition_sizes: list[int],
+        input_size: int,
+        output_size: int,
+        params_dtype: torch.dtype,
+        **extra_weight_attrs,
+    ):
+        if input_size_per_partition % 16:
+            raise ValueError("NVFP4 embedding requires a hidden size divisible by 16")
+        rows = sum(output_partition_sizes)
+        weight = torch.nn.Parameter(
+            torch.empty(rows, input_size_per_partition // 2, dtype=torch.uint8),
+            requires_grad=False,
+        )
+        weight_scale = torch.nn.Parameter(
+            torch.empty(
+                rows, input_size_per_partition // 16, dtype=torch.float8_e4m3fn
+            ),
+            requires_grad=False,
+        )
+        weight_scale_2 = torch.nn.Parameter(
+            torch.empty(1, dtype=torch.float32), requires_grad=False
+        )
+        for name, param in (
+            ("weight", weight),
+            ("weight_scale", weight_scale),
+            ("weight_scale_2", weight_scale_2),
+        ):
+            if param.ndim == 2:
+                set_weight_attrs(param, {"output_dim": 0})
+            set_weight_attrs(param, extra_weight_attrs)
+            layer.register_parameter(name, param)
+        layer.output_dtype = params_dtype
+
+    def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
+        e2m1 = torch.tensor(
+            [0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0],
+            dtype=torch.float32,
+            device=layer.weight.device,
+        )
+        layer.register_buffer("e2m1_lut", torch.cat((e2m1, -e2m1)), persistent=False)
+
+    def apply(self, layer, x, bias=None):
+        # Reached only when a model uses the embedding as its LM head.
+        raise NotImplementedError(
+            "NVFP4 embeddings cannot be tied to an LM head; quantize it separately"
+        )
+
+    def embedding(self, layer: torch.nn.Module, input_: torch.Tensor) -> torch.Tensor:
+        if HAS_TRITON and input_.device.type != "cpu":
+            hidden = layer.weight.shape[1] * 2
+            ids = input_.reshape(-1).contiguous()
+            out = _nvfp4_embedding_triton(layer, ids, hidden)
+            return out.view(*input_.shape, hidden)
+        packed = layer.weight[input_]
+        scale = layer.weight_scale[input_].float() * layer.weight_scale_2
+        codes = torch.stack((packed & 0x0F, packed >> 4), dim=-1).flatten(-2)
+        values = layer.e2m1_lut[codes.int()].unflatten(-1, (-1, 16))
+        return (values * scale.unsqueeze(-1)).flatten(-2).to(layer.output_dtype)
+
+
 class ModelOptNvFp4FusedMoE(FusedMoEMethodBase):
     """
     MoE Method for FP4 Quantization.
@@ -2157,7 +2333,7 @@ class ModelOptMxFp8LinearMethod(LinearMethodBase):
 
 @register_weight_loader_v2_supported_method
 class ModelOptMxFp8SM70LinearMethod(ModelOptMxFp8LinearMethod):
-    """Load MXFP8 through the standard TP loaders, then retain only FP16."""
+    """Load MXFP8 through the standard TP loaders, then retain only dense weights."""
 
     def __init__(self) -> None:
         self.quant_config = ModelOptMxFp8Config(True, None, [])
@@ -2168,10 +2344,15 @@ class ModelOptMxFp8SM70LinearMethod(ModelOptMxFp8LinearMethod):
             dequantize_mxfp8_cpu,
         )
 
-        weight = dequantize_mxfp8_cpu(layer.weight, layer.weight_scale)
+        weight = dequantize_mxfp8_cpu(
+            layer.weight, layer.weight_scale, dtype=layer.params_dtype
+        )
         replace_parameter(layer, "weight", weight.to(layer.weight.device))
         del layer.weight_scale
-        logger.info_once("SM70 MXFP8 weights expanded to FP16 (E4M3 x E8M0 block32).")
+        logger.info_once(
+            "SM70 MXFP8 weights expanded to %s (E4M3 x E8M0 block32).",
+            layer.params_dtype,
+        )
         self.unquantized.process_weights_after_loading(layer)
         layer.quant_method = self.unquantized
 
@@ -2778,6 +2959,13 @@ class ModelOptMixedPrecisionConfig(ModelOptQuantConfigBase):
 
         quant_algo = self._resolve_quant_algo(prefix)
 
+        if (
+            quant_algo == "W4A16_NVFP4"
+            and isinstance(layer, VocabParallelEmbedding)
+            and not isinstance(layer, ParallelLMHead)
+        ):
+            return ModelOptNvFp4EmbeddingMethod()
+
         if isinstance(layer, (LinearBase, ParallelLMHead)):
             if quant_algo == "MXFP8":
                 if sm70_tm.is_exact_sm70_cuda_platform():
@@ -2796,6 +2984,12 @@ class ModelOptMixedPrecisionConfig(ModelOptQuantConfigBase):
                     from vllm.model_executor.layers.quantization import modelopt_vision
 
                     return modelopt_vision.ModelOptNvFp4VisionFC2Method()
+                if (
+                    isinstance(layer, LinearBase)
+                    and sm70_tm.is_exact_sm70_cuda_platform()
+                    and layer.params_dtype == torch.float32
+                ):
+                    return ModelOptNvFp4SM70DenseLinearMethod(self.w4a16_nvfp4_config)
                 return ModelOptNvFp4W4A16LinearMethod(self.w4a16_nvfp4_config)
             if quant_algo:
                 raise ValueError(

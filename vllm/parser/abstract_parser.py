@@ -469,11 +469,19 @@ class DelegatingParser(Parser):
             were parsed
         """
         function_calls: list[FunctionCall] = []
-
-        if request.tool_choice and isinstance(
+        is_named = isinstance(
             request.tool_choice,
             (ToolChoiceFunction, ChatCompletionNamedToolChoiceParam),
-        ):
+        )
+
+        # The other parsers get JSON only if adjust_request() asked for it.
+        is_json = (
+            self._tool_parser is None
+            or self._tool_parser.supports_required_and_named
+            or self._tool_parser.has_json_tool_constraint(request)
+        )
+
+        if is_named and is_json:
             # Forced Function Call
             if content is None:
                 return [], None
@@ -482,7 +490,7 @@ class DelegatingParser(Parser):
             )
             return function_calls, None  # Clear content since tool is called.
 
-        if request.tool_choice == "required":
+        if request.tool_choice == "required" and is_json:
             # Required tool calls - parse JSON
             tool_calls = []
             with contextlib.suppress(ValidationError):
@@ -502,7 +510,7 @@ class DelegatingParser(Parser):
         if (
             self._tool_parser is not None
             and enable_auto_tools
-            and (request.tool_choice == "auto" or request.tool_choice is None)
+            and (is_named or request.tool_choice in ("auto", "required", None))
         ):
             # Automatic Tool Call Parsing
             tool_call_info = self._tool_parser.extract_tool_calls_from_content(
@@ -817,13 +825,16 @@ class DelegatingParser(Parser):
             if flush_delta is not None:
                 if delta_message is None:
                     delta_message = flush_delta
-                elif flush_delta.reasoning:
-                    # A buffered end-of-reasoning tail cannot carry content:
-                    # content means the delimiter completed, and then nothing
-                    # is withheld.
-                    delta_message.reasoning = (delta_message.reasoning or "") + (
-                        flush_delta.reasoning
-                    )
+                else:
+                    if flush_delta.reasoning:
+                        delta_message.reasoning = (
+                            delta_message.reasoning or ""
+                        ) + flush_delta.reasoning
+                    # Channel formats also withhold a tail of the answer.
+                    if flush_delta.content:
+                        delta_message.content = (
+                            delta_message.content or ""
+                        ) + flush_delta.content
 
         # Follow upstream #44017's finish propagation and the engine adapters'
         # finish_streaming hook, so every serving entry point shares cleanup.
@@ -834,6 +845,10 @@ class DelegatingParser(Parser):
                 if delta_message is None:
                     delta_message = flush_delta
                 else:
+                    if flush_delta.reasoning:
+                        delta_message.reasoning = (
+                            delta_message.reasoning or ""
+                        ) + flush_delta.reasoning
                     delta_message.content = (delta_message.content or "") + (
                         flush_delta.content or ""
                     )

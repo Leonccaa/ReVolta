@@ -15,6 +15,7 @@ from vllm.renderers.hf import (
     HfRenderer,
     _consolidate_system_messages,
     _convert_developer_to_system,
+    _detect_content_format,
     _detect_developer_role_support,
     _get_hf_base_chat_template_params,
     _prepare_sanitize_control_tokens,
@@ -1319,6 +1320,18 @@ def test_sanitize_control_tokens_tool_result():
         marker_id = tokenizer.convert_tokens_to_ids(marker)
         assert ids.count(marker_id) == baseline_ids.count(marker_id)
     assert content in tokenizer.decode(ids)
+
+
+def test_content_format_with_messages_in_a_namespace():
+    template = (
+        "{%- set ns = namespace(rest=messages) -%}"
+        "{%- set ns.rest = messages[1:] -%}"
+        "{%- macro render(content) -%}"
+        "{%- for part in content -%}{{ part.text }}{%- endfor -%}"
+        "{%- endmacro -%}"
+        "{%- for message in ns.rest -%}{{ render(message.content) }}{%- endfor -%}"
+    )
+    assert _detect_content_format(template, default="string") == "openai"
 
 
 @pytest.mark.parametrize(

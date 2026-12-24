@@ -269,7 +269,7 @@ def test_engine_args_validates_kv_before_model_loading(
         assert config.cache_config.cache_dtype == target_dtype
 
 
-@pytest.mark.parametrize("feature", [None, "sliding_window", "sinks"])
+@pytest.mark.parametrize("feature", [None, "sinks"])
 def test_dense_int8_reader_boundary_without_gpu(feature):
     from vllm.v1.attention.backend import AttentionType
     from vllm.v1.attention.ops import int8_dense
@@ -283,7 +283,7 @@ def test_dense_int8_reader_boundary_without_gpu(feature):
     )
     output = torch.ones((1, 1, 64))
     if feature is not None:
-        setattr(impl, feature, (255, 0) if feature == "sliding_window" else output)
+        setattr(impl, feature, output)
         with pytest.raises(NotImplementedError, match="planar INT8 dense feature"):
             int8_dense.forward_int8_dense(impl, output, None, None, output)
     else:

@@ -575,6 +575,8 @@ class SlidingWindowSpec(AttentionSpec):
 
     @property
     def real_page_size_bytes(self) -> int:
+        if self.kv_quant_mode in (KVQuantMode.INT8_PLANAR, KVQuantMode.FP8_E4M3_PLANAR):
+            return self.kv_page_layout.page_size_bytes
         # Mirror ``FullAttentionSpec.real_page_size_bytes`` for NVFP4 KV cache.
         if self.kv_quant_mode.is_nvfp4:
             last_dim = nvfp4_kv_cache_full_dim(

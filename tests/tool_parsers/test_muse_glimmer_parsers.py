@@ -239,7 +239,6 @@ def parse_responses(content, tool_choice, constrain=False, **kwargs):
     )
     parser = Parser(TOKENIZER, req.tools)
     req = parser.adjust_request(req)
-    assert req.structured_outputs is None
     if constrain:
         # Some parsers without JSON calls still get the base class constraint.
         req = ToolParser.adjust_request(parser._tool_parser, req)
@@ -251,7 +250,18 @@ def parse_responses(content, tool_choice, constrain=False, **kwargs):
     return [(c.name, json.loads(c.arguments)) for c in calls], rest
 
 
-@pytest.mark.parametrize("kwargs", [{}, {"text": {"format": {"type": "text"}}}])
+ANSWER_FORMAT = {"type": "json_schema", "name": "answer", "schema": {"type": "object"}}
+
+
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        {},
+        {"text": {"format": {"type": "text"}}},
+        {"text": {"format": ANSWER_FORMAT}},
+        {"structured_outputs": {"regex": "YES|NO"}},
+    ],
+)
 @pytest.mark.parametrize("tool_choice", ["required", NAMED])
 def test_responses_forced_choice_reads_native_calls(tool_choice, kwargs):
     expected = ([("get_weather", {"city": "Rome"})], None)
@@ -296,17 +306,24 @@ def test_referenced_types_decide_the_conversion(size):
     assert stream(text, request([weather]), size) == expected
 
 
-def test_parameters_defined_by_reference_keep_their_types():
+CITY = {"city": {"$ref": "#/$defs/City"}}
+
+
+@pytest.mark.parametrize(
+    "args,own",
+    [
+        ({"properties": CITY}, {}),
+        ({"properties": {"days": {"type": "integer"}}}, {"properties": CITY}),
+        (True, {"properties": CITY}),
+    ],
+)
+def test_parameters_defined_by_reference_keep_their_types(args, own):
     weather = tool("get_weather")
     weather["function"]["parameters"] = {
+        "type": "object",
         "$ref": "#/$defs/Args",
-        "$defs": {
-            "Args": {
-                "type": "object",
-                "properties": {"city": {"$ref": "#/$defs/City"}},
-            },
-            "City": {"type": "string"},
-        },
+        "$defs": {"Args": args, "City": {"type": "string"}},
+        **own,
     }
     text = " to=get_weather<|message|>" + call(city="02139")
     expected = (None, None, [("get_weather", {"city": "02139"})])

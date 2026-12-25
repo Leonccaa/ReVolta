@@ -50,6 +50,7 @@ from openai.types.shared import Metadata, Reasoning
 from openai_harmony import Message as OpenAIHarmonyMessage
 from pydantic import (
     Field,
+    PrivateAttr,
     ValidationError,
     field_serializer,
     model_validator,
@@ -290,6 +291,9 @@ class ResponsesRequest(OpenAIBaseModel):
         ),
     )
     # --8<-- [end:responses-extra-params]
+
+    _grammar_covers_reasoning: bool = PrivateAttr(default=False)
+    """Whether the grammar applies from the first token, set with the grammar."""
 
     def build_chat_params(
         self,

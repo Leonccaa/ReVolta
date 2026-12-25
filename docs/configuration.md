@@ -220,6 +220,23 @@ Image resizing, video frames and per-request media budgets are in [Multimodal in
 | `--sse-keep-alive-interval` | integer seconds, ≥ 0 | `0` (off) | 0.1.2 | stable | Sends an SSE comment line (`: keep-alive`) after this many idle seconds on streaming responses, so proxies with read timeouts keep the connection open during queueing and prefill. The reference launch uses `15`. |
 | `--sanitize-control-tokens` | boolean | `false` | 0.2.0 | stable | See [Chat control tokens](#chat-control-tokens-and-the-reasoning-end-of-turn-mask). |
 
+### Forced tool calls
+
+`tool_choice` set to `required` or to a named function is enforced while the model generates, on Chat Completions and Responses, streaming and not. `auto` and `none` are not affected.
+
+| `--tool-call-parser` | How a forced call is written |
+| --- | --- |
+| `glm47`, `hy_v4`, `muse_glimmer`, `qwen3_coder`, `qwen4` | In the model's own call format |
+| `glm45` | Not enforced: the model can answer in text or call another function |
+
+- The function name is always one the request allows. A named choice, or `parallel_tool_calls: false`, gives exactly one call.
+- `qwen3_coder` and `qwen4` follow the parameter schema. If xgrammar cannot compile the schema of a tool, the server logs a warning and leaves the arguments of that tool free.
+- `glm47`, `hy_v4` and `muse_glimmer` fix the parameter names, their order, the required ones, `enum` and number or boolean values. Strings, arrays and objects are free text. A schema that uses `anyOf` or similar at its top level leaves the parameter names free as well. If it allows additional properties, their names are not checked against the declared ones. Validate the arguments before you use them.
+- A call that `max_tokens` cuts off is incomplete.
+- The rules apply after the reasoning, also with `enable_in_reasoning`. `glm47` and `hy_v4` return no call if the model writes one inside its reasoning and then ends the turn. `muse_glimmer` constrains the reasoning as well.
+- `muse_glimmer` does not constrain a request that continues the last assistant message.
+- These parsers need the `xgrammar` backend. Start the server with `--structured-outputs-config '{"backend": "xgrammar"}'`: with `auto`, a first request that falls back to another backend makes later forced calls fail.
+
 ### Chat control tokens and the reasoning end-of-turn mask
 
 `--sanitize-control-tokens` (boolean, default `false`, deployment scope) encodes control tokens that appear inside chat messages, tool results or documents as plain text: the special tokens and the added tokens the chat template uses. Only the chat template can then emit them, so a user cannot inject a control token by writing it literally. It applies to the Hugging Face chat template path. A tokenizer that does not forward the option, for example the Mistral tokenizer, ignores it. The setting cannot be turned off per request. Because sanitizing happens while the rendered chat template is tokenized, a request with multimodal input and the `string` chat template content format is rejected with a validation error. See [#157](https://github.com/Leonccaa/ReVolta/issues/157).

@@ -94,6 +94,9 @@ class StructuredOutputsParams:
     """CAUTION: Should only be set by Processor._validate_structured_output"""
     _backend_was_auto: bool = field(default=False, init=False)
     """CAUTION: Should only be set by Processor._validate_structured_output"""
+    _after_reasoning: bool = field(default=False, init=False)
+    """The grammar does not cover the reasoning, so ``enable_in_reasoning`` must
+    not apply. CAUTION: Should only be set by ``ToolParser.adjust_request``."""
 
     def __post_init__(self):
         """Validate that some fields are mutually exclusive."""

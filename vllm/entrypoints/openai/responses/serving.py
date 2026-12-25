@@ -508,12 +508,13 @@ class OpenAIServingResponses(OpenAIServing):
                     )
                     and struct_out.all_non_structural_tag_constraints_none()
                 ):
-                    sampling_params.structured_outputs = replace(
-                        struct_out,
-                        structural_tag=reasoning_parser.prepare_structured_tag(
-                            struct_out.structural_tag, self.tool_server
-                        ),
+                    tag = reasoning_parser.prepare_structured_tag(
+                        struct_out.structural_tag, self.tool_server
                     )
+                    if tag != struct_out.structural_tag:
+                        sampling_params.structured_outputs = replace(
+                            struct_out, structural_tag=tag
+                        )
             generator = self._generate_with_builtin_tools(
                 request_id=request.request_id,
                 engine_input=engine_input,
@@ -525,6 +526,7 @@ class OpenAIServingResponses(OpenAIServing):
                 reasoning_parser_kwargs=reasoning_parser_kwargs
                 if self.parser and self.parser.reasoning_parser_cls is not None
                 else None,
+                reasoning_ended=True if request._grammar_covers_reasoning else None,
             )
             generators.append(generator)
 
@@ -672,6 +674,7 @@ class OpenAIServingResponses(OpenAIServing):
         priority: int = 0,
         trace_headers: Mapping[str, str] | None = None,
         reasoning_parser_kwargs: dict[str, Any] | None = None,
+        reasoning_ended: bool | None = None,
     ):
         max_model_len = self.model_config.max_model_len
 
@@ -696,6 +699,7 @@ class OpenAIServingResponses(OpenAIServing):
                 trace_headers=trace_headers,
                 priority=priority,
                 reasoning_parser_kwargs=reasoning_parser_kwargs,
+                reasoning_ended=reasoning_ended,
             )
 
             async for res in generator:

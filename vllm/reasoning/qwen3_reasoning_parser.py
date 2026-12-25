@@ -17,8 +17,8 @@ if TYPE_CHECKING:
 def _json_constrained(request: object) -> bool:
     """Whether a JSON grammar constrains the output after reasoning.
 
-    tool_choice="required" and named tool choice install one, as do JSON
-    response formats. The structured-output manager ends reasoning at an
+    tool_choice="required" and named tool choice install one with qwen3_xml, as
+    do JSON response formats. The structured-output manager ends reasoning at an
     implicit <tool_call> and applies the grammar only to the tokens after it,
     so under a JSON grammar the opener delimits reasoning and is not content.
     """
@@ -32,6 +32,20 @@ def _json_constrained(request: object) -> bool:
     return (
         getattr(text_format, "type", None) == "json_schema"
         and getattr(text_format, "schema_", None) is not None
+    )
+
+
+def _grammar_follows_opener(request: object) -> bool:
+    """Whether the text after an implicit <tool_call> is complete by itself.
+
+    The grammar of a forced native call starts with an opener of its own, so
+    the one that ended the reasoning is only a delimiter, as with JSON.
+    """
+    params = getattr(request, "structured_outputs", None)
+    choice = getattr(request, "tool_choice", None)
+    return _json_constrained(request) or (
+        getattr(params, "structural_tag", None) is not None
+        and choice not in (None, "auto", "none")
     )
 
 
@@ -112,6 +126,9 @@ class Qwen3ReasoningParser(BaseThinkingReasoningParser):
         return None
 
     def is_reasoning_end(self, input_ids: Sequence[int]) -> bool:
+        if not self.thinking_enabled:
+            # The template may write no marker, or an old message may hold one.
+            return True
         start_token_id = self.start_token_id
         end_token_id = self.end_token_id
         tool_call_token_id = self._tool_call_token_id
@@ -211,7 +228,7 @@ class Qwen3ReasoningParser(BaseThinkingReasoningParser):
     def _keep_implicit_tool_opener(
         self, request: "ChatCompletionRequest | ResponsesRequest"
     ) -> bool:
-        return not _json_constrained(request)
+        return not _grammar_follows_opener(request)
 
     def _new_boundary(self) -> Qwen3ReasoningBoundary:
         return Qwen3ReasoningBoundary(
@@ -224,7 +241,7 @@ class Qwen3ReasoningParser(BaseThinkingReasoningParser):
     def prepare_streaming(
         self, request: "ChatCompletionRequest | ResponsesRequest"
     ) -> None:
-        self._tool_opener_in_content = not _json_constrained(request)
+        self._tool_opener_in_content = not _grammar_follows_opener(request)
         self._stream_boundary = self._new_boundary()
 
     def adjust_request(

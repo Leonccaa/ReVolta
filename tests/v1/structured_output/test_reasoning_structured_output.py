@@ -8,7 +8,9 @@ from unittest.mock import Mock
 import pytest
 
 from vllm.config import ModelConfig, SchedulerConfig, VllmConfig
+from vllm.sampling_params import SamplingParams, StructuredOutputsParams
 from vllm.v1.request import Request
+from vllm.v1.serial_utils import MsgpackDecoder, MsgpackEncoder
 from vllm.v1.structured_output import StructuredOutputManager
 from vllm.v1.structured_output.backend_types import StructuredOutputOptions
 
@@ -94,6 +96,26 @@ class TestReasoningStructuredOutput:
         # Should always return True when enable_in_reasoning is enabled
         result = manager.should_fill_bitmask(mock_request_with_structured_output)
         assert result is True
+
+    def test_after_reasoning_overrides_enable_in_reasoning(
+        self, manager_with_reasoner, mock_request_with_structured_output
+    ):
+        """The flag reaches the engine and leaves the reasoning unconstrained."""
+        manager_with_reasoner.enable_in_reasoning = True
+        params = SamplingParams(
+            structured_outputs=StructuredOutputsParams(regex="a"),
+        )
+        params.structured_outputs._after_reasoning = True
+        params = MsgpackDecoder(SamplingParams).decode(MsgpackEncoder().encode(params))
+        request = mock_request_with_structured_output
+        request.structured_output_request.params = params.structured_outputs
+        request.use_structured_output = True
+
+        assert manager_with_reasoner.should_fill_bitmask(request) is False
+        assert not manager_with_reasoner.should_advance(request)
+        request.structured_output_request.reasoning_ended = True
+        assert manager_with_reasoner.should_fill_bitmask(request) is True
+        assert manager_with_reasoner.should_advance(request)
 
     def test_should_fill_bitmask_without_enable_in_reasoning(
         self,

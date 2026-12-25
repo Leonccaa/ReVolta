@@ -65,7 +65,7 @@ Measured on 2026-12-23 on four V100 32 GB PCIe GPUs (TP4, P2P) with this branch 
 - The checkpoint accepts up to 1,048,576 tokens, but set `--max-model-len` no higher than you need. The FP16 decode kernels split their work by this limit, not by the prompt: with 1,048,576 instead of 262,144, four and eight running requests decoded about 20% slower, also with short prompts.
 - `--kv-cache-dtype int8` reads the full-attention layers through a generic kernel whose cost grows with the square of the prompt length. The first token took 51 s for a 34,000-token prompt and 1,171 s for a 212,000-token prompt, against 18 s and 215 s with FP16.
 - With `--kv-cache-dtype int8` and DFlash2, the draft model keeps FP16 KV and shares the page pool with the target. The pages are padded to one size, so the pool holds about 1.3 million tokens, against 2.5 million with FP16.
-- `tool_choice` set to `required` or to a named function is not enforced. The chat template does not pass the choice to the model and the output is not constrained, so the model can answer in text or call another function from `tools`. Check the returned name, or send only the function you want.
+- `tool_choice` set to `required` or to a named function constrains the output to a call. It does not check every argument: see [Forced tool calls](configuration.md#forced-tool-calls).
 - There is no Muse-specific kernel yet: attention, MLP and the vision encoder use the general V100 paths.
 
 ## See also

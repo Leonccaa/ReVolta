@@ -20,11 +20,18 @@ from collections.abc import Iterable, Sequence
 from typing import Any
 
 import regex as re
-from openai.types.responses import ToolChoiceFunction
+from xgrammar.structural_tag import (
+    AnyTextFormat,
+    ConstStringFormat,
+    OptionalFormat,
+    SequenceFormat,
+    StarFormat,
+    StructuralTag,
+    TagFormat,
+)
 
 from vllm.entrypoints.chat_utils import make_tool_call_id
 from vllm.entrypoints.openai.chat_completion.protocol import (
-    ChatCompletionNamedToolChoiceParam,
     ChatCompletionRequest,
 )
 from vllm.entrypoints.openai.engine.protocol import (
@@ -36,20 +43,30 @@ from vllm.entrypoints.openai.engine.protocol import (
     ToolCall,
 )
 from vllm.entrypoints.openai.responses.protocol import ResponsesRequest
+from vllm.entrypoints.openai.responses.utils import should_continue_final_message
 from vllm.logger import init_logger
 from vllm.reasoning.muse_glimmer_reasoning_parser import (
     CONTENT_RECIPIENTS,
+    EOM,
+    EOT,
+    MESSAGE,
     REASONING_RECIPIENT,
+    START,
     TOOL_CALL_END,
     ChannelText,
     MuseGlimmerChannelSplitter,
 )
 from vllm.tokenizers import TokenizerLike
 from vllm.tool_parsers.abstract_tool_parser import Tool, ToolParser
+from vllm.tool_parsers.structural_tag_registry import (
+    build_forced_calls,
+    build_markup_arguments,
+)
 from vllm.tool_parsers.utils import (
     _extract_tool_info,
     coerce_to_schema_type,
     extract_types_from_schema,
+    resolve_parameters,
 )
 
 logger = init_logger(__name__)
@@ -60,25 +77,6 @@ _PARAMETER_RE = re.compile(
     r'<atem:parameter\b[^<>]*?\bname="([^"]+)"[^<>]*?>(.*?)</atem:parameter>',
     re.DOTALL,
 )
-
-
-def _resolve_refs(schema: Any, root: Any, hops: int = 8) -> Any:
-    """Replace the local references that decide the type of a parameter."""
-    if not isinstance(schema, dict):
-        return schema
-    if hops and str(schema.get("$ref")).startswith("#/"):
-        target = root
-        for key in schema["$ref"][2:].split("/"):
-            key = key.replace("~1", "/").replace("~0", "~")
-            target = target.get(key) if isinstance(target, dict) else None
-        if target is not None:
-            return _resolve_refs(target, root, hops - 1)
-    return {
-        key: [_resolve_refs(item, root, hops - 1) for item in value]
-        if hops and key in ("anyOf", "oneOf", "allOf")
-        else value
-        for key, value in schema.items()
-    }
 
 
 def _type_is_known(schema: Any) -> bool:
@@ -117,13 +115,56 @@ class MuseGlimmerToolParser(ToolParser):
         self, request: ChatCompletionRequest | ResponsesRequest
     ) -> ChatCompletionRequest | ResponsesRequest:
         request.skip_special_tokens = False
-        if request.tool_choice == "required" or isinstance(
-            request.tool_choice,
-            (ChatCompletionNamedToolChoiceParam, ToolChoiceFunction),
-        ):
-            # The base class would constrain the output to JSON.
-            return request
         return super().adjust_request(request)
+
+    def get_forced_calls_tag(
+        self,
+        request: ChatCompletionRequest | ResponsesRequest,
+        tools: list[tuple[str, dict[str, Any]]],
+    ) -> StructuralTag | None:
+        """Allow reasoning, then require the calls, from the first token on.
+
+        The tool is chosen in the header of a message, before the reasoning
+        parser could tell the engine to start applying a grammar.
+        """
+        if isinstance(request, ResponsesRequest):
+            continues = should_continue_final_message(request.input)
+        else:
+            continues = request.continue_final_message
+        if continues:
+            # The header of the message is already in the prompt.
+            return None
+        markers = [START, MESSAGE, EOM, EOT]
+        next_message = f"{EOM}{START}assistant"
+        reasoning = TagFormat(
+            begin=f" to={REASONING_RECIPIENT}{MESSAGE}",
+            content=AnyTextFormat(excludes=markers),
+            end=next_message,
+        )
+        calls = [
+            TagFormat(
+                begin=f" to={name}{MESSAGE}<atem:function_calls>\n"
+                f'<atem:invoke name="{name}">\n',
+                content=build_markup_arguments(
+                    parameters,
+                    begin='<atem:parameter name="{}">',
+                    end="</atem:parameter>\n",
+                    excludes=[*markers, TOOL_CALL_END],
+                ),
+                end=f"{TOOL_CALL_END}\n</atem:function_calls>",
+            )
+            for name, parameters in tools
+        ]
+        request._grammar_covers_reasoning = True
+        return StructuralTag(
+            format=SequenceFormat(
+                elements=[
+                    StarFormat(content=reasoning),
+                    build_forced_calls(request, calls, separator=next_message),
+                    OptionalFormat(content=ConstStringFormat(value=EOT)),
+                ]
+            )
+        )
 
     def _registered_name(self, name: str) -> str:
         """Map ``tool.suffix`` back to a tool registered as ``tool``.
@@ -148,17 +189,10 @@ class MuseGlimmerToolParser(ToolParser):
         if match is None:
             return None
         name = self._registered_name(match.group(1))
-        root = self._parameters.get(name)
-        properties: dict[str, Any] = {}
-        for schema in (_resolve_refs(root, root), root):
-            if isinstance(schema, dict):
-                for key, value in (schema.get("properties") or {}).items():
-                    known = properties.get(key)
-                    if isinstance(known, dict) and isinstance(value, dict):
-                        value = known | value
-                    properties[key] = value
+        parameters = resolve_parameters(self._parameters.get(name))
+        properties = parameters.get("properties") or {}
         arguments = {
-            key: _convert_value(raw, _resolve_refs(properties.get(key), root))
+            key: _convert_value(raw, properties.get(key))
             for key, raw in _PARAMETER_RE.findall(invoke)
         }
         return FunctionCall(

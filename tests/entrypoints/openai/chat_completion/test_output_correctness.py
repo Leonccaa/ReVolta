@@ -22,6 +22,7 @@ from vllm.outputs import CompletionOutput, RequestOutput
 from vllm.parser.abstract_parser import _WrappedParser
 from vllm.reasoning.qwen3_reasoning_parser import Qwen3ReasoningParser
 from vllm.tool_parsers.qwen3coder_tool_parser import Qwen3CoderToolParser
+from vllm.tool_parsers.qwen3xml_tool_parser import Qwen3XMLToolParser
 from vllm.v1.engine import EngineCoreOutput, EngineCoreRequest, FinishReason
 from vllm.v1.engine.output_processor import OutputProcessor, RequestOutputCollector
 from vllm.v1.engine.parallel_sampling import ParentRequest
@@ -143,18 +144,31 @@ def _stream(
 
 
 @pytest.mark.parametrize("stream", [False, True])
-@pytest.mark.parametrize("choice", ["auto", "required", "named"])
+@pytest.mark.parametrize(
+    "parser_cls, choice",
+    [
+        (Qwen3CoderToolParser, "auto"),
+        (Qwen3CoderToolParser, "required"),
+        (Qwen3CoderToolParser, "named"),
+        (Qwen3XMLToolParser, "required"),
+        (Qwen3XMLToolParser, "named"),
+    ],
+)
 @pytest.mark.parametrize("finish", ["stop", "length", "repetition"])
-def test_tool_finish_reason_preserves_truncation(stream, choice, finish, monkeypatch):
-    # Exercise the real qwen3_coder parser and the required/named bypasses.
-    monkeypatch.setattr(_WrappedParser, "tool_parser_cls", Qwen3CoderToolParser)
+def test_tool_finish_reason_preserves_truncation(
+    stream, parser_cls, choice, finish, monkeypatch
+):
+    # Exercise the real qwen3_coder parser and the required/named JSON bypasses.
+    monkeypatch.setattr(_WrappedParser, "tool_parser_cls", parser_cls)
     monkeypatch.setattr(_WrappedParser, "reasoning_parser_cls", None)
     serving = _serving(_WrappedParser)
+    serving.tool_parser = parser_cls
     tool_choice = (
         {"type": "function", "function": {"name": "f"}} if choice == "named" else choice
     )
     request = _request(stream=stream, tool_choice=tool_choice)
-    if choice == "auto":
+    native = parser_cls is Qwen3CoderToolParser
+    if native:
         text = "<tool_call>\n<function=f>\n<parameter=x>value"
         if finish == "stop":
             text += "</parameter>\n</function>\n</tool_call>"
@@ -166,7 +180,7 @@ def test_tool_finish_reason_preserves_truncation(stream, choice, finish, monkeyp
         text = '{"x":"value' + ('"}' if finish == "stop" else "")
     output = _output(text, [30, 31], finish)
     if stream:
-        if choice == "auto":
+        if native:
             pieces = ["<tool_call>\n", "<function=f>\n", "<parameter=x>value"]
             if finish == "stop":
                 pieces.append("</parameter>\n</function>\n</tool_call>")
@@ -203,7 +217,7 @@ def test_tool_finish_reason_preserves_truncation(stream, choice, finish, monkeyp
                 RequestResponseMetadata(request_id="test"),
             )
         )
-        if choice != "required" or finish == "stop":
+        if native or choice != "required" or finish == "stop":
             assert response.choices[0].message.tool_calls
         actual = response.choices[0].finish_reason
     expected = "tool_calls" if finish == "stop" and choice != "named" else finish

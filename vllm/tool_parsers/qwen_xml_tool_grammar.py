@@ -129,6 +129,14 @@ def has_qwen_xml_tool_json_union(
     return False
 
 
+def compile_error(tag_json: str) -> Exception | None:
+    try:
+        Grammar.from_structural_tag(tag_json)
+    except Exception as exc:
+        return exc
+    return None
+
+
 def adjust_qwen_xml_tool_request(
     request: ChatCompletionRequest | ResponsesRequest,
     logger: Logger,
@@ -188,25 +196,18 @@ def adjust_qwen_xml_tool_request(
             union = SequenceFormat(elements=[prefix, union])
         return json.dumps(StructuralTag(format=union).model_dump())
 
-    def compiles(tag_json):
-        try:
-            Grammar.from_structural_tag(tag_json)
-        except Exception as exc:
-            return exc
-        return True
-
     # Self-validate: the union compiles every tool's parameters through the
     # qwen_xml converter, which today's "auto" path never does. A schema
     # feature xgrammar cannot express (e.g. regex lookahead) would raise and,
     # under backend="auto", fall back to the guidance backend which crashes
     # on v2 structural tags. Degrade gracefully instead of erroring.
     tag_json = build_tag_json(request.tools)
-    outcome = compiles(tag_json)
-    if outcome is not True:
+    error = compile_error(tag_json)
+    if error is not None:
         logger.warning(
             "Qwen3XMLToolParser: tool schemas are not xgrammar-compatible "
             "(%s); retrying with unconstrained tool arguments.",
-            outcome,
+            error,
         )
         # Relax every tool's parameters to unconstrained. Not lossy vs. the
         # status quo: today's "auto" path does not constrain tool arguments
@@ -215,12 +216,12 @@ def adjust_qwen_xml_tool_request(
         for tool in relaxed_tools:
             tool.function.parameters = None
         tag_json = build_tag_json(relaxed_tools)
-        outcome = compiles(tag_json)
-        if outcome is not True:
+        error = compile_error(tag_json)
+        if error is not None:
             logger.warning(
                 "Qwen3XMLToolParser: structural tag still uncompilable (%s); "
                 "falling back to default tool calling.",
-                outcome,
+                error,
             )
             return None
 

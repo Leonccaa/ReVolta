@@ -487,6 +487,9 @@ class ChatCompletionRequest(OpenAIBaseModel):
     _grammar_from_tool_parser: bool = PrivateAttr(default=False)
     """CAUTION: Should only be set by ``ToolParser.adjust_request``."""
 
+    _grammar_covers_reasoning: bool = PrivateAttr(default=False)
+    """Whether the grammar applies from the first token, set with the grammar."""
+
     def build_chat_params(
         self,
         default_template: str | None,

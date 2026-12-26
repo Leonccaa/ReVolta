@@ -22,7 +22,8 @@ hf download meta-models/Muse-Glimmer-1.5-30B-NVFP4-assistant --local-dir /data/r
 vllm serve /data/revolta/models/muse-glimmer-1.5-nvfp4 --served-model-name muse-glimmer \
   --tensor-parallel-size 4 --dtype half --max-model-len 262144 \
   --speculative-config '{"method":"dflash","model":"/data/revolta/models/muse-glimmer-1.5-draft","num_speculative_tokens":15}' \
-  --reasoning-parser muse_glimmer --tool-call-parser muse_glimmer --enable-auto-tool-choice
+  --reasoning-parser muse_glimmer --tool-call-parser muse_glimmer --enable-auto-tool-choice \
+  --structured-outputs-config '{"backend": "xgrammar"}'
 ```
 
 When `vllm serve` starts on V100 with `--dtype half` and `--tensor-parallel-size` 1, 2 or 4, the ReVolta profile fills in these values unless you set them:
@@ -44,7 +45,7 @@ When `vllm serve` starts on V100 with `--dtype half` and `--tensor-parallel-size
 
 ## Measurements
 
-Measured on 2026-12-23 on four V100 32 GB PCIe GPUs (TP4, P2P) with this branch on 0.3.2, the launch command above, FP16 KV and `temperature=1.0`. Decode rates are totals over all running requests, for eight short prompts with 512 output tokens each; with DFlash2 they are the range of two runs.
+Measured on 2026-12-23 on four V100 32 GB PCIe GPUs (TP4, P2P) with a pre-release build of 0.3.3, the launch command above, FP16 KV and `temperature=1.0`. Decode rates are totals over all running requests, for eight short prompts with 512 output tokens each; with DFlash2 they are the range of two runs.
 
 | | Without a draft | DFlash2, default schedule |
 | --- | ---: | ---: |

@@ -12,16 +12,17 @@ ReVolta runs large language models on servers with four or more V100 32 GB GPUs 
 - Docker with GPU support, or Python 3.12 with glibc 2.34 or newer.
 - About 142 GB of disk for the default checkpoint.
 
-## What is new in 0.3.2
+## What is new in 0.3.3
 
-**Current release: [0.3.2](https://github.com/Leonccaa/ReVolta/releases/tag/v0.3.2).** It is a maintenance release after 0.3.1. Qwen4-35B-A3B stays experimental.
+**Current release: [0.3.3](https://github.com/Leonccaa/ReVolta/releases/tag/v0.3.3).** It adds one model and makes forced tool calls reliable. Qwen4-35B-A3B stays experimental.
 
-- **More KV cache for Qwen3.8 Flash-Next on four PCIe V100s.** The prefill lane's twin pipeline now picks smaller chunks by KV dtype and uses a compact Host KV directory. In our production configuration (INT8 KV, 115 GiB Host KV), the GPU KV budget grew from 4.11 to 5.36 GiB per GPU and the usable history from 16,144 to 23,995 blocks, and background decode gaps longer than 200 ms during two long prefills fell from 72 to 32 in our mixed test. [Prefill lane](https://github.com/Leonccaa/ReVolta/blob/main/docs/prefill-lane.md)
-- **Faster first text for concurrent long prompts on Qwen4-35B-A3B NVFP4.** With INT8 KV and MTP3 with a draft schedule on four PCIe V100s, the twin prefill pipeline is now the default: two 65,536-token prompts sent together reached first text about 7.2 s and 2.6 s sooner on average in our test, at the cost of about 11% background decode throughput and 4.4% KV capacity. [Qwen4-35B-A3B](https://github.com/Leonccaa/ReVolta/blob/main/docs/qwen4-35b-a3b.md)
-- **Lower per-step overhead** in the scheduler and the TP4 peer-copy collectives, and fixes for streaming input with prefix caching and for a kernel that compiled during serving above eight requests.
-- **Experimental.** An opt-in `mtp_tail` lane setting that removed background gaps over 500 ms in our test at about 1.2 s more for the slower long prompt, and opt-in native prefix hashing.
+- **Muse Glimmer 1.5 30B.** Text and image input, reasoning, tool calls and DFlash2 speculative decoding with the NVFP4 checkpoint on four V100 32 GB GPUs. In our test, one request decoded at 89–122 tok/s and eight requests at 366–380 tok/s in total. [Muse Glimmer 1.5](https://github.com/Leonccaa/ReVolta/blob/main/docs/muse-glimmer.md)
+- **Forced tool calls.** `tool_choice` set to `required` or to a named function is now enforced in the model's own call format while it generates, for Qwen3 Coder, Qwen4, GLM 4.7, Hy4 and Muse Glimmer, on Chat Completions and Responses. [Forced tool calls](https://github.com/Leonccaa/ReVolta/blob/main/docs/configuration.md#forced-tool-calls)
+- **Tool-call fixes.** GLM streaming no longer drops a one-line call without arguments or the closing brace after a number such as `19.90`, and parameters declared through `$ref` are returned with their declared type.
 
-**Upgrading from 0.3.1:** on four PCIe V100s with peer access, Flash-Next's twin chunk limits change from 8,192 to 4,896 tokens with INT8 KV and 4,992 with FP16 KV, and the compact Host KV directory is on; `--prefill-lane-config '{"compact_buffers": false}'` restores the previous layout. The smaller chunks leave more room for the KV cache but make very long prefills slower: in our acceptance runs, a 945K-token prompt reached first output in 312 s instead of 274 s, four 200K-token prompts sent together took 4 to 16 s longer, and a 64K-token prompt about 2% longer. `--prefill-lane-config '{"chunk_tokens": 8192, "chunk_tokens_full": 8192}'` keeps the previous chunk limits. For Qwen4-35B-A3B NVFP4, `--prefill-lane-config '{"twin_pipeline": false}'` restores the single runner for decode-heavy workloads. NVLink systems keep their defaults. The full list is in the [release notes](https://github.com/Leonccaa/ReVolta/releases/tag/v0.3.2).
+**Upgrading from 0.3.2:** no default changes for existing models. A forced call with the Qwen parsers is now written in the native format instead of JSON, so a string argument that contains `</function>` is cut off there. A streamed call to a named function now ends with `finish_reason` `stop`, as the non-streamed one does, and `include_reasoning: false` only hides the reasoning: a request with a JSON format still thinks first.
+
+**Upgrading from 0.3.1:** also read the [0.3.2 release notes](https://github.com/Leonccaa/ReVolta/releases/tag/v0.3.2): on four PCIe V100s with peer access, Flash-Next's twin chunk limits change from 8,192 to 4,896 tokens with INT8 KV and 4,992 with FP16 KV, and the compact Host KV directory is on; `--prefill-lane-config '{"compact_buffers": false}'` restores the previous layout. The smaller chunks leave more room for the KV cache but make very long prefills slower: in our acceptance runs, a 945K-token prompt reached first output in 312 s instead of 274 s, four 200K-token prompts sent together took 4 to 16 s longer, and a 64K-token prompt about 2% longer. `--prefill-lane-config '{"chunk_tokens": 8192, "chunk_tokens_full": 8192}'` keeps the previous chunk limits. For Qwen4-35B-A3B NVFP4, `--prefill-lane-config '{"twin_pipeline": false}'` restores the single runner for decode-heavy workloads. NVLink systems keep their defaults.
 
 **Upgrading from 0.3.0:** also read the [0.3.1 release notes](https://github.com/Leonccaa/ReVolta/releases/tag/v0.3.1): a Qwen model started without `--speculative-config` now runs with MTP when its checkpoint has a draft layer, and the twin pipeline for Flash-Next is on by default; `--prefill-lane-config '{"twin_pipeline": false}'` turns it off.
 
@@ -72,9 +73,9 @@ The PLE tables stay in host memory by default. Quality is measured against each 
 1. Pull the image, or install the package (the Python import and the CLI stay `vllm`):
 
    ```bash
-   docker pull ghcr.io/leonccaa/revolta:0.3.2
+   docker pull ghcr.io/leonccaa/revolta:0.3.3
    # or, in a Python 3.12 virtual environment:
-   pip install revolta==0.3.2   # the first start also needs the CUDA 12.8 Toolkit (nvcc)
+   pip install revolta==0.3.3   # the first start also needs the CUDA 12.8 Toolkit (nvcc)
    ```
 
 2. Download the checkpoint and make its 512K views with [step 2 of Getting started](https://github.com/Leonccaa/ReVolta/blob/main/docs/getting-started.md#2-download-the-checkpoint-and-make-512k-views).
@@ -115,7 +116,7 @@ The complete list and the test boundaries are in [Support and known limits](http
 
 ReVolta focuses on dependable daily service on V100. Releases check output correctness, long-context retrieval, concurrent use, cache recovery and speed on the reference machine.
 
-After 0.3.2, work continues on faster decoding with several concurrent requests, wider testing of the prefill lane and further tuning for NVLink systems. Longer-term work includes lower host-memory use and fewer runtime dependencies. There are no release dates.
+After 0.3.3, work continues on faster decoding with several concurrent requests, wider testing of the prefill lane and further tuning for NVLink systems. Longer-term work includes lower host-memory use and fewer runtime dependencies. There are no release dates.
 
 ## Getting help
 

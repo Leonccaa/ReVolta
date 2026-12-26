@@ -204,6 +204,18 @@ class OffloadingManager(ABC):
         """
         return
 
+    def cancel_pending_promotions(self, req_context: ReqContext) -> None:
+        """
+        Drop the secondary-to-primary promotions that lookup() queued for this
+        request in the current step and that were not submitted yet. Called
+        when the request's lookup ends in a miss, so the primary-tier slots
+        are free again at once and the blocks are not read for nothing.
+
+        Args:
+            req_context: per-request context.
+        """
+        return
+
     @abstractmethod
     def prepare_store(
         self,

@@ -1220,10 +1220,13 @@ class OpenAIServingChat(OpenAIServing):
                 choices.append(choice_data)
                 continue
 
+            # Parsing a long output is CPU work: run it in a thread, so that it
+            # does not hold up the other requests on this event loop.
             if reasoning_parser:
                 # If the reasoning parser is enabled,
                 # tool calls are extracted exclusively from the content.
-                reasoning, content = reasoning_parser.extract_reasoning_with_token_ids(
+                reasoning, content = await asyncio.to_thread(
+                    reasoning_parser.extract_reasoning_with_token_ids,
                     output.text,
                     output.token_ids,
                     request=request,
@@ -1238,7 +1241,8 @@ class OpenAIServingChat(OpenAIServing):
             auto_tools_called = False
             # if auto tools are not enabled, and a named tool choice using
             #   outlines is not being used
-            tool_calls, content = self._parse_tool_calls_from_content(
+            tool_calls, content = await asyncio.to_thread(
+                self._parse_tool_calls_from_content,
                 request=request,
                 tokenizer=tokenizer,
                 content=content,

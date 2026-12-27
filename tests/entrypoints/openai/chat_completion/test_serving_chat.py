@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import asyncio
 import json
+import threading
 from contextlib import suppress
 from dataclasses import dataclass, field
 from typing import Any
@@ -26,7 +27,10 @@ from vllm.entrypoints.openai.chat_completion.protocol import (
 from vllm.entrypoints.openai.chat_completion.serving import OpenAIServingChat
 from vllm.entrypoints.openai.engine.protocol import (
     ErrorResponse,
+    ExtractedToolCallInformation,
+    FunctionCall,
     RequestResponseMetadata,
+    ToolCall,
 )
 from vllm.entrypoints.openai.models.serving import (
     BaseModelPath,
@@ -2068,6 +2072,96 @@ async def test_streaming_n_gt1_independent_tool_parsers():
         assert parsed_args == {"city": "Tokyo"}, (
             f"Choice {choice_idx}: expected {{'city': 'Tokyo'}}, got {parsed_args}"
         )
+
+
+@pytest.mark.asyncio
+async def test_full_generator_parses_off_the_event_loop():
+    """Another task runs while each parsing step is still in progress."""
+    loop = asyncio.get_running_loop()
+    steps: list[str] = []
+
+    def wait_for_event_loop(step):
+        # Only a free event loop can run this callback and release the parser.
+        released = threading.Event()
+        loop.call_soon_threadsafe(released.set)
+        assert released.wait(timeout=5), f"{step} blocked the event loop"
+        steps.append(step)
+
+    class BlockingReasoningParser:
+        def extract_reasoning_with_token_ids(self, model_output, token_ids, **kwargs):
+            wait_for_event_loop("reasoning")
+            return "why", model_output
+
+        def count_reasoning_tokens(self, token_ids):
+            return 1
+
+    class BlockingToolParser:
+        supports_required_and_named = True
+
+        def __init__(self, tokenizer, tools):
+            pass
+
+        def extract_tool_calls_from_content(self, content, *args):
+            wait_for_event_loop("tools")
+            call = FunctionCall(name="get_weather", arguments="{}")
+            return ExtractedToolCallInformation(
+                tools_called=True,
+                tool_calls=[ToolCall(id="call-1", function=call)],
+                content=content,
+            )
+
+    serving = OpenAIServingChat.__new__(OpenAIServingChat)
+    serving.use_harmony = False
+    serving.enable_auto_tools = True
+    serving.tool_parser = BlockingToolParser
+    serving.tool_call_id_type = "random"
+    serving.enable_prompt_tokens_details = False
+    serving.enable_log_outputs = False
+    serving.request_logger = None
+    serving.response_role = "assistant"
+    serving.system_fingerprint = None
+
+    async def results():
+        yield RequestOutput(
+            request_id="r",
+            prompt="hi",
+            prompt_token_ids=[1, 2],
+            prompt_logprobs=None,
+            outputs=[
+                CompletionOutput(
+                    index=0,
+                    text="Hello",
+                    token_ids=[3, 4],
+                    cumulative_logprob=None,
+                    logprobs=None,
+                    finish_reason="stop",
+                )
+            ],
+            finished=True,
+        )
+
+    messages = [{"role": "user", "content": "hi"}]
+    response = await serving.chat_completion_full_generator(
+        ChatCompletionRequest(
+            model="m",
+            messages=messages,
+            tools=[{"type": "function", "function": {"name": "get_weather"}}],
+        ),
+        results(),
+        "r",
+        "m",
+        messages,
+        MagicMock(),
+        RequestResponseMetadata(request_id="r"),
+        BlockingReasoningParser(),
+    )
+
+    assert steps == ["reasoning", "tools"]
+    assert isinstance(response, ChatCompletionResponse)
+    message = response.choices[0].message
+    assert (message.reasoning, message.content) == ("why", "Hello")
+    assert message.tool_calls[0].function.name == "get_weather"
+    assert response.usage.completion_tokens_details.reasoning_tokens == 1
 
 
 class TestCreateRemainingArgsDelta:

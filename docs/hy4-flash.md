@@ -38,7 +38,8 @@ vllm serve /data/revolta/models/hy4-flash-awq-g32 --served-model-name hy4-flash 
   --speculative-config '{"method":"dfly2","model":"/data/revolta/models/hy4-flash-dfly2-b6"}' \
   --kernel-config '{"long_context_kv":{"enabled":true,"host_store_gib":48,"prefill_gather":"passes","staged_writethrough":false}}' \
   --kv-transfer-config '{"kv_connector":"OffloadingConnector","kv_role":"kv_both","kv_connector_extra_config":{"cpu.draft_offload":"window"}}' \
-  --reasoning-parser hy_v4 --tool-call-parser hy_v4 --enable-auto-tool-choice
+  --reasoning-parser hy_v4 --tool-call-parser hy_v4 --enable-auto-tool-choice \
+  --structured-outputs-config '{"backend": "xgrammar"}'
 ```
 
 In a container, give `--shm-size` at least the Host KV pool plus some margin (64g for the 48 GiB pool above).

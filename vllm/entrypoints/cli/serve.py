@@ -368,6 +368,9 @@ def run_multi_api_server(args: argparse.Namespace):
             engine_manager=local_engine_manager,
             coordinator=coordinator,
         )
+        # A graceful exit of the sole Rust frontend also stops the engine.
+        if rust_frontend_path:
+            shutdown_requested = True
     finally:
         timeout = shutdown_by = None
         if shutdown_requested:

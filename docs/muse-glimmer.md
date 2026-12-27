@@ -41,7 +41,7 @@ When `vllm serve` starts on V100 with `--dtype half` and `--tensor-parallel-size
 - **Sampling** follows the checkpoint's `generation_config.json` (`temperature=1.0`, `top_p=0.95`, `top_k=64`) when a request does not set it.
 - **KV cache.** The default is FP16. `--kv-cache-dtype int8` also works, but it is slower on long prompts, and with DFlash2 it holds fewer tokens than FP16 (see [Known limits](#known-limits)).
 - **Speculative decoding.** The draft model always proposes 15 tokens. The schedule decides how many of them the target verifies: 7 for 1–2 running requests, 4 for 3–4 and 3 for 5–8. More verified tokens cost more per step than they return. Set `num_speculative_tokens_per_batch_size` to use another schedule, or to `null` to always verify `num_speculative_tokens`.
-- **Video.** Start the server with `--limit-mm-per-prompt '{"image":16,"video":1}'`. The processor accepts up to 600 frames, so the startup memory profile takes several minutes longer and needs about 1 GiB more per GPU. The prompt states the source time of the frames, so offline callers have to pass `fps` and `frames_indices` with the frames.
+- **Video.** Start the server with `--limit-mm-per-prompt '{"image":16,"video":1}'`. The processor accepts up to 600 frames, so the startup memory profile takes about eight minutes longer and reserves about 6 GiB more per GPU: the KV cache then holds about 1.7 million tokens instead of 2.5 million. The prompt states the source time of the frames, so offline callers have to pass `fps` and `frames_indices` with the frames.
 
 ## Measurements
 

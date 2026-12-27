@@ -4195,6 +4195,8 @@ class Scheduler(SchedulerInterface):
             return None
         if spec_decoding_stats is None:
             spec_decoding_stats = SpecDecodingStats.new(self.num_spec_tokens)
+        # The target runs all scheduled positions, including padded ones.
+        num_verified_tokens = num_draft_tokens
         if num_invalid_spec_tokens:
             num_draft_tokens -= num_invalid_spec_tokens.get(request.request_id, 0)
         # Evaluate the mask against the request's current sampling params
@@ -4204,6 +4206,7 @@ class Scheduler(SchedulerInterface):
         # classified per round.
         spec_decoding_stats.observe_draft(
             num_draft_tokens=num_draft_tokens,
+            num_verified_tokens=num_verified_tokens,
             num_accepted_tokens=num_accepted_tokens,
             hard_constrained=has_hard_token_mask(
                 request.sampling_params, len(request.output_token_ids)

@@ -46,8 +46,11 @@ class SpecDecodingStats:
     num_spec_tokens: int
     num_drafts: int = 0
     num_draft_tokens: int = 0
+    num_verified_tokens: int = 0
     num_accepted_tokens: int = 0
     num_accepted_tokens_per_pos: list[int] = field(default_factory=list)
+    num_draft_tokens_per_pos: list[int] = field(default_factory=list)
+    num_verified_tokens_per_pos: list[int] = field(default_factory=list)
     # Rejected positions whose stable FP32 residual max(p - q, 0) was empty
     # and were redrawn from a fallback tier.
     num_rejection_fallbacks: int = 0
@@ -61,6 +64,8 @@ class SpecDecodingStats:
         return cls(
             num_spec_tokens=num_spec_tokens,
             num_accepted_tokens_per_pos=[0] * num_spec_tokens,
+            num_draft_tokens_per_pos=[0] * num_spec_tokens,
+            num_verified_tokens_per_pos=[0] * num_spec_tokens,
         )
 
     def observe_draft(
@@ -68,8 +73,17 @@ class SpecDecodingStats:
         num_draft_tokens: int,
         num_accepted_tokens: int,
         hard_constrained: bool = False,
+        *,
+        num_verified_tokens: int | None = None,
     ):
+        if num_verified_tokens is None:
+            num_verified_tokens = num_draft_tokens
         self.num_drafts += 1
+        self.num_verified_tokens += num_verified_tokens
+        for i in range(num_verified_tokens):
+            self.num_verified_tokens_per_pos[i] += 1
+        for i in range(num_draft_tokens):
+            self.num_draft_tokens_per_pos[i] += 1
         self.num_draft_tokens += num_draft_tokens
         self.num_accepted_tokens += num_accepted_tokens
         if hard_constrained:

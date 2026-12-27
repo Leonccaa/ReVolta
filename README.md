@@ -12,13 +12,13 @@ ReVolta runs large language models on servers with four or more V100 32 GB GPUs 
 - Docker with GPU support, or Python 3.12 with glibc 2.34 or newer.
 - About 142 GB of disk for the default checkpoint.
 
-## What is new in 0.3.3
+## What is new in 0.3.4
 
-**Current release: [0.3.3](https://github.com/Leonccaa/ReVolta/releases/tag/v0.3.3).** It adds one model and makes forced tool calls reliable. Qwen4-35B-A3B stays experimental.
+**[ReVolta 0.3.4](https://github.com/Leonccaa/ReVolta/releases/tag/v0.3.4)** adds experimental text and image inference for [Mistral 5 Nano 95B-A7B Preview](https://github.com/Leonccaa/ReVolta/blob/main/docs/mistral5-nano.md) on four V100 32 GB GPUs. Use the native MXFP4 checkpoint with INT8 KV, multi-token prediction and prefix caching. The release image includes the SM70 extension. Wheel users can build it separately.
 
-- **Muse Glimmer 1.5 30B.** Text and image input, reasoning, tool calls and DFlash2 speculative decoding with the NVFP4 checkpoint on four V100 32 GB GPUs. In our test, one request decoded at 89–122 tok/s and eight requests at 366–380 tok/s in total. [Muse Glimmer 1.5](https://github.com/Leonccaa/ReVolta/blob/main/docs/muse-glimmer.md)
-- **Forced tool calls.** `tool_choice` set to `required` or to a named function is now enforced in the model's own call format while it generates, for Qwen3 Coder, Qwen4, GLM 4.7, Hy4 and Muse Glimmer, on Chat Completions and Responses. [Forced tool calls](https://github.com/Leonccaa/ReVolta/blob/main/docs/configuration.md#forced-tool-calls)
-- **Tool-call fixes.** GLM streaming no longer drops a one-line call without arguments or the closing brace after a number such as `19.90`, and parameters declared through `$ref` are returned with their declared type.
+Start with GPU-resident KV for speed. Active Host KV makes room for more long prompts and costs throughput when several requests decode together. The Nano guide includes both configurations and the limits of the measurements.
+
+**Upgrading from 0.3.3** leaves the launch defaults for existing models unchanged.
 
 **Upgrading from 0.3.2:** no default changes for existing models. A forced call with the Qwen parsers is now written in the native format instead of JSON, so a string argument that contains `</function>` is cut off there. A streamed call to a named function now ends with `finish_reason` `stop`, as the non-streamed one does, and `include_reasoning: false` only hides the reasoning: a request with a JSON format still thinks first.
 
@@ -57,8 +57,6 @@ These are the 0.2.0 measurements; the 0.3.0 release did not repeat this table. S
 
 KV cache: GPU KV in INT8 by default, optionally with CPU memory and an SSD for evicted prefixes, or Host KV. The exact tested combinations, and what is not tested, are in [Support and known limits](https://github.com/Leonccaa/ReVolta/blob/main/docs/known-limits.md).
 
-The source tree also includes experimental [Mistral 5 Nano 95B-A7B](https://github.com/Leonccaa/ReVolta/blob/main/docs/mistral5-nano.md) support for text and images. The TP4 setup uses native MXFP4 experts, MTP and a separately built SM70 extension.
-
 Tested Qwen3.8 Flash-Next checkpoints:
 
 | Checkpoint | Download | PLE table in host memory | Quality vs its BF16 parent: KL ↓ / top-1 ↑ |
@@ -75,9 +73,9 @@ The PLE tables stay in host memory by default. Quality is measured against each 
 1. Pull the image, or install the package (the Python import and the CLI stay `vllm`):
 
    ```bash
-   docker pull ghcr.io/leonccaa/revolta:0.3.3
+   docker pull ghcr.io/leonccaa/revolta:0.3.4
    # or, in a Python 3.12 virtual environment:
-   pip install revolta==0.3.3   # the first start also needs the CUDA 12.8 Toolkit (nvcc)
+   pip install revolta==0.3.4   # the first start also needs the CUDA 12.8 Toolkit (nvcc)
    ```
 
 2. Download the checkpoint and make its 512K views with [step 2 of Getting started](https://github.com/Leonccaa/ReVolta/blob/main/docs/getting-started.md#2-download-the-checkpoint-and-make-512k-views).
@@ -118,7 +116,7 @@ The complete list and the test boundaries are in [Support and known limits](http
 
 ReVolta focuses on dependable daily service on V100. Releases check output correctness, long-context retrieval, concurrent use, cache recovery and speed on the reference machine.
 
-After 0.3.3, work continues on faster decoding with several concurrent requests, wider testing of the prefill lane and further tuning for NVLink systems. Longer-term work includes lower host-memory use and fewer runtime dependencies. There are no release dates.
+After 0.3.4, work continues on faster decoding with several concurrent requests, wider testing of the prefill lane and further tuning for NVLink systems. Longer-term work includes lower host-memory use and fewer runtime dependencies. There are no release dates.
 
 ## Getting help
 

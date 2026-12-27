@@ -241,17 +241,27 @@ class RequestState:
         # Apply the update to the request state.
         self.streaming_input = not update.final
         self.logprobs_processor = update.logprobs_processor
+        # Previous turns may still be queued. Detach mutable histories
+        # once per cumulative turn, not on every decoded token.
+        if self.output_kind == RequestOutputKind.CUMULATIVE:
+            assert self.detokenizer is not None
+            self.detokenizer.token_ids = self.detokenizer.token_ids.copy()
+            probs = self.logprobs_processor
+            if probs.logprobs is not None:
+                probs.logprobs = (
+                    probs.logprobs[:] if probs.logprobs else type(probs.logprobs)()
+                )
+            if probs.prompt_logprobs:
+                probs.prompt_logprobs = probs.prompt_logprobs[:]
         # TODO also include relevant output tokens in new prompt here
         #     (match scheduler behavior).
         if update.prompt:
             self.prompt = (
                 (self.prompt + update.prompt) if self.prompt else update.prompt
             )
-        if self.prompt_token_ids:
-            self.prompt_token_ids.extend(update.prompt_token_ids or ())
-        else:
-            self.prompt_token_ids = update.prompt_token_ids or []
-        assert self.prompt_token_ids is not None
+        self.prompt_token_ids = (self.prompt_token_ids or []) + (
+            update.prompt_token_ids or []
+        )
         self.prompt_len = len(self.prompt_token_ids)
         if self.stats is not None:
             self.stats.arrival_time = update.arrival_time
@@ -739,6 +749,11 @@ class OutputProcessor:
                     engine_core_output, packed_logprobs, output_index
                 )
 
+            # Abort and error terminate the session, not just this input.
+            streaming_chunk_boundary = req_state.streaming_input and (
+                finish_reason not in (FinishReason.ABORT, FinishReason.ERROR)
+            )
+
             # 4) Create and handle RequestOutput objects.
             if request_output := req_state.make_request_output(
                 new_token_ids,
@@ -748,7 +763,7 @@ class OutputProcessor:
                 kv_transfer_params,
                 ec_transfer_params,
             ):
-                if req_state.streaming_input:
+                if streaming_chunk_boundary:
                     request_output.finished = False
 
                 if req_state.queue is not None:
@@ -760,7 +775,7 @@ class OutputProcessor:
 
             # Free completed requests.
             if finish_reason is not None:
-                if req_state.streaming_input:
+                if streaming_chunk_boundary:
                     if req_state.input_chunk_queue:
                         update = req_state.input_chunk_queue.popleft()
                         req_state.apply_streaming_update(update)
@@ -768,9 +783,9 @@ class OutputProcessor:
                         req_state.input_chunk_queue = None
                 else:
                     self._finish_request(req_state)
-                    if not engine_core_output.finished:
-                        # If req not finished in EngineCore, but Detokenizer
-                        # detected stop string, abort needed in EngineCore.
+                    if req_state.streaming_input or not engine_core_output.finished:
+                        # In-flight input may recreate an aborted session.
+                        # A stop string may also end generation locally.
                         reqs_to_abort.append(req_id)
 
                     # Track per-request stats

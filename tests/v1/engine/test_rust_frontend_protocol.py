@@ -418,3 +418,52 @@ def test_empty_abort_delta_does_not_repeat_samples(flat):
     assert len(choice.logprobs) == 2
     assert choice.cumulative_logprob == -3.0
     assert choice.finish_reason == "abort"
+
+
+@pytest.mark.parametrize("flat", [True, False])
+@pytest.mark.parametrize(
+    "kind", [RequestOutputKind.CUMULATIVE, RequestOutputKind.DELTA]
+)
+def test_slow_consumer_sees_stable_turn_results(kind, flat):
+    processor = OutputProcessor(tokenizer=None, log_stats=False)
+    queue = StreamingInputOutputCollector(kind, "test")
+    for i in (1, 2):
+        request = _request([i])
+        request.resumable = True
+        request.sampling_params.output_kind = kind
+        request.sampling_params.flat_logprobs = flat
+        processor.add_request(request, prompt=None, queue=queue)
+    processor.add_request(_request([0]), prompt=None, queue=queue)
+    for token in (11, 12):
+        processor.process_outputs(
+            [EngineCoreOutput("test", [token], finish_reason=FinishReason.LENGTH)],
+            packed_logprobs=_sample_rows(token),
+            output_offset=1,
+        )
+
+    for turn in (1, 2):
+        output = queue.get_nowait()
+        assert output.finished == (turn == 2)
+        assert output.prompt_token_ids == [1, 2][:turn]
+        choice = output.outputs[0]
+        tokens = (
+            [11, 12][:turn] if kind == RequestOutputKind.CUMULATIVE else [10 + turn]
+        )
+        assert choice.token_ids == tokens
+        assert [list(row) for row in choice.logprobs] == [[token] for token in tokens]
+        assert choice.cumulative_logprob == -len(tokens)
+
+
+@pytest.mark.parametrize("reason", [FinishReason.ABORT, FinishReason.ERROR])
+def test_streaming_input_failure_ends_session(reason):
+    processor = OutputProcessor(tokenizer=None, log_stats=False)
+    queue = StreamingInputOutputCollector(RequestOutputKind.CUMULATIVE, "test")
+    req = _request([1])
+    req.resumable = True
+    processor.add_request(req, prompt=None, queue=queue)
+    result = processor.process_outputs(
+        [EngineCoreOutput("test", [], finish_reason=reason)]
+    )
+    assert queue.get_nowait().finished
+    assert result.reqs_to_abort == ["test"]
+    assert "test" not in processor.request_states

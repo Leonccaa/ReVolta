@@ -1636,6 +1636,16 @@ class VllmConfig:
             architecture.startswith(("Qwen4ExpFor", "Qwen4MoeFor"))
             for architecture in architectures
         )
+        # Nano GDP needs the previous accepted count even on steps with
+        # no drafts. Only V2 supplies it for every request on those steps.
+        if self.speculative_config is not None and {
+            "Mistral5NanoForCausalLM",
+            "Mistral5NanoForConditionalGeneration",
+        }.intersection(architectures):
+            if use_v2_model_runner is False:
+                raise ValueError("Mistral 5 Nano MTP requires Model Runner V2.")
+            return True
+
         is_mrv2_dflash = (
             self.speculative_config is not None and self.speculative_config.use_dflash()
         )

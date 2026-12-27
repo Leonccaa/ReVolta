@@ -548,6 +548,13 @@ class Gemma4ModelArchConfigConvertor(ModelArchConfigConvertorBase):
         return max(head_dim, global_head_dim) or super().get_head_size()
 
 
+class Mistral5NanoModelArchConfigConvertor(ModelArchConfigConvertorBase):
+    def get_head_size(self) -> int:
+        # Hybrid cache alignment budgets two equal halves per token.
+        # Store the index key alongside K and V in the same physical row.
+        return self.hf_text_config.head_dim + self.hf_text_config.dsa["head_dim"] // 2
+
+
 # hf_config.model_type -> convertor class
 MODEL_ARCH_CONFIG_CONVERTORS = {
     "cohere_asr": CohereAsrModelArchConfigConvertor,
@@ -566,6 +573,8 @@ MODEL_ARCH_CONFIG_CONVERTORS = {
     "medusa": MedusaModelArchConfigConvertor,
     "mimo_mtp": MimoMTPModelArchConfigConvertor,
     "mimo_v2": MimoV2ModelArchConfigConvertor,
+    "mistral5_nano": Mistral5NanoModelArchConfigConvertor,
+    "mistral5_nano_mtp": Mistral5NanoModelArchConfigConvertor,
     "mimo_v2_flash": MimoV2ModelArchConfigConvertor,
     "mimo_v2_mtp": MimoV2MTPModelArchConfigConvertor,
     "mimo_v2_omni_mtp": MimoV2MTPModelArchConfigConvertor,

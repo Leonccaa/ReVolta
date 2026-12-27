@@ -87,6 +87,7 @@ The check shows that the runtime sections are byte-identical. It does not replac
 
 ## See also
 
+- [Mistral 5 Nano](docs/mistral5-nano.md) covers the optional SM70 extension and its pinned CUDA sources.
 - [Getting started](docs/getting-started.md): install the release wheel or image.
 - [Contributing](CONTRIBUTING.md): pull requests and required checks.
 - [Support and known limits](docs/known-limits.md): what the SM70 build covers.

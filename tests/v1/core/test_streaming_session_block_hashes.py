@@ -96,3 +96,38 @@ def test_next_input_kv_is_cached_under_its_own_tokens():
     _, stale_hit = lookup(make_request("old", OLD_TOKENS, hash_block_size))
     _, real_hit = lookup(make_request("new", SESSION_TOKENS, hash_block_size))
     assert (stale_hit, real_hit) == (0, SPAN)
+
+
+@pytest.mark.parametrize("length", [SPAN - 1, SPAN])
+def test_shifted_page_replays_replaced_successor(length, monkeypatch):
+    init_none_hash(sha256)
+    scheduler, size = make_scheduler()
+    monkeypatch.setattr(
+        scheduler.vllm_config.model_config.hf_config, "model_type", "mistral5_nano"
+    )
+    hasher = get_request_block_hasher(size, sha256, include_next_token=True)
+
+    def shifted(tokens):
+        return Request(
+            "shifted",
+            list(tokens),
+            SamplingParams(max_tokens=1, ignore_eos=True),
+            None,
+            block_hasher=hasher,
+            resumable=True,
+        )
+
+    # The sampled token changes the preceding draft row, even mid-page.
+    prompt = list(range(length))
+    session = shifted(prompt)
+    assert len(session.block_hashes) == SPAN // size - 1
+    scheduler.add_request(session)
+    run_until(
+        scheduler, lambda: session.status == RequestStatus.WAITING_FOR_STREAMING_REQ
+    )
+    assert len(session.block_hashes) == length // size
+    scheduler.add_request(shifted(NEW_INPUT))
+    assert session.block_hashes == shifted(prompt + NEW_INPUT).block_hashes
+    assert session.num_computed_tokens == 0
+    resumed = scheduler.schedule()
+    assert resumed.num_scheduled_tokens[session.request_id] == SPAN

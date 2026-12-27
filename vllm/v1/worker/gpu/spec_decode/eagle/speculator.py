@@ -1066,6 +1066,9 @@ class EagleSpeculator:
             and input_batch.num_draft_tokens == 0
             and prefill_batch_desc.cg_mode != CUDAGraphMode.FULL
             and self.dp_size == 1
+            # The KV-only and last-row APIs take token IDs, not image
+            # embeddings. Keep the normal merge for chunks containing patches.
+            and not (mm_inputs is not None and mm_inputs[0])
             and getattr(self.model, "supports_last_row_prefill", False)
         ):
             incomplete = input_batch.is_incomplete_prefilling_np

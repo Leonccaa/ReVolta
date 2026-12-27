@@ -15,7 +15,7 @@ jobs:
   cpu-unit:
     name: cpu-unit
     runs-on: ubuntu-24.04
-    timeout-minutes: 10
+    timeout-minutes: 15
     env:
       CUDA_VISIBLE_DEVICES: ""
       VLLM_TARGET_DEVICE: cpu

@@ -629,6 +629,15 @@ class Scheduler(SchedulerInterface):
             - request.num_output_placeholders,
         )
 
+    def _spec_successor_tokens(self, request: Request) -> int:
+        # Prefill samples a token. If that finishes the turn, only prefill's
+        # own lookahead needs room, even while the lane is still working.
+        return (
+            1 + self.num_spec_tokens
+            if self._remaining_output_tokens(request) > 1
+            else 0
+        )
+
     def _num_new_tokens_with_spec(self, request: Request) -> int:
         num_new_tokens = (
             request.num_tokens_with_spec
@@ -1646,7 +1655,13 @@ class Scheduler(SchedulerInterface):
                         sum(self._request_remaining_blocks(r) for r in others)
                         + self._spec_decode_step_blocks
                     )
-                    if self.kv_cache_manager.admission_ledger is not None:
+                    # Separate pools must reserve by group even without a
+                    # hot-pool ledger. A fixed extra history page can block
+                    # the only request when its last page has enough slack.
+                    if (
+                        self.kv_cache_manager.admission_ledger is not None
+                        or self.kv_cache_config.block_segments is not None
+                    ):
                         managers = (
                             self.kv_cache_manager.coordinator.single_type_managers
                         )
@@ -1661,14 +1676,7 @@ class Scheduler(SchedulerInterface):
                             # Ask the allocator for the successor's net demand.
                             # A full-ISL reservation, block slack or allocated
                             # lookahead may already cover the entire margin.
-                            # Prefill samples one token. If that ends this turn,
-                            # no speculative decode step will ever execute. Its
-                            # own lookahead still needs room to finish prefill.
-                            spec_successor_tokens = (
-                                1 + self.num_spec_tokens
-                                if self._remaining_output_tokens(request) > 1
-                                else 0
-                            )
+                            spec_successor_tokens = self._spec_successor_tokens(request)
                             num_tokens_to_reserve = min(
                                 request.num_tokens
                                 + spec_successor_tokens
@@ -2418,7 +2426,9 @@ class Scheduler(SchedulerInterface):
                 RequestStatus.PREEMPTED,
                 RequestStatus.WAITING_FOR_STREAMING_REQ,
             )
-            assert request.num_in_flight_tokens == 0
+            # A continuing input stream can still have discarded frames
+            # from the stopped turn. Their outputs are ignored on arrival.
+            assert request.num_in_flight_tokens == request.num_stale_in_flight_tokens
         self._pending_preempted_req_ids.add(request.request_id)
         offload = getattr(self.connector, "connector_scheduler", None)
         preempt_unified = getattr(offload, "preempt_unified_request", None)
@@ -2534,10 +2544,15 @@ class Scheduler(SchedulerInterface):
             session.num_prompt_tokens : num_computed_tokens
         ]
         del session._all_token_ids[num_computed_tokens:]
-        # The discarded token may have completed a hash block. Rehash that
-        # block with the new input, even if the scheduler uses larger blocks.
+        # A shifted draft row can include the discarded token in the
+        # preceding block's key. Rehash it with the new input as well.
+        shifted = (
+            self.use_eagle
+            and self.vllm_config.model_config.hf_config.model_type == "mistral5_nano"
+        )
+        kept_hash_tokens = max(0, num_computed_tokens - int(shifted))
         del session.block_hashes[
-            num_computed_tokens // self.kv_cache_manager.hash_block_size :
+            kept_hash_tokens // self.kv_cache_manager.hash_block_size :
         ]
         session._output_token_ids.clear()
         assert session.prompt_token_ids is not None
@@ -2562,6 +2577,11 @@ class Scheduler(SchedulerInterface):
         if session.status == RequestStatus.WAITING_FOR_STREAMING_REQ:
             self.num_waiting_for_streaming_input -= 1
         session.status = RequestStatus.WAITING
+        if shifted and session.num_computed_tokens:
+            # The last draft row embeds the discarded sample. Re-enter
+            # through prefix lookup to restore both history and GDP from
+            # a safe checkpoint, including when the row is mid-page.
+            self._preempt_request(session, time.monotonic(), enqueue=False)
 
         if self.log_stats:
             session.record_event(EngineCoreEventType.QUEUED)
@@ -4324,7 +4344,9 @@ class Scheduler(SchedulerInterface):
         num_tokens = full_num_tokens
         if self.num_spec_tokens:
             num_tokens = min(
-                num_tokens + 1 + self.num_spec_tokens + self.num_lookahead_tokens,
+                num_tokens
+                + self._spec_successor_tokens(request)
+                + self.num_lookahead_tokens,
                 self.max_model_len,
             )
         return self.kv_cache_manager.coordinator.get_num_blocks_to_allocate_per_group(

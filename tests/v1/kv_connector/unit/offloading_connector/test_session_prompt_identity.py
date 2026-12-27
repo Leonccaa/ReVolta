@@ -52,6 +52,7 @@ def test_same_length_session_rewrite_invalidates_prompt_identity(
     scheduler = SimpleNamespace(
         num_waiting_for_streaming_input=1,
         log_stats=False,
+        use_eagle=False,
         kv_cache_manager=SimpleNamespace(hash_block_size=16),
     )
     update = StreamingUpdate(None, [], 8, request.arrival_time, request.sampling_params)

@@ -353,6 +353,14 @@ class Mistral5NanoForConditionalGeneration(
             self.pre_mm_projector_norm.variance_epsilon = (
                 self.config.text_config.rms_norm_eps
             )
+            if self.vision_encoder.dtype == torch.float16:
+                # Nano's last vision MLP can exceed 65504 even on one TP
+                # shard. Keep its projection, reduction and residual in FP32
+                # through the norm before the patch merger.
+                mlp = self.vision_encoder.transformer.layers[-1].feed_forward
+                mlp.down_proj.float()
+                mlp.fp32_down_proj = True
+                self.pre_mm_projector_norm.float()
 
 
 # Weights are immutable. Each runner owns its GDP metadata builder and its

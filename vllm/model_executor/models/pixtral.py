@@ -402,7 +402,9 @@ class PixtralForConditionalGeneration(
         feature_sizes = [image_feature.shape[0] for image_feature in image_features]
         image_features = torch.cat(image_features)
         if self.pre_mm_projector_norm is not None:
-            image_features = self.pre_mm_projector_norm(image_features)
+            image_features = self.pre_mm_projector_norm(image_features).to(
+                self.vision_encoder.dtype
+            )
         if self.patch_merger is not None:
             patch_size = self.vision_args.patch_size
             spatial_merge_size_square = self.vision_args.spatial_merge_size**2
@@ -714,10 +716,13 @@ class FeedForward(nn.Module):
         )
 
         self.act_fn = SiluAndMul()
+        self.fp32_down_proj = False
 
     def forward(self, x):
         x, _ = self.gate_up_proj(x)
         x = self.act_fn(x)
+        if self.fp32_down_proj:
+            x = x.float()
         x, _ = self.down_proj(x)
         return x
 

@@ -241,5 +241,16 @@
     "sha256": "43070e2d4e532684de521b885f385d0841030efa2b1a20bafb76133a5e1379c1",
     "bytes": 11356,
     "file": "LICENSES/qutlass.txt"
+  },
+  {
+    "name": "1catrt-notices",
+    "repo": "1CatAI/1CatRT",
+    "ref": "2c1fdd7dd5edd9cb9912ad006eb70be787c5a74b",
+    "license_path": "NOTICE",
+    "sha": "2c1fdd7dd5edd9cb9912ad006eb70be787c5a74b",
+    "url": "https://raw.githubusercontent.com/1CatAI/1CatRT/2c1fdd7dd5edd9cb9912ad006eb70be787c5a74b/NOTICE",
+    "sha256": "41625ed19ec646ce6687517e2ae155b4f92ce26ba95991ad4e375f0bc76c4172",
+    "bytes": 2769,
+    "file": "LICENSES/1catrt-notices.txt"
   }
 ]

@@ -5,11 +5,21 @@
 # LICENSE and NOTICE from https://github.com/1CatAI/1CatRT at this revision.
 cmake_minimum_required(VERSION 3.24)
 project(mistral5_sm70 LANGUAGES CXX CUDA)
-execute_process(COMMAND git -c safe.directory=* rev-parse HEAD
-  WORKING_DIRECTORY "${ONECAT_SOURCE}" OUTPUT_VARIABLE rev OUTPUT_STRIP_TRAILING_WHITESPACE)
-if(NOT rev STREQUAL "2c1fdd7dd5edd9cb9912ad006eb70be787c5a74b")
-  message(FATAL_ERROR "Set ONECAT_SOURCE to the Apache-2.0 checkout at 2c1fdd7d")
+set(ONECAT_SOURCE "" CACHE PATH "Path to a clean 1CatRT checkout")
+set(onecat_revision "2c1fdd7dd5edd9cb9912ad006eb70be787c5a74b")
+if(NOT EXISTS "${ONECAT_SOURCE}/.git")
+  message(FATAL_ERROR "Set ONECAT_SOURCE to a 1CatRT checkout at ${onecat_revision}")
 endif()
+find_package(Git REQUIRED)
+execute_process(
+  COMMAND "${GIT_EXECUTABLE}" -C "${ONECAT_SOURCE}" rev-parse HEAD
+  OUTPUT_VARIABLE rev OUTPUT_STRIP_TRAILING_WHITESPACE COMMAND_ERROR_IS_FATAL ANY)
+if(NOT rev STREQUAL onecat_revision)
+  message(FATAL_ERROR "Expected 1CatRT ${onecat_revision}, got ${rev}")
+endif()
+execute_process(
+  COMMAND "${GIT_EXECUTABLE}" -C "${ONECAT_SOURCE}" diff --quiet HEAD -- csrc/sm70
+  COMMAND_ERROR_IS_FATAL ANY)
 find_package(Python REQUIRED COMPONENTS Interpreter Development.Module)
 execute_process(COMMAND "${Python_EXECUTABLE}" -c
   "import pathlib,torch; print(pathlib.Path(torch.__file__).parent)"
@@ -32,3 +42,4 @@ target_include_directories(_mistral5_sm70 PRIVATE ${root} ${root}/include
   ${CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES})
 target_link_directories(_mistral5_sm70 PRIVATE ${torch}/lib)
 target_link_libraries(_mistral5_sm70 PRIVATE torch_python torch_cpu c10 c10_cuda)
+install(TARGETS _mistral5_sm70 LIBRARY DESTINATION vllm)

@@ -57,6 +57,8 @@ These are the 0.2.0 measurements; the 0.3.0 release did not repeat this table. S
 
 KV cache: GPU KV in INT8 by default, optionally with CPU memory and an SSD for evicted prefixes, or Host KV. The exact tested combinations, and what is not tested, are in [Support and known limits](https://github.com/Leonccaa/ReVolta/blob/main/docs/known-limits.md).
 
+The source tree also includes experimental [Mistral 5 Nano 95B-A7B](https://github.com/Leonccaa/ReVolta/blob/main/docs/mistral5-nano.md) support for text and images. The TP4 setup uses native MXFP4 experts, MTP and a separately built SM70 extension.
+
 Tested Qwen3.8 Flash-Next checkpoints:
 
 | Checkpoint | Download | PLE table in host memory | Quality vs its BF16 parent: KL ↓ / top-1 ↑ |

@@ -1218,7 +1218,8 @@ def _segmented_lane_scheduler(depth, pages):
             primary=1,
         ),
     )
-    return AsyncScheduler(config, cache, SimpleNamespace(), block_size=352)
+    structured = SimpleNamespace(should_advance=lambda *args, **kwargs: False)
+    return AsyncScheduler(config, cache, structured, block_size=352)
 
 
 @pytest.mark.parametrize("depth", [1, 3])
@@ -1249,3 +1250,36 @@ def test_segmented_lane_counts_only_executable_steps(depth, outputs, admitted):
             )
             scheduler.add_request(req)
         assert len(scheduler.schedule().lane_jobs) == admitted
+
+
+def test_nano_stream_replaces_stop_token_with_decode_in_flight(monkeypatch):
+    from vllm.sampling_params import SamplingParams
+    from vllm.v1.request import Request
+
+    scheduler = _segmented_lane_scheduler(3, 24)
+    monkeypatch.setattr(
+        scheduler.vllm_config.model_config.hf_config, "model_type", "mistral5_nano"
+    )
+
+    def segment(tokens):
+        return Request(
+            "stream",
+            tokens,
+            SamplingParams(max_tokens=8, stop_token_ids=[7]),
+            None,
+            resumable=True,
+        )
+
+    session = segment([1] * 351)
+    scheduler.add_request(session)
+    scheduler.add_request(segment([3, 4]))
+    # A second forward is already queued when prefill samples the stop token.
+    prefill = scheduler.schedule()
+    discarded = scheduler.schedule()
+    assert discarded.num_scheduled_tokens["stream"] > 0
+    scheduler.update_from_output(prefill, _output(prefill))
+    assert session.num_stale_in_flight_tokens > 0
+    assert session.num_computed_tokens == 0
+    scheduler.update_from_output(discarded, _output(discarded))
+    assert list(session.all_token_ids) == [1] * 351 + [3, 4]
+    assert scheduler.schedule().num_scheduled_tokens["stream"] == 353

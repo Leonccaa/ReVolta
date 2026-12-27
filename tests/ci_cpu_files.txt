@@ -8,6 +8,8 @@ tests/distributed/test_wait_for_ranks_cpu.py
 tests/entrypoints/openai/test_reasoning_enable_thinking.py
 tests/kernels/ple/test_host_result.py
 tests/kernels/ple/test_ngram_ids_interpret.py
+tests/model_executor/test_mistral5_nano.py
+tests/model_executor/test_mistral5_sm70.py
 tests/models/qwen4_exp/test_config_compat.py
 tests/models/qwen4_exp/test_e4m3_mtp_overlay.py
 tests/models/qwen4_exp/test_hc_gate_mix_gather.py

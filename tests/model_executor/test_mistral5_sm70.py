@@ -3,6 +3,7 @@
 """Nano SM70 device tests. Also run the paging kernels with TRITON_INTERPRET=1."""
 
 import os
+from importlib.util import find_spec
 from types import SimpleNamespace as NS
 
 import pytest
@@ -16,6 +17,10 @@ from vllm.model_executor.models.mistral5_moe import Experts
 interp = os.getenv("TRITON_INTERPRET") == "1"
 device = "cpu" if interp else "cuda"
 volta = torch.cuda.is_available() and torch.cuda.get_device_capability() == (7, 0)
+requires_native = pytest.mark.skipif(
+    not volta or find_spec("vllm._mistral5_sm70") is None,
+    reason="requires V100 and the optional Nano SM70 extension",
+)
 pytestmark = pytest.mark.skipif(
     not (interp or volta), reason="requires SM70 or interpreter"
 )
@@ -206,7 +211,7 @@ def test_paged_decode(length, host, limit):
         assert layer.host_history is None
 
 
-@pytest.mark.skipif(not volta, reason="requires native SM70")
+@requires_native
 @torch.inference_mode()
 def test_native_mxfp4():
     torch.manual_seed(83)
@@ -240,7 +245,7 @@ def test_native_mxfp4():
         torch.testing.assert_close(out, ref, atol=0.002, rtol=0.012)
 
 
-@pytest.mark.skipif(not volta, reason="requires native SM70")
+@requires_native
 @torch.inference_mode()
 def test_native_gdp():
     from copy import deepcopy

@@ -348,8 +348,8 @@ class LogprobsProcessor:
     def update_from_output(
         self,
         output: EngineCoreOutput,
-        packed_logprobs: LogprobsLists | None = None,
-        output_index: int = 0,
+        packed_logprobs: LogprobsLists | None,
+        output_index: int,
     ) -> None:
         if packed_logprobs is not None and self.num_logprobs is not None:
             # Stop strings may have shortened this request within a multi-token step.

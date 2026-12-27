@@ -258,11 +258,6 @@ def run_multi_api_server(args: argparse.Namespace):
     num_api_servers: int = args.api_server_count
     assert num_api_servers > 0
 
-    if rust_frontend_path and num_api_servers > 1:
-        raise ValueError(
-            "VLLM_RUST_FRONTEND_PATH does not support api_server_count > 1"
-        )
-
     if num_api_servers > 1:
         setup_multiprocess_prometheus()
 

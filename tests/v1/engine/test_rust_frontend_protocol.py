@@ -19,7 +19,7 @@ from vllm.v1.engine import (
 )
 from vllm.v1.engine.core_client import _with_packed_prompt
 from vllm.v1.engine.output_processor import OutputProcessor
-from vllm.v1.outputs import LogprobsLists
+from vllm.v1.outputs import LogprobsLists, ModelRunnerOutput
 from vllm.v1.request import Request
 from vllm.v1.serial_utils import MsgpackDecoder, MsgpackEncoder
 from vllm.v1.utils import check_rust_frontend, rust_frontend_args
@@ -123,3 +123,33 @@ def test_rust_dry_run_timeout(monkeypatch):
     with pytest.raises(RuntimeError, match="dry-run timed out after 120") as exc:
         check_rust_frontend("vllm-rs", "private-serve-args")
     assert "private-serve-args" not in str(exc.value)
+
+
+def test_logprobs_belong_to_finished_streaming_turn():
+    from tests.v1.core.utils import create_requests, create_scheduler
+
+    scheduler = create_scheduler()
+    (request,) = create_requests(1, req_ids=["turn"], max_tokens=1)
+    (update,) = create_requests(1, req_ids=["turn"], max_tokens=2)
+    request.resumable = update.resumable = True
+    assert request.sampling_params is not None
+    request.sampling_params.logprobs = 0
+    scheduler.add_request(request)
+    scheduled = scheduler.schedule()
+    # The queued turn does not request logprobs. Resuming it must not
+    # discard the final sample of the previous turn.
+    scheduler.add_request(update)
+    model_output = ModelRunnerOutput(
+        req_ids=["turn"],
+        req_id_to_index={"turn": 0},
+        sampled_token_ids=[[42]],
+        logprobs=LogprobsLists(
+            np.array([[42]], dtype=np.int32),
+            np.array([[-0.5]], dtype=np.float32),
+            np.array([1], dtype=np.int32),
+        ),
+    )
+    batch = scheduler.update_from_output(scheduled, model_output)[0]
+    assert request.sampling_params.logprobs is None
+    assert batch.packed_logprobs is not None
+    assert batch.packed_logprobs.slice_request(0).logprob_token_ids.tolist() == [[42]]

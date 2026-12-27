@@ -9,6 +9,7 @@ set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "$0")" && pwd)"
 RUST_DIR="$REPO_ROOT/rust"
+TARGET_DIR="${CARGO_TARGET_DIR:-$RUST_DIR/target}"
 TARGET_PATH="${VLLM_RS_TARGET_PATH:-$REPO_ROOT/vllm/vllm-rs}"
 
 # Read the required toolchain from rust-toolchain.toml.
@@ -34,11 +35,11 @@ else
     PROFILE_DIR="release"
 fi
 
-cargo +"$TOOLCHAIN" build "${PROFILE_ARGS[@]}" \
+cargo +"$TOOLCHAIN" build --locked "${PROFILE_ARGS[@]}" \
     --manifest-path "$RUST_DIR/Cargo.toml" \
     --bin vllm-rs \
     --features native-tls-vendored
 
 mkdir -p "$(dirname "$TARGET_PATH")"
-cp "$RUST_DIR/target/$PROFILE_DIR/vllm-rs" "$TARGET_PATH"
+cp "$TARGET_DIR/$PROFILE_DIR/vllm-rs" "$TARGET_PATH"
 echo "Installed vllm-rs to $TARGET_PATH"

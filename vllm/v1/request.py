@@ -227,13 +227,11 @@ class Request:
         request: EngineCoreRequest,
         block_hasher: Callable[["Request"], list["BlockHash"]] | None,
     ) -> "Request":
-        if (
-            request.session_id is not None
-            or request.kv_hints is not None
-            or request.block_hashes is not None
-        ):
+        # session_id is correlation metadata. Cache directives require
+        # engine support and must not be silently ignored.
+        if request.kv_hints is not None or request.block_hashes is not None:
             raise VLLMValidationError(
-                "Unsupported engine options: session_id, kv_hints or block_hashes"
+                "Unsupported engine options: kv_hints or block_hashes"
             )
         # Detach the mutable prompt from the received ZMQ frame once.
         ids = request.prompt_token_ids

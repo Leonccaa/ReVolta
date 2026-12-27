@@ -63,7 +63,12 @@ from vllm.v1.core.sched.request_queue import (
 )
 from vllm.v1.core.sched.utils import check_stop, remove_all
 from vllm.v1.core.value_arbiter import BusyTime
-from vllm.v1.engine import EngineCoreEventType, EngineCoreOutput, EngineCoreOutputs
+from vllm.v1.engine import (
+    EngineCoreEventType,
+    EngineCoreOutput,
+    EngineCoreOutputs,
+    RequestError,
+)
 from vllm.v1.kv_cache_interface import (
     CircularBufferSpec,
     CrossAttentionSpec,
@@ -277,7 +282,7 @@ class Scheduler(SchedulerInterface):
 
         # Grammar compilation and runtime failures to finish as per-request
         # errors in update_from_output, after consuming in-flight model output.
-        self.grammar_compile_error_reqs: set[str] = set()
+        self.grammar_compile_error_reqs: dict[str, RequestError | None] = {}
         # Requests failed because an item would be encoded here with no input.
         self.missing_encoder_input_reqs: set[str] = set()
         self._ec_metadata_resolver: PlaceholderMetadataResolver | None = None
@@ -3015,7 +3020,7 @@ class Scheduler(SchedulerInterface):
             ):
                 # Matcher failure during mask fill/draft validation. The model
                 # step is complete, so blocks can now be safely released below.
-                self.grammar_compile_error_reqs.add(req_id)
+                self.grammar_compile_error_reqs[req_id] = None
                 continue
 
             req_index = model_runner_output.req_id_to_index[req_id]
@@ -3257,8 +3262,9 @@ class Scheduler(SchedulerInterface):
             self.running = remove_all(self.running, stopped_running_reqs)
         # Stopped preempted requests were dequeued above (rare case).
 
-        error_req_ids = set(self.grammar_compile_error_reqs)
-        self.grammar_compile_error_reqs.clear()
+        grammar_errors = self.grammar_compile_error_reqs
+        self.grammar_compile_error_reqs = {}
+        error_req_ids = set(grammar_errors)
         encoder_error_req_ids = self.missing_encoder_input_reqs
         self.missing_encoder_input_reqs = set()
         if failed_kv_load_req_ids and not self.recompute_kv_load_failures:
@@ -3279,6 +3285,7 @@ class Scheduler(SchedulerInterface):
                         request_id=request.request_id,
                         new_token_ids=[],
                         finish_reason=request.get_finished_reason(),
+                        error=grammar_errors.get(request.request_id),
                         stop_reason=(
                             "Required multimodal encoder embeddings are unavailable."
                             if self.vllm_config.is_ec_consumer_only
@@ -3529,7 +3536,7 @@ class Scheduler(SchedulerInterface):
         try:
             metadata = request.structured_output_request
             if metadata is not None and isinstance(metadata.grammar, Exception):
-                self.grammar_compile_error_reqs.add(request.request_id)
+                self.grammar_compile_error_reqs[request.request_id] = None
                 return []
             if self.structured_output_manager.should_advance(request):
                 assert metadata is not None
@@ -3557,7 +3564,7 @@ class Scheduler(SchedulerInterface):
             if request.structured_output_request is None:
                 raise
             StructuredOutputManager.handle_runtime_error(request, exc)
-            self.grammar_compile_error_reqs.add(request.request_id)
+            self.grammar_compile_error_reqs[request.request_id] = None
             return []
         return spec_token_ids
 
@@ -4518,7 +4525,10 @@ class Scheduler(SchedulerInterface):
             if not structured_output_req or structured_output_req.grammar is None:
                 return False
             if isinstance(structured_output_req.grammar, Exception):
-                self.grammar_compile_error_reqs.add(request.request_id)
+                self.grammar_compile_error_reqs[request.request_id] = RequestError(
+                    "validation_error",
+                    "Could not compile the structured output grammar.",
+                )
                 return False
             request.status = RequestStatus.WAITING
             return True

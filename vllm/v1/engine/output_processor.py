@@ -107,6 +107,53 @@ class RequestOutputCollector:
             self._input_stream_task = None
 
 
+def _is_chunk_boundary(
+    output: RequestOutput | PoolingRequestOutput | Exception | None,
+) -> bool:
+    """Whether the output marks the end of a streaming-input chunk: a
+    finish_reason on a request that has not finished."""
+    return (
+        isinstance(output, RequestOutput)
+        and not output.finished
+        and any(completion.finished() for completion in output.outputs)
+    )
+
+
+class StreamingInputOutputCollector(RequestOutputCollector):
+    """Collector for streaming-input requests. Doesn't merge across input
+    chunk boundaries (a finish_reason on a non-finished output)."""
+
+    def __init__(self, output_kind: RequestOutputKind, request_id: str):
+        super().__init__(output_kind, request_id)
+        self._backlog: deque[RequestOutput] = deque()
+
+    def put(self, output: RequestOutput | PoolingRequestOutput | Exception) -> None:
+        if isinstance(output, Exception):
+            self._backlog.clear()
+        elif self._backlog or _is_chunk_boundary(self.output):
+            assert isinstance(output, RequestOutput)
+            if self._backlog and not _is_chunk_boundary(self._backlog[-1]):
+                self._backlog[-1].add(output, aggregate=self.aggregate)
+            else:
+                self._backlog.append(output)
+            return
+        super().put(output)
+
+    async def get(self) -> RequestOutput | PoolingRequestOutput:
+        output = await super().get()
+        if self._backlog:
+            self.output = self._backlog.popleft()
+            self.ready.set()
+        return output
+
+    def get_nowait(self) -> RequestOutput | PoolingRequestOutput | None:
+        output = super().get_nowait()
+        if self._backlog:
+            self.output = self._backlog.popleft()
+            self.ready.set()
+        return output
+
+
 @dataclass
 class OutputProcessorOutput:
     request_outputs: list[RequestOutput | PoolingRequestOutput]
@@ -124,6 +171,7 @@ class StreamingUpdate:
     prompt: str | None
     prompt_token_ids: list[int] | None
     arrival_time: float
+    logprobs_processor: LogprobsProcessor
     final: bool = False
 
 
@@ -192,6 +240,7 @@ class RequestState:
     def apply_streaming_update(self, update: StreamingUpdate) -> None:
         # Apply the update to the request state.
         self.streaming_input = not update.final
+        self.logprobs_processor = update.logprobs_processor
         # TODO also include relevant output tokens in new prompt here
         #     (match scheduler behavior).
         if update.prompt:
@@ -402,7 +451,8 @@ class RequestState:
         # Prepare logprobs, based on delta mode
         logprobs = self.logprobs_processor.logprobs
         if delta and logprobs:
-            logprobs = logprobs[-len(token_ids) :]
+            # An empty abort delta must not replay the accumulated rows ([-0:]).
+            logprobs = logprobs[-len(token_ids) :] if token_ids else type(logprobs)()
 
         # Concatenate routed experts on finish
         routed_experts = None
@@ -573,7 +623,23 @@ class OutputProcessor:
                 req_state.streaming_input = False
             return
 
+        current = req_state.logprobs_processor
+        assert current is not None
+        params = request.sampling_params
+        assert params is not None
+        if req_state.output_kind == RequestOutputKind.DELTA:
+            # Apply only after delivering the previous turn's final rows.
+            current = LogprobsProcessor.from_new_request(
+                self.tokenizer if params.detokenize else None, request
+            )
+        elif (current.num_logprobs, current.num_prompt_logprobs) != (
+            params.num_logprobs,
+            params.prompt_logprobs,
+        ):
+            raise ValueError("Changing streaming logprobs requires DELTA output")
+
         update = StreamingUpdate(
+            logprobs_processor=current,
             prompt=prompt,
             prompt_token_ids=request.prompt_token_ids,
             arrival_time=request.arrival_time,

@@ -10,6 +10,7 @@ import pytest
 
 from vllm import SamplingParams, envs
 from vllm.entrypoints.openai.cli_args import make_arg_parser
+from vllm.sampling_params import RequestOutputKind
 from vllm.utils.argparse_utils import FlexibleArgumentParser
 from vllm.v1.engine import (
     EngineCoreOutput,
@@ -18,7 +19,11 @@ from vllm.v1.engine import (
     FinishReason,
 )
 from vllm.v1.engine.core_client import _with_packed_prompt
-from vllm.v1.engine.output_processor import OutputProcessor
+from vllm.v1.engine.output_processor import (
+    OutputProcessor,
+    RequestOutputCollector,
+    StreamingInputOutputCollector,
+)
 from vllm.v1.outputs import LogprobsLists, ModelRunnerOutput
 from vllm.v1.request import Request
 from vllm.v1.serial_utils import MsgpackDecoder, MsgpackEncoder
@@ -112,6 +117,10 @@ def test_rust_serve_defaults(monkeypatch):
     assert payload["default_chat_template_kwargs"] == {"enable_thinking": False}
     args.default_chat_template_kwargs = {}
     assert json.loads(rust_frontend_args(args))["default_chat_template_kwargs"] == {}
+    args.enable_lora = True
+    with pytest.raises(ValueError, match="--enable-lora"):
+        rust_frontend_args(args)
+    args.enable_lora = False
     args.sanitize_control_tokens = True
     with pytest.raises(ValueError, match="--sanitize-control-tokens"):
         rust_frontend_args(args)
@@ -160,7 +169,6 @@ def test_logprobs_belong_to_finished_streaming_turn():
 @pytest.mark.parametrize(
     "field,value",
     [
-        ("session_id", "test"),
         ("kv_hints", {"actions": []}),
         ("block_hashes", [b"hash"]),
     ],
@@ -183,7 +191,7 @@ def test_unsupported_extensions_fail_only_their_request(field, value):
     decoder = MsgpackDecoder(EngineCoreRequest)
     for req in (
         msgspec.structs.replace(_request([1]), client_index=2, **{field: value}),
-        _request([2]),
+        msgspec.structs.replace(_request([2]), session_id="metadata"),
     ):
         data = MsgpackEncoder().encode(_with_packed_prompt(req))
         sock.recv_multipart.return_value = [
@@ -329,3 +337,84 @@ def test_user_pause_only_rejects_new_work(mode):
     assert not core.is_scheduler_paused()
     core._handle_client_request(EngineCoreRequestType.ADD, (new, 0))
     core.add_request.assert_called_with(new, 0)
+
+
+def _sample_rows(*ids: int) -> LogprobsLists:
+    return LogprobsLists(
+        np.array(ids, dtype=np.int32).reshape(-1, 1),
+        -np.arange(1, len(ids) + 1, dtype=np.float32).reshape(-1, 1),
+        np.ones(len(ids), dtype=np.int32),
+        [0, 0],
+    )
+
+
+@pytest.mark.parametrize("counts", [(None, 0), (0, None)])
+@pytest.mark.parametrize("queued", [True, False])
+def test_streaming_delta_keeps_turn_logprobs(counts, queued):
+    processor = OutputProcessor(tokenizer=None, log_stats=False)
+    queue = StreamingInputOutputCollector(RequestOutputKind.DELTA, "test")
+
+    def add_turn(count):
+        req = _request([1])
+        req.resumable = True
+        req.sampling_params.output_kind = RequestOutputKind.DELTA
+        req.sampling_params.logprobs = count
+        processor.add_request(req, prompt=None, queue=queue)
+
+    add_turn(counts[0])
+    if queued:
+        add_turn(counts[1])
+    for token, count in enumerate(counts, 11):
+        if token == 12 and not queued:
+            add_turn(count)
+        processor.process_outputs(
+            [EngineCoreOutput("test", [token], finish_reason=FinishReason.LENGTH)],
+            packed_logprobs=_sample_rows(token) if count is not None else None,
+            output_offset=1,
+        )
+
+    # A delayed consumer still sees both input boundaries.
+    for token, count in enumerate(counts, 11):
+        choice = queue.get_nowait().outputs[0]
+        assert choice.token_ids == [token]
+        if count is None:
+            assert choice.logprobs is None
+        else:
+            assert [list(row) for row in choice.logprobs] == [[token]]
+    assert queue.get_nowait() is None
+
+
+def test_streaming_cumulative_requires_consistent_logprobs():
+    processor = OutputProcessor(tokenizer=None, log_stats=False)
+    request = _request([1])
+    request.resumable = True
+    processor.add_request(request, prompt=None)
+    processor.add_request(request, prompt=None)
+    update = _request([2])
+    update.resumable = True
+    update.sampling_params.logprobs = None
+    with pytest.raises(ValueError, match="DELTA"):
+        processor.add_request(update, prompt=None)
+
+
+@pytest.mark.parametrize("flat", [False, True])
+def test_empty_abort_delta_does_not_repeat_samples(flat):
+    processor = OutputProcessor(tokenizer=None, log_stats=False)
+    queue = RequestOutputCollector(RequestOutputKind.DELTA, "test")
+    request = _request([1])
+    request.sampling_params.output_kind = RequestOutputKind.DELTA
+    request.sampling_params.flat_logprobs = flat
+    processor.add_request(request, prompt=None, queue=queue)
+    processor.process_outputs(
+        [EngineCoreOutput("test", [11, 12])],
+        packed_logprobs=_sample_rows(11, 12),
+        output_offset=1,
+    )
+    processor.process_outputs(
+        [EngineCoreOutput("test", [], finish_reason=FinishReason.ABORT)]
+    )
+    choice = queue.get_nowait().outputs[0]
+    assert choice.token_ids == [11, 12]
+    assert len(choice.logprobs) == 2
+    assert choice.cumulative_logprob == -3.0
+    assert choice.finish_reason == "abort"

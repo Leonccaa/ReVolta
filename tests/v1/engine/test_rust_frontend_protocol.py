@@ -1,11 +1,15 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import json
+
 import msgspec
 import numpy as np
 import pytest
 
 from vllm import SamplingParams
+from vllm.entrypoints.openai.cli_args import make_arg_parser
+from vllm.utils.argparse_utils import FlexibleArgumentParser
 from vllm.v1.engine import (
     EngineCoreOutput,
     EngineCoreOutputs,
@@ -17,6 +21,7 @@ from vllm.v1.engine.output_processor import OutputProcessor
 from vllm.v1.outputs import LogprobsLists
 from vllm.v1.request import Request
 from vllm.v1.serial_utils import MsgpackDecoder, MsgpackEncoder
+from vllm.v1.utils import rust_frontend_args
 
 
 def _request(ids: list[int]) -> EngineCoreRequest:
@@ -90,3 +95,16 @@ def test_batch_slots_and_chunk_offset():
     )
     choice = result.request_outputs[0].outputs[0]
     assert [list(row) for row in choice.logprobs] == [[10], [11]]
+
+
+def test_rust_serve_defaults():
+    parser = make_arg_parser(FlexibleArgumentParser())
+    args = parser.parse_args(["example"])
+    payload = json.loads(rust_frontend_args(args))
+    assert payload["model_tag"] == "example"
+    assert payload["default_chat_template_kwargs"] == {"enable_thinking": False}
+    args.default_chat_template_kwargs = {}
+    assert json.loads(rust_frontend_args(args))["default_chat_template_kwargs"] == {}
+    args.sanitize_control_tokens = True
+    with pytest.raises(ValueError, match="--sanitize-control-tokens"):
+        rust_frontend_args(args)

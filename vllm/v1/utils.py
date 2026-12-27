@@ -374,6 +374,10 @@ def rust_frontend_args(args: argparse.Namespace) -> str:
     """Serialize the resolved serve arguments once for dry-run and launch."""
     from vllm.entrypoints.utils import jsonify_non_default_args
 
+    # The Rust dry-run ignores unknown Python-only renderer options.
+    if args.sanitize_control_tokens:
+        raise ValueError("Rust frontend does not support --sanitize-control-tokens")
+
     payload = jsonify_non_default_args(args, exclude={"api_server_count"})
     payload["model_tag"] = args.model_tag or args.model
     # ReVolta defaults to thinking off. Omitting this value changes Qwen prompts.

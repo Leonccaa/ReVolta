@@ -690,3 +690,47 @@ def test_nano_mtp_runner(monkeypatch):
         VllmConfig.use_v2_model_runner.fget(config)
     config.speculative_config = None
     assert not VllmConfig.use_v2_model_runner.fget(config)
+
+
+@torch.no_grad()
+def test_nano_vision_final_projection_range(default_vllm_config, monkeypatch):
+    from vllm.model_executor.layers.layernorm import RMSNorm
+    from vllm.model_executor.models.mistral5_nano import (
+        Mistral5NanoForConditionalGeneration,
+    )
+    from vllm.model_executor.models.pixtral import (
+        FeedForward,
+        PixtralForConditionalGeneration,
+    )
+
+    # Finite half inputs and weights produce a projection above 65504.
+    with patch(
+        "vllm.distributed.parallel_state._TP", NS(rank_in_group=0, world_size=1)
+    ):
+        mlp = FeedForward(2, 2, disable_tp=True).half()
+    mlp.gate_up_proj.cpu_linear = mlp.down_proj.cpu_linear = torch.nn.functional.linear
+    mlp.gate_up_proj.weight.copy_(torch.tensor([[8, 0], [0, 8], [64, 0], [0, 64]]))
+    mlp.down_proj.weight.copy_(torch.tensor([[256, 0], [0, -128]]))
+
+    class Tower(torch.nn.Module):
+        dtype = torch.float16
+        transformer = NS(layers=[NS(feed_forward=mlp)])
+
+        def forward(self, images):
+            return [x + mlp(x) for x in images]
+
+    def init(self, **kwargs):
+        torch.nn.Module.__init__(self)
+        self.config = NS(text_config=NS(rms_norm_eps=1e-5))
+        self.vision_encoder = Tower()
+        self.pre_mm_projector_norm = RMSNorm(2).half()
+        self.patch_merger = None
+        self.vision_language_adapter = torch.nn.Identity()
+
+    monkeypatch.setattr(PixtralForConditionalGeneration, "__init__", init)
+    model = Mistral5NanoForConditionalGeneration(vllm_config=default_vllm_config)
+    x = torch.ones((1, 2), dtype=torch.float16)
+    (out,) = model._process_image_input({"images": [x]})
+    ref = torch.tensor([[256, -128]]) * torch.nn.functional.silu(x.float() * 8) * 64
+    expected = torch.nn.functional.rms_norm(ref + x, (2,), eps=1e-5)
+    torch.testing.assert_close(out, expected.half(), atol=1e-3, rtol=1e-3)

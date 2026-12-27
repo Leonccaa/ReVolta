@@ -482,6 +482,21 @@ def test_grammar_and_reasoning(name):
     assert model.accepts(output) is covers
 
 
+def test_muse_glimmer_announces_the_call():
+    """The model tells the user what it does before it picks the tool."""
+    model = Model("muse_glimmer", make_request("chat", "required"))
+    preamble = " to=commentary<|message|>I will check.<|eom|><|start|>assistant"
+    call = model.format.render(ROME)
+    assert model.accepts(model.format.reasoning + preamble + call)
+    assert model.accepts(preamble + call)
+    assert not model.accepts(preamble)
+    # Repeating these messages would put the call off without an end.
+    assert not model.accepts(preamble + preamble + call)
+    assert not model.accepts(model.format.reasoning * 2 + call)
+    answer = " to=user<|message|>Sunny.<|eom|><|start|>assistant"
+    assert not model.accepts(answer + call)
+
+
 def test_builtin_tools_alone_are_not_constrained():
     request = make_request("responses", "required")
     request.tools = [WebSearchPreviewTool(type="web_search_preview")]

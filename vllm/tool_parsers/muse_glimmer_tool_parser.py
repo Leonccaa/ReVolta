@@ -25,7 +25,6 @@ from xgrammar.structural_tag import (
     ConstStringFormat,
     OptionalFormat,
     SequenceFormat,
-    StarFormat,
     StructuralTag,
     TagFormat,
 )
@@ -122,10 +121,11 @@ class MuseGlimmerToolParser(ToolParser):
         request: ChatCompletionRequest | ResponsesRequest,
         tools: list[tuple[str, dict[str, Any]]],
     ) -> StructuralTag | None:
-        """Allow reasoning, then require the calls, from the first token on.
+        """Allow a reasoning and a commentary message, then require the calls.
 
-        The tool is chosen in the header of a message, before the reasoning
-        parser could tell the engine to start applying a grammar.
+        The grammar starts at the first token: the tool is chosen in the header
+        of a message, before the reasoning parser could tell the engine to
+        start applying one.
         """
         if isinstance(request, ResponsesRequest):
             continues = should_continue_final_message(request.input)
@@ -136,11 +136,19 @@ class MuseGlimmerToolParser(ToolParser):
             return None
         markers = [START, MESSAGE, EOM, EOT]
         next_message = f"{EOM}{START}assistant"
-        reasoning = TagFormat(
-            begin=f" to={REASONING_RECIPIENT}{MESSAGE}",
-            content=AnyTextFormat(excludes=markers),
-            end=next_message,
-        )
+        # This is the order the model uses by itself. Without the commentary,
+        # which announces the call, it picks a poor tool: the header chooses the
+        # tool. One message each, or it can go on without making the call.
+        preamble = [
+            OptionalFormat(
+                content=TagFormat(
+                    begin=f" to={recipient}{MESSAGE}",
+                    content=AnyTextFormat(excludes=markers),
+                    end=next_message,
+                )
+            )
+            for recipient in (REASONING_RECIPIENT, "commentary")
+        ]
         calls = [
             TagFormat(
                 begin=f" to={name}{MESSAGE}<atem:function_calls>\n"
@@ -159,7 +167,7 @@ class MuseGlimmerToolParser(ToolParser):
         return StructuralTag(
             format=SequenceFormat(
                 elements=[
-                    StarFormat(content=reasoning),
+                    *preamble,
                     build_forced_calls(request, calls, separator=next_message),
                     OptionalFormat(content=ConstStringFormat(value=EOT)),
                 ]

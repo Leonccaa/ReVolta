@@ -141,7 +141,7 @@ These server environment variables bound the media in one request. Set a variabl
 - The single-response limit stops one large download; the request limits stop many smaller inputs.
 - Images are charged at their original size, before resizing, so the default 512 MiB holds about 128 original images of 1 megapixel: a request with many large photos is refused before they are resized. The default decode budget fits 16 frames of 3840 × 2160 (530,841,600 B) or several 12-megapixel images. The budget is a request total: 16 images of the same size can each have at most 8,388,608 pixels (536,870,912 B / 16 / 4 B per pixel), while a single image may have up to the 16,777,216 pixels of `VLLM_MAX_IMAGE_PIXELS`; raise `VLLM_MAX_MEDIA_REQUEST_DECODE_BYTES` if your clients send many large photos.
 - The decode budget does not promise that a long source video fits the separate 256 MiB download limit.
-- An image whose pixels are decoded only when needed (PNG, JPEG, WebP and most formats) is not decoded when it hits the multimodal processor cache, so it adds nothing to the decode budget. Formats that Pillow decodes while opening the file, such as ICO, are still decoded and charged on every request. Plain requests key an image by its encoded bytes. An image sent with an explicit UUID is keyed by that UUID: on a hit it is not decoded, and the caller guarantees that the same UUID always means the same content.
+- Image pixels are decoded only when needed: an image that hits the multimodal processor cache is not decoded and adds nothing to the decode budget. Plain requests key an image by its encoded bytes. An image sent with an explicit UUID is keyed by that UUID: on a hit it is not decoded, and the caller guarantees that the same UUID always means the same content.
 - Repeated URLs and media download cache hits are still charged to the item and encoded-byte budgets. Failed attempts keep their charges for the current request; a new request starts with a fresh budget.
 - Size errors are validation failures: the server returns HTTP 400 and the client should not retry unchanged.
 
@@ -158,6 +158,8 @@ When you need larger images or videos, raise the limits with the server-level `-
 
 ## Image decoding
 
+- PNG, JPEG, WebP, GIF, BMP, TIFF, JPEG 2000 and the other still-image formats that Pillow decodes itself are accepted. AVIF, BLP, EPS, ICNS, ICO and WMF images are refused with HTTP 400: their size cannot be checked before decoding, or decoding them runs an external program. Convert such images to PNG or JPEG.
+- The size limits are checked against the file header, before the pixels are decoded.
 - EXIF orientation is applied when encoded images are loaded.
 - Transparent images (RGBA, LA, palette transparency and PNG tRNS) are composited onto white before RGB conversion. This matches the Qwen example workflow's [`qwen_vl_utils.to_rgb`](https://github.com/QwenLM/Qwen3-VL/blob/main/qwen-vl-utils/src/qwen_vl_utils/vision_process.py); the generic Transformers RGB converter does not composite alpha. `rgba_background_color` in the image `--media-io-kwargs` selects another RGB color.
 

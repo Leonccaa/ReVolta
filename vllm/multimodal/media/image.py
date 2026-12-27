@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import struct
 from contextlib import contextmanager
 from functools import partial
 from io import BytesIO
@@ -9,11 +10,11 @@ from pathlib import Path
 import numpy as np
 import pybase64
 import torch
-from PIL import Image
+from PIL import Image, TiffImagePlugin
 
 from vllm.utils.serial_utils import tensor2base64
 
-from ..image import convert_image_mode, normalize_image
+from ..image import convert_image_mode, normalize_image, open_image
 from .base import LazyMediaWithBytes, MediaIO, MediaWithBytes
 from .budget import MediaBudget
 
@@ -33,6 +34,77 @@ def _image_load_errors():
         Image.DecompressionBombError,
     ) as e:
         raise ValueError(f"Failed to load image: {e}") from e
+
+
+def _webp_canvas_size(data: bytes) -> tuple[int, int] | None:
+    """Read the canvas size of a WebP file from its header; None for others."""
+    if data[:4] != b"RIFF" or data[8:12] != b"WEBP":
+        return None
+    chunk = data[12:16]
+    width = height = 0
+    if len(data) >= 30:
+        if chunk == b"VP8 " and data[23:26] == b"\x9d\x01\x2a":
+            width, height = (v & 0x3FFF for v in struct.unpack_from("<HH", data, 26))
+        elif chunk == b"VP8L" and data[20] == 0x2F:
+            (bits,) = struct.unpack_from("<I", data, 21)
+            width, height = (bits & 0x3FFF) + 1, ((bits >> 14) & 0x3FFF) + 1
+        elif chunk == b"VP8X":
+            width = int.from_bytes(data[24:27], "little") + 1
+            height = int.from_bytes(data[27:30], "little") + 1
+    if not width or not height:
+        raise Image.UnidentifiedImageError("Invalid WebP canvas size")
+    return width, height
+
+
+def _tiff_directory_tags(
+    data: bytes, directory: TiffImagePlugin.ImageFileDirectory_v2
+) -> set[int]:
+    endian = "<" if data[:2] == b"II" else ">"
+    bigtiff = data[2:4] in (b"+\0", b"\0+")
+    offset = directory.offset
+    count_struct = struct.Struct(endian + ("Q" if bigtiff else "H"))
+    entry_struct = struct.Struct(endian + ("H18x" if bigtiff else "H10x"))
+    if offset is None or offset + count_struct.size > len(data):
+        raise Image.UnidentifiedImageError("Invalid TIFF directory offset")
+    (count,) = count_struct.unpack_from(data, offset)
+    start = offset + count_struct.size
+    end = start + count * entry_struct.size
+    if end > len(data):
+        raise Image.UnidentifiedImageError("Incomplete TIFF directory")
+
+    # Pillow and libtiff must account for the same directory entries.
+    tags = {tag for (tag,) in entry_struct.iter_unpack(memoryview(data)[start:end])}
+    if len(tags) != count:
+        raise Image.UnidentifiedImageError("Duplicate TIFF directory tags")
+    return tags
+
+
+def _decode_size(image: Image.Image, data: bytes) -> tuple[int, int]:
+    """The raster size to charge: the image, or one TIFF tile if that is larger."""
+    size = image.size
+    if isinstance(image, TiffImagePlugin.TiffImageFile):
+        tags = image.tag_v2
+        directory_tags = _tiff_directory_tags(data, tags)
+        if not directory_tags.isdisjoint(
+            (
+                TiffImagePlugin.TILEWIDTH,
+                TiffImagePlugin.TILELENGTH,
+                TiffImagePlugin.TILEOFFSETS,
+            )
+        ):
+            width = tags.get(TiffImagePlugin.TILEWIDTH)
+            height = tags.get(TiffImagePlugin.TILELENGTH)
+            if not (
+                isinstance(width, int)
+                and isinstance(height, int)
+                and width > 0
+                and height > 0
+            ):
+                raise Image.UnidentifiedImageError("Invalid TIFF tile size")
+            # The native decoder reads a whole tile, including any edge padding.
+            if width * height > size[0] * size[1]:
+                return width, height
+    return size
 
 
 class ImageMediaIO(MediaIO[Image.Image]):
@@ -88,21 +160,26 @@ class ImageMediaIO(MediaIO[Image.Image]):
         # access of `.media`, which the multi-modal processor does only for
         # items that miss its cache.
         with _image_load_errors():
-            image = Image.open(BytesIO(data))
-        # Some formats (e.g. ICO) already load the pixels while opening.
-        if image._im is not None:
-            return MediaWithBytes(self._decode(image), data)
-        image.close()
+            # Pillow allocates the WebP canvas while opening the file.
+            if (webp_size := _webp_canvas_size(data)) is not None:
+                self.budget.check_image_size(*webp_size)
+            open_image(BytesIO(data)).close()
         return LazyMediaWithBytes(partial(self._decode_bytes, data), data)
 
     def _decode_bytes(self, data: bytes) -> Image.Image:
         with _image_load_errors():
-            image = Image.open(BytesIO(data))
+            webp_size = _webp_canvas_size(data)
+            if webp_size is not None:
+                self.budget.charge_image_size(*webp_size)
+            image = open_image(BytesIO(data))
+            if webp_size is None:
+                self.budget.charge_image_size(*_decode_size(image, data))
+            elif image.size != webp_size:
+                raise Image.UnidentifiedImageError("Inconsistent WebP canvas size")
         return self._decode(image)
 
     def _decode(self, image: Image.Image) -> Image.Image:
         with _image_load_errors():
-            self.budget.charge_image(image)
             image = normalize_image(image)
             image.load()
             return self._convert_image_mode(image)

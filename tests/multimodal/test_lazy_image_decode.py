@@ -21,7 +21,6 @@ from vllm.multimodal.cache import MultiModalProcessorOnlyCache
 from vllm.multimodal.hasher import MultiModalHasher
 from vllm.multimodal.image import convert_image_mode, normalize_image
 from vllm.multimodal.media import ImageMediaIO, MediaConnector, MediaWithBytes
-from vllm.multimodal.media.base import LazyMediaWithBytes
 from vllm.multimodal.parse import ImageProcessorItems, MultiModalDataItems
 from vllm.multimodal.processing import ProcessorInputs, TimingContext
 from vllm.multimodal.utils import fetch_image
@@ -304,25 +303,6 @@ def test_same_object_twice_is_decoded_and_charged_once(
     out = _apply(processor, [image, image])
     assert len(out["mm_placeholders"]["image"]) == 2
     assert connector.budget._used["decoded"] == size[0] * size[1] * 4
-
-
-def _ico(size=(256, 256)):
-    out = BytesIO()
-    Image.new("RGB", size, (51, 52, 53)).save(out, "ICO", sizes=[size])
-    return out.getvalue()
-
-
-def test_image_loaded_on_open_is_charged_on_hit(processor):
-    processor.cache.clear_cache()
-    data = _ico()
-    _apply(processor, [MediaConnector().fetch_image(_url(data))])
-
-    # ICO loads its pixels while opening: the hit is still charged.
-    connector = MediaConnector()
-    image = connector.fetch_image(_url(data))
-    assert not isinstance(image, LazyMediaWithBytes)
-    _apply(processor, [image])
-    assert connector.budget._used["decoded"] == 256 * 256 * 4
 
 
 def test_error_waits_for_started_decodes(processor, monkeypatch):

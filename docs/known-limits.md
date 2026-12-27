@@ -65,6 +65,8 @@ Muse Glimmer 1.5 30B is supported from 0.3.3 on four V100 32 GB GPUs (NVFP4, tex
 
 Qwen4-35B-A3B is experimental (from 0.2.2rc1); the validated configuration, its speed and its limits are in [Qwen4-35B-A3B](qwen4-35b-a3b.md). Host KV is supported for it with TP4 at DCP1 or DCP2 and runs, not optimized, with TP2; one 32 GB GPU (TP1) runs the NVFP4 checkpoint with Host KV or GPU KV ([One 32 GB card](qwen4-35b-a3b.md#one-32-gb-card-tp1)); the tested configurations are in [its Host KV section](qwen4-35b-a3b.md#host-kv).
 
+[Mistral 5 Nano 95B-A7B Preview](mistral5-nano.md) is experimental from 0.3.4 on four V100 32 GB GPUs. The release image includes the optional SM70 kernels. A cancelled long prefill can keep its KV pages and occupy the prefill lane after the client disconnects. See [#803](https://github.com/Leonccaa/ReVolta/issues/803).
+
 ## Known limits
 
 ### Output reproducibility

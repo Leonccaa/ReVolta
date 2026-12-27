@@ -133,9 +133,16 @@ extend-exclude = ["flash_qla/*", "tests/models/fixtures/*", "tests/prompts/*", "
     "tests/entrypoints/speech_to_text/transcription/test_transcription_validation.py",
     "tests/v1/engine/test_fast_incdec_prefix_err.py", ".git/*", "csrc/cpu/sgl-kernels/*",
     "rust/src/chat/src/renderer/deepseek_v32/fixtures/*",
-    "rust/src/tool-parser/src/gemma4.rs", "rust/src/text/src/output/decoded.rs",
-    "rust/src/tokenizer/src/incremental.rs", "rust/src/reasoning-parser/src/tests.rs"]
+    "rust/src/text/src/output/decoded.rs",
+    "rust/src/tokenizer/src/incremental.rs"]
 ignore-hidden = false
+
+# Truncated output chunks used in Rust parser and streaming tests.
+[tool.typos.type.rust]
+extend-ignore-re = ['(?i)(?:hel_until_length|["}]hel"|[</]thi"|ond\{ELEMENT_END_START\}|:(?:tru|fals)")']
+
+[tool.typos.type.json]
+extend-ignore-re = ['"text": "hel"']
 
 [tool.typos.default]
 extend-ignore-identifiers-re = [".*[Uu][Ee][0-9][Mm][0-9].*"]

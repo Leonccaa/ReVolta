@@ -16,6 +16,8 @@ def adapt_config_dict(
     defaults: dict[str, Any],
 ) -> PretrainedConfig:
     config_dict = _remap_general_mistral_args(config_dict)
+    if config_dict.get("gdp") and config_dict.get("hybrid_layer_pattern"):
+        return _mistral5_nano_config(config_dict)
     config_dict = _remap_mistral_sliding_window(config_dict)
 
     if bool(config_dict.get("quantization")):
@@ -326,3 +328,38 @@ def _remap_mistral_mla_args(config: dict) -> dict:
         }
         config["moe"] = moe
     return config
+
+
+def _mistral5_nano_config(config: dict) -> PretrainedConfig:
+    """Read the native Nano preview checkpoint, before the Large 3 MoE path."""
+    pattern = config["hybrid_layer_pattern"]
+    moe = config["moe"]
+    if not (
+        config["hidden_size"] == 3072
+        and config["num_key_value_heads"] == 1
+        and config["nope"] == "nope"
+        and config["gdp"]["n_qk_heads"] == config["gdp"]["n_v_heads"]
+        and moe["router_bias_space"] == "score"
+        and moe["experts_fake_quant"] == "mxfp4"
+        and config.get("converted", {}).get("PackMxfp4RoutedExperts")
+    ):
+        raise ValueError("Expected Mistral 5 Nano Preview with packed MXFP4 experts")
+    # A mixer and any subsequent FFN form one block. Dense FFNs have
+    # their own checkpoint slot, shortcut MoEs share the mixer's slot.
+    mixers = {"M": "linear_attention", "*": "full_attention"}
+    config["layer_types"] = [mixers[c] for c in pattern if c in mixers]
+    config["num_hidden_layers"] = len(config["layer_types"])
+    config["model_type"] = "mistral5_nano"
+    config["architectures"] = ["Mistral5NanoForCausalLM"]
+    config["dtype"] = "float16"
+    # The dense tensors are BF16. Only routed experts need unpacking.
+    config.pop("quantization", None)
+    if config.get("vision_encoder"):
+        config = _remap_mistral_vision_args(config)
+        config.update(
+            model_type="mistral5_nano",
+            architectures=["Mistral5NanoForConditionalGeneration"],
+            image_token_index=config["vision_config"].image_token_id,
+            dtype="float16",
+        )
+    return PretrainedConfig.from_dict(config)

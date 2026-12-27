@@ -1165,3 +1165,87 @@ def test_requests_short_of_room_wait_without_pins(monkeypatch):
     assert list(job.ec_metadata.saves) == ["a2"]
     assert host._request_pins["A"] == {"a1"}
     assert not admit(b) and not host._request_pins.get("B")
+
+
+def _segmented_lane_scheduler(depth, pages):
+    """Nano Host KV has separate history and state pools without a hot pool."""
+    import torch
+
+    from vllm.v1.core.sched.async_scheduler import AsyncScheduler
+    from vllm.v1.kv_cache_interface import (
+        FullAttentionSpec,
+        KVBlockSegments,
+        KVCacheConfig,
+        KVCacheGroupSpec,
+        MambaSpec,
+    )
+
+    config = create_scheduler(
+        block_size=352,
+        max_model_len=8192,
+        max_num_seqs=8,
+        num_speculative_tokens=depth,
+    ).vllm_config
+    config.model_config.max_model_len = 8192
+    config.speculative_config.method = "mtp"
+    config.scheduler_config.async_scheduling = True
+    config.cache_config.mamba_cache_mode = "none"
+    config.cache_config.num_gpu_blocks = pages + 1
+    config.prefill_lane_config = PrefillLaneConfig(
+        enabled=True, min_prompt_tokens=1024, max_jobs=8
+    )
+    config.prefill_lane_config.resolve({})
+    history = FullAttentionSpec(
+        block_size=352, num_kv_heads=1, head_size=68, dtype=torch.int8
+    )
+    state = MambaSpec(
+        block_size=8192,
+        shapes=((1,),),
+        dtypes=(torch.float32,),
+        num_speculative_blocks=depth,
+    )
+    cache = KVCacheConfig(
+        num_blocks=pages + 1,
+        kv_cache_groups=[
+            KVCacheGroupSpec(["attn"], history),
+            KVCacheGroupSpec(["gdp"], state),
+        ],
+        kv_cache_tensors=[],
+        block_segments=KVBlockSegments(
+            names=("state", "history"),
+            num_blocks=(1 + 8 * (depth + 1), pages + 1),
+            group_segments=(1, 0),
+            primary=1,
+        ),
+    )
+    return AsyncScheduler(config, cache, SimpleNamespace(), block_size=352)
+
+
+@pytest.mark.parametrize("depth", [1, 3])
+@pytest.mark.parametrize(
+    "requests,length,pages,admitted",
+    [(1, 8186, 24, 1), (8, 8186, 192, 8), (4, 2112, 24, 3)],
+)
+def test_segmented_lane_reserves_only_missing_pages(
+    depth, requests, length, pages, admitted
+):
+    """At 8186 the next step fits in the last page. At 2112 it needs another."""
+    scheduler = _segmented_lane_scheduler(depth, pages)
+    for i in range(requests):
+        scheduler.add_request(_long(str(i), length))
+    assert len(scheduler.schedule().lane_jobs) == admitted
+
+
+@pytest.mark.parametrize("depth", [1, 3])
+@pytest.mark.parametrize("outputs,admitted", [(1, 2), (2, 1)])
+def test_segmented_lane_counts_only_executable_steps(depth, outputs, admitted):
+    # The longer prompt plus lookahead fills exactly 12 pages. A speculative
+    # step needs page 13, but cannot run when prefill samples the only token.
+    for lengths in ((4224 - depth, 4200), (4200, 4224 - depth)):
+        scheduler = _segmented_lane_scheduler(depth, 24)
+        for i, length in enumerate(lengths):
+            (req,) = create_requests(
+                1, num_tokens=length, max_tokens=outputs, req_ids=[str(i)]
+            )
+            scheduler.add_request(req)
+        assert len(scheduler.schedule().lane_jobs) == admitted

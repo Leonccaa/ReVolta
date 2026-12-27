@@ -720,17 +720,26 @@ def resolve_kv_cache_block_sizes(
 def get_request_block_hasher(
     block_size: int,
     caching_hash_fn: Callable[[Any], bytes],
+    *,
+    include_next_token: bool = False,
 ) -> Callable[[Request], list[BlockHash]]:
+    """Hash newly complete blocks, including the successor for shifted draft KV.
+
+    The last draft row also embeds the next token (possibly an image row).
+    Hash one extra token in the first block. Each subsequent block inherits
+    that offset through the parent key, keeping the same block stride.
     """
-    Returns a function which computes the list of un-computed block hashes
-    of a request."""
+    offset = int(include_next_token)
 
     def request_block_hasher(request: Request) -> list[BlockHash]:
         start_token_idx = len(request.block_hashes) * block_size
+        end_token_idx = start_token_idx + block_size + offset
         num_tokens = request.num_tokens
 
-        if start_token_idx + block_size > num_tokens:
+        if end_token_idx > num_tokens:
             return []
+        if start_token_idx:
+            start_token_idx += offset
 
         curr_mm_idx = 0
         mm_features = request.mm_features
@@ -753,12 +762,7 @@ def get_request_block_hasher(
             request.block_hashes[-1] if request.block_hashes else None
         )
         new_block_hashes: list[BlockHash] = []
-        while True:
-            end_token_idx = start_token_idx + block_size
-            if end_token_idx > num_tokens:
-                # We only hash full blocks
-                break
-
+        while end_token_idx <= num_tokens:
             # MM and LoRA requests need extra keys for block-hash computation.
             extra_keys, curr_mm_idx = generate_block_hash_extra_keys(
                 request, start_token_idx, end_token_idx, curr_mm_idx
@@ -771,12 +775,13 @@ def get_request_block_hasher(
             )
 
             new_block_hashes.append(block_hash)
-            start_token_idx += block_size
+            start_token_idx = end_token_idx
+            end_token_idx += block_size
             prev_block_hash_value = block_hash
 
         return new_block_hashes
 
-    if envs.REVOLTA_RESEARCH_PREFIX_HASH_RUST:
+    if not include_next_token and envs.REVOLTA_RESEARCH_PREFIX_HASH_RUST:
         native = _get_native_request_block_hasher(
             block_size, caching_hash_fn, request_block_hasher
         )
@@ -3508,6 +3513,10 @@ def long_context_fixed_kv_grouped_plan_bytes(
         or settings.prefill_gather != "union"
     ):
         return 0
+    from vllm.v1.core.mistral5_kv import nano_host_kv
+
+    if nano_host_kv(vllm_config):
+        return 0
     geometry = get_long_context_geometry(
         vllm_config, get_kv_cache_groups(vllm_config, kv_cache_spec)
     )
@@ -4127,6 +4136,11 @@ def get_kv_cache_configs(
     Returns:
         The generated KVCacheConfigs for each worker.
     """
+
+    from vllm.v1.core.mistral5_kv import nano_host_kv, plan_nano_kv
+
+    if nano_host_kv(vllm_config):
+        return plan_nano_kv(vllm_config, kv_cache_specs, available_memory)
 
     # Merge the KV cache specs of all workers. Different PP stages may have
     # different layer names, and different TP ranks of the same PP stage should

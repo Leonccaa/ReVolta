@@ -64,6 +64,7 @@ MTPModelTypes = Literal[
     "deepseek_mtp",
     "mimo_mtp",
     "mimo_v2_mtp",
+    "mistral5_nano_mtp",
     "glm4_moe_mtp",
     "glm4_moe_lite_mtp",
     "glm_ocr_mtp",
@@ -916,6 +917,20 @@ class SpeculativeConfig:
     @staticmethod
     def hf_config_override(hf_config: PretrainedConfig) -> PretrainedConfig:
         initial_architecture = hf_config.architectures[0]
+        if hf_config.model_type == "mistral5_nano":
+            text = get_hf_text_config(hf_config)
+            mtp = text.mtp
+            text.update(
+                {
+                    "model_type": "mistral5_nano_mtp",
+                    "architectures": ["Mistral5NanoMTP"],
+                    "num_hidden_layers": mtp["n_layers"],
+                    "layer_types": ["full_attention"] * mtp["n_layers"],
+                    "n_predict": mtp["depth"],
+                    "dsa": mtp["dsa"],
+                }
+            )
+            return text
         if hf_config.model_type in (
             "deepseek_v3",
             "deepseek_v32",
@@ -1408,6 +1423,13 @@ class SpeculativeConfig:
                     hf_overrides=SpeculativeConfig.hf_config_override,
                     config_format=self.target_model_config.config_format,
                 )
+
+                if self.draft_model_config.hf_config.model_type == "mistral5_nano_mtp":
+                    # The predictor reuses the target encoder. In particular,
+                    # language-only targets have no image embeddings to gather.
+                    self.draft_model_config.multimodal_config = (
+                        self.target_model_config.multimodal_config
+                    )
 
                 # Automatically detect the method
                 if (

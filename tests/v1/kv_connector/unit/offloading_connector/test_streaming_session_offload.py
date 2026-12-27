@@ -107,6 +107,7 @@ def test_snapshot_keys_follow_rewritten_history(factor, kv):
     core = SimpleNamespace(
         num_waiting_for_streaming_input=1,
         log_stats=False,
+        use_eagle=False,
         kv_cache_manager=SimpleNamespace(hash_block_size=hash_block),
     )
     update = StreamingUpdate(

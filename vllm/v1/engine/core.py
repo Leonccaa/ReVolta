@@ -345,7 +345,12 @@ class EngineCore:
             )
 
             self.request_block_hasher = get_request_block_hasher(
-                hash_block_size, caching_hash_fn
+                hash_block_size,
+                caching_hash_fn,
+                include_next_token=(
+                    vllm_config.speculative_config is not None
+                    and vllm_config.model_config.hf_config.model_type == "mistral5_nano"
+                ),
             )
 
         self.step_fn = (

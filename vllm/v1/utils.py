@@ -374,8 +374,10 @@ def rust_frontend_args(args: argparse.Namespace) -> str:
     """Serialize the resolved serve arguments once for dry-run and launch."""
     from vllm.entrypoints.utils import jsonify_non_default_args
 
-    if args.enable_lora:
-        raise ValueError("Rust forward probes do not support --enable-lora")
+    if args.enable_lora or args.lora_modules:
+        raise ValueError(
+            "Rust forward probes do not support --enable-lora or --lora-modules"
+        )
     # The Rust dry-run ignores unknown Python-only renderer options.
     if args.sanitize_control_tokens:
         raise ValueError("Rust frontend does not support --sanitize-control-tokens")

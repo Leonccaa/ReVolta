@@ -117,10 +117,9 @@ def test_rust_serve_defaults(monkeypatch):
     assert payload["default_chat_template_kwargs"] == {"enable_thinking": False}
     args.default_chat_template_kwargs = {}
     assert json.loads(rust_frontend_args(args))["default_chat_template_kwargs"] == {}
-    args.enable_lora = True
-    with pytest.raises(ValueError, match="--enable-lora"):
-        rust_frontend_args(args)
-    args.enable_lora = False
+    for option in (["--enable-lora"], ["--lora-modules", "adapter=unused"]):
+        with pytest.raises(ValueError, match=option[0]):
+            rust_frontend_args(parser.parse_args(["example", *option]))
     args.sanitize_control_tokens = True
     with pytest.raises(ValueError, match="--sanitize-control-tokens"):
         rust_frontend_args(args)

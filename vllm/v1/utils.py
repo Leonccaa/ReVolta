@@ -384,17 +384,26 @@ def rust_frontend_args(args: argparse.Namespace) -> str:
     payload["default_chat_template_kwargs"] = args.default_chat_template_kwargs
     payload["engine_ready_timeout_secs"] = envs.VLLM_ENGINE_READY_TIMEOUT_S
     payload["http_timeout_keep_alive"] = envs.VLLM_HTTP_TIMEOUT_KEEP_ALIVE
+    # In managed mode serde bypasses clap's environment parsing.
+    payload["skip_model_name_validation"] = envs.VLLM_SKIP_MODEL_NAME_VALIDATION
+    payload["max_n_sequences"] = envs.VLLM_MAX_N_SEQUENCES
     return json.dumps(payload, sort_keys=True)
 
 
 def check_rust_frontend(binary_path: str, args_json: str) -> None:
     """Reject unsupported options before spawning the engine processes."""
-    result = subprocess.run(
-        [binary_path, "frontend", "--dry-run", "--args-json", args_json],
-        capture_output=True,
-        text=True,
-        timeout=30,
-    )
+    try:
+        result = subprocess.run(
+            [binary_path, "frontend", "--dry-run", "--args-json", args_json],
+            capture_output=True,
+            text=True,
+            timeout=120,  # Match upstream's budget for a cold tokenizer cache.
+        )
+    except subprocess.TimeoutExpired as exc:
+        # The original command includes all serve arguments, including API keys.
+        raise RuntimeError(
+            f"Rust frontend dry-run timed out after {exc.timeout} seconds"
+        ) from None
     if result.returncode:
         raise RuntimeError(f"Rust frontend dry-run failed: {result.stderr.strip()}")
     verdict = json.loads(result.stdout)
@@ -610,6 +619,9 @@ def wait_for_completion_or_failure(
                         f"Process {proc.name} (PID: {proc.pid}) "
                         f"died with exit code {proc.exitcode}"
                     )
+                if isinstance(proc, _SubprocessWrapper):
+                    # The sole Rust frontend exited. Let the launcher stop the engine.
+                    return
     except KeyboardInterrupt:
         logger.info("Received KeyboardInterrupt, shutting down API servers...")
     except Exception as e:

@@ -2,12 +2,13 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 import json
+import subprocess
 
 import msgspec
 import numpy as np
 import pytest
 
-from vllm import SamplingParams
+from vllm import SamplingParams, envs
 from vllm.entrypoints.openai.cli_args import make_arg_parser
 from vllm.utils.argparse_utils import FlexibleArgumentParser
 from vllm.v1.engine import (
@@ -21,7 +22,7 @@ from vllm.v1.engine.output_processor import OutputProcessor
 from vllm.v1.outputs import LogprobsLists
 from vllm.v1.request import Request
 from vllm.v1.serial_utils import MsgpackDecoder, MsgpackEncoder
-from vllm.v1.utils import rust_frontend_args
+from vllm.v1.utils import check_rust_frontend, rust_frontend_args
 
 
 def _request(ids: list[int]) -> EngineCoreRequest:
@@ -97,14 +98,28 @@ def test_batch_slots_and_chunk_offset():
     assert [list(row) for row in choice.logprobs] == [[10], [11]]
 
 
-def test_rust_serve_defaults():
+def test_rust_serve_defaults(monkeypatch):
+    monkeypatch.setattr(envs, "VLLM_SKIP_MODEL_NAME_VALIDATION", True)
+    monkeypatch.setattr(envs, "VLLM_MAX_N_SEQUENCES", 1)
     parser = make_arg_parser(FlexibleArgumentParser())
     args = parser.parse_args(["example"])
     payload = json.loads(rust_frontend_args(args))
     assert payload["model_tag"] == "example"
+    assert payload["skip_model_name_validation"] is True
+    assert payload["max_n_sequences"] == 1
     assert payload["default_chat_template_kwargs"] == {"enable_thinking": False}
     args.default_chat_template_kwargs = {}
     assert json.loads(rust_frontend_args(args))["default_chat_template_kwargs"] == {}
     args.sanitize_control_tokens = True
     with pytest.raises(ValueError, match="--sanitize-control-tokens"):
         rust_frontend_args(args)
+
+
+def test_rust_dry_run_timeout(monkeypatch):
+    def timeout(cmd, **kwargs):
+        raise subprocess.TimeoutExpired(cmd, kwargs["timeout"])
+
+    monkeypatch.setattr(subprocess, "run", timeout)
+    with pytest.raises(RuntimeError, match="dry-run timed out after 120") as exc:
+        check_rust_frontend("vllm-rs", "private-serve-args")
+    assert "private-serve-args" not in str(exc.value)

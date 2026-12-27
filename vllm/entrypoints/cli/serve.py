@@ -308,7 +308,11 @@ def run_multi_api_server(args: argparse.Namespace):
 
     is_ray_dp = parallel_config.data_parallel_backend == "ray"
     if rust_frontend_path:
-        if parallel_config.data_parallel_size != 1 or is_ray_dp:
+        if (
+            parallel_config.data_parallel_size != 1
+            or parallel_config.data_parallel_size_local != 1
+            or is_ray_dp
+        ):
             raise ValueError("Rust frontend requires a single local engine (DP1)")
         if (
             vllm_config.model_config.is_multimodal_model

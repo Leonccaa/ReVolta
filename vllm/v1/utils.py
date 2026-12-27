@@ -4,6 +4,8 @@ import argparse
 import contextlib
 import json
 import multiprocessing
+import socket
+import subprocess
 import threading
 import time
 import weakref
@@ -43,7 +45,11 @@ if TYPE_CHECKING:
     import numpy as np
 
     from vllm.v1.engine.coordinator import DPCoordinator
-    from vllm.v1.engine.utils import CoreEngineActorManager, CoreEngineProcManager
+    from vllm.v1.engine.utils import (
+        CoreEngineActorManager,
+        CoreEngineProcManager,
+        EngineZmqAddresses,
+    )
 
 logger = init_logger(__name__)
 
@@ -364,54 +370,70 @@ class APIServerProcessManager:
             shutdown(self.processes, timeout=timeout)
 
 
-class RustFrontendProcessManager:
-    """Manages a single Rust frontend subprocess.
+def rust_frontend_args(args: argparse.Namespace) -> str:
+    """Serialize the resolved serve arguments once for dry-run and launch."""
+    from vllm.entrypoints.utils import jsonify_non_default_args
 
-    Launches the Rust vllm-rs binary in 'frontend' mode, passing the
-    listening socket fd and ZMQ transport addresses. Provides the same
-    interface as APIServerProcessManager for process monitoring.
-    """
+    payload = jsonify_non_default_args(args, exclude={"api_server_count"})
+    payload["model_tag"] = args.model_tag or args.model
+    # ReVolta defaults to thinking off. Omitting this value changes Qwen prompts.
+    payload["default_chat_template_kwargs"] = args.default_chat_template_kwargs
+    payload["engine_ready_timeout_secs"] = envs.VLLM_ENGINE_READY_TIMEOUT_S
+    payload["http_timeout_keep_alive"] = envs.VLLM_HTTP_TIMEOUT_KEEP_ALIVE
+    return json.dumps(payload, sort_keys=True)
+
+
+def check_rust_frontend(binary_path: str, args_json: str) -> None:
+    """Reject unsupported options before spawning the engine processes."""
+    result = subprocess.run(
+        [binary_path, "frontend", "--dry-run", "--args-json", args_json],
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    if result.returncode:
+        raise RuntimeError(f"Rust frontend dry-run failed: {result.stderr.strip()}")
+    verdict = json.loads(result.stdout)
+    if not verdict["supported"]:
+        raise ValueError(
+            f"Rust frontend does not support this configuration: {verdict['reason']}"
+        )
+
+
+class RustFrontendProcessManager:
+    """Launch the Rust frontend with the HTTP and both local ZMQ listeners."""
 
     def __init__(
         self,
         binary_path: str,
-        sock: Any,
-        args: argparse.Namespace,
-        input_address: str,
-        output_address: str,
-        engine_count: int,
-        stats_update_address: str | None = None,
+        sock: socket.socket,
+        args_json: str,
+        addresses: "EngineZmqAddresses",
     ):
-        import os
-        import subprocess
-
-        fd = sock.fileno()
-        os.set_inheritable(fd, True)
-
-        cmd = [
-            binary_path,
-            "frontend",
-            "--listen-fd",
-            str(fd),
-            "--input-address",
-            input_address,
-            "--output-address",
-            output_address,
-            "--engine-count",
-            str(engine_count),
-        ]
-        if stats_update_address is not None:
-            cmd.extend(["--coordinator-address", stats_update_address])
-        from vllm.entrypoints.utils import jsonify_non_default_args
-
-        args_json = json.dumps(
-            jsonify_non_default_args(args, exclude={"api_server_count"}),
-            sort_keys=True,
-        )
-        cmd.extend(["--args-json", args_json])
-
-        logger.info("Launching Rust frontend: %s", " ".join(cmd))
-        self._proc = subprocess.Popen(cmd, pass_fds=(fd,))
+        # Pass bound descriptors rather than reserving and reopening ports.
+        # On context exit launch_core_engines sends these endpoints to EngineCore.
+        with (
+            sock,
+            socket.create_server(("127.0.0.1", 0)) as inputs,
+            socket.create_server(("127.0.0.1", 0)) as outputs,
+        ):
+            addresses.inputs[0] = get_tcp_uri(*inputs.getsockname())
+            addresses.outputs[0] = get_tcp_uri(*outputs.getsockname())
+            fds = (sock.fileno(), inputs.fileno(), outputs.fileno())
+            cmd = [
+                binary_path,
+                "frontend",
+                "--listen-fd",
+                str(fds[0]),
+                "--input-listener-fd",
+                str(fds[1]),
+                "--output-listener-fd",
+                str(fds[2]),
+                "--args-json",
+                args_json,
+            ]
+            logger.info("Launching Rust frontend: %s", binary_path)
+            self._proc = subprocess.Popen(cmd, pass_fds=fds)
 
         # Create a process wrapper with a sentinel fd for monitoring
         self.processes: list[_SubprocessWrapper] = [

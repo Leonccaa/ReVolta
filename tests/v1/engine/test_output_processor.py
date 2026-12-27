@@ -101,7 +101,9 @@ def test_incremental_detokenization(
             break
 
         # Step the Detokenizer.
-        processed_outputs = output_processor.process_outputs(outputs)
+        processed_outputs = output_processor.process_outputs(
+            outputs, packed_logprobs=engine_core.packed_logprobs
+        )
         request_outputs = processed_outputs.request_outputs
         requests_to_abort = processed_outputs.reqs_to_abort
         assert len(requests_to_abort) == 0
@@ -532,7 +534,9 @@ def test_logprobs_processor(
             break
 
         # Step the logprobs processor.
-        processed_outputs = output_processor.process_outputs(outputs)
+        processed_outputs = output_processor.process_outputs(
+            outputs, packed_logprobs=engine_core.packed_logprobs
+        )
         request_outputs = processed_outputs.request_outputs
         requests_to_abort = processed_outputs.reqs_to_abort
         assert len(requests_to_abort) == 0
@@ -715,7 +719,9 @@ def test_stop_token(
             break
 
         # Step the Detokenizer.
-        processed_outputs = output_processor.process_outputs(outputs)
+        processed_outputs = output_processor.process_outputs(
+            outputs, packed_logprobs=engine_core.packed_logprobs
+        )
         request_outputs = processed_outputs.request_outputs
         assert len(request_outputs) == 1
         # Stop token does not rely on abort
@@ -822,7 +828,9 @@ def test_stop_string(
             break
 
         # Step the Detokenizer.
-        processed_outputs = output_processor.process_outputs(outputs)
+        processed_outputs = output_processor.process_outputs(
+            outputs, packed_logprobs=engine_core.packed_logprobs
+        )
         request_outputs = processed_outputs.request_outputs
         requests_to_abort = processed_outputs.reqs_to_abort
         for request_output in request_outputs:

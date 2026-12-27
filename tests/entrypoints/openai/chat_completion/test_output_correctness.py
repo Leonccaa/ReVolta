@@ -371,23 +371,25 @@ def _engine_outputs(request, tokenizer, prompt, completions):
     outputs = []
     step = 0
     while processor.has_unfinished_requests():
-        processor.process_outputs(
-            [
-                EngineCoreOutput(
-                    request_id=request_id,
-                    new_token_ids=[ids[step]],
-                    new_logprobs=None
-                    if params.logprobs is None
-                    else LogprobsLists(
-                        np.array([[ids[step]]]), np.array([[-0.5]]), np.array([1])
-                    ),
-                    # The last token hits max_tokens unless a stop string matched.
-                    finish_reason=FinishReason.LENGTH if step == len(ids) - 1 else None,
-                )
-                for request_id, ids in sampled.items()
-                if request_id in processor.request_states
-            ]
-        )
+        batch = [
+            EngineCoreOutput(
+                request_id=request_id,
+                new_token_ids=[ids[step]],
+                finish_reason=FinishReason.LENGTH if step == len(ids) - 1 else None,
+            )
+            for request_id, ids in sampled.items()
+            if request_id in processor.request_states
+        ]
+        packed = None
+        if params.logprobs is not None:
+            n = len(batch)
+            packed = LogprobsLists(
+                np.array([o.new_token_ids for o in batch]),
+                np.full((n, 1), -0.5),
+                np.ones(n, dtype=int),
+                list(range(n)),
+            )
+        processor.process_outputs(batch, packed_logprobs=packed)
         outputs.append(queue.get_nowait())
         step += 1
     return outputs

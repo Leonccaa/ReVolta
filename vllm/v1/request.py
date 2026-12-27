@@ -8,6 +8,7 @@ from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
+import numpy as np
 import torch
 
 from vllm.multimodal.inputs import MultiModalFeatureSpec
@@ -225,10 +226,12 @@ class Request:
         request: EngineCoreRequest,
         block_hasher: Callable[["Request"], list["BlockHash"]] | None,
     ) -> "Request":
+        # Detach the mutable prompt from the received ZMQ frame once.
+        ids = request.prompt_token_ids
         return cls(
             request_id=request.request_id,
             client_index=request.client_index,
-            prompt_token_ids=request.prompt_token_ids,
+            prompt_token_ids=ids.tolist() if isinstance(ids, np.ndarray) else ids,
             prompt_embeds=request.prompt_embeds,
             prompt_is_token_ids=request.prompt_is_token_ids,
             mm_features=request.mm_features,

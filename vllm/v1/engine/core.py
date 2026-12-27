@@ -2246,7 +2246,22 @@ class EngineCoreProc(EngineCore):
 
             # Register sockets with poller.
             poller = zmq.Poller()
+            parallel = self.vllm_config.parallel_config
+            scheduler = self.vllm_config.scheduler_config
+            lora = self.vllm_config.lora_config
             ready_response = EngineCoreReadyResponse(
+                block_size=self.vllm_config.cache_config.block_size,
+                world_size=parallel.world_size,
+                data_parallel_size=parallel.data_parallel_size,
+                tensor_parallel_size=parallel.tensor_parallel_size,
+                pipeline_parallel_size=parallel.pipeline_parallel_size,
+                decode_context_parallel_size=parallel.decode_context_parallel_size,
+                data_parallel_rank=self.engine_index,
+                max_num_seqs=scheduler.max_num_seqs,
+                max_num_batched_tokens=scheduler.max_num_batched_tokens,
+                instance_id=self.vllm_config.instance_id,
+                supports_lora=lora is not None,
+                max_loras=lora.max_loras if lora is not None else 0,
                 max_model_len=self.vllm_config.model_config.max_model_len,
                 num_gpu_blocks=self.vllm_config.cache_config.num_gpu_blocks or 0,
                 dp_stats_address=self.frontend_stats_publish_address,

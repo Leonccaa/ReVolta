@@ -27,6 +27,8 @@ from vllm.v1.metrics.prometheus import setup_multiprocess_prometheus
 from vllm.v1.utils import (
     APIServerProcessManager,
     RustFrontendProcessManager,
+    check_rust_frontend,
+    rust_frontend_args,
     wait_for_completion_or_failure,
 )
 
@@ -121,11 +123,7 @@ class ServeSubcommand(CLISubcommand):
                         args.api_server_count,
                     )
         elif envs.VLLM_RUST_FRONTEND_PATH and args.api_server_count > 1:
-            logger.warning(
-                "Ignoring --api-server-count=%d when using rust front-end process",
-                args.api_server_count,
-            )
-            args.api_server_count = 1
+            raise ValueError("Rust frontend requires --api-server-count 1")
 
         # Elastic EP currently only supports running with at most one API server.
         if getattr(args, "enable_elastic_ep", False) and args.api_server_count > 1:
@@ -308,16 +306,22 @@ def run_multi_api_server(args: argparse.Namespace):
 
     from vllm.v1.engine.utils import get_engine_zmq_addresses
 
-    # Defer port allocation to the child's bind() to avoid TOCTOU, except
-    # for Rust front-end and Ray DP, which can't see the post-bind rebind
-    # (CLI-arg subprocess / pickled-into-actor snapshot respectively) and
-    # so pre-allocate driver-side -- reintroducing the original race only
-    # there.
     is_ray_dp = parallel_config.data_parallel_backend == "ray"
+    if rust_frontend_path:
+        if parallel_config.data_parallel_size != 1 or is_ray_dp:
+            raise ValueError("Rust frontend requires a single local engine (DP1)")
+        if (
+            vllm_config.model_config.is_multimodal_model
+            and not args.language_model_only
+        ):
+            raise ValueError(
+                "Rust frontend requires --language-model-only for multimodal models"
+            )
+        args_json = rust_frontend_args(args)
+        check_rust_frontend(rust_frontend_path, args_json)
+
     addresses = get_engine_zmq_addresses(
-        vllm_config,
-        num_api_servers,
-        defer_api_server_ports=not (rust_frontend_path or is_ray_dp),
+        vllm_config, num_api_servers, defer_api_server_ports=not is_ray_dp
     )
 
     with launch_core_engines(
@@ -332,11 +336,8 @@ def run_multi_api_server(args: argparse.Namespace):
             api_server_manager = RustFrontendProcessManager(
                 binary_path=rust_frontend_path,
                 sock=sock,
-                args=args,
-                input_address=addresses.inputs[0],
-                output_address=addresses.outputs[0],
-                engine_count=parallel_config.data_parallel_size,
-                stats_update_address=stats_update_address,
+                args_json=args_json,
+                addresses=addresses,
             )
         else:
             # Start API server(s).

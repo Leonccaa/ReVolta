@@ -37,6 +37,7 @@ from vllm.v1.metrics.stats import (
     RequestStateStats,
     SchedulerStats,
 )
+from vllm.v1.outputs import LogprobsLists
 
 # shared empty CPU tensor used as a placeholder pooling output
 EMPTY_CPU_TENSOR = torch.empty(0, device="cpu")
@@ -591,6 +592,9 @@ class OutputProcessor:
         engine_core_outputs: list[EngineCoreOutput],
         engine_core_timestamp: float | None = None,
         iteration_stats: IterationStats | None = None,
+        *,
+        packed_logprobs: LogprobsLists | None = None,
+        output_offset: int = 0,
     ) -> OutputProcessorOutput:
         """
         Process the EngineCoreOutputs:
@@ -616,7 +620,9 @@ class OutputProcessor:
 
         request_outputs: list[RequestOutput | PoolingRequestOutput] = []
         reqs_to_abort: list[str] = []
-        for engine_core_output in engine_core_outputs:
+        for output_index, engine_core_output in enumerate(
+            engine_core_outputs, output_offset
+        ):
             req_id = engine_core_output.request_id
             req_state = self.request_states.get(req_id)
             if req_state is None:
@@ -663,7 +669,9 @@ class OutputProcessor:
 
                 # 3) Compute sample and prompt logprobs for request,
                 # if required.
-                req_state.logprobs_processor.update_from_output(engine_core_output)
+                req_state.logprobs_processor.update_from_output(
+                    engine_core_output, packed_logprobs, output_index
+                )
 
             # 4) Create and handle RequestOutput objects.
             if request_output := req_state.make_request_output(
@@ -721,8 +729,6 @@ class OutputProcessor:
         if num_kept >= len(output.new_token_ids):
             return
         del output.new_token_ids[num_kept:]
-        if output.new_logprobs is not None:
-            output.new_logprobs = output.new_logprobs.slice_request(0, num_kept)
         if output.routed_experts is not None:
             req_state.routed_experts_chunks[-1] = output.routed_experts[:num_kept]
 

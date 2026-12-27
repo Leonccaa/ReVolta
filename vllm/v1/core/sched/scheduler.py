@@ -2947,6 +2947,7 @@ class Scheduler(SchedulerInterface):
             perf_stats = self.perf_metrics.get_step_perf_stats_per_gpu(scheduler_output)
 
         outputs: dict[int, list[EngineCoreOutput]] = defaultdict(list)
+        logprob_rows: dict[int, list[tuple[int, int, int]]] = defaultdict(list)
         spec_decoding_stats: SpecDecodingStats | None = None
         kv_connector_stats = self._collect_kv_connector_stats(kv_connector_output)
 
@@ -3055,7 +3056,6 @@ class Scheduler(SchedulerInterface):
                 self._free_encoder_inputs(request)
 
             stopped = False
-            new_logprobs = None
             new_token_ids = generated_token_ids
             pooler_output = pooler_outputs[req_index] if pooler_outputs else None
             kv_transfer_params = None
@@ -3167,6 +3167,15 @@ class Scheduler(SchedulerInterface):
                         # Normal decode / re-prefill: token(s) at the END.
                         routed_experts = routing_data[end - len(new_token_ids) : end]
 
+            # Streaming resumption can change sampling params on stop.
+            num_logprob_positions = None
+            if (
+                logprobs is not None
+                and request.sampling_params is not None
+                and request.sampling_params.num_logprobs is not None
+            ):
+                num_logprob_positions = len(new_token_ids)
+
             finish_reason = None
             if stopped:
                 # Capture finish_reason BEFORE _handle_stopped_request, which may
@@ -3205,14 +3214,6 @@ class Scheduler(SchedulerInterface):
                     self._adaptive_mtp_cap,
                 )
 
-            # Extract sample logprobs if needed.
-            if (
-                request.sampling_params is not None
-                and request.sampling_params.num_logprobs is not None
-                and logprobs
-            ):
-                new_logprobs = logprobs.slice_request(req_index, len(new_token_ids))
-
             if num_nans_in_logits is not None and req_id in num_nans_in_logits:
                 request.num_nans_in_logits = num_nans_in_logits[req_id]
 
@@ -3225,13 +3226,16 @@ class Scheduler(SchedulerInterface):
                 or ec_transfer_params
                 or stopped
             ):
-                # Add EngineCoreOutput for this Request.
-                outputs[request.client_index].append(
+                client_outputs = outputs[request.client_index]
+                if num_logprob_positions is not None:
+                    logprob_rows[request.client_index].append(
+                        (len(client_outputs), req_index, num_logprob_positions)
+                    )
+                client_outputs.append(
                     EngineCoreOutput(
                         request_id=req_id,
                         new_token_ids=new_token_ids,
                         finish_reason=finish_reason,
-                        new_logprobs=new_logprobs,
                         new_prompt_logprobs_tensors=prompt_logprobs_tensors,
                         pooling_output=pooler_output,
                         stop_reason=request.stop_reason,
@@ -3307,6 +3311,11 @@ class Scheduler(SchedulerInterface):
             client_index: EngineCoreOutputs(outputs=outs)
             for client_index, outs in outputs.items()
         }
+
+        for client_index, rows in logprob_rows.items():
+            assert logprobs is not None
+            batch = engine_core_outputs[client_index]
+            batch.packed_logprobs = logprobs.gather_requests(rows, len(batch.outputs))
 
         finished_req_ids = self.finished_req_ids_dict
         if finished_req_ids:

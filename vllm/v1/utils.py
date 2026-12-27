@@ -387,6 +387,7 @@ def rust_frontend_args(args: argparse.Namespace) -> str:
     # In managed mode serde bypasses clap's environment parsing.
     payload["skip_model_name_validation"] = envs.VLLM_SKIP_MODEL_NAME_VALIDATION
     payload["max_n_sequences"] = envs.VLLM_MAX_N_SEQUENCES
+    payload["server_dev_mode"] = envs.VLLM_SERVER_DEV_MODE
     return json.dumps(payload, sort_keys=True)
 
 

@@ -11,6 +11,7 @@ from typing import TYPE_CHECKING, Any
 import numpy as np
 import torch
 
+from vllm.exceptions import VLLMValidationError
 from vllm.multimodal.inputs import MultiModalFeatureSpec
 from vllm.pooling_params import PoolingParams
 from vllm.sampling_params import SamplingParams
@@ -226,6 +227,14 @@ class Request:
         request: EngineCoreRequest,
         block_hasher: Callable[["Request"], list["BlockHash"]] | None,
     ) -> "Request":
+        if (
+            request.session_id is not None
+            or request.kv_hints is not None
+            or request.block_hashes is not None
+        ):
+            raise VLLMValidationError(
+                "Unsupported engine options: session_id, kv_hints or block_hashes"
+            )
         # Detach the mutable prompt from the received ZMQ frame once.
         ids = request.prompt_token_ids
         return cls(

@@ -3899,6 +3899,10 @@ class Scheduler(SchedulerInterface):
         )
         return num_waiting + len(self.running)
 
+    def has_request(self, request_id: str) -> bool:
+        """Include open streaming sessions waiting for another input."""
+        return request_id in self.requests
+
     def has_requests(self) -> bool:
         if self.lane is None or self._pause_state == PauseState.UNPAUSED:
             return super().has_requests()

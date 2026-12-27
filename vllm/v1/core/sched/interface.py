@@ -186,6 +186,10 @@ class SchedulerInterface(ABC):
     def get_ec_connector(self) -> "ECConnectorBase | None":
         return None
 
+    def has_request(self, request_id: str) -> bool:
+        """Include open streaming sessions waiting for another input."""
+        raise NotImplementedError
+
     def has_requests(self) -> bool:
         """Returns True if there are unfinished requests, or finished requests
         not yet returned in SchedulerOutputs."""

@@ -32,6 +32,7 @@ from vllm.distributed.ec_transfer.ec_connector.encoder_output_width import (
     measure_encoder_output_widths,
 )
 from vllm.envs import enable_envs_cache
+from vllm.exceptions import VLLMValidationError
 from vllm.logger import init_logger
 from vllm.logging_utils.dump_input import dump_engine_exception
 from vllm.lora.request import LoRARequest
@@ -73,6 +74,7 @@ from vllm.v1.engine import (
     PauseMode,
     ReconfigureDistributedRequest,
     ReconfigureRankType,
+    RequestError,
     UtilityOutput,
     UtilityResult,
 )
@@ -1272,6 +1274,7 @@ class EngineCore:
         self,
         reset_running_requests: bool = True,
         reset_connector: bool = True,
+        reset_mm_cache: bool = True,
     ) -> None:
         # reset_connector=True so external connectors clear alongside
         # local caches, matching the pause_generation(clear_cache=True)
@@ -1280,7 +1283,8 @@ class EngineCore:
             reset_running_requests=reset_running_requests,
             reset_connector=reset_connector,
         )
-        self.reset_mm_cache()
+        if reset_mm_cache:
+            self.reset_mm_cache()
         self.reset_encoder_cache()
 
     def pause_scheduler(
@@ -1491,6 +1495,7 @@ class EngineCoreProc(EngineCore):
         identity = self.engine_index.to_bytes(length=2, byteorder="little")
         self.engines_running = False
         self.shutdown_state = EngineShutdownState.RUNNING
+        self.reject_new_requests = False
 
         # Receiver for tensor IPC
         self.tensor_ipc_receiver: TensorIpcReceiver | None = None
@@ -1918,6 +1923,24 @@ class EngineCoreProc(EngineCore):
     def _init_data_parallel(self, vllm_config: VllmConfig):
         pass
 
+    def check_health_generate(self) -> str:
+        """Answer the frontend readiness RPC between steps."""
+        if self.is_sleeping():
+            return "sleeping"
+        if self.has_work():
+            return "busy"
+        # Dummy batches can evict LoRA adapters and require coordinated DP.
+        config = self.vllm_config
+        if (
+            config.lora_config is not None
+            or config.parallel_config.data_parallel_size > 1
+        ):
+            raise RuntimeError("Idle forward probe requires DP=1 without LoRA")
+        errors = self.model_executor.collective_rpc("probe_forward")
+        if any(errors):
+            raise RuntimeError("Forward probe failed")
+        return "ok"
+
     def has_work(self) -> bool:
         """Returns true if the engine should be stepped."""
         return (
@@ -2109,6 +2132,24 @@ class EngineCoreProc(EngineCore):
         elif request_type == EngineCoreRequestType.ADD:
             req, request_wave = request
             if self._reject_add_in_shutdown(req):
+                return
+            # A user pause rejects new work, but existing streaming inputs
+            # must still drain and connector cleanup must still run.
+            if (
+                self.reject_new_requests
+                and not req.abort_immediately
+                and not self.scheduler.has_request(req.request_id)
+            ):
+                self._send_finish_outputs_to_client(
+                    [req.request_id],
+                    req.client_index,
+                    FinishReason.ERROR,
+                    RequestError(
+                        "engine_paused",
+                        "Generation is paused. Please retry after it resumes.",
+                        retryable=True,
+                    ),
+                )
                 return
             self.add_request(req, request_wave)
         elif request_type == EngineCoreRequestType.ABORT:
@@ -2335,6 +2376,14 @@ class EngineCoreProc(EngineCore):
             req: EngineCoreRequest = add_request_decoder.decode(data_frames)
             try:
                 request = self.preprocess_add_request(req)
+            except VLLMValidationError as e:
+                self._send_finish_outputs_to_client(
+                    [req.request_id],
+                    req.client_index,
+                    FinishReason.ERROR,
+                    RequestError("validation_error", str(e)),
+                )
+                return
             except MultiModalCacheMissError as e:
                 self._handle_mm_cache_miss(req, e)
                 return
@@ -2464,8 +2513,24 @@ class EngineCoreProc(EngineCore):
         )
         self._send_error_outputs_to_client([request.request_id], request.client_index)
 
-    def pause_scheduler(
+    def pause_generation(
         self, mode: PauseMode = "abort", clear_cache: bool = True
+    ) -> Future | None:
+        """v0.36 user pause. Internal pauses still queue new requests."""
+        future = self.pause_scheduler(mode, clear_cache, reset_mm_cache=mode != "keep")
+        self.reject_new_requests = mode != "keep"
+        return future
+
+    def resume_scheduler(self) -> None:
+        super().resume_scheduler()
+        self.reject_new_requests = False
+
+    def pause_scheduler(
+        self,
+        mode: PauseMode = "abort",
+        clear_cache: bool = True,
+        *,
+        reset_mm_cache: bool = True,
     ) -> Future | None:
         """Pause generation; behavior depends on mode.
 
@@ -2487,7 +2552,7 @@ class EngineCoreProc(EngineCore):
         def engine_idle_callback(engine: "EngineCoreProc", future: Future[Any]) -> None:
             try:
                 if clear_cache:
-                    engine._reset_caches()
+                    engine._reset_caches(reset_mm_cache=reset_mm_cache)
             except Exception as error:
                 future.set_exception(error)
             else:
@@ -2504,7 +2569,7 @@ class EngineCoreProc(EngineCore):
 
         if self._pause_complete():
             if clear_cache:
-                self._reset_caches()
+                self._reset_caches(reset_mm_cache=reset_mm_cache)
             return None
 
         future = Future[Any]()
@@ -2519,13 +2584,17 @@ class EngineCoreProc(EngineCore):
         return not self.has_work()
 
     def _send_finish_outputs_to_client(
-        self, req_ids: list[str], client_index: int, finish_reason: FinishReason
+        self,
+        req_ids: list[str],
+        client_index: int,
+        finish_reason: FinishReason,
+        error: RequestError | None = None,
     ) -> None:
         outputs = [
-            EngineCoreOutput(req_id, [], finish_reason=finish_reason)
+            EngineCoreOutput(req_id, [], finish_reason=finish_reason, error=error)
             for req_id in req_ids
         ]
-        eco = EngineCoreOutputs(finished_requests=req_ids, outputs=outputs)
+        eco = EngineCoreOutputs(finished_requests=set(req_ids), outputs=outputs)
         self.output_queue.put_nowait((client_index, eco))
 
     def _send_abort_outputs_to_client(

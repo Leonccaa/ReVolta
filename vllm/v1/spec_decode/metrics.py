@@ -46,6 +46,8 @@ class SpecDecodingStats:
     num_spec_tokens: int
     num_drafts: int = 0
     num_draft_tokens: int = 0
+    # Like vLLM, count verification for live request rounds, including padding.
+    # Discarded async results are not a measure of device utilization.
     num_verified_tokens: int = 0
     num_accepted_tokens: int = 0
     num_accepted_tokens_per_pos: list[int] = field(default_factory=list)
@@ -218,6 +220,15 @@ class SpecDecodingProm:
             counter_draft_tokens, per_engine_labelvalues
         )
 
+        self.counter_spec_decode_num_verified_tokens = create_metric_per_engine(
+            self._counter_cls(
+                name="vllm:spec_decode_num_verified_tokens",
+                documentation="Verified draft positions including padding.",
+                labelnames=labelnames,
+            ),
+            per_engine_labelvalues,
+        )
+
         counter_accepted_tokens = self._counter_cls(
             name="vllm:spec_decode_num_accepted_tokens",
             documentation="Number of accepted tokens.",
@@ -266,17 +277,24 @@ class SpecDecodingProm:
             else 0
         )
         pos_labelnames = labelnames + ["position"]
-        base_counter = self._counter_cls(
-            name="vllm:spec_decode_num_accepted_tokens_per_pos",
-            documentation="Accepted tokens per draft position.",
-            labelnames=pos_labelnames,
+
+        def position_counters(name: str, description: str):
+            counter = self._counter_cls(
+                name=name, documentation=description, labelnames=pos_labelnames
+            )
+            return {
+                idx: [counter.labels(*lv, str(pos)) for pos in range(num_spec_tokens)]
+                for idx, lv in per_engine_labelvalues.items()
+            }
+
+        self.counter_spec_decode_num_accepted_tokens_per_pos = position_counters(
+            "vllm:spec_decode_num_accepted_tokens_per_pos",
+            "Accepted tokens per draft position.",
         )
-        self.counter_spec_decode_num_accepted_tokens_per_pos: dict[
-            int, list[prometheus_client.Counter]
-        ] = {
-            idx: [base_counter.labels(*lv, str(pos)) for pos in range(num_spec_tokens)]
-            for idx, lv in per_engine_labelvalues.items()
-        }
+        self.counter_spec_decode_num_verified_tokens_per_pos = position_counters(
+            "vllm:spec_decode_num_verified_tokens_per_pos",
+            "Verified tokens per draft position.",
+        )
 
     def observe(self, spec_decoding_stats: SpecDecodingStats, engine_idx: int = 0):
         if not self.spec_decoding_enabled:
@@ -286,6 +304,9 @@ class SpecDecodingProm:
         )
         self.counter_spec_decode_num_draft_tokens[engine_idx].inc(
             spec_decoding_stats.num_draft_tokens
+        )
+        self.counter_spec_decode_num_verified_tokens[engine_idx].inc(
+            spec_decoding_stats.num_verified_tokens
         )
         self.counter_spec_decode_num_accepted_tokens[engine_idx].inc(
             spec_decoding_stats.num_accepted_tokens
@@ -304,3 +325,7 @@ class SpecDecodingProm:
             self.counter_spec_decode_num_accepted_tokens_per_pos[engine_idx]
         ):
             counter.inc(spec_decoding_stats.num_accepted_tokens_per_pos[pos])
+        for pos, counter in enumerate(
+            self.counter_spec_decode_num_verified_tokens_per_pos[engine_idx]
+        ):
+            counter.inc(spec_decoding_stats.num_verified_tokens_per_pos[pos])

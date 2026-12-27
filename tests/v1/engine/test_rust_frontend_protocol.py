@@ -101,12 +101,14 @@ def test_batch_slots_and_chunk_offset():
 def test_rust_serve_defaults(monkeypatch):
     monkeypatch.setattr(envs, "VLLM_SKIP_MODEL_NAME_VALIDATION", True)
     monkeypatch.setattr(envs, "VLLM_MAX_N_SEQUENCES", 1)
+    monkeypatch.setattr(envs, "VLLM_SERVER_DEV_MODE", True)
     parser = make_arg_parser(FlexibleArgumentParser())
     args = parser.parse_args(["example"])
     payload = json.loads(rust_frontend_args(args))
     assert payload["model_tag"] == "example"
     assert payload["skip_model_name_validation"] is True
     assert payload["max_n_sequences"] == 1
+    assert payload["server_dev_mode"] is True
     assert payload["default_chat_template_kwargs"] == {"enable_thinking": False}
     args.default_chat_template_kwargs = {}
     assert json.loads(rust_frontend_args(args))["default_chat_template_kwargs"] == {}
@@ -153,3 +155,177 @@ def test_logprobs_belong_to_finished_streaming_turn():
     assert request.sampling_params.logprobs is None
     assert batch.packed_logprobs is not None
     assert batch.packed_logprobs.slice_request(0).logprob_token_ids.tolist() == [[42]]
+
+
+@pytest.mark.parametrize(
+    "field,value",
+    [
+        ("session_id", "test"),
+        ("kv_hints", {"actions": []}),
+        ("block_hashes", [b"hash"]),
+    ],
+)
+def test_unsupported_extensions_fail_only_their_request(field, value):
+    import queue
+    from unittest.mock import Mock
+
+    import zmq
+
+    from vllm.v1.engine import EngineCoreRequestType
+    from vllm.v1.engine.core import EngineCoreProc
+
+    core = object.__new__(EngineCoreProc)
+    core.mm_receiver_cache = None
+    core.request_block_hasher = None
+    core.output_queue = queue.Queue()
+    core.input_queue = queue.Queue()
+    sock = Mock()
+    decoder = MsgpackDecoder(EngineCoreRequest)
+    for req in (
+        msgspec.structs.replace(_request([1]), client_index=2, **{field: value}),
+        _request([2]),
+    ):
+        data = MsgpackEncoder().encode(_with_packed_prompt(req))
+        sock.recv_multipart.return_value = [
+            zmq.Frame(EngineCoreRequestType.ADD.value),
+            *map(zmq.Frame, data),
+        ]
+        core._read_input(sock, None, decoder, MsgpackDecoder())
+    client, failed = core.output_queue.get_nowait()
+    assert client == 2
+    encoded = MsgpackEncoder().encode(failed)
+    raw = msgspec.msgpack.decode(encoded[0])
+    assert raw[1][0][4] == FinishReason.ERROR
+    assert raw[1][0][17]["code"] == "validation_error"
+    result = MsgpackDecoder(EngineCoreOutputs).decode(encoded)
+    assert result.finished_requests == {"test"}
+    assert field in result.outputs[0].error.message
+    _, (accepted, _) = core.input_queue.get_nowait()
+    assert accepted.prompt_token_ids == [2]
+
+
+def test_forward_probe_utility():
+    from unittest.mock import Mock
+
+    from vllm.v1.engine import UtilityOutput
+    from vllm.v1.engine.core import EngineCoreProc
+
+    engine = Mock()
+    engine.vllm_config.lora_config = None
+    engine.vllm_config.parallel_config.data_parallel_size = 1
+    rpc = engine.model_executor.collective_rpc
+    engine.is_sleeping.return_value = True
+    assert EngineCoreProc.check_health_generate(engine) == "sleeping"
+    engine.is_sleeping.return_value = False
+    engine.has_work.return_value = True
+    assert EngineCoreProc.check_health_generate(engine) == "busy"
+    rpc.assert_not_called()
+    engine.has_work.return_value = False
+    for errors in ([None, "RuntimeError"], [None, None]):
+        rpc.return_value = errors
+        responses: list[UtilityOutput] = []
+        call_id = 2**63 + 1
+        EngineCoreProc._invoke_utility_method(
+            "check_health_generate",
+            lambda: EngineCoreProc.check_health_generate(engine),
+            UtilityOutput(call_id),
+            responses.append,
+        )
+        batch = EngineCoreOutputs(utility_output=responses[0])
+        output = (
+            MsgpackDecoder(EngineCoreOutputs)
+            .decode(MsgpackEncoder().encode(batch))
+            .utility_output
+        )
+        assert output.call_id == call_id
+        if any(errors):
+            assert output.result is None and "probe failed" in output.failure_message
+        else:
+            assert output.failure_message is None and output.result.result == "ok"
+    assert rpc.call_count == 2
+
+
+def test_mixed_clients_keep_their_own_logprob_rows():
+    from tests.v1.core.utils import create_requests, create_scheduler
+    from vllm.v1.outputs import DraftTokenIds
+
+    scheduler = create_scheduler(num_speculative_tokens=2)
+    ids = ["a", "b", "c", "d"]
+    for i, rid in enumerate(ids):
+        (req,) = create_requests(1, req_ids=[rid], stop_token_ids=[22])
+        req.client_index = i % 2
+        if rid != "a":
+            req.sampling_params.logprobs = 0
+        scheduler.add_request(req)
+    # The worker has a different row order from both clients.
+    order = ["c", "a", "d", "b"]
+    initial = ModelRunnerOutput(
+        req_ids=order,
+        req_id_to_index={rid: i for i, rid in enumerate(order)},
+        sampled_token_ids=[[1]] * 4,
+    )
+    scheduler.update_from_output(scheduler.schedule(), initial)
+    scheduler.update_draft_token_ids(DraftTokenIds(ids, [[7, 8]] * 4))
+    scheduled = scheduler.schedule()
+    scheduled.num_invalid_spec_tokens = {"a": 2, "d": 1}
+    initial.sampled_token_ids = [[21, 22, 23], [10], [31, 32], [11, 12, 13]]
+    initial.logprobs = LogprobsLists(
+        np.array([[21, 22, 23, 10, 31, 32, 11, 12, 13]], dtype=np.int32).T.copy(),
+        -np.arange(9, dtype=np.float32).reshape(-1, 1),
+        np.ones(9, dtype=np.int32),
+        [0, 3, 4, 6],
+    )
+    batches = scheduler.update_from_output(scheduled, initial)
+    stats = batches[0].scheduler_stats.spec_decoding_stats
+    assert stats.num_verified_tokens_per_pos == [4, 4]
+    assert stats.num_draft_tokens_per_pos == [3, 2]
+    assert stats.num_accepted_tokens_per_pos == [3, 2]
+    expected = {"a": [], "b": [11, 12, 13], "c": [21, 22], "d": [31, 32]}
+    for client, batch in batches.items():
+        frames = MsgpackEncoder(size_threshold=1).encode(batch)
+        decoded = MsgpackDecoder(EngineCoreOutputs).decode(frames)
+        assert [o.request_id for o in decoded.outputs] == ids[client::2]
+        for i, output in enumerate(decoded.outputs):
+            rows = decoded.packed_logprobs.slice_request(i)
+            assert (
+                rows.logprob_token_ids.flatten().tolist() == expected[output.request_id]
+            )
+
+
+@pytest.mark.parametrize("mode", ["wait", "keep", "abort"])
+def test_user_pause_only_rejects_new_work(mode):
+    import queue
+    from unittest.mock import Mock
+
+    from tests.v1.core.utils import create_requests, create_scheduler
+    from vllm.v1.engine import EngineCoreRequestType
+    from vllm.v1.engine.core import EngineCoreProc, EngineShutdownState
+
+    core = object.__new__(EngineCoreProc)
+    core.output_queue = queue.Queue()
+    core.scheduler = create_scheduler()
+    core.shutdown_state = EngineShutdownState.RUNNING
+    core.engines_running = False
+    core.batch_queue = None
+    core.reset_mm_cache = Mock()
+    core.reset_prefix_cache = Mock()
+    core.reset_encoder_cache = Mock()
+    core.add_request = Mock()
+    assert core.pause_generation(mode) is None
+    assert core.is_scheduler_paused()
+    assert core.reset_mm_cache.called == (mode != "keep")
+    new, cleanup, existing = create_requests(3)
+    cleanup.abort_immediately = True
+    core.scheduler.add_request(existing)
+    for req in (existing, cleanup, new):
+        core._handle_client_request(EngineCoreRequestType.ADD, (req, 0))
+    assert core.add_request.call_count == (3 if mode == "keep" else 2)
+    if mode != "keep":
+        _, batch = core.output_queue.get_nowait()
+        assert batch.finished_requests == {new.request_id}
+        assert batch.outputs[0].error.retryable
+    assert core.output_queue.empty()
+    core.resume_scheduler()
+    assert not core.is_scheduler_paused()
+    core._handle_client_request(EngineCoreRequestType.ADD, (new, 0))
+    core.add_request.assert_called_with(new, 0)

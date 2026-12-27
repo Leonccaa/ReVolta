@@ -148,6 +148,12 @@ class EngineCoreRequest(
     # KV-transfer request is rejected on the D node before engine admission.
     abort_immediately: bool = False
 
+    # v0.36 request suffix. Decode before rejecting unsupported capabilities
+    # so that only this request fails, not the input socket thread.
+    session_id: str | None = None
+    kv_hints: dict[str, Any] | None = None
+    block_hashes: list[bytes] | None = None
+
     @property
     def params(self) -> SamplingParams | PoolingParams:
         """Return the processed params (sampling or pooling)."""
@@ -184,6 +190,12 @@ class EngineCoreEvent(msgspec.Struct):
         return cls(event_type, timestamp)
 
 
+class RequestError(msgspec.Struct):
+    code: str
+    message: str
+    retryable: bool = False
+
+
 class EngineCoreOutput(
     msgspec.Struct,
     array_like=True,  # type: ignore[call-arg]
@@ -211,6 +223,13 @@ class EngineCoreOutput(
     # The number of NaNs in logits.
     # A value greater than 0 indicates that the output is corrupted.
     num_nans_in_logits: int = 0
+
+    # Upstream positional slots preceding the request error (v0.36).
+    mm_cache_miss_hashes: list[str] | None = None
+    new_sampling_mask: None = None
+    spec_decode_metrics: None = None
+    prompt_token_id_logprobs: None = None
+    error: RequestError | None = None
 
     @property
     def finished(self) -> bool:

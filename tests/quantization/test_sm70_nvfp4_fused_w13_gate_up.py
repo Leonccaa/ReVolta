@@ -34,6 +34,7 @@ def _layer(device: str = "cpu") -> NS:
         sm70_nvfp4_qwen38_raw_scale=True,
         _nvfp4_sm70_dense_expert_ids=torch.arange(E, dtype=torch.int32, device=device),
         w13_tm_weight=torch.empty(0, device=device),
+        w2_tm_weight=None,
         w13_raw_scale_codes=None,
         w13_raw_global_scales=None,
         w2_raw_scale_codes=None,
@@ -76,6 +77,7 @@ def test_m64_route_runs_without_gate_up(monkeypatch):
     x = torch.zeros(tokens, H, dtype=torch.float16)
     ids = torch.arange(tokens * TOP_K, dtype=torch.int32).view(tokens, TOP_K) % E
     weights = torch.ones(tokens, TOP_K)
+    monkeypatch.setattr(sm70_ops, "onecat_sm70", lambda device: None)
     # The indexed prefill also reads this switch (on by default).
     monkeypatch.setenv("VLLM_SM70_NVFP4_MOE_GROUPED_PREFILL", "1")
     monkeypatch.setattr(torch.Tensor, "is_cuda", property(lambda self: True))
@@ -110,3 +112,21 @@ def test_m64_route_runs_without_gate_up(monkeypatch):
     w2.assert_called_once()
     assert m64.call_args.args[0] is seen["intermediate"]
     assert w2.call_args.args[1] is seen["intermediate"]
+
+
+def test_native_prefill_route(monkeypatch):
+    # The optional 1CatRT kernels take the layer's own weights and scales.
+    layer = _layer()
+    x = torch.zeros(512, H, dtype=torch.float16)
+    ids = torch.zeros(512, TOP_K, dtype=torch.int32)
+    monkeypatch.setenv("VLLM_SM70_NVFP4_MOE_GROUPED_PREFILL", "1")
+    monkeypatch.setattr(torch.Tensor, "is_cuda", property(lambda self: True))
+    monkeypatch.setattr(moe, "is_exact_sm70_cuda", lambda *a, **k: True)
+    prefill = Mock()
+    native = NS(nvfp4_prefill=prefill)
+    monkeypatch.setattr(sm70_ops, "onecat_sm70", lambda device: native)
+    method = object.__new__(moe.ModelOptNvFp4SM70MoEMethod)
+    out = method.apply(layer, x, torch.ones(512, TOP_K), ids, None, None)
+    args = prefill.call_args.args
+    assert out is prefill.return_value and args[0] is x
+    assert args[3] is layer.w13_tm_weight

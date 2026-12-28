@@ -1,0 +1,132 @@
+Changes to the 1CatRT NVFP4 expert prefill for weights in TurboMind's layout.
+SPDX-License-Identifier: LicenseRef-MITNC-1.0
+Copyright (c) 2025-2026 1CatAI and contributors, modified for ReVolta.
+Flash-Next decodes from this layout too, so prefill needs no second copy of the
+experts. W13 has alternating gate and up columns and one global scale for each.
+Only the QPN2 paths of the all-N W13 and the resident W2 kernels are changed.
+The caller must stay on them: 512 rows or more, no vec4 weights.
+
+--- a/csrc/sm70/kernels/moe/skinny_moe_nvfp4_prefill.cu
++++ b/csrc/sm70/kernels/moe/skinny_moe_nvfp4_prefill.cu
+@@ -316,6 +316,20 @@
+   }
+ }
+ 
++// ReVolta: weights in TurboMind's SM70 layout, which the decode kernels share.
++// Codes are [N/32, K/8, column, word], scales [K/16, N]. The lane of a warp
++// that takes a column is the same as in QPN2.
++__device__ __forceinline__ uint32_t tm_column(int lane) {
++  return ((lane >> 2) & 3) * 8 + (lane & 3) + ((lane & 16) ? 4 : 0);
++}
++__device__ __forceinline__ uint2 tm_codes(const uint8_t* codes, uint32_t tile,
++                                          uint32_t groups, uint32_t group,
++                                          uint32_t col) {
++  const auto* p = reinterpret_cast<const uint32_t*>(codes) +
++                  (tile * groups + group) * 64u + col;
++  return make_uint2(__ldg(p), __ldg(p + 32));
++}
++
+ #include "skinny_moe_nvfp4_prefill_w13.cuh"
+ 
+ template <bool IsGeglu>
+--- a/csrc/sm70/kernels/moe/skinny_moe_nvfp4_prefill_w13.cuh
++++ b/csrc/sm70/kernels/moe/skinny_moe_nvfp4_prefill_w13.cuh
+@@ -123,9 +123,7 @@
+     if constexpr (Vec4) {
+       b_pos = (e * kHalfTiles + (task >> 1)) * n_ksteps * 32;
+     } else {
+-      const int b_tile = (task >> 2) + ((task >> 1) & 1) * kHalfTiles;
+-      b_pos = (e * kNTiles + b_tile) * n_ksteps * 64 + (task & 1) * 32 +
+-              (tid & 31);
++      b_pos = e;
+     }
+   }
+   // One step's worth of this warp's weight loads.
+@@ -140,11 +138,14 @@
+       r.q = __ldg(reinterpret_cast<const uint4*>(qcodes) + at * 2 + (tx & 63));
+       r.sc = __ldg(reinterpret_cast<const uint32_t*>(qscales) + at + (tx & 31));
+     } else {
+-      const uint32_t at = b_pos + ks * 64;
+-      const uint2 q2 = __ldg(reinterpret_cast<const uint2*>(qcodes) + at);
++      const uint32_t groups = n_ksteps * 2, tile = b_task(tx) >> 1;
++      const uint32_t group = ks * 2 + (b_task(tx) & 1), col = tm_column(tx & 31);
++      const uint2 q2 =
++          tm_codes(qcodes, b_pos * kNTiles + tile, groups, group, col);
+       r.q.x = q2.x;
+       r.q.y = q2.y;
+-      r.sc = __ldg(qscales + at);
++      r.sc = __ldg(qscales + (b_pos * groups + group) * (kNTiles * 32) +
++                   tile * 32 + col);
+     }
+   };
+   auto store_b = [&](int buf, const BLoad& r) {
+@@ -279,11 +280,14 @@
+   const int e_ep = s_meta[0];
+   const int m_start_ep = s_meta[1];
+   const int rows_ep = s_meta[2];
+-  const float ep_sc = nvfp4_load_gscale(gscales, e_ep, gscale_host) * 128.0f;
++  const float gate_sc = __ldg(gscales + e_ep * 2) * 128.0f;
++  const float up_sc = __ldg(gscales + e_ep * 2 + 1) * 128.0f;
+   const int qp = (lane_ep >> 2) & 3;
+   const int row_a = (lane_ep & 1) + ((lane_ep & 16) ? 4 : 0);
+   const int col_a = (lane_ep & 2);
+-  const int nbase = wn_ep * 32 + qp * 8;
++  // Gate and up columns alternate, so 64 of them make 32 results: 16 from this
++  // warp's first tile, then 16 from its second.
++  const int nbase = wn_ep * 32 + qp * 4 + (col_a >> 1);
+   const int er = tx_ep / kVecsPerRow;
+   const int ec8 = (tx_ep - er * kVecsPerRow) * 8;
+ 
+@@ -292,22 +296,18 @@
+     const int base_row = mb * 32;
+     const int r0 = wm_ep * 8 + row_a;
+     const int r2 = r0 + 2;
+-    if (base_row + r0 < rows_ep) {
+-      *reinterpret_cast<half2*>(&smem->s_out[r0][nbase + col_a]) =
+-          nvfp4_pf_act_pair<IsGeglu>(bg[0], bg[1], bu[0], bu[1], ep_sc,
+-                                     swiglu_limit);
+-      *reinterpret_cast<half2*>(&smem->s_out[r0][nbase + col_a + 4]) =
+-          nvfp4_pf_act_pair<IsGeglu>(bg[4], bg[5], bu[4], bu[5], ep_sc,
+-                                     swiglu_limit);
+-    }
+-    if (base_row + r2 < rows_ep) {
+-      *reinterpret_cast<half2*>(&smem->s_out[r2][nbase + col_a]) =
+-          nvfp4_pf_act_pair<IsGeglu>(bg[2], bg[3], bu[2], bu[3], ep_sc,
+-                                     swiglu_limit);
+-      *reinterpret_cast<half2*>(&smem->s_out[r2][nbase + col_a + 4]) =
+-          nvfp4_pf_act_pair<IsGeglu>(bg[6], bg[7], bu[6], bu[7], ep_sc,
+-                                     swiglu_limit);
+-    }
++    auto put = [&](int row, int i) {
++      if (base_row + row >= rows_ep) return;
++      for (int c = 0; c < 2; ++c, i += 4) {
++        const half2 y = nvfp4_pf_act_pair<IsGeglu>(
++            bg[i] * gate_sc, bu[i] * gate_sc, bg[i + 1] * up_sc,
++            bu[i + 1] * up_sc, 1.0f, swiglu_limit);
++        smem->s_out[row][nbase + c * 2] = y.x;
++        smem->s_out[row][nbase + c * 2 + 16] = y.y;
++      }
++    };
++    put(r0, 0);
++    put(r2, 2);
+     __syncthreads();
+     if (base_row + er < rows_ep) {
+       const uint4 v = *reinterpret_cast<const uint4*>(&smem->s_out[er][ec8]);
+--- a/csrc/sm70/kernels/moe/skinny_moe_nvfp4_prefill_w2.cuh
++++ b/csrc/sm70/kernels/moe/skinny_moe_nvfp4_prefill_w2.cuh
+@@ -110,11 +110,12 @@
+       r.q = __ldg(reinterpret_cast<const uint4*>(qcodes) + v);
+       r.sc = __ldg(reinterpret_cast<const uint16_t*>(qscales) + v);
+     } else {
+-      const uint32_t v = (at * 2u + (task & 1)) * 32u + lane;
+-      const uint2 q2 = __ldg(reinterpret_cast<const uint2*>(qcodes) + v);
++      const uint32_t groups = n_ksteps * 2, group = ks_b * 2 + (task & 1);
++      const uint32_t col = tm_column(lane);
++      const uint2 q2 = tm_codes(qcodes, e * n_tiles + tn, groups, group, col);
+       r.q.x = q2.x;
+       r.q.y = q2.y;
+-      r.sc = __ldg(qscales + v);
++      r.sc = __ldg(qscales + (e * groups + group) * N + tn * 32 + col);
+     }
+   };
+   auto store_step = [&](int buf, const BLoad& r) {

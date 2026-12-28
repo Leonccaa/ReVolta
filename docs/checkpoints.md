@@ -176,6 +176,22 @@ In 0.2.0rc12 it was checked on four V100s with TP4/DCP2, MTP4, `fp8_per_token_he
 
 Flash-Next NVFP4 checkpoints come in ModelOpt, ModelOpt mixed precision and compressed-tensors formats. Support and limits of the compressed-tensors format, including the BF16 PLE table case: [Known limits](known-limits.md#checkpoints).
 
+### Faster NVFP4 prefill
+
+The optional `_onecat_sm70` module runs Flash-Next's routed experts on [1CatRT](https://github.com/1CatAI/1CatRT/tree/008994d2ff25cc0134afeb4c6f8beeb722221082) kernels in prefill steps of 512 tokens or more. It applies to NVFP4 checkpoints on four GPUs (tensor parallel size 4) in the default raw-scale configuration, needs no setting once installed and logs `1CatRT expert prefill enabled` at the first such step. It is built together with the Nano extension: [Build the optional extension from source](mistral5-nano.md#build-the-optional-extension-from-source).
+
+On one 16 GB V100 with random weights in the TP4 shapes, the experts of one layer took:
+
+| Tokens per step | Before | With the module |
+| ---: | ---: | ---: |
+| 2,048 | 2.31 ms | 1.66 ms |
+| 4,096 | 3.79 ms | 2.67 ms |
+| 8,192 | 6.87 ms | 4.67 ms |
+
+On four V100 32 GB PCIe GPUs (TP4, DCP2, INT8 KV, four MTP drafts), a cold 32,500-token prompt reached its first token in 5.8 s instead of 6.2 s, and an 8,200-token prompt in 1.65 s instead of 1.76 s.
+
+The experts' output differs from the previous kernels by about 0.08% (relative L2) because intermediate values round differently.
+
 ## See also
 
 - [Getting started](getting-started.md): the reference launch

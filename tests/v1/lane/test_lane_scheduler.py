@@ -314,10 +314,14 @@ def test_abort_frees_blocks_after_all_ranks_report():
     assert request.request_id in scheduler.requests
     assert pool.get_num_free_blocks() == free_in_lane
     assert scheduler.has_finished_requests()
-    _step(scheduler)
+    assert not scheduler.can_wait_for_lane()
+    out = _step(scheduler)
+    assert out.aborted_lane_job_ids == (job.job_id,)
     assert request.request_id in scheduler.requests
 
     _step(scheduler, LaneReport(finished={job.job_id}))
+    assert _step(scheduler).aborted_lane_job_ids == ()
+    assert scheduler.lane.stats.lane_tokens == 0
 
     assert request.request_id not in scheduler.requests
     assert pool.get_num_free_blocks() > free_in_lane

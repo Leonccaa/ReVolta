@@ -1375,6 +1375,7 @@ def lane_peak_with_encoder(
 class PrefillLane:
     """The prefill lane of one worker: its thread, scope and runner."""
 
+    aborted_job_ids: tuple[int, ...] = ()
     _replica_hashes: dict[int, ReplicaWriteHashes]
     _replica_dropped: dict[int, int]
     # Encoder memory that coexists with a forward, absent from dummy chunks.
@@ -2207,7 +2208,18 @@ class PrefillLane:
             while i < len(chunks):
                 # Tier 0 is the full tier, then the restricted tiers from the
                 # largest down: n requests on the main path take the n-th.
-                tier = self._tier(self._agree_max(self.main_load))
+                # Vote at a synchronized turn boundary, after the previous
+                # forward or twin segment. A cancellation on any rank wins
+                # over every tier without adding another collective.
+                stop = len(self.tiers)
+                vote = (
+                    stop
+                    if job.job_id in self.aborted_job_ids
+                    else self._tier(self.main_load)
+                )
+                tier = self._agree_max(vote)
+                if tier == stop:
+                    return
                 limit = self.full_chunk_limit if tier == 0 else self.chunk_limit
                 if twin is not None:
                     segment = self._pipeline_segment(chunks, i, limit)

@@ -803,8 +803,17 @@ class PrefillLaneScheduler:
             state.decode_time / state.decode_steps * 1000 if state.decode_steps else 0
         )
         stats.finished += 1
-        stats.lane_tokens += num_tokens
         stats.lane_time += duration
+        if state.aborted:
+            # The ranks finished using the job's blocks, but may have
+            # written only part of the span. Do not credit all its tokens.
+            logger.info(
+                "Prefill lane job %d: abort settled on all ranks after %.2f s.",
+                state.job.job_id,
+                duration,
+            )
+            return
+        stats.lane_tokens += num_tokens
         logger.info(
             "Prefill lane job %d: %d tokens in %.2f s (%.0f tok/s); "
             "%d main-path steps meanwhile, %.1f ms/step. Totals: jobs=%d "

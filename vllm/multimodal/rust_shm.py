@@ -5,6 +5,7 @@
 import hashlib
 import hmac
 import struct
+from contextlib import suppress
 from multiprocessing.shared_memory import SharedMemory
 from typing import cast
 
@@ -33,13 +34,26 @@ class RustShmReceiver:
     def get_and_update_features(
         self, features: list[MultiModalFeatureSpec]
     ) -> list[MultiModalFeatureSpec]:
-        for feature in features:
-            item = feature.data
-            if item is not None and "address" in item:
-                feature.data = self._read(item, feature.mm_hash or feature.identifier)
+        # Every valid handout needs an acknowledgement. On copy failure
+        # release the rest of the batch without allocating more tensors.
+        pending = (
+            (f, f.data, f.mm_hash or f.identifier)
+            for f in features
+            if f.data is not None and "address" in f.data
+        )
+        try:
+            for feature, item, key in pending:
+                feature.data = self._read(item, key)
+        except Exception:
+            for _, item, key in pending:
+                with suppress(ValueError):
+                    self._read(item, key, discard=True)
+            raise
         return features
 
-    def _read(self, item: MultiModalKwargsItem, key: str) -> MultiModalKwargsItem:
+    def _read(
+        self, item: MultiModalKwargsItem, key: str, *, discard: bool = False
+    ) -> MultiModalKwargsItem | None:
         # The supervisor starts the two processes concurrently. A handout
         # guarantees that the writer has created and initialized the segment.
         if self.segment is None:
@@ -64,10 +78,14 @@ class RustShmReceiver:
             raise ValueError("Stale multimodal SHM handle")
         flag = start + _HEADER.size
         marker = flag + _READS.size
-        if buf[marker] != 1:
-            raise ValueError("Unknown multimodal SHM object format")
-        # The decoder copies inline tensors before the writer can reuse the slot.
-        result = self.decoder.decode([buf[marker + 1 : start + size]])
-        (reads,) = _READS.unpack_from(buf, flag)
-        _READS.pack_into(buf, flag, reads + 1)
-        return result
+        try:
+            if discard:
+                return None
+            if buf[marker] != 1:
+                raise ValueError("Unknown multimodal SHM object format")
+            # The decoder copies inline tensors before the writer can reuse the slot.
+            with buf[marker + 1 : start + size] as payload:
+                return self.decoder.decode([payload])
+        finally:
+            (reads,) = _READS.unpack_from(buf, flag)
+            _READS.pack_into(buf, flag, reads + 1)

@@ -29,7 +29,7 @@ def _item(**kwargs):
     )
 
 
-def test_supervised_shm_round_trip():
+def test_supervised_shm_round_trip(monkeypatch):
     # Simulate a writer that has already wrapped once. The LoRA identifier
     # differs from the processor key used to sign this handout.
     key = "content:image"
@@ -60,10 +60,23 @@ def test_supervised_shm_round_trip():
         ]
         receiver.get_and_update_features(features)
         assert struct.unpack_from("<I", segment.buf, offset + 8) == (2,)
+        # A failed first copy still releases both handles, without trying to
+        # allocate the second tensor or modifying the intervening inline item.
+        from unittest.mock import Mock
+
+        fail = Mock(side_effect=MemoryError("copy failed"))
+        monkeypatch.setattr(receiver.decoder, "decode", fail)
+        copies = [f.data for f in features]
+        features[0].data = features[2].data = handle
+        with pytest.raises(MemoryError, match="copy failed"):
+            receiver.get_and_update_features(features)
+        fail.assert_called_once()
+        assert struct.unpack_from("<I", segment.buf, offset + 8) == (4,)
         segment.buf[offset:] = bytes(segment.size - offset)
         assert features[1].data is inline
-        for f in features:
-            assert torch.equal(f.data["pixel_values"].data, original)
+        for data in copies:
+            assert data is not None
+            assert torch.equal(data["pixel_values"].data, original)
 
         features[0].data = handle
         with pytest.raises(ValueError, match="Stale"):

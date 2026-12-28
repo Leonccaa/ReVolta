@@ -166,6 +166,19 @@ def cmd_init() -> list[CLISubcommand]:
     return [ServeSubcommand()]
 
 
+def _check_shutdown_status(
+    manager: CoreEngineProcManager | RustFrontendProcessManager,
+) -> None:
+    # Check late failures after a requested stop. During startup our SIGTERM
+    # can kill the child directly or trigger EngineCore's 128 + signum rollback.
+    for proc in manager.processes:
+        code = proc.exitcode
+        if code not in (0, -signal.SIGTERM, 128 + signal.SIGTERM):
+            raise RuntimeError(
+                f"{proc.name} did not shut down cleanly (exit code {code})"
+            )
+
+
 def run_headless(args: argparse.Namespace):
     if args.api_server_count > 1:
         raise ValueError("api_server_count can't be set in headless mode")
@@ -247,6 +260,8 @@ def run_headless(args: argparse.Namespace):
             timeout = vllm_config.shutdown_timeout + vllm_config.shutdown_engine_grace
             logger.info("Engine cleanup deadline is %.1f seconds", timeout)
         engine_manager.shutdown(timeout=timeout)
+        if shutdown_requested and envs.VLLM_USE_RUST_FRONTEND:
+            _check_shutdown_status(engine_manager)
         logger.info("Shutting down.")
 
 
@@ -380,3 +395,9 @@ def run_multi_api_server(
             local_engine_manager.shutdown(timeout=engine_timeout)
         if coordinator:
             coordinator.shutdown(timeout=to_timeout(shutdown_by))
+        if shutdown_requested and isinstance(
+            api_server_manager, RustFrontendProcessManager
+        ):
+            _check_shutdown_status(api_server_manager)
+            if isinstance(local_engine_manager, CoreEngineProcManager):
+                _check_shutdown_status(local_engine_manager)

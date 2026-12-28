@@ -30,10 +30,8 @@ def rust_media_options(
         raise ValueError("Use Python for this external encoder configuration")
     if mm.enable_mm_embeds:
         raise ValueError("Use Python for embedding tensor inputs")
-    if args.mm_max_new_images is not None or args.trust_request_mm_kwargs:
-        raise ValueError(
-            "Use Python for --mm-max-new-images or --trust-request-mm-kwargs"
-        )
+    if args.trust_request_mm_kwargs:
+        raise ValueError("Use Python for --trust-request-mm-kwargs")
     # The real engine resolves these defaults later in VllmConfig. Resolve on
     # the probe model too so omitted limits never turn into upstream defaults.
     _apply_default_mm_limits(model)
@@ -101,6 +99,7 @@ def rust_media_options(
         "limit_mm_per_prompt": {"image": images, "video": videos},
         "mm_processor_kwargs": processor,
         "media_limits": {
+            "max_new_images": args.mm_max_new_images,
             "max_items": envs.VLLM_MAX_MEDIA_REQUEST_ITEMS,
             "video_fetch_timeout_secs": envs.VLLM_VIDEO_FETCH_TIMEOUT,
             "max_pixels": envs.VLLM_MAX_IMAGE_PIXELS,

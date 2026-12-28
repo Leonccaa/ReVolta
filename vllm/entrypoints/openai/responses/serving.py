@@ -620,7 +620,11 @@ class OpenAIServingResponses(OpenAIServing):
         prev_response: ResponsesResponse | None,
         chat_template_kwargs: dict[str, Any],
     ):
-        tool_dicts = construct_tool_dicts(request.tools, request.tool_choice)
+        tool_dicts = construct_tool_dicts(
+            request.tools,
+            request.tool_choice,
+            exclude_tools_when_tool_choice_none=self.openai_serving_render.exclude_tools_when_tool_choice_none,
+        )
         # Construct the input messages.
         messages = construct_input_messages(
             request_instructions=request.instructions,

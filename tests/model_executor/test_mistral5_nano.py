@@ -546,7 +546,7 @@ def test_nano_active_host_kv(drafts):
         get_kv_cache_configs(config, [specs] * 4, [1 << 26] * 4)
 
 
-def _host_prefix_manager(drafts):
+def _host_prefix_manager(drafts, *, hot=False):
     from vllm.utils.hashing import sha256
     from vllm.v1.core.kv_cache_manager import KVCacheManager
     from vllm.v1.core.kv_cache_utils import (
@@ -556,6 +556,8 @@ def _host_prefix_manager(drafts):
     )
 
     config, specs = _host_plan(drafts, prefix=True)
+    if hot:
+        config.kernel_config.long_context_kv.hot_pool_gib = "auto"
     cfg = get_kv_cache_configs(config, [specs] * 4, [1 << 26] * 4)[0]
     assert cfg.group_num_blocks(1) == 1 + 2 * (2 + drafts)
     manager = KVCacheManager(
@@ -571,11 +573,12 @@ def _host_prefix_manager(drafts):
 
 
 @pytest.mark.parametrize("drafts", [0, 1, 3])
-def test_nano_host_prefix_branch(drafts):
+@pytest.mark.parametrize("hot", [False, True])
+def test_nano_host_prefix_branch(drafts, hot):
     from vllm.sampling_params import SamplingParams
     from vllm.v1.request import Request
 
-    manager, hasher = _host_prefix_manager(drafts)
+    manager, hasher = _host_prefix_manager(drafts, hot=hot)
 
     def request(tail):
         return Request(
@@ -591,6 +594,7 @@ def test_nano_host_prefix_branch(drafts):
         manager.new_step_starts()
         assert manager.allocate_slots(cold, length) is not None
         cold.num_computed_tokens += length
+    assert manager.take_new_block_ids()
     manager.free(cold)
     manager.new_step_starts()
     # The common prefix includes the successor of the last complete page.
@@ -601,6 +605,9 @@ def test_nano_host_prefix_branch(drafts):
         assert tokens == pages * 256
         assert manager.allocate_slots(branch, 1, tokens, hit) is not None
     left, right = [manager.get_blocks(r.request_id).get_block_ids() for r in branches]
+    new_ids = set(manager.take_new_block_ids())
+    assert new_ids == set(left[0][pages:] + right[0][pages:])
+    assert new_ids.isdisjoint(left[0][:pages])
     for a, b in zip(left, right):
         assert a[:pages] == b[:pages] and a[pages - 1] != 0
         assert set(a[pages:]).isdisjoint(b[pages:])
@@ -734,3 +741,26 @@ def test_nano_vision_final_projection_range(default_vllm_config, monkeypatch):
     ref = torch.tensor([[256, -128]]) * torch.nn.functional.silu(x.float() * 8) * 64
     expected = torch.nn.functional.rms_norm(ref + x, (2,), eps=1e-5)
     torch.testing.assert_close(out, expected.half(), atol=1e-3, rtol=1e-3)
+
+
+@pytest.mark.parametrize("drafts", [0, 1, 3])
+def test_nano_hot_budget(drafts):
+    from vllm.v1.core.kv_cache_utils import get_kv_cache_configs
+    from vllm.v1.core.mistral5_kv import nano_hot_shape
+    from vllm.v1.kv_offload.host.device.budget import history_metadata_bytes
+
+    config, specs = _host_plan(drafts, prefix=True)
+    config.kernel_config.long_context_kv.hot_pool_gib = "auto"
+    cfg = get_kv_cache_configs(config, [specs], [1 << 30])[0]
+    group = cfg.kv_cache_groups[0]
+    assert group.layer_names == (["mqa", "draft"] if drafts else ["mqa"])
+    assert not cfg.host_kv_layers and cfg.needs_kv_cache_zeroing
+    layers = len(group.layer_names)
+    shape = nano_hot_shape(17, 256, layers, 2)
+    assert shape.hot_slots == 16384 and shape.rows_per_pass == 8
+    gpu = sum(t.size for t in cfg.kv_cache_tensors)
+    gpu += sum(shape.fixed_device_memory_bytes().values())
+    gpu += 17 * sum(history_metadata_bytes(256, layers, 1).values())
+    assert get_kv_cache_configs(config, [specs], [gpu])[0].num_blocks == 17
+    with pytest.raises(ValueError, match="GPU bytes"):
+        get_kv_cache_configs(config, [specs], [gpu - 1])

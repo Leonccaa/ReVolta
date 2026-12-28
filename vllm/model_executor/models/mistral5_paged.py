@@ -5,6 +5,7 @@
 import torch
 
 from vllm.triton_utils import tl, triton
+from vllm.v1.lane.scope import in_lane
 
 from .mistral5_sm70 import project
 
@@ -23,6 +24,7 @@ def _store(
     N: tl.constexpr,
     BLOCK: tl.constexpr,
     Host=None,
+    Writes=None,
 ):
     t = tl.program_id(0)
     slot = tl.load(Slots + t)
@@ -37,14 +39,19 @@ def _store(
     length = tl.load(SeqLens + owner, valid, 0)
     tl.store(Owners + t, owner)
     tl.store(Lengths + t, tl.where(valid, length - end + t + 1, 0))
+    if Writes is not None:
+        tl.store(Writes + t, tl.where(valid, slot, -1))
     if valid:
         if Host is None:
             i = tl.arange(0, 1024)
             row = slot // PAGE * stride + slot % PAGE * 648
             tl.store(Cache + row + i, tl.load(Rows + t * 648 + i, i < 648, 0), i < 648)
         else:
-            d = tl.arange(0, 512)
-            tl.store(Host + slot.to(tl.int64) * 512 + d, tl.load(Rows + t * 648 + d))
+            if Writes is None:
+                d = tl.arange(0, 512)
+                tl.store(
+                    Host + slot.to(tl.int64) * 512 + d, tl.load(Rows + t * 648 + d)
+                )
             i = tl.arange(0, 256)
             tl.store(
                 Cache + slot.to(tl.int64) * 136 + i,
@@ -101,6 +108,31 @@ def _index(
 
 
 @triton.jit
+def _history_slots(
+    Table,
+    Owners,
+    Lengths,
+    Selected,
+    Slots,
+    table_stride,
+    PAGE: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    # Resolve once per row, before the four heads share the hot payload.
+    t = tl.program_id(1)
+    row = tl.load(Owners + t)
+    length = tl.load(Lengths + t)
+    col = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    ids = col
+    if Selected is not None:  # noqa: SIM102 - compile-time specialization
+        if length > 2048:
+            ids = tl.load(Selected + t * 2048 + col).to(tl.int32)
+    valid = ids < length
+    slot = _offsets(Table, row, ids, valid, table_stride, PAGE, PAGE, 1)
+    tl.store(Slots + t * 2048 + col, tl.where(valid, slot, -1))
+
+
+@triton.jit
 def _accumulate(q, k, v, valid, mx, total, acc):
     logits = tl.where(valid, tl.sum(k * q[None, :], 1) / 16.0, -float("inf"))
     new_mx = tl.maximum(mx, tl.max(logits, 0))
@@ -127,6 +159,8 @@ def _partial(
     PAGE: tl.constexpr,
     SPLITS: tl.constexpr,
     Host=None,
+    HotIDs=None,
+    HOST_PAGE_ROWS: tl.constexpr = None,
 ):
     split = tl.program_id(0)
     # Two adjacent query heads share a single mapped K/V read. Keep their
@@ -156,7 +190,7 @@ def _partial(
         mx2, total2, acc2 = mx, total, acc
     for base in range(start, tl.minimum(start + 2048 // SPLITS, length), 16):
         ids = base + tl.arange(0, 16)
-        if Selected is not None:  # noqa: SIM102 - compile-time specialization
+        if HotIDs is None and Selected is not None:  # noqa: SIM102
             if length > 2048:
                 ids = tl.load(Selected + t * 2048 + ids).to(tl.int32)
         valid = ids < length
@@ -165,9 +199,18 @@ def _partial(
             scales = Maxima + offset // 2 + 320
             ptr = Cache + offset[:, None] + d[None, :]
         else:
-            slot = _offsets(Table, row, ids, valid, table_stride, PAGE, PAGE, 1)
+            if HotIDs is None:
+                slot = _offsets(Table, row, ids, valid, table_stride, PAGE, PAGE, 1)
+                payload = slot
+                if HOST_PAGE_ROWS is not None:
+                    # A fixed store interleaves all layer payloads per page.
+                    payload = slot // PAGE * HOST_PAGE_ROWS + slot % PAGE
+            else:
+                # Scales stay at the history address even after a hot eviction.
+                slot = tl.load(Selected + t * 2048 + ids).to(tl.int64)
+                payload = tl.load(HotIDs + t * 2048 + ids).to(tl.int64)
             scales = Maxima + slot * 68 + 64
-            ptr = Host + slot[:, None] * 512 + d[None, :]
+            ptr = Host + payload[:, None] * 512 + d[None, :]
         sk = tl.load(scales, valid, 0.0).to(tl.float32) / 127.0
         sv = tl.load(scales + 1, valid, 0.0).to(tl.float32) / 127.0
         k = tl.load(ptr, valid[:, None], 0).to(tl.float32)
@@ -197,6 +240,8 @@ def paged_decode(layer, x, m):
     owners = m.query_start_loc.new_empty(n)
     lengths = torch.empty_like(owners)
     requests = m.seq_lens.numel()
+    hot = layer.host_hot
+    writes = slots.new_empty(n) if hot is not None else None
     _store[(n,)](
         rows,
         slots,
@@ -210,7 +255,10 @@ def paged_decode(layer, x, m):
         requests,
         triton.next_power_of_2(requests),
         layer.host_history,
+        writes,
     )
+    if hot is not None:
+        hot.write_rows(rows[:, :512], writes, fresh=in_lane())
     table = m.block_table_tensor
     args = (cache, cache.view(torch.float16), table, owners, lengths)
     selected = None
@@ -232,6 +280,18 @@ def paged_decode(layer, x, m):
             cache.shape[2],
         )
         selected = idx.select_indices(scores, 2048)
+    payload = layer.host_history
+    hot_ids = None
+    # Only the main stream may mutate the directory or reuse gather scratch.
+    # Lane tails and oversized padded batches read the mapped host pages.
+    if hot is not None and not in_lane() and n <= hot.rows_per_pass:
+        physical = owners.new_empty((n, 2048))
+        _history_slots[(16, n)](
+            table, owners, lengths, selected, physical, table.stride(0), page, 128
+        )
+        hot_ids = hot.gather_slots(physical)
+        selected = physical
+        payload = hot.hot_rows
     splits = 32
     out = x.new_empty((n, 4, splits, 256), dtype=torch.float32)
     lse = x.new_empty((n, 4, splits), dtype=torch.float32)
@@ -247,7 +307,33 @@ def paged_decode(layer, x, m):
         stride,
         page,
         splits,
-        layer.host_history,
+        payload,
+        hot_ids,
+        layer.host_history.stride(0) // 512 if hot is not None else None,
     )
     w = torch.softmax(lse, -1).nan_to_num()
     return (w.unsqueeze(-1) * out).sum(2).flatten(1).to(x.dtype)
+
+
+def bind_hot_pool(layers, shape):
+    """Bind target and draft index pages to one rank-local history store."""
+    from vllm.v1.kv_offload.host.device.history import HostHistoryStore
+
+    cache = next(iter(layers.values())).kv_cache
+    # A slice out of a full 648-byte row has the wrong token stride.
+    for layer in layers.values():
+        index = layer.kv_cache
+        if (
+            index.shape != (shape.num_blocks, shape.kernel_block_tokens, 136)
+            or index.dtype != torch.int8
+            or index.device != cache.device
+            or not index.is_contiguous()
+        ):
+            raise ValueError(
+                "Nano hot pool requires matching contiguous INT8 index pages"
+            )
+    store = HostHistoryStore(shape, list(layers), device=cache.device)
+    for name, layer in layers.items():
+        layer.host_hot = store.layer(name)
+        layer.host_history = layer.host_hot.host_device[:, 0]
+    return store

@@ -626,7 +626,8 @@ class LongContextKVConfig:
     either minimum; static host allocation allocates a static pool. A minimum that
     cannot coexist
     with the active working set is a startup error. The host pool must still
-    be sized explicitly."""
+    be sized explicitly. Nano uses an explicit "auto" for a fixed pool of
+    8,192 slots per sequence per layer. Omission keeps direct host reads."""
     hot_pool_ratio: float | None = Field(default=None, gt=0, le=1)
     """Guaranteed minimum hot slots, using the existing conversion from a
     fraction of the host history pool's rank-local tokens. Mutually exclusive

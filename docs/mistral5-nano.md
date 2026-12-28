@@ -32,6 +32,10 @@ Send a chat completion to `/v1/chat/completions` with model `mistral5-nano`. To 
 
 Keep KV on the GPUs when the prompts fit. To move active history to host memory with the 8K example, add `--kernel-config '{"long_context_kv":{"enabled":true,"host_pool_tokens":67584}}'`. This uses about 1.17 GiB of logical history across four GPUs. The pinned allocator can reserve more RAM than the tensor sizes suggest.
 
+For active Host KV, add `"hot_pool_gib":"auto"` inside `long_context_kv` to cache selected INT8 K/V rows on each GPU. For example, use `--kernel-config '{"long_context_kv":{"enabled":true,"host_pool_tokens":67584,"hot_pool_gib":"auto"}}'`. Nano reserves 8,192 slots per configured sequence per sparse layer, shared across the batch. Eight sequences with eight target layers and one MTP layer use 288 MiB per GPU for payload plus the page directory and scratch. The memory check includes these buffers. Omit `hot_pool_gib` to read host pages directly. Numeric budgets and ratios are unsupported for Nano.
+
+Decode and MTP verification share the pool. Reused prefix pages keep their slots until eviction. A new allocation invalidates all layers for that history page. The prefill lane reads host pages directly and publishes its new rows before the main runner resumes the request.
+
 With the native preview checkpoint, four 32 GB PCIe V100s, TP4, INT8 KV, one MTP draft and `--max-model-len 262144`, the two configurations processed eight independent prompts of 65,280 tokens each. The Host KV test used `--kernel-config '{"long_context_kv":{"enabled":true,"host_pool_tokens":2097920,"state_blocks":256}}'`. The pool held 5,960 usable history pages of 352 tokens. Allow about 72 GiB of host RAM for those allocations alone on the tested build, even though the tensor sizes total about 36 GiB.
 
 | History | Median time to first token, cold | Aggregate decode after prefix hits |
@@ -46,7 +50,7 @@ Cancelling a long prefill can leave the lane working and KV memory occupied unti
 ## Configuration boundaries
 
 - For three MTP drafts, set `num_speculative_tokens` to `3` and `cudagraph_capture_sizes` to `[4,8,12,16,24,32]`. Keep V2 for MTP. The fast path supports TP4 on SM70 with INT8 KV, compilation mode 0 and either no graphs or decode-only full graphs.
-- Active Host KV uses the shared state and history pools. It stores target and draft K/V in pinned host memory and keeps indices, scales and recurrent state on the GPU. Use DP1 without a transfer connector or hot pool. Omit `--kernel-config` for GPU-resident history.
+- Active Host KV uses the shared state and history pools. It stores target and draft K/V in pinned host memory and keeps indices, scales and recurrent state on the GPU. Use DP1 without a transfer connector. Omit `--kernel-config` for GPU-resident history.
 - With prefix caching, the example aligns GDP checkpoints to 352-token pages. The idle lane can process six pages per chunk. To disable caching, replace `--enable-prefix-caching --mamba-cache-mode align` with `--no-enable-prefix-caching`.
 - For a slower eager reference without the extension, remove `--additional-config`, `-cc`, `--speculative-config` and `--prefill-lane-config`. Disable prefix caching as above, add `--enforce-eager` and set `--max-num-batched-tokens 512`.
 - Coverage is limited to text and images with the native preview weights. Other checkpoints, video and other GPU topologies have no validation here.

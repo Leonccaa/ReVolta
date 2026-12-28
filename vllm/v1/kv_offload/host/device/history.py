@@ -1580,15 +1580,20 @@ class HostHistoryLayer:
             raise ValueError("host history write exceeds its staging rows")
         return self.store.staging[:n]
 
-    def write_rows(self, rows: torch.Tensor, slot_mapping: torch.Tensor) -> None:
-        """Copy encoded bytes to host and any resident hot rows, then publish."""
+    def write_rows(
+        self, rows: torch.Tensor, slot_mapping: torch.Tensor, *, fresh: bool = False
+    ) -> None:
+        """Publish encoded rows. Fresh lane rows cannot be resident, so their
+        writer need not access the main stream's changing hot directory.
+        """
         store, s = self.store, self.store.shape
         n = slot_mapping.numel()
         if n == 0:
             return
         slots = slot_mapping.contiguous()
         hk.write_mla_rows[(n,)](
-            rows, slots, self.host_device, self.hot_rows, self.group_to_slot,
+            rows, slots, self.host_device, self.hot_rows,
+            None if fresh else self.group_to_slot,
             store.page_of, rows.stride(0), *self._host_strides[:2],
             s.kernel_block_tokens, s.kernel_blocks_per_block, s.group_tokens,
             s.head_dim, triton.next_power_of_2(s.head_dim), **self._shared_write,

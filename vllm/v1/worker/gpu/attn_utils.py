@@ -447,11 +447,6 @@ def init_kv_cache(
         },
     )
     bind_kv_cache(kv_caches, forward_context, runner_kv_caches)
-    from vllm.v1.core.mistral5_kv import nano_host_kv
-
-    if nano_host_kv(vllm_config):
-        for name in kv_cache_config.kv_cache_groups[0].layer_names:
-            forward_context[name].bind_host_kv()
     return kv_caches
 
 

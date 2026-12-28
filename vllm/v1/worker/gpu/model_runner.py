@@ -223,6 +223,9 @@ class GPUModelRunner(LoRAModelRunnerMixin):
     # None from construction: shutdown reads it even when startup failed
     # before the KV cache was initialized.
     host_history: "HostHistoryStore | None" = None
+    # Nano keeps its GPU index pages and the scheduler's identity page map.
+    # Only its K/V payload uses the fixed hot pool, without shared-region roles.
+    nano_hot: "HostHistoryStore | None" = None
     _shutdown_host_unmaps: "list[Callable[[], None]] | None" = None
     # Set by the worker while it runs a prefill lane: queues the step's lane
     # jobs after the step head below (host KV bindings, roles, zeroing).
@@ -844,6 +847,10 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             kernel_block_sizes,
             self.vllm_config,
         )
+        from vllm.v1.core.mistral5_kv import nano_host_kv
+
+        if nano_host_kv(self.vllm_config):
+            self._bind_nano_history()
         self.host_history = None
         if getattr(self.kv_cache_config, "host_kv_layers", None):
             # Long-context mode with main K/V in host memory: one page
@@ -870,6 +877,26 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 )
                 self.block_tables.cpu_mirrors[self._host_write_group] = {}
         self.kv_connector = get_kv_connector(self.vllm_config, kv_caches_dict)
+
+    def _bind_nano_history(self) -> None:
+        group = self.kv_cache_config.kv_cache_groups[0]
+        context = self.compilation_config.static_forward_context
+        layers = {name: context[name] for name in group.layer_names}
+        if self.vllm_config.kernel_config.long_context_kv.hot_pool_gib is None:
+            for layer in layers.values():
+                layer.bind_host_kv()
+            return
+
+        from vllm.model_executor.models.mistral5_paged import bind_hot_pool
+        from vllm.v1.core.mistral5_kv import nano_hot_shape
+
+        shape = nano_hot_shape(
+            self.kv_cache_config.num_blocks,
+            group.kv_cache_spec.block_size,
+            len(layers),
+            self.scheduler_config.max_num_seqs,
+        )
+        self.nano_hot = bind_hot_pool(layers, shape)
 
     def _init_kv_zero_meta(self) -> None:
         """Precompute metadata used to clear newly allocated cache blocks."""
@@ -919,6 +946,10 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         host_history = getattr(self, "host_history", None)
         if host_history is not None:
             host_history.begin_blocks(block_ids)
+        if self.nano_hot is not None:
+            # Includes new lane pages before the lane-ready event. Reused
+            # prefix pages are absent, so their resident rows survive.
+            self.nano_hot.begin_blocks(block_ids)
 
     def _warmup_dflash2_grouped_metadata(self) -> None:
         """Warm grouped speculative metadata kernels outside the CUDA graph.
@@ -1288,8 +1319,17 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         self.reset_encoder_cache()
         gc.collect()
 
+    @torch.inference_mode()
     def post_kv_cache_wake_up(self) -> None:
         self.block_tables.init_block_table_layout_tensors()
+        store = self.nano_hot
+        if store is not None:
+            # CuMem drops KV contents. Restore the identity map in place for
+            # captured graphs before the first post-wake write or gather.
+            torch.arange(store.shape.num_blocks, out=store.page_of, device=store.device)
+            store.wanted_count.zero_()
+            store.generation.zero_()
+            store.reset_hot_state()
 
     def reset_mm_cache(self) -> None:
         if self.encoder_cache is not None:
@@ -2860,6 +2900,9 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             with shutdown_step("runner.host-kv"):
                 attempt(self.kv_connector.close_host_kv)
         self.host_history = None
+        if self.nano_hot is not None:
+            attempt(self.nano_hot.close)
+            self.nano_hot = None
         if hasattr(self, "attn_groups"):
             self.attn_groups.clear()
         if hasattr(self, "kv_cache_config"):

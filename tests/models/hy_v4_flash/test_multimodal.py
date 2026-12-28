@@ -237,6 +237,7 @@ def test_checkpoint_mrope_reaches_runner_and_dfly2(
     assert state.rope_state.prefill_delta.gpu.tolist() == [-4]
 
     spec = object.__new__(DFly2Speculator)
+    spec.vllm_config = cpu_vllm
     spec.device, spec.dtype = device, torch.float32
     spec.max_num_reqs = 1
     spec.block_size = 4

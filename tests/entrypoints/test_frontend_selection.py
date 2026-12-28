@@ -259,7 +259,7 @@ def test_image_service_uses_model_count_and_operator_pixels(image_service, monke
 
 
 @pytest.mark.parametrize(
-    "case", ["model", "video", "epd", "embeds", "new", "resize", "trusted", "local"]
+    "case", ["model", "epd", "embeds", "new", "resize", "trusted", "local"]
 )
 def test_image_service_keeps_unhandled_configurations_on_python(
     image_service, monkeypatch, case
@@ -267,8 +267,6 @@ def test_image_service_keeps_unhandled_configurations_on_python(
     args, model = image_service
     if case == "model":
         model.architectures = ["MuseGlimmerForConditionalGeneration"]
-    elif case == "video":
-        model.multimodal_config.limit_per_prompt["video"].count = 2
     elif case == "epd":
         from vllm.config.ec_transfer import ECTransferConfig
 
@@ -296,9 +294,9 @@ def test_image_service_keeps_unhandled_configurations_on_python(
     "architecture",
     ["Qwen4ExpForConditionalGeneration", "Qwen4MoeForConditionalGeneration"],
 )
-@pytest.mark.parametrize("frames", [None, 16])
+@pytest.mark.parametrize(("videos", "frames"), [(1, None), (2, 16)])
 def test_video_service_resolves_media_options(
-    image_service, monkeypatch, frames, architecture
+    image_service, monkeypatch, videos, frames, architecture
 ):
     args, model = image_service
     model.architectures = [architecture]
@@ -306,7 +304,7 @@ def test_video_service_resolves_media_options(
     monkeypatch.setenv("VLLM_VIDEO_FETCH_TIMEOUT", "17")
     monkeypatch.setenv("VLLM_VIDEO_LOADER_BACKEND", "opencv_dynamic")
     mm = model.multimodal_config
-    mm.limit_per_prompt["video"].count = 1
+    mm.limit_per_prompt["video"].count = videos
     if frames:
         args.media_io_kwargs = {"video": {"num_frames": frames}}
         mm.media_io_kwargs = args.media_io_kwargs
@@ -314,7 +312,7 @@ def test_video_service_resolves_media_options(
     assert frontend is not None
     payload = json.loads(frontend.args_json)
     assert "media_io_kwargs" not in payload
-    assert payload["limit_mm_per_prompt"] == {"image": 16, "video": 1}
+    assert payload["limit_mm_per_prompt"] == {"image": 16, "video": videos}
     assert payload["mm_processor_kwargs"]["videos_kwargs"] == {
         "max_pixels": 4194304,
         "num_frames": frames or 8,

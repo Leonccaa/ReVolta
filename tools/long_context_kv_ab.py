@@ -1090,24 +1090,29 @@ def _host_store_checks(
             },
         )
     )
-    expected_rows = rows_per_pass(
-        geometry, int(plan["hot_pool_groups"]), int(plan["max_num_seqs"])
-    )
+    # The shape includes the null page; admission and live steps exclude it.
+    k = int(store.get("slots_per_block", 0)) if aliased else 0
+    physical_slots = int(plan["hot_pool_groups"]) + k
+    expected_rows = rows_per_pass(geometry, physical_slots, int(plan["max_num_seqs"]))
     hot_plan = plan.get("gpu_hot_pool_bytes", plan["hot_pool_bytes"])
-    # Shared region: the null ID page aliases k reserved slots the plan's
-    # U = (A - 1) k leaves out.
-    null_slots = int(store.get("slots_per_block", 0)) if aliased else 0
+    expected_bytes = hot_plan
+    if aliased:
+        from vllm.v1.kv_offload.host.device.budget import victim_count_bytes
+
+        expected_bytes -= victim_count_bytes() - victim_count_bytes(physical_slots)
     checks.append(
         check(
             "hot pool matches the plan",
-            store["hot_slots"] == plan["hot_pool_groups"] + null_slots
-            and store["hot_bytes"] + store.get("scratch_gpu_bytes", 0) == hot_plan
+            k == plan.get("hot_slots_per_block", k)
+            and store["hot_slots"] == physical_slots
+            and store["hot_bytes"] + store.get("scratch_gpu_bytes", 0) == expected_bytes
             and store["rows_per_pass"] == expected_rows,
             {
                 "hot_slots": store["hot_slots"],
                 "plan_groups": plan["hot_pool_groups"],
                 "hot_bytes": store["hot_bytes"],
                 "plan_bytes": hot_plan,
+                "expected_bytes": expected_bytes,
                 "rows_per_pass": store["rows_per_pass"],
                 "expected_rows_per_pass": expected_rows,
             },

@@ -989,3 +989,33 @@ def test_mla_receipt_uses_rank_local_tail(world):
     assert ab.rows_per_pass(geometry, slots, 4) == 1
     assert ab.rows_per_pass(geometry, slots - 1, 4) == 0
     assert ab._capacity_geometry(geometry).selection_width == 512 * group
+
+
+def test_shared_pool_checks_use_physical_slots_and_exact_scratch():
+    structure = _structure("host")
+    plan, store = structure["plan"], structure["host_store"]
+    # Ten usable blocks and the null block at four slots each. Including
+    # the null slots raises the diagnostic row count from seven to eight.
+    plan["hot_slots_per_block"] = 4
+    # The worker allocates just one of the 256 reserved counter tiles.
+    scratch = plan["gpu_hot_pool_bytes"] - (256 - 1) * 3 * 4
+    store.update(
+        hot_aliases_index=True,
+        slots_per_block=4,
+        hot_slots=44,
+        hot_bytes=0,
+        scratch_gpu_bytes=scratch,
+        rows_per_pass=8,
+    )
+    assert not _failed(ab.segment_tensor_checks(structure, "on-host"))
+    for field, invalid in (
+        ("rows_per_pass", 7),
+        ("scratch_gpu_bytes", scratch - 1),
+        ("scratch_gpu_bytes", scratch + 1),
+        ("hot_slots", 40),
+    ):
+        bad = copy.deepcopy(structure)
+        bad["host_store"][field] = invalid
+        assert "hot pool matches the plan" in _failed(
+            ab.segment_tensor_checks(bad, "on-host")
+        )

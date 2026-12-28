@@ -51,6 +51,13 @@ def history_metadata_bytes(
     }
 
 
+def victim_count_bytes(slots: int | None = None) -> int:
+    """Three int32 counters per tile. Admission reserves the maximum before
+    the shared pool's physical slot count is known."""
+    tiles = 256 if slots is None else min((slots + 511) // 512, 256)
+    return 12 * tiles
+
+
 def history_fixed_memory_bytes(
     *,
     slots: int,
@@ -71,7 +78,6 @@ def history_fixed_memory_bytes(
     Also accepts zero slots / less than one pass for capacity inversion;
     HostHistoryShape.validate rejects those before allocation.
     """
-    tiles = min((slots + 511) // 512, 256)
     rows = (
         max((slots - max_requests * tail_groups) // row_groups, 0)
         if read_rows is None
@@ -89,7 +95,7 @@ def history_fixed_memory_bytes(
         "miss_slots": 4 * slots,
         "miss_count": 4,
         "victim_slots": 4 * slots,
-        "victim_counts": 12 * tiles,
+        "victim_counts": victim_count_bytes(slots),
         "indices": 4 * rows * selection_width,
         "hot_block_table": 4 * max_requests * slots,
         "staging": max_write_rows * (slot_bytes // (group_tokens * num_layers)),

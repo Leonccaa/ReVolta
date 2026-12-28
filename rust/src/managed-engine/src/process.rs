@@ -238,29 +238,29 @@ impl ManagedEngineHandle {
             ?shutdown_timeout,
             "shutting down managed engine with SIGTERM"
         );
-        match tokio::time::timeout(shutdown_timeout, self.wait_for_exit()).await {
-            Ok(status) => {
-                let status = status?;
-                // A launcher still importing Python may receive our SIGTERM
-                // before it installs its graceful shutdown handler.
-                anyhow::ensure!(
-                    status.success() || status.signal() == Some(libc::SIGTERM),
-                    "managed engine failed during shutdown: {status}"
-                );
-            }
-            Err(_) => {
-                info!(
-                    pid,
-                    "managed engine did not exit within timeout, sending SIGKILL"
-                );
-                let mut child = self.child.lock().await;
-                child.cleanup_group()?;
-                child.process.wait().await.context("reaping managed engine after SIGKILL")?;
-                anyhow::bail!(
-                    "managed engine exceeded {shutdown_timeout:?} shutdown timeout, forced SIGKILL"
-                );
-            }
-        }
+        let status = match tokio::time::timeout(shutdown_timeout, self.wait_for_exit()).await {
+            Ok(status) => Some(status?),
+            // The launcher can exit between the last poll and the deadline.
+            Err(_) => self.try_wait().await?,
+        };
+        let Some(status) = status else {
+            info!(
+                pid,
+                "managed engine did not exit within timeout, sending SIGKILL"
+            );
+            let mut child = self.child.lock().await;
+            child.cleanup_group()?;
+            child.process.wait().await.context("reaping managed engine after SIGKILL")?;
+            anyhow::bail!(
+                "managed engine exceeded {shutdown_timeout:?} shutdown timeout, forced SIGKILL"
+            );
+        };
+        // A launcher still importing Python may receive our SIGTERM
+        // before it installs its graceful shutdown handler.
+        anyhow::ensure!(
+            status.success() || status.signal() == Some(libc::SIGTERM),
+            "managed engine failed during shutdown: {status}"
+        );
         Ok(())
     }
 }

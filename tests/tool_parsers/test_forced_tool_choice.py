@@ -560,3 +560,57 @@ def test_optional_values(name):
         assert stream == ("", [("f", valid)])
     for wrong in ({"priority": 3}, {"priority": 1.5}, {"count": 1.5}):
         assert not model.accepts(model.format.render(("f", valid | wrong))), wrong
+
+
+def test_rust_forced_xml_preserves_sibling_constraints_and_relaxes_one_tool():
+    import logging
+
+    from vllm.tool_parsers.qwen_xml_tool_grammar import prepare_forced_xml
+
+    def tag(name, field):
+        return {
+            "type": "tag",
+            "begin": f"<{name}>",
+            "content": {
+                "type": "sequence",
+                "elements": [
+                    {
+                        "type": "json_schema",
+                        "style": "qwen_xml",
+                        "json_schema": {
+                            "type": "object",
+                            "properties": {"x": field},
+                            "required": ["x"],
+                            "$defs": {
+                                "color": {"type": "string", "enum": ["red", "blue"]}
+                            },
+                        },
+                    }
+                ],
+            },
+            "end": f"</{name}>",
+        }
+
+    restricted = tag("color", {"$ref": "#/$defs/color", "enum": ["red"]})
+    unsupported = tag("pattern", {"type": "string", "pattern": "^(?=.{3}$)[a-z]+$"})
+    for fmt in (
+        restricted,
+        {
+            "type": "tags_with_separator",
+            "tags": [restricted, unsupported],
+            "separator": "\n",
+            "at_least_one": True,
+        },
+    ):
+        raw = json.dumps({"type": "structural_tag", "format": fmt})
+        result = prepare_forced_xml(raw, logging.getLogger(__name__))
+        xgr.Grammar.from_structural_tag(result)
+        calls = json.loads(result)["format"]
+        schemas = [
+            c["content"]["elements"][0]["json_schema"]
+            for c in calls.get("tags", [calls])
+        ]
+        assert schemas[0]["properties"]["x"]["enum"] == ["red"]
+        assert "$ref" not in schemas[0]["properties"]["x"]
+        if fmt is not restricted:
+            assert schemas[1] is True

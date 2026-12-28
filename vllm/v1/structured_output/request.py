@@ -32,6 +32,7 @@ class StructuredOutputRequest:
     # Cached per request; do not share reasoning parsers across requests because
     # their behavior can depend on reasoning_parser_kwargs.
     reasoner: "ReasoningParser | None" = None
+    forced_tools: bool = False
 
     @staticmethod
     def from_sampling_params(

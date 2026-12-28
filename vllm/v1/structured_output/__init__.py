@@ -17,6 +17,7 @@ from vllm.v1.structured_output.backend_guidance import GuidanceBackend
 from vllm.v1.structured_output.backend_types import (
     StructuredOutputBackend,
     StructuredOutputGrammar,
+    StructuredOutputOptions,
 )
 from vllm.v1.structured_output.backend_xgrammar import XgrammarBackend
 
@@ -127,7 +128,6 @@ class StructuredOutputManager:
             and self.vllm_config.use_v2_model_runner
             and self.reasoner_cls
             and params is not None
-            and not params.ignore_eos
             and not params.allowed_token_ids
             and req.prompt_token_ids
         ):
@@ -212,6 +212,13 @@ class StructuredOutputManager:
         # scheduler so it can fail only this request.
         try:
             request_type, grammar_spec = struct_request.structured_output_key
+            if (
+                struct_request.forced_tools
+                and request_type == StructuredOutputOptions.STRUCTURAL_TAG
+            ):
+                from vllm.tool_parsers.qwen_xml_tool_grammar import prepare_forced_xml
+
+                grammar_spec = prepare_forced_xml(grammar_spec, logger)
             assert self.backend is not None
             return self.backend.compile_grammar(request_type, grammar_spec)
         except Exception:

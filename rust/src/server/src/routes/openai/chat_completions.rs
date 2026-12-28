@@ -18,7 +18,7 @@ use thiserror_ext::AsReport as _;
 use tracing::{Instrument as _, debug, error, info};
 use vllm_chat::{
     AssistantBlockKind, AssistantMessageExt as _, ChatEvent, ChatEventStream, ChatEventStreamTrait,
-    ChatRequest, CollectedAssistantMessage, FinishReason,
+    ChatRequest, ChatToolChoice, CollectedAssistantMessage, FinishReason,
 };
 use vllm_engine_core_client::protocol::output::StopReason;
 use vllm_llm::WeightVersionSpan;
@@ -110,19 +110,27 @@ pub async fn chat_completions(
     // Like Python, report reasoning-token details only when a reasoning parser
     // is configured to count them.
     let count_reasoning_tokens = state.chat.reasoning_parser_name().is_some();
-    // Only Chat knows whether reasoning is visible. The engine derives
-    // the mask from its own tokenizer and the rendered prompt. Client
-    // vllm_xargs booleans are normalized to numbers, never this typed bool.
-    let sampling = &mut prepared.chat_request.sampling_params;
-    if prepared.beam_search.is_none()
-        && count_reasoning_tokens
-        && prepared.options.include_reasoning
-        && !sampling.ignore_eos
-    {
-        sampling
-            .vllm_xargs
-            .get_or_insert_with(Default::default)
-            .insert("_revolta_chat_reasoning".into(), Value::Bool(true));
+    // These decisions are lost when lowering to engine sampling parameters.
+    // Client vllm_xargs booleans are normalized to numbers, never typed bools.
+    if prepared.beam_search.is_none() {
+        let forced = matches!(
+            prepared.chat_request.tool_choice(),
+            ChatToolChoice::Required | ChatToolChoice::Function { .. }
+        );
+        let sampling = &mut prepared.chat_request.sampling_params;
+        let visible =
+            count_reasoning_tokens && prepared.options.include_reasoning && !sampling.ignore_eos;
+        for (key, enabled) in [
+            ("_revolta_chat_reasoning", visible),
+            ("_revolta_forced_tools", forced),
+        ] {
+            if enabled {
+                sampling
+                    .vllm_xargs
+                    .get_or_insert_with(Default::default)
+                    .insert(key.into(), Value::Bool(true));
+            }
+        }
     }
     let chat_streams = match prepared.beam_search {
         // The search finishes before the response starts, so a stream sends

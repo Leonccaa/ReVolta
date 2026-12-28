@@ -13338,6 +13338,39 @@ async fn completions_echo_stream_reports_prompt_logprobs() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial]
+async fn chat_reasoning_marker_comes_from_the_server() {
+    for (include, ignore) in [(true, false), (false, false), (true, true)] {
+        let (chat, engine_task) = test_models_with_engine_outputs_and_backend_inner(
+            b"engine-chat-reasoning",
+            |id| engine_outputs_for_request(id, default_stream_output_specs()),
+            move |request| {
+                let args = request.sampling_params.as_ref().unwrap().extra_args.as_ref().unwrap();
+                assert_eq!(
+                    args["_revolta_chat_reasoning"].as_bool(),
+                    (include && !ignore).then_some(true)
+                );
+            },
+            Arc::new(FakeChatBackend::with_model_id("Qwen/Qwen3-0.6B")),
+        )
+        .await;
+        let mut app = build_router(Arc::new(AppState::new(vec!["model".to_string()], chat)));
+        let (status, body) = post_json(
+            &mut app,
+            "/v1/chat/completions",
+            json!({
+                "model":"model", "messages":[{"role":"user","content":"hi"}],
+                "include_reasoning":include, "ignore_eos":ignore, "max_tokens":4,
+                "vllm_xargs":{"_revolta_chat_reasoning":true},
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        engine_task.await.unwrap();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
 async fn reasoning_blocks_are_mapped_to_reasoning_sse_chunks() {
     let (app, engine_task) = test_app_with_backend_and_stream_output_specs(
         Arc::new(FakeChatBackend::with_model_id("Qwen/Qwen3-0.6B")),

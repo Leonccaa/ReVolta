@@ -211,7 +211,8 @@ def test_rust_chat_reasoning_marker(monkeypatch, marker, rust, chat, enabled):
     )
     request = core_request(_encode(tokenizer, "question<think>"))
     if chat:
-        request.request_id = "chatcmpl-test"
+        request.external_req_id = "chatcmpl-test"
+        request.request_id = "1_chatcmpl-test"
     request.sampling_params = SamplingParams(
         stop_token_ids=[extra],
         extra_args={"other": 1, "_revolta_chat_reasoning": marker},
@@ -225,4 +226,4 @@ def test_rust_chat_reasoning_marker(monkeypatch, marker, rust, chat, enabled):
         assert params._qwen_reasoning_eos is None
     assert params.stop_token_ids == [extra]
     assert params.extra_args["other"] == 1
-    assert ("_revolta_chat_reasoning" in params.extra_args) == (not rust)
+    assert ("_revolta_chat_reasoning" in params.extra_args) == (not (rust and chat))

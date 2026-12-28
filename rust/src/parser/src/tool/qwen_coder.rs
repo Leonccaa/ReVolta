@@ -251,7 +251,7 @@ impl ToolParser for Qwen3CoderToolParser {
             ToolChoice::Value(ToolChoiceValue::Required) | ToolChoice::NamedFunction(_)
         );
         let ctx = &OutputGrammarContext {
-            tool_strict_level: if forced && ctx.tool_strict_level == ToolStrictLevel::Auto {
+            tool_strict_level: if forced {
                 ToolStrictLevel::Parameter
             } else {
                 ctx.tool_strict_level
@@ -265,8 +265,7 @@ impl ToolParser for Qwen3CoderToolParser {
         )?;
         // Triggered tags allow arbitrary text after a required call. The
         // forced XML grammar accepts only calls separated by the template.
-        if ctx.tool_strict_level == ToolStrictLevel::Parameter
-            && *ctx.tool_choice == ToolChoice::required()
+        if *ctx.tool_choice == ToolChoice::required()
             && let Some(Format::TokenTriggeredTags(calls)) = format
         {
             return Ok(Some(Format::tags_with_separator(
@@ -567,7 +566,7 @@ mod tests {
             };
             let format = build(ToolStrictLevel::Auto);
             assert_eq!(format, build(ToolStrictLevel::Parameter));
-            assert_ne!(format, build(ToolStrictLevel::Function));
+            assert_eq!(format, build(ToolStrictLevel::Function));
             if choice == ToolChoice::required() {
                 let value = serde_json::to_value(format).unwrap();
                 assert_eq!(value["type"], "tags_with_separator");

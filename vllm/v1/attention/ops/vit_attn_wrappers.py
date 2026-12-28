@@ -16,6 +16,7 @@ import einops
 import torch
 import torch.nn.functional as F
 
+from vllm._sm70_ops import onecat_sm70
 from vllm.platforms import current_platform
 from vllm.utils.torch_utils import direct_register_custom_op
 
@@ -222,6 +223,21 @@ def torch_sdpa_wrapper(
         q = q.contiguous()
         k = k.contiguous()
         v = v.contiguous()
+
+    if (
+        q.is_cuda
+        and q.dtype == torch.float16
+        and q.shape == k.shape
+        and q.size(-1) in (64, 72, 80, 96, 128)
+        and (cu_seqlens is None or q.size(0) == 1)
+        and (native := onecat_sm70(q.get_device())) is not None
+    ):
+        if cu_seqlens is None:
+            cu_seqlens = torch.arange(q.size(0) + 1, device=q.device) * q.size(1)
+        seqlens = cu_seqlens.to(q.device, torch.int32)
+        rows = (x.flatten(0, 1).contiguous() for x in (q, k, v))
+        scale = q.size(-1) ** -0.5 if scale is None else scale
+        return native.vision_attention(*rows, seqlens, scale).view(q.shape)
 
     if cu_seqlens is None:
         return apply_sdpa(q, k, v, scale=scale, enable_gqa=enable_gqa)

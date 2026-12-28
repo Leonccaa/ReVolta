@@ -116,6 +116,25 @@ logger = init_logger(__name__)
 # For profile run
 _MAX_FRAMES_PER_VIDEO = 14
 
+
+def _pad_cumulative_seqlens_buffer(
+    dst: torch.Tensor,
+    src: torch.Tensor,
+) -> None:
+    n = src.shape[0]
+    dst.zero_()
+    dst[:n].copy_(src)
+    if n < dst.shape[0]:
+        dst[n:] = src[-1]
+
+
+def _seqlens_padding(backend: AttentionBackendEnum) -> dict:
+    """Pad unused image boundaries with the last one, so they stay sorted."""
+    if backend == AttentionBackendEnum.FLASHINFER:  # not cumulative
+        return {}
+    return {"cu_seqlens": _pad_cumulative_seqlens_buffer}
+
+
 # === Vision Inputs === #
 
 
@@ -1624,6 +1643,7 @@ class Qwen2VLForConditionalGeneration(
             ],
             out_hidden_size=self.visual.out_hidden_size,
             max_frames_per_video=max_frames,
+            padding_logics=_seqlens_padding(self.visual.attn_backend),
         )
 
     def get_input_modality(self, mm_kwargs: dict[str, Any]) -> str:

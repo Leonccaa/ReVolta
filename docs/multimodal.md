@@ -273,6 +273,20 @@ Bad outputs are not published, and the consumer fails the request.
 After an item is rejected, requests with the same cache key keep failing until
 the encoder evicts it from its cache or the encoder is restarted.
 
+## Faster vision encoding on V100
+
+The optional `_onecat_sm70` module replaces PyTorch's attention in the vision encoders of Qwen3.8, Qwen4, Hy4-Flash VL, Mistral 5 Nano and other models with FP16 attention heads of 64, 72, 80, 96 or 128 channels. Muse Glimmer encodes images in FP32 and does not use it. It needs no setting once installed. It is built together with the Nano extension: [Build the optional extension from source](mistral5-nano.md#build-the-optional-extension-from-source).
+
+On one 16 GB V100 with random inputs and four attention heads of 72 channels (Qwen), one layer's attention took:
+
+| Images in the batch | Before | After |
+| --- | ---: | ---: |
+| One of 1,024 patches | 0.21 ms | 0.08 ms |
+| One of 4,096 patches | 1.17 ms | 0.51 ms |
+| Four of 2,048 patches | 1.36 ms | 0.52 ms |
+
+The error against an FP32 reference is about the same as before. The rest of the encoder is unchanged, so a whole image gains less.
+
 ## See also
 
 - [Getting started](getting-started.md): the reference multimodal launch options

@@ -1,10 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0
-# Standalone optional extension for the SM70 Nano runner.
+# Standalone optional extensions: _mistral5_sm70 for the SM70 Nano runner and
+# _onecat_sm70 for vision attention.
 # 1CatRT (formerly 1Cat-vLLM V2), Copyright (c) 2025-2026 1CatAI and
 # contributors. The kernels are MITNC-1.0 (LicenseRef-MITNC-1.0), with the
 # Apache-2.0 and MIT portions listed in their NOTICE. Build the unmodified
 # sources and ship LICENSES/1catrt-mitnc.txt and LICENSES/1catrt-notices.txt
-# with the binary.
+# with the binaries.
 cmake_minimum_required(VERSION 3.24)
 project(mistral5_sm70 LANGUAGES CXX CUDA)
 set(ONECAT_SOURCE "" CACHE PATH "Path to a clean 1CatRT checkout")
@@ -37,15 +38,21 @@ Python_add_library(_mistral5_sm70 MODULE bridge.cpp
   ${root}/kernels/moe/moe_mxfp4_decode.cu
   ${root}/kernels/moe/moe_mxfp4_latent.cu
   ${root}/kernels/moe/moe_fused_dispatch.cu)
-set_target_properties(_mistral5_sm70 PROPERTIES CUDA_ARCHITECTURES 70-real
-  CUDA_STANDARD 20 CXX_STANDARD 20 CUDA_RUNTIME_LIBRARY Shared
-  CXX_VISIBILITY_PRESET hidden SKIP_BUILD_RPATH TRUE)
-target_compile_options(_mistral5_sm70 PRIVATE
-  $<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=-fvisibility=hidden,-ffunction-sections>)
-target_link_options(_mistral5_sm70 PRIVATE -Wl,--gc-sections)
-target_include_directories(_mistral5_sm70 PRIVATE ${root} ${core} ${core}/include
-  ${torch}/include ${torch}/include/torch/csrc/api/include
-  ${CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES})
-target_link_directories(_mistral5_sm70 PRIVATE ${torch}/lib)
-target_link_libraries(_mistral5_sm70 PRIVATE torch_python torch_cpu c10 c10_cuda)
-install(TARGETS _mistral5_sm70 LIBRARY DESTINATION vllm)
+Python_add_library(_onecat_sm70 MODULE onecat_sm70.cpp
+  ${core}/runtime/error.cpp
+  ${root}/kernels/vision/varlen_flash_attn.cu)
+
+foreach(target _mistral5_sm70 _onecat_sm70)
+  set_target_properties(${target} PROPERTIES CUDA_ARCHITECTURES 70-real
+    CUDA_STANDARD 20 CXX_STANDARD 20 CUDA_RUNTIME_LIBRARY Shared
+    CXX_VISIBILITY_PRESET hidden SKIP_BUILD_RPATH TRUE)
+  target_compile_options(${target} PRIVATE
+    $<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=-fvisibility=hidden,-ffunction-sections>)
+  target_link_options(${target} PRIVATE -Wl,--gc-sections)
+  target_include_directories(${target} PRIVATE ${root} ${core} ${core}/include
+    ${torch}/include ${torch}/include/torch/csrc/api/include
+    ${CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES})
+  target_link_directories(${target} PRIVATE ${torch}/lib)
+  target_link_libraries(${target} PRIVATE torch_python torch_cpu c10 c10_cuda)
+  install(TARGETS ${target} LIBRARY DESTINATION vllm)
+endforeach()

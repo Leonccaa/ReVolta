@@ -2,7 +2,10 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 import os
+from functools import cache
+from importlib import import_module
 from pathlib import Path
+from types import ModuleType
 from typing import TYPE_CHECKING
 
 import torch
@@ -33,6 +36,17 @@ def _maybe_load_fp8_qpn8_library() -> None:
 
 
 _maybe_load_fp8_qpn8_library()
+
+
+@cache
+def onecat_sm70(device: int) -> ModuleType | None:
+    """The optional 1CatRT kernels (csrc/mistral5_sm70), if usable on this GPU."""
+    if current_platform.get_device_capability(device) != (7, 0):
+        return None
+    try:
+        return import_module("vllm._onecat_sm70")
+    except ModuleNotFoundError:
+        return None
 
 
 def _nvfp4_qpn2_prefill_library_path() -> str | None:

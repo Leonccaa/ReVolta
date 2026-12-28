@@ -179,6 +179,13 @@ def _merge_schemas(
                 if branch["type"] == local["type"]
                 or {local["type"], branch["type"]} == {"number", "integer"}
             ]
+            # Empty alternatives would make XGrammar reject the whole tool.
+            selected = [
+                b
+                for b in selected
+                if b.get("enum") != []
+                and b.get("minimum", -math.inf) <= b.get("maximum", math.inf)
+            ]
             if selected:
                 rest = {k: v for k, v in target.items() if k != union}
                 if len(selected) == 1:
@@ -227,12 +234,22 @@ def _merge_schemas(
                 both.append("integer")
             both = both or ours
             merged[key] = both[0] if key == "type" and len(both) == 1 else both
+    # After narrowing number to integer, XGrammar needs integral bounds.
+    if merged.get("type") == "integer":
+        if "minimum" in merged:
+            merged["minimum"] = math.ceil(merged["minimum"])
+        if "maximum" in merged:
+            merged["maximum"] = math.floor(merged["maximum"])
     # An enum takes priority over numeric bounds in XGrammar.
-    if "enum" in merged and ("minimum" in merged or "maximum" in merged):
+    if "enum" in merged and merged.get("type") in ("integer", "number"):
         lo = merged.get("minimum", -math.inf)
         hi = merged.get("maximum", math.inf)
         merged["enum"] = [
-            x for x in merged["enum"] if type(x) not in (int, float) or lo <= x <= hi
+            x
+            for x in merged["enum"]
+            if type(x) in (int, float)
+            and lo <= x <= hi
+            and (merged["type"] == "number" or int(x) == x)
         ]
     return merged
 

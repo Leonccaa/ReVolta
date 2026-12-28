@@ -413,7 +413,10 @@ def check_rust_frontend(binary_path: str, args_json: str) -> None:
             f"Rust frontend dry-run timed out after {exc.timeout} seconds"
         ) from None
     if result.returncode:
-        raise RuntimeError(f"Rust frontend dry-run exited with {result.returncode}")
+        raise RuntimeError(
+            f"Rust frontend dry-run exited with {result.returncode}. "
+            f"Check the installed binary with {binary_path} --version"
+        )
     try:
         verdict = json.loads(result.stdout)
         if verdict["supported"] is True:

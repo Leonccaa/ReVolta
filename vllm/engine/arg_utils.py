@@ -784,6 +784,9 @@ class EngineArgs:
     ) = None
 
     def __post_init__(self):
+        # The frontend probe and engine startup share the same CLI namespace.
+        if self.speculative_config is not None:
+            self.speculative_config = self.speculative_config.copy()
         # Resolve CLI aliases before method-dependent defaults inspect the config.
         for flag, key, value in (
             ("--spec-method", "method", self.spec_method),

@@ -51,6 +51,19 @@ def serve(monkeypatch):
     return args, model
 
 
+def test_spec_aliases_survive_frontend_probe():
+    args = make_arg_parser(FlexibleArgumentParser()).parse_args(
+        ["model", "--speculative-config", '{"method":"mtp"}', "--spec-tokens", "5"]
+    )
+    for _ in range(2):
+        engine = selection.AsyncEngineArgs.from_cli_args(args)
+        assert engine.speculative_config == {
+            "method": "mtp",
+            "num_speculative_tokens": 5,
+        }
+        assert args.speculative_config == {"method": "mtp"}
+
+
 def test_default_and_forced_python_skip_probe(serve, monkeypatch):
     args, _ = serve
     monkeypatch.setattr(selection, "check_rust_frontend", lambda *_: pytest.fail())

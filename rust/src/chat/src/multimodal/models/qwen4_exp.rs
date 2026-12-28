@@ -27,10 +27,10 @@ fn resample(clip: &mut VideoClip, _: &PreProcessorConfig) {
     let Some(sampling) = &mut clip.sampling else {
         return;
     };
-    let count = sampling.frame_indices.len();
-    if count == 0 || !sampling.frame_indices.iter().copied().eq(0..count) {
+    if !crate::multimodal::video::loaded_all_frames(sampling, clip.source_frame_count) {
         return;
     }
+    let count = sampling.frame_indices.len();
     let indices = sampled_frame_indices(
         count,
         sampling.source_fps,
@@ -190,10 +190,11 @@ mod tests {
 
     #[test]
     fn only_resample_when_the_loader_read_every_frame() {
-        for (fps, picked, expected) in [
-            (8., vec![0, 1, 2, 3, 4], vec![0, 1, 3, 4]),
-            (1., vec![0, 1, 2, 3, 4], vec![0, 1, 2, 3, 4]),
-            (8., vec![0, 2, 4, 6, 8], vec![0, 2, 4, 6, 8]),
+        for (fps, total, picked, expected) in [
+            (8., 5, vec![0, 1, 2, 3, 4], vec![0, 1, 3, 4]),
+            (8., 6, vec![0, 1, 2, 3, 4], vec![0, 1, 2, 3, 4]),
+            (1., 5, vec![0, 1, 2, 3, 4], vec![0, 1, 2, 3, 4]),
+            (8., 9, vec![0, 2, 4, 6, 8], vec![0, 2, 4, 6, 8]),
         ] {
             let mut clip = VideoClip::new(
                 picked.iter().map(|&i| DynamicImage::new_rgb8(i as u32 + 1, 1)).collect(),
@@ -205,6 +206,7 @@ mod tests {
                 source_fps: fps,
                 frame_indices: picked,
             }));
+            clip.source_frame_count = Some(total);
             resample(&mut clip, &PreProcessorConfig::default());
             assert_eq!(clip.sampling.unwrap().frame_indices, expected);
             assert_eq!(

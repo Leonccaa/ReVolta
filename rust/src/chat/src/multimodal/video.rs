@@ -32,6 +32,18 @@ use crate::error::{Result, bail_mm_uuid_reference, bail_multimodal, multimodal};
 /// `video_grid_thw`, mirroring the HF processor output naming.
 pub(super) const VIDEO_PRIMARY_KEY: &str = "pixel_values_videos";
 
+/// An edit list can hide a frame while the decoded indices still start
+/// at zero and are contiguous. Keep the loader's picks on such clips.
+pub(super) fn loaded_all_frames(
+    sampling: &llm_multimodal::VideoSamplingInfo,
+    source_frame_count: Option<usize>,
+) -> bool {
+    let count = sampling.frame_indices.len();
+    count != 0
+        && source_frame_count.is_none_or(|total| count == total)
+        && sampling.frame_indices.iter().copied().eq(0..count)
+}
+
 // FFmpeg can fall back to rate-based sampling when indexed selection
 // fails. Its fallback reads the min/max fields, not the loader policy.
 fn bound_decoder_frames(cfg: &mut VideoFetchConfig) {

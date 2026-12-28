@@ -52,7 +52,7 @@
 //! (`vllm/multimodal/utils.py`) split encoder groups on every multi-video
 //! request. Nothing model-side reads the value — prompt expansion is
 //! frontend-side and `get_mrope_input_positions` gathers only the grids —
-//! so it is carried for field-contract parity.
+//! but render responses expose it in both tensor and metadata payloads.
 
 use std::collections::HashMap;
 
@@ -1562,6 +1562,38 @@ mod tests {
                 .is_err()
             );
         }
+    }
+
+    #[tokio::test]
+    async fn render_exposes_source_timestamps_even_with_half_precision_pixels() {
+        let info = wire_model();
+        let mut support = info.video.clone().unwrap();
+        support.config = PreProcessorConfig::from_value(json!({"num_frames": 2})).unwrap();
+        support.spec.video_policy = sampling::video_policy(&support.config);
+        let mut clip = VideoClip::new_with_sample_fps(
+            vec![solid_rgb(128, 128); 2],
+            bytes::Bytes::new(),
+            VideoSource::InlineBytes,
+            "sampled".into(),
+            2.0,
+        );
+        clip.sampling = Some(VideoSamplingInfo {
+            source_fps: 8.0,
+            frame_indices: vec![0, 31],
+        });
+        let (_, item) = info
+            .preprocess_video_item(
+                &support,
+                Arc::new(clip),
+                "sampled".into(),
+                ModelDtype::Float16,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            item.data["video_timestamps"],
+            sampling::timestamps(vec![0.0, 3.875])
+        );
     }
 
     /// Multi-video wire shape: each clip's item carries its own flat

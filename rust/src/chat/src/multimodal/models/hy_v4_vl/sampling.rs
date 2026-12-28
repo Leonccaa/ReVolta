@@ -35,10 +35,10 @@ fn resample(clip: &mut VideoClip, config: &PreProcessorConfig) {
     let Some(sampling) = &mut clip.sampling else {
         return;
     };
-    let count = sampling.frame_indices.len();
-    if !sampling.frame_indices.iter().copied().eq(0..count) {
+    if !crate::multimodal::video::loaded_all_frames(sampling, clip.source_frame_count) {
         return;
     }
+    let count = sampling.frame_indices.len();
     let Some(picks) = sample_frame_indices(
         count,
         sampling.source_fps,
@@ -161,6 +161,11 @@ mod tests {
             frame_indices: (0..8).collect(),
         });
         let select = policy.resample.unwrap();
+        // An edit list can hide the last sample despite contiguous indices.
+        clip.source_frame_count = Some(9);
+        select(&mut clip, &config);
+        assert_eq!(clip.frames.len(), 8);
+        clip.source_frame_count = Some(8);
         select(&mut clip, &config);
         assert_eq!(clip.sampling.as_ref().unwrap().frame_indices, [2, 5]);
         assert_eq!(

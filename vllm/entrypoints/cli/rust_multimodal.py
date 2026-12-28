@@ -63,10 +63,8 @@ def rust_media_options(
         "images_kwargs": pixel_options("images_kwargs", profile.RUST_IMAGE_MAX_PIXELS)
     }
     if videos:
-        if videos != 1 or profile.RUST_VIDEO_MAX_PIXELS is None:
-            raise ValueError(
-                "Rust video requires a supported model and one video per prompt"
-            )
+        if profile.RUST_VIDEO_MAX_PIXELS is None:
+            raise ValueError("Rust video input is not enabled for this model")
         maximum = profile.RUST_VIDEO_MAX_FRAMES
         frames = io.get("video", {}).get(
             "num_frames", profile.MM_VIDEO_NUM_FRAMES or maximum

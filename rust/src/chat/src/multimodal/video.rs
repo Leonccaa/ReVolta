@@ -42,9 +42,8 @@ fn bound_decoder_frames(cfg: &mut VideoFetchConfig) {
 }
 
 impl super::MediaLimits {
-    // The managed profile admits one clip. Check the source frames before
-    // processor resampling, including odd groups and short clips.
-    fn check_video(self, clip: &VideoClip, sampling: FrameSampling, mut used: u64) -> Result<()> {
+    // Charge all source frames against the same request budget before resampling.
+    fn charge_video(self, clip: &VideoClip, sampling: FrameSampling, used: &mut u64) -> Result<()> {
         // A rate-based fallback loses the source indices. Its timestamps and
         // pixels cannot be reused under the requested fixed selection's key.
         if matches!(sampling, FrameSampling::UpTo { .. }) && clip.sampling.is_none() {
@@ -55,11 +54,11 @@ impl super::MediaLimits {
         }
         if let Some(rgb) = clip.rgb_video() {
             for frame in &rgb.frames {
-                self.charge_pixels(frame.width, frame.height, &mut used)?;
+                self.charge_pixels(frame.width, frame.height, used)?;
             }
         } else {
             for frame in &clip.frames {
-                self.charge_pixels(frame.width(), frame.height(), &mut used)?;
+                self.charge_pixels(frame.width(), frame.height(), used)?;
             }
         }
         Ok(())
@@ -129,16 +128,17 @@ impl MultimodalModelInfo {
                             })
                             .await?;
                         let clip = connector.decode_video(raw.bytes, cfg, raw.source).await?;
-                        if let Some(limits) = self.media_limits {
-                            limits.check_video(&clip, cfg.sampling, image_bytes)?;
-                        }
                         debug_assert!(key.strip_prefix("content:").is_none_or(|h| clip.hash == h));
-                        Ok::<_, crate::error::Error>(clip)
+                        Ok::<_, crate::error::Error>((clip, cfg.sampling))
                     },
                 ))
                 .await?;
                 let mut computed = Vec::with_capacity(clips.len());
-                for (clip, mm_hash) in clips.into_iter().zip(hashes) {
+                let mut decoded = image_bytes;
+                for ((clip, sampling), mm_hash) in clips.into_iter().zip(hashes) {
+                    if let Some(limits) = self.media_limits {
+                        limits.charge_video(&clip, sampling, &mut decoded)?;
+                    }
                     computed.push(
                         self.preprocess_video_item(support, clip, mm_hash, model_dtype).await?,
                     );
@@ -373,25 +373,36 @@ mod tests {
             video_fetch_timeout_secs: 30,
         };
         let image = 256 * 256 * 4;
+        let mut decoded = image;
         let fixed = FrameSampling::UpTo { max_frames: 8 };
-        let err = limits.check_video(&clip, fixed, image).unwrap_err();
+        let err = limits.charge_video(&clip, fixed, &mut decoded).unwrap_err();
         assert!(err.kind().is_invalid_request());
         assert!(err.to_string().contains("source frame indices"));
-        limits.check_video(&clip, FrameSampling::Even, image).unwrap();
+        limits.charge_video(&clip, FrameSampling::Even, &mut decoded).unwrap();
         let clip = clip.with_sampling(Some(llm_multimodal::VideoSamplingInfo {
             source_fps: 8.0,
             frame_indices: (0..8).collect(),
         }));
-        limits.check_video(&clip, fixed, image).unwrap();
+        decoded = image;
+        limits.charge_video(&clip, fixed, &mut decoded).unwrap();
+        assert_eq!(decoded, limits.decoded_bytes);
         assert!(
             limits
-                .check_video(&clip, fixed, image + 1)
+                .charge_video(&clip, fixed, &mut decoded)
                 .unwrap_err()
                 .kind()
                 .is_invalid_request()
         );
+        decoded = image + 1;
+        assert!(limits.charge_video(&clip, fixed, &mut decoded).is_err());
         limits.max_pixels -= 1;
-        assert!(limits.check_video(&clip, fixed, 0).unwrap_err().kind().is_invalid_request());
+        assert!(
+            limits
+                .charge_video(&clip, fixed, &mut 0)
+                .unwrap_err()
+                .kind()
+                .is_invalid_request()
+        );
         let mut info = qwen3_vl_info();
         info.media_limits = Some(limits);
         info.validate_modality_limits([MmModality::Image, MmModality::Video]).unwrap();

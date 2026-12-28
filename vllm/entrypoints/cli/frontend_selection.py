@@ -96,14 +96,14 @@ def select_frontend(args: argparse.Namespace) -> RustFrontend | None:
         if not binary:
             raise FileNotFoundError("Rust frontend vllm-rs is not installed")
         _check_scope(args, automatic=forced is None)
-        image_options = None
+        media_options = None
         if not args.language_model_only:
-            from vllm.entrypoints.cli.rust_multimodal import rust_image_options
+            from vllm.entrypoints.cli.rust_multimodal import rust_media_options
 
             model = AsyncEngineArgs.from_cli_args(args).create_model_config()
             if model.is_multimodal_model:
-                image_options = rust_image_options(args, model)
-        payload = rust_frontend_args(args, image_options=image_options)
+                media_options = rust_media_options(args, model)
+        payload = rust_frontend_args(args, media_options=media_options)
         check_rust_frontend(binary, payload)
     except (OSError, RuntimeError, ValueError) as exc:
         if forced:

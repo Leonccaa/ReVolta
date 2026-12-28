@@ -18,6 +18,20 @@ use super::{
 };
 use crate::error::Result;
 
+pub(super) struct MediaPlan<'a, S> {
+    cache: Option<&'a MmCachePins>,
+    pub(super) pending: Vec<(S, String)>,
+    slots: Vec<Option<(Arc<PromptReplacement>, PreparedItem)>>,
+    positions: Vec<(usize, Vec<usize>)>,
+    hits: usize,
+}
+
+impl<S> MediaPlan<'_, S> {
+    pub(super) fn is_empty(&self) -> bool {
+        self.slots.is_empty() && self.pending.is_empty()
+    }
+}
+
 impl MultimodalModelInfo {
     /// Nemotron-H Omni's image resolution depends on the request token budget,
     /// which the cache key does not include.
@@ -38,28 +52,20 @@ impl MultimodalModelInfo {
         Some(cache)
     }
 
-    /// Prepare one modality in request order, computing only cache misses.
-    pub(super) async fn prepare_media<Source, Fut>(
+    pub(super) fn plan_media<'a, S>(
         &self,
         modality: Modality,
-        placeholder: &ResolvedPlaceholder,
-        sources: Vec<(Source, String)>,
-        mm_cache: Option<&MmCachePins>,
-        check: impl FnOnce(&[(Source, String)]) -> Result<()>,
-        mut compute: impl FnMut(Vec<(Source, String)>) -> Fut,
-    ) -> Result<PreparedMedia>
-    where
-        Fut: Future<Output = Result<(Vec<PromptReplacement>, Vec<PreparedItem>)>>,
-    {
+        sources: Vec<(S, String)>,
+        mm_cache: Option<&'a MmCachePins>,
+    ) -> MediaPlan<'a, S> {
         let Some(cache) = self.mm_cache_for(modality, mm_cache) else {
-            check(&sources)?;
-            let (replacements, items) = compute(sources).await?;
-            return Ok(PreparedMedia::from_preprocessed(
-                modality,
-                placeholder.clone(),
-                replacements,
-                items,
-            ));
+            return MediaPlan {
+                cache: None,
+                pending: sources,
+                slots: vec![],
+                positions: vec![],
+                hits: 0,
+            };
         };
         let count = sources.len();
         let mut slots = vec![None; count];
@@ -90,14 +96,49 @@ impl MultimodalModelInfo {
             positions.push((index, Vec::new()));
         }
 
-        // Reject an over-budget batch before it can warm the cache on a retry.
-        check(&pending)?;
+        MediaPlan {
+            cache: Some(cache),
+            pending,
+            slots,
+            positions,
+            hits,
+        }
+    }
+
+    /// Prepare one modality in request order, computing only cache misses.
+    pub(super) async fn prepare_media<S, Fut>(
+        &self,
+        modality: Modality,
+        placeholder: &ResolvedPlaceholder,
+        plan: MediaPlan<'_, S>,
+        mut compute: impl FnMut(Vec<(S, String)>) -> Fut,
+    ) -> Result<PreparedMedia>
+    where
+        Fut: Future<Output = Result<(Vec<PromptReplacement>, Vec<PreparedItem>)>>,
+    {
+        let MediaPlan {
+            cache,
+            pending,
+            mut slots,
+            positions,
+            mut hits,
+        } = plan;
+        let Some(cache) = cache else {
+            let (replacements, items) = compute(pending).await?;
+            return Ok(PreparedMedia::from_preprocessed(
+                modality,
+                placeholder.clone(),
+                replacements,
+                items,
+            ));
+        };
+        let count = slots.len();
         // Store each bounded image before building the next tensor. Keep
         // batch preprocessing for models with cross-item dependencies.
         let mut pending = pending.into_iter();
         let mut positions = positions.into_iter();
         while pending.len() > 0 {
-            let n = if self.image_limits.is_some() && modality == Modality::Image {
+            let n = if self.media_limits.is_some() && modality == Modality::Image {
                 1
             } else {
                 pending.len()
@@ -278,9 +319,7 @@ pub(super) mod tests {
             .prepare_media(
                 Modality::Image,
                 placeholder,
-                sources,
-                Some(&pins),
-                |_| Ok(()),
+                info.plan_media(Modality::Image, sources, Some(&pins)),
                 async |misses| {
                     assert_eq!(
                         misses.iter().map(|(i, _)| *i).collect::<Vec<_>>(),
@@ -328,9 +367,11 @@ pub(super) mod tests {
             .prepare_media(
                 Modality::Image,
                 &info.image.as_ref().unwrap().placeholder,
-                vec![((), "content:a".to_string())],
-                Some(&cache.pins()),
-                |_| Ok(()),
+                info.plan_media(
+                    Modality::Image,
+                    vec![((), "content:a".to_string())],
+                    Some(&cache.pins()),
+                ),
                 async |_| Err(crate::Error::Multimodal("undecodable image".to_string())),
             )
             .await;
@@ -485,12 +526,14 @@ pub(super) mod tests {
     async fn supervised_images_share_one_budget_and_plan_cold_uuids_together() {
         let cache = test_shm_cache();
         let mut info = qwen3_vl_info();
-        let mut limits = super::super::ImageLimits {
+        let mut limits = super::super::MediaLimits {
             max_pixels: 0,
             encoded_bytes: 0,
             download_bytes: 0,
             decoded_bytes: 64 * 64 * 4,
             fetch_timeout_secs: 5,
+            max_items: 0,
+            video_fetch_timeout_secs: 30,
         };
         let part = || {
             img_url(
@@ -499,7 +542,7 @@ pub(super) mod tests {
             )
         };
         let tokens = [1, QWEN3_IMAGE_PAD_ID, 2, QWEN3_IMAGE_PAD_ID, 3];
-        info.image_limits = Some(limits);
+        info.media_limits = Some(limits);
         for _ in 0..2 {
             let error = prepare_with(&info, vec![part(), part()], &tokens, Some(&cache))
                 .await
@@ -508,7 +551,7 @@ pub(super) mod tests {
             assert_eq!(cache.cached_len(), 0);
         }
         limits.decoded_bytes *= 2;
-        info.image_limits = Some(limits);
+        info.media_limits = Some(limits);
         let items = prepare_with(&info, vec![part(), part()], &tokens, Some(&cache)).await.unwrap();
         assert!(is_address_item(items[0].data.as_ref().unwrap()));
         assert!(!is_address_item(items[1].data.as_ref().unwrap()));
@@ -518,12 +561,14 @@ pub(super) mod tests {
     async fn supervised_uuid_miss_after_reset_does_not_refetch() {
         let cache = test_shm_cache();
         let mut info = qwen3_vl_info();
-        info.image_limits = Some(super::super::ImageLimits {
+        info.media_limits = Some(super::super::MediaLimits {
             max_pixels: 0,
             encoded_bytes: 1,
             download_bytes: 0,
             decoded_bytes: 0,
             fetch_timeout_secs: 5,
+            max_items: 0,
+            video_fetch_timeout_secs: 30,
         });
         seed(&info, &cache, "uuid:img", Modality::Image);
         let pins = cache.pins();
@@ -549,13 +594,13 @@ pub(super) mod tests {
         let shm = test_shm_cache();
         let info = muse_spark_info();
         let (img, img_t) = seed(&info, &shm, "uuid:img-1", Modality::Image);
-        let (vid, vid_t) = seed(&info, &shm, "uuid:vid-1@fps=1", Modality::Video);
-        let (aud, aud_t) = seed(&info, &shm, "uuid:aud-1", Modality::Audio);
+        let (vid, vid_t) = seed(&info, &shm, "video-uuid:vid-1@fps=1", Modality::Video);
+        let (aud, aud_t) = seed(&info, &shm, "audio-uuid:aud-1", Modality::Audio);
         let tokens = [1, img_t, 2, vid_t, 3, aud_t, 4];
         let expected = [
             (address_of(&img), Some("uuid:img-1")),
-            (address_of(&vid), Some("uuid:vid-1@fps=1")),
-            (address_of(&aud), Some("uuid:aud-1")),
+            (address_of(&vid), Some("video-uuid:vid-1@fps=1")),
+            (address_of(&aud), Some("audio-uuid:aud-1")),
         ];
 
         for parts in [
@@ -587,11 +632,38 @@ pub(super) mod tests {
     }
 
     #[tokio::test]
+    async fn same_uuid_keeps_video_and_image_tensors_separate() {
+        let cache = test_shm_cache();
+        let info = qwen3_vl_info();
+        let (video, vid_t) = seed(&info, &cache, "video-uuid:shared", Modality::Video);
+        let image_ref = || img_url("", Some("shared"));
+        let miss = info.fetch_raw_media(vec![image_ref()], Some(&cache.pins())).await;
+        assert!(matches!(miss, Err(crate::Error::MmUuidReference { .. })));
+        let (image, img_t) = seed(&info, &cache, "uuid:shared", Modality::Image);
+        let features = prepare_with(
+            &info,
+            vec![image_ref(), vid_url("", Some("shared"), None)],
+            &[1, img_t, 2, vid_t, 3],
+            Some(&cache),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            address_of(features[0].data.as_ref().unwrap()),
+            address_of(&image)
+        );
+        assert_eq!(
+            address_of(features[1].data.as_ref().unwrap()),
+            address_of(&video)
+        );
+    }
+
+    #[tokio::test]
     async fn uuid_only_miss_returns_invalid_request() {
         let shm = test_shm_cache();
         let (qwen, nem) = (qwen3_vl_info(), nemotron_omni_info());
         let (_, img_t) = seed(&qwen, &shm, "uuid:img-hit", Modality::Image);
-        let (_, vid_t) = seed(&qwen, &shm, "uuid:vid@fps=1", Modality::Video);
+        let (_, vid_t) = seed(&qwen, &shm, "video-uuid:vid@fps=1", Modality::Video);
         let (_, nem_t) = seed(&nem, &shm, "uuid:nem-img", Modality::Image);
 
         let check = async |info, parts, tokens: &[u32], cache, expected: &str| {

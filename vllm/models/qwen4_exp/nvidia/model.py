@@ -1983,7 +1983,7 @@ DEFAULT_IMAGE_MAX_PIXELS = qwen_qsa.IMAGE_MAX_PIXELS
 # about 0.5 MP each (about 2,048 tokens), against the checkpoint's 25,165,824
 # pixels (12,288 tokens). It sizes the startup encoder profile, so it does not
 # apply when the operator turns video resizing off.
-DEFAULT_VIDEO_MAX_PIXELS = 4 * 1024 * 1024
+DEFAULT_VIDEO_MAX_PIXELS = qwen_qsa.VIDEO_MAX_PIXELS
 
 
 class _PadFirstVideoProcessor(Qwen3VLVideoProcessor):

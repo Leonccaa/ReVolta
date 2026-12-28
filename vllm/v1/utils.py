@@ -371,7 +371,7 @@ class APIServerProcessManager:
 
 
 def rust_frontend_args(
-    args: argparse.Namespace, *, image_options: dict[str, object] | None = None
+    args: argparse.Namespace, *, media_options: dict[str, object] | None = None
 ) -> str:
     """Serialize the resolved serve arguments once for dry-run and launch."""
     from vllm.entrypoints.utils import jsonify_non_default_args
@@ -398,8 +398,10 @@ def rust_frontend_args(
     payload["max_n_sequences"] = envs.VLLM_MAX_N_SEQUENCES
     payload["server_dev_mode"] = envs.VLLM_SERVER_DEV_MODE
     payload["http_max_request_body_size"] = envs.VLLM_HTTP_MAX_REQUEST_BODY_SIZE
-    if image_options is not None:
-        payload.update(image_options)
+    if media_options is not None:
+        # The launcher translates validated IO options to processor settings.
+        payload.pop("media_io_kwargs", None)
+        payload.update(media_options)
     return json.dumps(payload, sort_keys=True)
 
 

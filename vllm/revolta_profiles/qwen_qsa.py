@@ -25,6 +25,7 @@ if TYPE_CHECKING:
 logger = init_logger(__name__)
 
 IMAGE_MAX_PIXELS = 1024 * 1024
+VIDEO_MAX_PIXELS = 4 * 1024 * 1024
 
 # The shared Qwen QSA switches, with every weight format and method.
 COMMON_DEFAULTS = {

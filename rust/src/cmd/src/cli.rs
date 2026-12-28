@@ -34,7 +34,7 @@ use uuid::Uuid;
 use vllm_chat::GenerationConfigMode;
 use vllm_chat::ModelRegistry;
 use vllm_chat::ToolStrictLevel;
-use vllm_chat::multimodal::MmLimitPerPrompt;
+use vllm_chat::multimodal::{MmLimitPerPrompt, MmModality, missing_video_decoder};
 use vllm_engine_core_client::TransportMode;
 use vllm_engine_core_client::protocol::dtype::ModelDtype;
 use vllm_engine_core_client::protocol::structured_outputs::StructuredOutputBackend;
@@ -1651,6 +1651,16 @@ impl FrontendArgs {
     pub fn into_config(self) -> Result<FrontendConfig, ArgsJsonError> {
         let runtime = &self.read_args_json()?;
         runtime.validate_mm_processor_cache().map_err(ArgsJsonError::Rejected)?;
+        if runtime.media.media_limits.is_some()
+            && runtime
+                .limit_mm_per_prompt
+                .get(&MmModality::Video)
+                .and_then(|limit| limit.count())
+                .is_some_and(|n| n > 0)
+            && let Some(reason) = missing_video_decoder()
+        {
+            return Err(ArgsJsonError::Rejected(reason.to_owned()));
+        }
         let data_parallel_size = self.data_parallel_size.unwrap_or(self.engine_count);
         // The placeholder is never used: clap requires these unless
         // `--dry-run`, which returns before any listener or transport is
@@ -1659,7 +1669,7 @@ impl FrontendArgs {
         let mm_cache = if runtime.mm_shm_cache_enabled() {
             if self.engine_count != 1
                 || data_parallel_size != 1
-                || runtime.media.image_limits.is_none()
+                || runtime.media.media_limits.is_none()
             {
                 return Err(ArgsJsonError::Rejected(
                     "supervised shm requires a single local image engine".into(),

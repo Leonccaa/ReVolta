@@ -211,8 +211,8 @@ def test_image_service_passes_resolved_limits(image_service, monkeypatch):
     assert payload["http_max_request_body_size"] == 167772160
     assert payload["media_url_allow_redirects"] is False
     assert payload["media_fetch_max_retries"] == 5
-    assert payload["image_limits"]["fetch_timeout_secs"] == 2
-    assert payload["image_limits"]["decoded_bytes"] == 4194304
+    assert payload["media_limits"]["fetch_timeout_secs"] == 2
+    assert payload["media_limits"]["decoded_bytes"] == 4194304
     assert args.limit_mm_per_prompt == {"image": 16, "video": 0}
     assert not args.mm_processor_kwargs
 
@@ -257,7 +257,7 @@ def test_image_service_keeps_unhandled_configurations_on_python(
     if case == "model":
         model.architectures = ["HYV4FlashVLForConditionalGeneration"]
     elif case == "video":
-        model.multimodal_config.limit_per_prompt["video"].count = 1
+        model.multimodal_config.limit_per_prompt["video"].count = 2
     elif case == "epd":
         args.ec_transfer_config = object()
     elif case == "embeds":
@@ -275,3 +275,45 @@ def test_image_service_keeps_unhandled_configurations_on_python(
     monkeypatch.setenv("VLLM_USE_RUST_FRONTEND", "auto")
     assert selection.select_frontend(args) is None
     assert envs.VLLM_USE_RUST_FRONTEND is False
+
+
+@pytest.mark.parametrize("frames", [None, 16])
+def test_video_service_resolves_media_options(image_service, monkeypatch, frames):
+    args, model = image_service
+    monkeypatch.setattr("shutil.which", lambda name: name)
+    monkeypatch.setenv("VLLM_VIDEO_FETCH_TIMEOUT", "17")
+    monkeypatch.setenv("VLLM_VIDEO_LOADER_BACKEND", "opencv_dynamic")
+    mm = model.multimodal_config
+    mm.limit_per_prompt["video"].count = 1
+    if frames:
+        args.media_io_kwargs = {"video": {"num_frames": frames}}
+        mm.media_io_kwargs = args.media_io_kwargs
+    frontend = selection.select_frontend(args)
+    assert frontend is not None
+    payload = json.loads(frontend.args_json)
+    assert "media_io_kwargs" not in payload
+    assert payload["limit_mm_per_prompt"] == {"image": 16, "video": 1}
+    assert payload["mm_processor_kwargs"]["videos_kwargs"] == {
+        "max_pixels": 4194304,
+        "num_frames": frames or 8,
+    }
+    assert payload["media_limits"]["video_fetch_timeout_secs"] == 17
+    assert payload["video_loader_backend"] == "opencv_dynamic"
+
+
+@pytest.mark.parametrize("case", ["decoder", "frames", "fps", "resize"])
+def test_video_service_rejects_unsupported_settings(image_service, monkeypatch, case):
+    args, model = image_service
+    mm = model.multimodal_config
+    mm.limit_per_prompt["video"].count = 1
+    monkeypatch.setattr(
+        "shutil.which", lambda name: None if case == "decoder" else name
+    )
+    if case == "frames":
+        mm.media_io_kwargs = {"video": {"num_frames": 65}}
+    elif case == "fps":
+        mm.media_io_kwargs = {"video": {"fps": 3}}
+    elif case == "resize":
+        args.mm_processor_kwargs = {"videos_kwargs": {"min_pixels": 1024}}
+    with pytest.raises(ValueError):
+        selection.select_frontend(args)

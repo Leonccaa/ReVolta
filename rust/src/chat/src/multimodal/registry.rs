@@ -9,7 +9,16 @@ use llm_multimodal::{
     EncoderInputFormat, ModelMetadata, ModelProcessorSpec, ModelRegistry, TokenId,
 };
 
-use super::MmModality;
+use super::{MmModality, PreProcessorConfig};
+
+/// Optional adjustments around the upstream video processor. The default
+/// keeps the processor's own sampling and resize order.
+#[derive(Clone, Copy, Default)]
+pub(super) struct VideoPolicy {
+    pub sampling: Option<llm_multimodal::FrameSampling>,
+    pub resample: Option<fn(&mut llm_multimodal::VideoClip)>,
+    pub pad_before_resize: bool,
+}
 
 /// Checkpoint lookups the model specs make, as `llm-multimodal` makes them
 /// for its own specs.
@@ -64,6 +73,7 @@ pub struct MultimodalRegistry {
     video_wrappers: HashMap<String, (String, String)>,
     /// Checkpoint `model_type`s whose images are preprocessed one by one.
     separate_images: HashSet<String>,
+    video_policies: HashMap<String, fn(&PreProcessorConfig) -> VideoPolicy>,
 }
 
 impl MultimodalRegistry {
@@ -128,6 +138,26 @@ impl MultimodalRegistry {
     pub fn preprocess_images_separately(&mut self, model_type: &str) -> &mut Self {
         self.separate_images.insert(model_type.to_string());
         self
+    }
+
+    pub(super) fn register_video_policy(
+        &mut self,
+        model_type: &str,
+        resolve: fn(&PreProcessorConfig) -> VideoPolicy,
+    ) {
+        self.video_policies.insert(model_type.to_string(), resolve);
+    }
+
+    pub(super) fn video_policy(
+        &self,
+        metadata: &ModelMetadata<'_>,
+        config: &PreProcessorConfig,
+    ) -> VideoPolicy {
+        metadata
+            .config_model_type()
+            .and_then(|name| self.video_policies.get(name))
+            .map(|resolve| resolve(config))
+            .unwrap_or_default()
     }
 
     /// Resolve the model processor spec for one loaded model: a registered

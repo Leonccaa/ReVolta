@@ -18,6 +18,7 @@ use super::{MmModality, MultimodalRegistry};
 mod hy_v4_vl;
 mod inkling2;
 mod muse_spark;
+mod qwen4_exp;
 mod step3_vl;
 
 /// Register the built-in multimodal specs, model type aliases, and default
@@ -39,6 +40,8 @@ pub(crate) fn register_builtin(registry: &mut MultimodalRegistry) {
         // Qwen2.5-VL ships Qwen2-VL's preprocessing unchanged; the vision
         // differences are model-side.
         .alias_model_type("qwen2_5_vl", "qwen2_vl");
+
+    registry.register_video_policy("qwen4_exp", qwen4_exp::video_policy);
 
     // The video limit of Python's `Qwen3VLProcessingInfo`, for the model types
     // it serves. Their HF processor gives every frame its own markers and, from

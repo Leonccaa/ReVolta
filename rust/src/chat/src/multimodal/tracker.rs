@@ -20,7 +20,7 @@ use llm_multimodal::{
     RawMedia, TransparencyPolicy, VideoFetchConfig, VideoSource,
 };
 
-use super::ImageLimits;
+use super::MediaLimits;
 use crate::error::{Result, bail_mm_uuid_reference};
 
 // The MiniMax-M3 media extension bounds `llm-multimodal` enforces.
@@ -73,7 +73,7 @@ impl<S, Cfg> RawMediaInput<S, Cfg> {
 }
 
 /// Request-scoped fetched raw media, split per modality with tagged cache keys
-/// (`uuid:{uuid}` or `content:{hash}`) preserved in request order.
+/// (modality-specific UUIDs or `content:{hash}`) preserved in request order.
 #[derive(Default)]
 pub(super) struct TrackedRawMedia {
     pub(super) images: Vec<(RawMediaInput<ImageSource, ImageFetchConfig>, String)>,
@@ -120,16 +120,22 @@ impl AsyncMultiModalTracker {
     pub(super) async fn fetch_all(
         self,
         parts: Vec<MediaContentPart>,
-        image_limits: Option<ImageLimits>,
+        media_limits: Option<MediaLimits>,
         is_cached: impl Fn(Modality, &str) -> bool,
     ) -> Result<TrackedRawMedia> {
         let (image_plans, video_plans, audio_plans) = self.plan_parts(parts, is_cached)?;
 
-        let budget = image_limits.map(ImageBudget::new);
+        let budget = media_limits.map(MediaBudget::new);
         let (images, videos, audios) = tokio::try_join!(
             fetch_plans(
                 image_plans,
-                |s| fetch_image(&self.connector, s, budget.as_ref()),
+                |s| fetch_media(
+                    &self.connector,
+                    s,
+                    budget.as_ref(),
+                    MediaLimits::fetch_timeout,
+                    MediaConnector::fetch_image_bytes
+                ),
                 |b, c| {
                     llm_multimodal::hasher::hash_image_with_transparency(
                         b,
@@ -140,7 +146,13 @@ impl AsyncMultiModalTracker {
             ),
             fetch_plans(
                 video_plans,
-                |s| self.connector.fetch_video_bytes(s),
+                |s| fetch_media(
+                    &self.connector,
+                    s,
+                    budget.as_ref(),
+                    MediaLimits::video_fetch_timeout,
+                    MediaConnector::fetch_video_bytes
+                ),
                 |b, c| {
                     llm_multimodal::hasher::hash_video_with_sampling(
                         b,
@@ -279,7 +291,12 @@ impl AsyncMultiModalTracker {
             };
             let plan = match uuid {
                 Some(uuid) => {
-                    let key = format!("uuid:{uuid}");
+                    // The processor and encoder caches are shared across modalities.
+                    // Keep existing image keys, but never reinterpret their tensors.
+                    let key = match modality {
+                        Modality::Image => format!("uuid:{uuid}"),
+                        _ => format!("{modality}-uuid:{uuid}"),
+                    };
                     if is_cached(modality, &key) {
                         FetchPlan::Deferred(has_content.then_some(source), modality_index, key)
                     } else if !has_content {
@@ -330,16 +347,16 @@ enum FetchPlan {
     Deferred(Option<MediaSource>, usize, String),
 }
 
-/// Charge actual input bytes across all images and all HTTP attempts.
+/// Charge actual input bytes across images, videos and all HTTP attempts.
 /// A connector memory reservation includes reallocations and cannot do this.
 #[derive(Clone)]
-struct ImageBudget {
-    limits: ImageLimits,
+struct MediaBudget {
+    limits: MediaLimits,
     used: Arc<AtomicU64>,
 }
 
-impl ImageBudget {
-    fn new(limits: ImageLimits) -> Self {
+impl MediaBudget {
+    fn new(limits: MediaLimits) -> Self {
         Self {
             limits,
             used: Arc::default(),
@@ -377,33 +394,38 @@ impl ImageBudget {
     }
 }
 
-async fn fetch_image(
+async fn fetch_media<S>(
     connector: &MediaConnector,
     source: MediaSource,
-    budget: Option<&ImageBudget>,
-) -> std::result::Result<RawMedia<ImageSource>, MediaConnectorError> {
+    budget: Option<&MediaBudget>,
+    deadline: fn(MediaLimits) -> std::time::Duration,
+    fetch: impl AsyncFn(
+        &MediaConnector,
+        MediaSource,
+    ) -> std::result::Result<RawMedia<S>, MediaConnectorError>,
+) -> std::result::Result<RawMedia<S>, MediaConnectorError> {
     let Some(budget) = budget else {
-        return connector.fetch_image_bytes(source).await;
+        return fetch(connector, source).await;
     };
-    let encoded_len = |s: &str| s.trim_end_matches('=').len() * 3 / 4;
+    let encoded_len = |s: &str| s.trim().trim_end_matches('=').len() * 3 / 4;
     let bytes = match &source {
         MediaSource::Url(url) => {
             // Match the asynchronous Python deadline, including backoff.
-            let timeout = budget.limits.fetch_timeout() * 2;
+            let timeout = deadline(budget.limits) * 2;
             let budget = budget.clone();
             let connector = connector.with_http_body_observer(move |event| budget.observe(event));
             let url = Arc::clone(url);
-            return tokio::time::timeout(timeout, connector.fetch_image_bytes(source))
-                .await
-                .map_err(|_| MediaConnectorError::Timeout {
+            return tokio::time::timeout(timeout, fetch(&connector, source)).await.map_err(
+                |_| MediaConnectorError::Timeout {
                     url: url.to_string(),
                     budget: timeout,
-                })?;
+                },
+            )?;
         }
         MediaSource::DataUrl(data) => {
             encoded_len(llm_multimodal::data_url::data_url_payload(data)?)
         }
-        MediaSource::Base64 { data, .. } => encoded_len(data.trim()),
+        MediaSource::Base64 { data, .. } => encoded_len(data),
         MediaSource::InlineBytes(bytes) => bytes.len(),
         MediaSource::File(path) => {
             return Err(MediaConnectorError::DisallowedLocalPath(
@@ -412,7 +434,7 @@ async fn fetch_image(
         }
     };
     budget.charge(bytes).map_err(MediaConnectorError::InputBudgetExhausted)?;
-    connector.fetch_image_bytes(source).await
+    fetch(connector, source).await
 }
 
 async fn fetch_plans<S, Cfg, Fut>(
@@ -538,14 +560,16 @@ mod tests {
     #[test]
     fn image_budget_charges_failed_attempts_without_charging_headers() {
         use HttpBodyEvent::{Chunk, ContentLength};
-        let limits = ImageLimits {
+        let limits = MediaLimits {
             encoded_bytes: 10,
             download_bytes: 8,
             max_pixels: 0,
             decoded_bytes: 0,
             fetch_timeout_secs: 5,
+            max_items: 0,
+            video_fetch_timeout_secs: 30,
         };
-        let budget = ImageBudget::new(limits);
+        let budget = MediaBudget::new(limits);
         let chunk = |len, response_bytes| {
             budget.observe(Chunk {
                 len,

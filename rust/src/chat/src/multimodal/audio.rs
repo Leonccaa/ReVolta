@@ -40,9 +40,7 @@ impl MultimodalModelInfo {
         self.prepare_media(
             Modality::Audio,
             &support.placeholder,
-            sources,
-            mm_cache,
-            |_| Ok(()),
+            self.plan_media(Modality::Audio, sources, mm_cache),
             async |misses| {
                 let (inputs, hashes): (Vec<_>, Vec<_>) = misses.into_iter().unzip();
                 let clips = futures::future::try_join_all(inputs.into_iter().zip(&hashes).map(
@@ -382,7 +380,7 @@ mod tests {
                 .all(|token| *token == AUDIO_PAD_ID as i32)
         );
         let item = &prepared.items[0];
-        assert_eq!(item.mm_hash, "uuid:audio-1");
+        assert_eq!(item.mm_hash, "audio-uuid:audio-1");
 
         let features = &item.data[AUDIO_PRIMARY_KEY];
         assert!(matches!(&features.field, MmField::Batched(_)));
@@ -429,7 +427,7 @@ mod tests {
                 .all(|token| *token == INKLING_AUDIO_EMBED_ID)
         );
         let item = &prepared.items[0];
-        assert_eq!(item.mm_hash, "uuid:audio-1");
+        assert_eq!(item.mm_hash, "audio-uuid:audio-1");
 
         let features = &item.data[AUDIO_PRIMARY_KEY];
         assert!(matches!(&features.field, MmField::Flat(_)));

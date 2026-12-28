@@ -407,7 +407,10 @@ class TestValidateGeneratorInput:
 
 
 @pytest.mark.asyncio
-async def test_reasoning_tokens_counted_for_text_reasoning_model(monkeypatch):
+@pytest.mark.parametrize("include_reasoning", [True, False])
+async def test_reasoning_tokens_counted_for_text_reasoning_model(
+    monkeypatch, include_reasoning
+):
     """Ensure reasoning_tokens usage is derived from thinking token spans."""
 
     class FakeTokenizer:
@@ -474,7 +477,13 @@ async def test_reasoning_tokens_counted_for_text_reasoning_model(monkeypatch):
     async def dummy_result_generator():
         yield None
 
-    request = ResponsesRequest(input="hi", tools=[], stream=False)
+    request = ResponsesRequest(
+        input="hi",
+        tools=[],
+        stream=False,
+        include_reasoning=include_reasoning,
+        enable_response_messages=True,
+    )
     sampling_params = SamplingParams(max_tokens=16)
     metadata = RequestResponseMetadata(request_id="req")
 
@@ -489,6 +498,12 @@ async def test_reasoning_tokens_counted_for_text_reasoning_model(monkeypatch):
     )
 
     assert response.usage.output_tokens_details.reasoning_tokens == 1
+    assert (
+        any(item.type == "reasoning" for item in response.output) is include_reasoning
+    )
+    assert response.output[-1].content[0].text == "final"
+    if not include_reasoning:
+        assert response.output_messages is None
 
 
 class TestExtractAllowedToolsFromMcpRequests:
@@ -789,8 +804,9 @@ class TestStreamingReasoningToContentTransition:
     reasoning and content simultaneously."""
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("include_reasoning", [True, False])
     async def test_mixed_delta_reasoning_and_content_emits_reasoning_delta(
-        self, monkeypatch
+        self, monkeypatch, include_reasoning
     ):
         """When the reasoning parser produces a delta with both reasoning
         and content set (e.g. reasoning end and content start in the same
@@ -819,7 +835,9 @@ class TestStreamingReasoningToContentTransition:
             for ctx in contexts:
                 yield ctx
 
-        request = ResponsesRequest(input="hi", tools=[], stream=True)
+        request = ResponsesRequest(
+            input="hi", tools=[], stream=True, include_reasoning=include_reasoning
+        )
         sampling_params = SamplingParams(max_tokens=64)
         metadata = RequestResponseMetadata(request_id="req")
         _identity_increment._counter = 0  # type: ignore
@@ -837,6 +855,18 @@ class TestStreamingReasoningToContentTransition:
             _increment_sequence_number_and_return=_identity_increment,
         ):
             events.append(event)
+
+        if not include_reasoning:
+            assert [
+                event.item.type
+                for event in events
+                if isinstance(event, ResponseOutputItemDoneEvent)
+            ] == ["message"]
+            assert not any("reasoning" in event.type for event in events)
+            assert [
+                e.delta for e in events if isinstance(e, ResponseTextDeltaEvent)
+            ] == ["hello", " world"]
+            return
 
         # The first reasoning delta should be emitted
         reasoning_deltas = [

@@ -294,6 +294,13 @@ class OpenAIServingResponses(OpenAIServing):
     def _validate_create_responses_input(
         self, request: ResponsesRequest
     ) -> ErrorResponse | None:
+        if not request.include_reasoning and (
+            self.use_harmony or envs.VLLM_USE_EXPERIMENTAL_PARSER_CONTEXT
+        ):
+            return self.create_error_response(
+                "include_reasoning=false requires the standard Responses parser",
+                param="include_reasoning",
+            )
         if self.use_harmony and request.is_include_output_logprobs():
             return self.create_error_response(
                 err_type="invalid_request_error",
@@ -875,6 +882,8 @@ class OpenAIServingResponses(OpenAIServing):
                 output = self._make_response_output_items(
                     request, final_output, tokenizer, final_res.prompt_token_ids
                 )
+                if not request.include_reasoning:
+                    output = [item for item in output if item.type != "reasoning"]
                 for item in output:
                     if item.type == "reasoning":
                         item.status = "completed"
@@ -885,7 +894,9 @@ class OpenAIServingResponses(OpenAIServing):
 
             if request.enable_response_messages:
                 input_messages = context.input_messages
-                output_messages = context.output_messages
+                # The raw output includes reasoning tokens even after parsing.
+                if request.include_reasoning or not self.parser:
+                    output_messages = context.output_messages
 
             # Calculate usage.
             assert final_res.prompt_token_ids is not None
@@ -1048,7 +1059,11 @@ class OpenAIServingResponses(OpenAIServing):
     ) -> list[ResponseOutputItem]:
         # Compute logprobs if requested
         logprobs = None
-        if request.is_include_output_logprobs() and final_output.logprobs:
+        if (
+            request.is_include_output_logprobs()
+            and final_output.logprobs
+            and (request.include_reasoning or not self.parser)
+        ):
             logprobs = self._create_response_logprobs(
                 token_ids=final_output.token_ids,
                 logprobs=final_output.logprobs,
@@ -1412,7 +1427,9 @@ class OpenAIServingResponses(OpenAIServing):
         def _get_logprobs(
             output: CompletionOutput,
         ) -> list[Logprob]:
-            if not request.is_include_output_logprobs():
+            if not request.is_include_output_logprobs() or (
+                not request.include_reasoning and parser is not None
+            ):
                 return []
             return self._create_response_logprobs(
                 token_ids=output.token_ids,
@@ -1448,6 +1465,8 @@ class OpenAIServingResponses(OpenAIServing):
                 continue
 
             for dm in split_delta(delta_message):
+                if dm.reasoning is not None and not request.include_reasoning:
+                    continue
                 target_state, tool_call = processor.resolve_target_state(dm)
                 if target_state == _StateType.NONE:
                     continue

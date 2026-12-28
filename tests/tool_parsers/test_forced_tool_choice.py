@@ -705,6 +705,24 @@ def test_rust_forced_xml_preserves_sibling_constraints_and_relaxes_one_tool():
         ),
         ({"enum": [1, 2, 3]}, {"minimum": 2}, 2, [1]),
         ({"type": ["integer", "null"], "enum": [1, 2, None]}, {"minimum": 2}, 2, [1]),
+        ({"type": "number", "enum": [1, 1.5, 2]}, {"type": "integer"}, 2, [1.5]),
+        (
+            {"type": ["integer", "null"], "enum": [1, 2, None]},
+            {"type": "integer", "minimum": 2},
+            2,
+            [1, None],
+        ),
+        (
+            {
+                "anyOf": [
+                    {"type": "integer", "enum": [1, 2]},
+                    {"type": "integer", "enum": [4, 5]},
+                ]
+            },
+            {"type": "integer", "enum": [1, 3, 4]},
+            4,
+            [2, 3, 5],
+        ),
     ],
 )
 def test_qwen_forced_reference_preserves_target(choice, target, local, valid, invalid):

@@ -190,7 +190,11 @@ def _merge_schemas(
                 rest = {k: v for k, v in target.items() if k != union}
                 if len(selected) == 1:
                     return _merge_schemas(rest, selected[0], root, hops)
+                # Retain root definitions and properties for the parser.
+                # Repeating a scalar type or enum outside the union overrides it.
                 target = {**rest, union: selected}
+                local = {k: v for k, v in local.items() if k not in ("type", "enum")}
+                break
     merged = target | local
     for key in target.keys() & local.keys():
         ours, theirs = target[key], local[key]
@@ -240,13 +244,21 @@ def _merge_schemas(
             merged["minimum"] = math.ceil(merged["minimum"])
         if "maximum" in merged:
             merged["maximum"] = math.floor(merged["maximum"])
-    # An enum takes priority over numeric bounds in XGrammar.
-    if "enum" in merged and ("minimum" in merged or "maximum" in merged):
-        lo = merged.get("minimum", -math.inf)
-        hi = merged.get("maximum", math.inf)
-        merged["enum"] = [
-            x for x in merged["enum"] if type(x) not in (int, float) or lo <= x <= hi
-        ]
+    # XGrammar prioritizes an enum over both its type and its bounds.
+    if "enum" in merged:
+        kind = merged.get("type")
+        values = merged["enum"]
+        if kind in ("integer", "number"):
+            values = [
+                x
+                for x in values
+                if type(x) in (int, float) and (kind == "number" or int(x) == x)
+            ]
+        if "minimum" in merged or "maximum" in merged:
+            lo = merged.get("minimum", -math.inf)
+            hi = merged.get("maximum", math.inf)
+            values = [x for x in values if type(x) not in (int, float) or lo <= x <= hi]
+        merged["enum"] = values
     return merged
 
 

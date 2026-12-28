@@ -570,7 +570,7 @@ def test_rust_forced_xml_preserves_sibling_constraints_and_relaxes_one_tool():
     def tag(name, field):
         return {
             "type": "tag",
-            "begin": f"<{name}>",
+            "begin": {"type": "token", "token": f"<{name}>"},
             "content": {
                 "type": "sequence",
                 "elements": [
@@ -588,7 +588,7 @@ def test_rust_forced_xml_preserves_sibling_constraints_and_relaxes_one_tool():
                     }
                 ],
             },
-            "end": f"</{name}>",
+            "end": {"type": "token", "token": f"</{name}>"},
         }
 
     restricted = tag("color", {"$ref": "#/$defs/color", "enum": ["red"]})
@@ -604,7 +604,6 @@ def test_rust_forced_xml_preserves_sibling_constraints_and_relaxes_one_tool():
     ):
         raw = json.dumps({"type": "structural_tag", "format": fmt})
         result = prepare_forced_xml(raw, logging.getLogger(__name__))
-        xgr.Grammar.from_structural_tag(result)
         calls = json.loads(result)["format"]
         schemas = [
             c["content"]["elements"][0]["json_schema"]

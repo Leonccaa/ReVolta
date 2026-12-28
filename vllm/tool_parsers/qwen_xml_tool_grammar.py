@@ -154,9 +154,10 @@ def prepare_forced_xml(tag_json: str, logger: Logger) -> str:
             ):
                 continue
             part["json_schema"] = resolve_parameters(part["json_schema"])
-            # As in get_forced_calls_tag, relax only the incompatible tool.
+            # Probe just this schema. Rust names the outer marker tokens,
+            # which Grammar.from_structural_tag cannot resolve without a vocab.
             if error := compile_error(
-                json.dumps({"type": "structural_tag", "format": call})
+                json.dumps({"type": "structural_tag", "format": part})
             ):
                 logger.warning(
                     "Relaxing incompatible XML tool schema (%s).",

@@ -87,7 +87,7 @@ pub type MmCachePins = vllm_mm_cache::MmCachePins<MmCacheItem>;
 pub struct MmCacheItem {
     pub data: MmKwargsItem,
     pub replacement: Arc<PromptReplacement>,
-    /// Writer-only digest for a client UUID under the new-image limit.
+    /// Writer-only source digest for the new-image limit.
     pub image_digest: Option<Arc<str>>,
 }
 
@@ -1708,8 +1708,7 @@ impl MultimodalModelInfo {
         let mut prepared = Vec::new();
         // Plan the exact image misses once. Charge their source dimensions
         // before the video decoder runs, and admit both before caching either.
-        let mut digests = HashMap::new();
-        let new_images = self.check_new_images(&fetched.images, mm_cache, &mut digests)?;
+        let (new_images, digests) = self.check_new_images(&fetched.images, mm_cache)?;
         let mut images = self.plan_media(Modality::Image, fetched.images, mm_cache);
         images.image_digests = digests;
         let mut decoded = 0;

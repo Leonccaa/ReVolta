@@ -4,7 +4,7 @@
 //! Image-modality preparation: batch preprocessing and per-item feature
 //! build.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use llm_multimodal::{
@@ -55,47 +55,33 @@ impl MultimodalModelInfo {
         &self,
         images: &[(RawMediaInput<ImageSource, ImageFetchConfig>, String)],
         cache: Option<&super::MmCachePins>,
-        digests: &mut HashMap<usize, Arc<str>>,
-    ) -> Result<HashSet<Arc<str>>> {
-        let mut new = HashSet::new();
+    ) -> Result<(HashSet<Arc<str>>, Vec<Option<Arc<str>>>)> {
         let Some(limit) = self.media_limits.and_then(|limits| limits.max_new_images) else {
-            return Ok(new);
+            return Ok((HashSet::new(), Vec::new()));
         };
-        for (index, (input, key)) in images.iter().enumerate() {
-            match input {
+        let digests: Vec<Option<Arc<str>>> = images
+            .iter()
+            .map(|(input, key)| match input {
                 RawMediaInput::Fetched(raw, _) => {
-                    let hash: Arc<str> = llm_multimodal::hasher::hash_image(&raw.bytes).into();
-                    if cache.is_some() && key.starts_with("uuid:") {
-                        digests.insert(index, hash.clone());
-                    }
-                    new.insert(hash);
+                    Some(llm_multimodal::hasher::hash_image(&raw.bytes).into())
                 }
-                RawMediaInput::Deferred {
-                    source: Some(_), ..
-                } => {
-                    if let Some(hash) =
-                        cache.and_then(|c| c.get_cached(key)).and_then(|i| i.image_digest)
-                    {
-                        new.insert(hash);
-                    }
-                }
-                RawMediaInput::Deferred { source: None, .. } => {}
-            }
-        }
-        {
+                RawMediaInput::Deferred { .. } => cache?.get_cached(key)?.image_digest,
+            })
+            .collect();
+        let new: HashSet<_> = {
             let seen = self.seen_images.lock().unwrap();
-            new.retain(|hash| !seen.contains(hash));
-        }
+            digests.iter().flatten().filter(|hash| !seen.contains(*hash)).cloned().collect()
+        };
         if new.len() > limit {
             return Err(
                 llm_multimodal::MediaConnectorError::InputBudgetExhausted(format!(
                     "At most {limit} new images are allowed per request. \
-                 Send the images over several turns."
+                     Send the images over several turns."
                 ))
                 .into(),
             );
         }
-        Ok(new)
+        Ok((new, digests))
     }
 
     /// Decode and preprocess fetched image inputs, as one batch unless the

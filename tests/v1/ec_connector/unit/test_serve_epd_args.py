@@ -45,7 +45,8 @@ from vllm.entrypoints.cli.serve_epd import _backend_args, _serve_parser
         ("video_pruning_rate", "--video-pruning-rate 0.1"),
     ],
 )
-def test_media_round_trip(dest, args):
+def test_media_round_trip(dest, args, monkeypatch):
+    monkeypatch.delenv("ENCODER_MAX_BATCH_SIZE", raising=False)
     encoder, engine = _backend_args("", args)
     parser = _serve_parser()
     assert engine == shlex.split(args)
@@ -114,6 +115,7 @@ def test_config_file_model_is_allowed(tmp_path):
 
 
 def test_new_image_limit_at_encoder(monkeypatch):
+    monkeypatch.delenv("ENCODER_MAX_BATCH_SIZE", raising=False)
     limit = "--mm-max-new-images=1"
     assert _backend_args(limit, "") == ([limit], [])
     assert _backend_args(limit, limit) == ([limit], [limit])

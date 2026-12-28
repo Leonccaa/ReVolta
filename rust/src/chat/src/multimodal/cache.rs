@@ -20,7 +20,7 @@ use crate::error::Result;
 
 pub(super) struct MediaPlan<'a, S> {
     cache: Option<&'a MmCachePins>,
-    pub(super) image_digests: HashMap<usize, Arc<str>>,
+    pub(super) image_digests: Vec<Option<Arc<str>>>,
     pub(super) pending: Vec<(S, String)>,
     slots: Vec<Option<(Arc<PromptReplacement>, PreparedItem)>>,
     positions: Vec<(usize, Vec<usize>)>,
@@ -61,7 +61,7 @@ impl MultimodalModelInfo {
     ) -> MediaPlan<'a, S> {
         let Some(cache) = self.mm_cache_for(modality, mm_cache) else {
             return MediaPlan {
-                image_digests: HashMap::new(),
+                image_digests: Vec::new(),
                 cache: None,
                 pending: sources,
                 slots: vec![],
@@ -102,7 +102,7 @@ impl MultimodalModelInfo {
         }
 
         MediaPlan {
-            image_digests: HashMap::new(),
+            image_digests: Vec::new(),
             cache: Some(cache),
             pending,
             slots,
@@ -161,7 +161,7 @@ impl MultimodalModelInfo {
                     MmCacheItem {
                         data: item.data,
                         replacement: Arc::new(replacement),
-                        image_digest: image_digests.get(&first).cloned(),
+                        image_digest: image_digests.get(first).cloned().flatten(),
                     },
                 );
                 item.data = data;
@@ -580,7 +580,29 @@ pub(super) mod tests {
             assert!(prepare_with(&info, vec![image()], &[1], shm).await.is_err());
             assert!(info.seen_images.lock().unwrap().is_empty());
         }
-        // Supply data on retry. A pinned hit neither fetches nor decodes it.
+        // The cached UUID still counts until a batch is accepted, even when
+        // the retry omits the bytes. A pinned hit never fetches them again.
+        let reference = || img_url("", Some("a"));
+        info.media_limits.as_mut().unwrap().max_new_images = Some(0);
+        let over = prepare_with(
+            &info,
+            vec![reference()],
+            &[QWEN3_IMAGE_PAD_ID],
+            Some(&cache),
+        )
+        .await
+        .unwrap_err();
+        assert!(over.to_string().contains("At most 0 new images"));
+        info.media_limits.as_mut().unwrap().max_new_images = Some(1);
+        prepare_with(
+            &info,
+            vec![reference()],
+            &[QWEN3_IMAGE_PAD_ID],
+            Some(&cache),
+        )
+        .await
+        .unwrap();
+        assert_eq!(info.seen_images.lock().unwrap().len(), 1);
         info.media_limits.as_mut().unwrap().encoded_bytes = 1;
         prepare_with(&info, vec![image()], &[QWEN3_IMAGE_PAD_ID], Some(&cache))
             .await

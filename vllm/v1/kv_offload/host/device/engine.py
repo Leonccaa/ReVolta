@@ -20,11 +20,9 @@ import torch
 from vllm import envs
 from vllm.config import VllmConfig
 from vllm.logger import init_logger
-from vllm.utils.torch_utils import nvfp4_kv_cache_full_dim
 from vllm.v1.kv_cache_interface import (
     AttentionSpec,
     KVCacheConfig,
-    MLAAttentionSpec,
     UniformTypeKVCacheSpecs,
 )
 
@@ -108,11 +106,12 @@ def build_host_history_store(
         raise RuntimeError("Host main K/V kernel blocks must divide a page")
 
     parallel = vllm_config.parallel_config
-    mla = isinstance(spec, MLAAttentionSpec)
     # Admission and allocation must use the same rank-local geometry.
     geometry = plan.geometry
-    if not mla and any(
-        layer.indexer.output_width != geometry.selection_width for layer in layers
+    hot = geometry.hot_layout
+    payload = hot.payload(spec)
+    if hot.kind == "qsa" and any(
+        layer.indexer.output_width != hot.selection_width for layer in layers
     ):
         raise RuntimeError("Host main K/V selection width differs from the plan")
     from vllm.config.compilation import CUDAGraphMode
@@ -140,23 +139,17 @@ def build_host_history_store(
         from vllm.distributed import get_dcp_group
 
         dcp_rank = get_dcp_group().rank_in_group
-    head_dim = spec.head_size
-    if mla:
-        head_dim = spec.page_size_bytes // storage_block
-    elif spec.kv_quant_mode.is_nvfp4:
-        # The history store copies each packed data-and-scale row as bytes.
-        head_dim = nvfp4_kv_cache_full_dim(head_dim)
     shape = HostHistoryShape(
         num_blocks=kv_cache_config.num_blocks,
         kernel_blocks_per_block=storage_block // kernel_block,
         kernel_block_tokens=kernel_block,
         num_layers=len(names),
-        kv_heads=1 if mla else spec.num_kv_heads,
-        head_dim=head_dim,
-        dtype=torch.uint8 if mla else spec.dtype,
-        layout_cache_dtype="auto" if mla else spec.layout_cache_dtype("auto"),
-        group_tokens=geometry.hot_group_tokens,
-        planes=1 if mla else 2,
+        kv_heads=payload.kv_heads,
+        head_dim=payload.head_dim,
+        dtype=payload.dtype,
+        layout_cache_dtype=payload.layout_cache_dtype,
+        group_tokens=hot.group_tokens,
+        planes=hot.planes,
         hot_slots=(
             kv_cache_config.num_blocks * plan.hot_slots_per_block
             if plan.hot_slots_per_block
@@ -164,11 +157,11 @@ def build_host_history_store(
         ),
         slots_per_block=plan.hot_slots_per_block,
         max_requests=vllm_config.scheduler_config.max_num_seqs,
-        selection_width=geometry.selection_width,
+        selection_width=hot.selection_width,
         # The main path's largest step, as the plan bills it.
         max_write_rows=geometry.hot_max_write_rows,
-        row_groups=geometry.hot_row_groups,
-        tail_groups=geometry.hot_tail_groups,
+        row_groups=hot.row_groups,
+        tail_groups=hot.tail_groups,
         dcp_world_size=dcp_world,
         dcp_rank=dcp_rank,
         interleave=geometry.dcp_interleave if dcp_world > 1 else 1,
@@ -220,7 +213,7 @@ def build_host_history_store(
         )
     if (
         envs.VLLM_SM70_HOST_KV_COMPARE_REPLICAS
-        and not mla
+        and hot.kind == "qsa"
         and parallel.decode_context_parallel_size == 1
         and parallel.tensor_parallel_size
         == 2 * vllm_config.model_config.get_total_num_kv_heads()

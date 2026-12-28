@@ -14,13 +14,15 @@ from __future__ import annotations
 from dataclasses import replace
 from typing import TYPE_CHECKING
 
+from .layout import DEFAULT_QSA
+
 if TYPE_CHECKING:
     from vllm.v1.attention.kv_cache_view import KVPageLayout
 
 # 512 selected groups plus one open group per row; the newest 32 tokens of a
 # request touch at most nine four-token groups.
-QSA_ROW_GROUPS = 513
-TAIL_GROUPS = 9
+QSA_ROW_GROUPS = DEFAULT_QSA.row_groups
+TAIL_GROUPS = DEFAULT_QSA.tail_groups
 READ_ROWS = 256
 HISTORY_METADATA = frozenset(
     {"ready", "generation", "group_to_slot", "wanted", "page_of"}
@@ -41,7 +43,7 @@ SHARED_PER_SLOT = frozenset(
 
 
 def history_metadata_bytes(
-    local_tokens: int, num_layers: int, group_tokens: int = 4
+    local_tokens: int, num_layers: int, group_tokens: int = DEFAULT_QSA.group_tokens
 ) -> dict[str, int]:
     """Device bytes per history block ID, including the null block."""
     return {
@@ -66,7 +68,7 @@ def history_fixed_memory_bytes(
     read_rows: int | None = READ_ROWS,
     staged_writethrough: bool = False,
     page_layout: KVPageLayout | None = None,
-    group_tokens: int = 4,
+    group_tokens: int = DEFAULT_QSA.group_tokens,
 ) -> dict[str, int]:
     """Exact bytes by tensor name; ``slot_bytes`` includes every layer.
 

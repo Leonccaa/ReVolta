@@ -393,6 +393,8 @@ def test_worker_binds_one_host_store_to_the_qsa_layers(monkeypatch, planar):
     shape = store.shape
     assert (shape.dcp_world_size, shape.dcp_rank) == (2, 1)
     assert shape.staged_writethrough == plan.geometry.hot_staged_writethrough
+    assert plan.geometry.hot_layout.kind == "qsa"
+    assert shape.planes == plan.geometry.hot_layout.planes == 2
     assert shape.group_tokens == plan.geometry.hot_group_tokens == 4
     assert shape.selection_width == plan.geometry.selection_width == 2051
     assert shape.num_blocks == cfg.num_blocks == plan.gpu_history_blocks + 1 == 8

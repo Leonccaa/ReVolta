@@ -70,6 +70,7 @@ from .budget import (
     TAIL_GROUPS,
     history_fixed_memory_bytes,
 )
+from .layout import DEFAULT_QSA
 from .staged_write import WritePlan
 from .validation import HostKVResourceError, UnsupportedHostKVConfig, _check_product
 
@@ -179,9 +180,9 @@ class HostHistoryShape:
     0 keeps the static, separately allocated hot pool."""
     layout_cache_dtype: str = "auto"
     """The owning attention spec's format, independent of payload dtype."""
-    group_tokens: int = 4
+    group_tokens: int = DEFAULT_QSA.group_tokens
     """Rank-local tokens per hot slot."""
-    planes: int = 2
+    planes: int = DEFAULT_QSA.planes
     """Two K/V planes for QSA, one packed byte row for MLA."""
     hot_mode: str = "lend"
     """Prefill lane hot slots (shared region only): ``lend`` gives the lane
@@ -2655,7 +2656,9 @@ def run_union_windows(
         capacity = min(getattr(store, "available_slots", s.hot_slots), s.hot_slots)
         bound = s.row_groups * rows + s.tail_groups * requests
         if s.max_context_tokens is not None:
-            g_max = history_groups(s.max_context_tokens, s.dcp_world_size, s.interleave)
+            g_max = history_groups(
+                s.max_context_tokens, s.dcp_world_size, s.interleave, s.group_tokens
+            )
             bound = min(bound, requests * g_max)
         fast = bound <= capacity
     if req_class is None and s.prefill_insert_age == "old":

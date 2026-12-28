@@ -679,7 +679,7 @@ class OffloadingConnectorScheduler:
             if (
                 self.unified is not None
                 and spec.vllm_config.cache_config.enable_prefix_caching
-                and plan.geometry.hot_selection_width is not None
+                and plan.geometry.hot_layout.kind == "mla"
             ):
                 self._stateless_window_span = span
 

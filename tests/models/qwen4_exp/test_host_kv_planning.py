@@ -16,8 +16,8 @@ from vllm.v1.kv_cache_interface import FullAttentionSpec, KVQuantMode
 from vllm.v1.kv_offload.host.device.planning import (
     history_groups,
     max_local_tokens,
-    pass_working_set,
     plan_passes,
+    union_bound,
     validate_graph_capacity,
 )
 
@@ -60,12 +60,12 @@ def _check(rows, groups, avail, cap):
     for start, end in plan:
         assert start == cursor and 1 <= end - start <= cap
         counts = [request_rows[start:end].count(req) for req in range(len(rows))]
-        assert pass_working_set(counts, groups) <= avail
+        assert union_bound(counts, groups) <= avail
         # Greediness: the next row must fail either R_cap or the byte-free
         # group bound, including tails of requests absent from this pass.
         if end < len(request_rows) and end - start < cap:
             counts[request_rows[end]] += 1
-            assert pass_working_set(counts, groups) > avail
+            assert union_bound(counts, groups) > avail
         cursor = end
     assert cursor == sum(rows)
     assert len(plan) <= sum(rows)
@@ -102,7 +102,7 @@ def test_exhaustive_progress_and_maximality():
             avail = max(
                 [sum(min(g, 9) for g in groups)]
                 + [
-                    pass_working_set([int(i == q) for i in range(2)], groups)
+                    union_bound([int(i == q) for i in range(2)], groups)
                     for q in range(2)
                     if rows[q]
                 ]

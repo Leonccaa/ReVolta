@@ -5,6 +5,7 @@
 from collections.abc import Sequence
 
 from .budget import QSA_ROW_GROUPS, TAIL_GROUPS
+from .layout import DEFAULT_QSA
 
 
 def max_local_tokens(length: int, dcp: int = 1, interleave: int = 1) -> int:
@@ -16,19 +17,14 @@ def max_local_tokens(length: int, dcp: int = 1, interleave: int = 1) -> int:
 
 
 def history_groups(
-    length: int, dcp: int = 1, interleave: int = 1, group_tokens: int = 4
+    length: int,
+    dcp: int = 1,
+    interleave: int = 1,
+    group_tokens: int = DEFAULT_QSA.group_tokens,
 ) -> int:
     return (
         max_local_tokens(length, dcp, interleave) + group_tokens - 1
     ) // group_tokens
-
-
-def pass_working_set(rows_by_req: Sequence[int], groups: Sequence[int]) -> int:
-    """Include every request's tail, even requests with no rows in this pass."""
-    return sum(
-        min(g, QSA_ROW_GROUPS * rows + TAIL_GROUPS)
-        for rows, g in zip(rows_by_req, groups)
-    )
 
 
 def plan_passes(

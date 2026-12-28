@@ -59,7 +59,10 @@ def test_hy4_host_geometry(vllm_config, monkeypatch, world, cache_dtype):  # noq
     g = 4 // world
     assert geo.hot_group_tokens == g
     assert geo.hot_row_groups == 512
-    assert geo.hot_selection_width == 2048 // world == geo.selection_width
+    assert geo.hot_layout.kind == "mla"
+    assert geo.hot_layout.planes == 1
+    assert geo.hot_tail_groups == 32 // g + 1
+    assert geo.selection_width == 2048 // world
     assert geo.hot_layers == 12
     assert geo.hot_slot_bytes == 12 * ROW_BYTES[cache_dtype] * g
     assert geo.dcp_world_size == world

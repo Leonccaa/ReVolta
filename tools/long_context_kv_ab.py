@@ -92,9 +92,6 @@ ARM_PLACEMENT: dict[str, str | None] = {
     "on-host": "host",
 }
 ARMS = tuple(ARM_PLACEMENT)
-# Host store geometry (``host_kv.history``): newest-token groups every request
-# keeps resident in the hot pool.
-HOT_TAIL_GROUPS = 9
 
 
 # --------------------------------------------------------------------------
@@ -376,13 +373,26 @@ def _local_block_tokens(geometry: dict[str, Any]) -> int:
     return int(geometry["block_tokens"]) // int(geometry.get("dcp_world_size") or 1)
 
 
+def _host_layout(geometry: dict[str, Any]):
+    from vllm.v1.kv_offload.host.device.layout import HostKVLayout
+
+    if "hot_layout" in geometry:
+        return HostKVLayout(**geometry["hot_layout"])
+    # Flat receipts before the layout contract had an explicit width only for MLA.
+    return HostKVLayout(
+        "mla" if geometry.get("hot_selection_width") is not None else "qsa",
+        int(geometry["hot_group_tokens"]),
+        int(geometry["hot_row_groups"]),
+    )
+
+
 def _capacity_geometry(geometry: dict[str, Any]):
     # Engine-only sizing is imported lazily so compare/summary remain usable
     # without importing vLLM or loading a model. Older receipts name layers
     # main_kv_layers, before the full device-memory accounting was added.
     from vllm.v1.core.long_context_kv import LongContextGeometry
 
-    fields = dict(geometry)
+    fields = dict(geometry, hot_layout=_host_layout(geometry))
     legacy_layers = fields.pop("main_kv_layers", None)
     fields.setdefault("hot_layers", legacy_layers or 1)
     fields.setdefault("hot_read_rows", None)  # Older receipts used slot-sized scratch.
@@ -410,18 +420,18 @@ def hot_bytes_for_groups(
 
 def rows_per_pass(geometry: dict[str, Any], hot_groups: int, max_num_seqs: int) -> int:
     """Query rows of one host gather pass (``HostHistoryShape.rows_per_pass``)."""
-    bound = (hot_groups - max_num_seqs * HOT_TAIL_GROUPS) // int(
-        geometry["hot_row_groups"]
-    )
+    from vllm.v1.kv_offload.host.device.planning import history_groups
+
+    hot = _host_layout(geometry)
+    bound = (hot_groups - max_num_seqs * hot.tail_groups) // hot.row_groups
     cap = geometry.get("hot_read_rows")
     if cap is not None:
         length = int(geometry["max_model_len"])
         dcp = int(geometry.get("dcp_world_size", 1))
         il = int(geometry.get("dcp_interleave", 1))
-        local = length // (dcp * il) * il + min(length % (dcp * il), il)
-        groups = (local + 3) // 4
-        if groups <= int(geometry["hot_row_groups"]) + HOT_TAIL_GROUPS:
-            tail = min(groups, HOT_TAIL_GROUPS)
+        groups = history_groups(length, dcp, il, hot.group_tokens)
+        if groups <= hot.row_groups + hot.tail_groups:
+            tail = min(groups, hot.tail_groups)
             if hot_groups >= groups * max_num_seqs:
                 return int(cap)
             bound = (hot_groups - max_num_seqs * tail) // max(groups - tail, 1)
@@ -449,7 +459,8 @@ def hot_pool_gib_for_rows(
     cap = geometry.get("hot_read_rows")
     if cap is not None and rows > cap:
         raise ValueError(f"Requested {rows} rows exceed host-history R_cap={cap}")
-    need = rows * int(geometry["hot_row_groups"]) + max_num_seqs * HOT_TAIL_GROUPS
+    layout = _host_layout(geometry)
+    need = rows * layout.row_groups + max_num_seqs * layout.tail_groups
     gib = (
         math.ceil(hot_bytes_for_groups(geometry, need, max_num_seqs) * 1024 / GIB)
         / 1024
@@ -516,9 +527,10 @@ def tight_settings(
         # Leave room for four full verify working sets. State remains tight
         # enough to exercise preemption; host history is demand-sized by auto.
         target = 4 * (history + ring)
+        layout = _host_layout(geometry)
         groups = 4 * (
-            int(geometry["decode_rows_per_request"]) * int(geometry["hot_row_groups"])
-            + 9
+            int(geometry["decode_rows_per_request"]) * layout.row_groups
+            + layout.tail_groups
         )
         hot = hot_bytes_for_groups(geometry, groups, 4)
         block = (
@@ -1354,6 +1366,14 @@ def _plan_dict(plan: Any) -> dict[str, Any] | None:
         if hasattr(plan, name):
             data[name] = getattr(plan, name)
     geometry = plan.geometry
+    # Preserve the flat receipt format for existing A/B consumers.
+    hot = geometry.hot_layout
+    data["geometry"].pop("hot_layout")
+    data["geometry"].update(
+        hot_group_tokens=hot.group_tokens,
+        hot_row_groups=hot.row_groups,
+        hot_selection_width=hot.selection_width if hot.kind == "mla" else None,
+    )
     for name in ("host_metadata_bytes_per_block", "host_bytes_per_block"):
         if hasattr(geometry, name):
             data["geometry"][name] = getattr(geometry, name)

@@ -28,6 +28,7 @@ from vllm.v1.kv_offload.host.device.history import (
     HostHistoryShape,
     HostHistoryStore,
 )
+from vllm.v1.kv_offload.host.device.layout import HostKVLayout
 from vllm.v1.kv_offload.host.region import HostRegionLayout, host_region_layout
 
 pytestmark = pytest.mark.cpu_test
@@ -125,8 +126,7 @@ def _geometry(model, dcp, max_write_rows):
             state_blocks_per_request=8,
             ring_blocks_per_request=1,
             max_model_len=8192 if max_write_rows == 2048 else 4096,
-            hot_group_tokens=4,
-            hot_row_groups=513,
+            hot_layout=HostKVLayout.qsa(4, 2048),
             decode_rows_per_request=1,
             group_domains=((1, 2), (1,), (0,), (0,), (0,), (0,)),
             dcp_world_size=dcp,

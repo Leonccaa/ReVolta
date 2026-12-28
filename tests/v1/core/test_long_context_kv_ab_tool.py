@@ -109,8 +109,12 @@ def test_hot_pool_arithmetic_matches_the_probe():
 
 def _geometry_object(geometry):
     from vllm.v1.core.long_context_kv import LongContextGeometry
+    from vllm.v1.kv_offload.host.device.layout import HostKVLayout
 
     fields = dict(geometry)
+    fields["hot_layout"] = HostKVLayout(
+        "qsa", fields.pop("hot_group_tokens"), fields.pop("hot_row_groups")
+    )
     fields.setdefault("hot_read_rows", None)
     fields["group_domains"] = tuple(tuple(d) for d in fields["group_domains"])
     return LongContextGeometry(**fields)
@@ -967,3 +971,21 @@ def test_route_probe_counts_actual_planner_callbacks():
     assert probe.stats["host_max_passes"] == 1
     assert probe.stats["host_rows_per_pass"] == 32
     assert probe.stats["host_multi_pass_steps"] == 0
+
+
+@pytest.mark.parametrize("world", [1, 2, 4])
+def test_mla_receipt_uses_rank_local_tail(world):
+    group = 4 // world
+    geometry = dict(
+        GEOMETRY,
+        hot_group_tokens=group,
+        hot_row_groups=512,
+        hot_selection_width=512 * group,
+        dcp_world_size=world,
+        hot_read_rows=256,
+        max_model_len=131072,
+    )
+    slots = 512 + (32 // group + 1) * 4
+    assert ab.rows_per_pass(geometry, slots, 4) == 1
+    assert ab.rows_per_pass(geometry, slots - 1, 4) == 0
+    assert ab._capacity_geometry(geometry).selection_width == 512 * group

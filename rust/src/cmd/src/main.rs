@@ -334,12 +334,16 @@ async fn async_main(cli: Cli) -> Result<()> {
                 serve_task.await.context("serve task join failed").and_then(|result| result)
             };
             let remaining = shutdown_deadline.saturating_duration_since(Instant::now());
-            engine.shutdown(remaining).await?;
-            info!("managed engine shut down gracefully");
+            // Cleanup must not replace the original server or engine failure.
+            let engine_result = engine.shutdown(remaining).await;
             serve_result?;
 
             match shutdown_reason {
-                ShutdownReason::Signal => Ok(()),
+                ShutdownReason::Signal => {
+                    engine_result?;
+                    info!("managed engine shut down gracefully");
+                    Ok(())
+                }
                 ShutdownReason::Server(error) => {
                     Err(error.context("OpenAI server shut down unexpectedly"))
                 }

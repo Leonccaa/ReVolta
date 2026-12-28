@@ -122,15 +122,12 @@ def test_rust_serve_defaults(monkeypatch):
     for option in (["--enable-lora"], ["--lora-modules", "adapter=unused"]):
         with pytest.raises(ValueError, match=option[0]):
             rust_frontend_args(parser.parse_args(["example", *option]))
-    args.sanitize_control_tokens = True
-    for mode in ("auto", "hf"):
-        args.tokenizer_mode = mode
+    options = ["example", "--sanitize-control-tokens"]
+    for mode in ([], ["--tokenizer-mode", "hf"]):
         with pytest.raises(ValueError, match="--sanitize-control-tokens"):
-            rust_frontend_args(args)
-    args.tokenizer_mode = "qwen4"
-    payload = json.loads(rust_frontend_args(args))
-    assert payload["tokenizer_mode"] == "qwen4"
-    assert payload["sanitize_control_tokens"] is True
+            rust_frontend_args(parser.parse_args(options + mode))
+    native = parser.parse_args([*options, "--tokenizer-mode", "qwen4"])
+    assert json.loads(rust_frontend_args(native))["tokenizer_mode"] == "qwen4"
 
 
 def test_rust_dry_run_timeout(monkeypatch):

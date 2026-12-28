@@ -2033,10 +2033,9 @@ class NvFp4SM70MoEMethod(FusedMoEMethodBase):
             getattr(layer, "sm70_nvfp4_qwen38_fast_prefill", False)
         )
         raw_scale = bool(getattr(layer, "sm70_nvfp4_qwen38_raw_scale", False))
-        use_m64_w13 = (
+        raw_prefill = (
             split_fused_indexed_w13
             and raw_scale
-            and num_tokens >= 1536
             and layer.expert_map is None
             and not (
                 is_forward_context_available()
@@ -2045,6 +2044,25 @@ class NvFp4SM70MoEMethod(FusedMoEMethodBase):
                 )
             )
         )
+        # Below 512 rows the kernels switch to code that expects another layout.
+        if (
+            raw_prefill
+            and num_tokens >= 512
+            and (native := sm70_ops.onecat_sm70(x.get_device())) is not None
+        ):
+            logger.info_once("SM70 Qwen3.8 NVFP4 1CatRT expert prefill enabled.")
+            return native.nvfp4_prefill(
+                x,
+                topk_ids,
+                topk_weights.contiguous(),
+                layer.w13_tm_weight,
+                layer.w13_raw_scale_codes,
+                layer.w13_raw_global_scales,
+                layer.w2_tm_weight,
+                layer.w2_raw_scale_codes,
+                layer.w2_raw_global_scales,
+            )
+        use_m64_w13 = raw_prefill and num_tokens >= 1536
         glm53_fused_permute_q8 = _use_glm53_fused_permute_q8(layer, x, topk_ids)
         glm53_qpn_w13_q8 = _use_glm53_qpn_w13_q8(
             layer, x, topk_ids, fused_permute=glm53_fused_permute_q8

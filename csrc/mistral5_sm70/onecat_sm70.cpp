@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-// PyTorch entries for the separately built 1CatRT attention kernels.
+// PyTorch entries for the separately built 1CatRT attention kernels and the
+// expert prefill of Flash-Next.
 #include <ATen/ATen.h>
 #include <c10/cuda/CUDAGuard.h>
 #include <c10/cuda/CUDAStream.h>
@@ -9,6 +10,10 @@
 
 #include "onecat/ops.h"
 
+namespace onecat::sm70::nvfp4_moe_detail {
+OnecatStatus launch_moe_nvfp4_prefill(const OnecatMoeNvfp4GroupedDesc*, int,
+                                      cudaStream_t);
+}  // namespace onecat::sm70::nvfp4_moe_detail
 namespace onecat::vision_detail {
 OnecatStatus launch_varlen_flash_sdpa(const __half*, const __half*,
                                       const __half*, const int32_t*, __half*,
@@ -23,6 +28,60 @@ OnecatStatus try_launch_paged_prefill_d128(const OnecatPagedAttnDesc*, int,
 
 namespace {
 using at::Tensor;
+
+// Codes hold 4-bit weights and scales one FP8 value per 16 of them, both in
+// TurboMind's layout (nvfp4_turbomind.patch). W13 is [E, 2I, H], W2 [E, H, I].
+Tensor nvfp4_prefill(const Tensor& x, const Tensor& ids, const Tensor& weights,
+                     const Tensor& w13, const Tensor& w13_scales,
+                     const Tensor& w13_globals, const Tensor& w2,
+                     const Tensor& w2_scales, const Tensor& w2_globals) {
+  const c10::cuda::CUDAGuard guard(x.device());
+  const auto stream = c10::cuda::getCurrentCUDAStream();
+  // The patch covers the kernels for these widths and at least 512 rows.
+  constexpr int64_t h = 2560, i = 160;
+  const int64_t m = x.size(0), k = ids.size(1), e = w2_globals.numel();
+  TORCH_CHECK(m >= 512, "NVFP4 prefill needs 512 rows");
+  auto check = [&](const Tensor& t, at::ScalarType type, int64_t numel) {
+    TORCH_CHECK(t.device() == x.device() && t.is_contiguous() &&
+                    t.scalar_type() == type && t.numel() == numel,
+                "Unexpected NVFP4 prefill tensor");
+  };
+  check(x, at::kHalf, m * h);
+  check(ids, at::kInt, m * k);
+  check(weights, at::kFloat, m * k);
+  check(w13, at::kInt, e * i * h / 4);
+  check(w2, at::kInt, e * i * h / 8);
+  check(w13_scales, at::kByte, e * i * h / 8);
+  check(w2_scales, at::kByte, e * i * h / 16);
+  check(w13_globals, at::kFloat, e * 2);
+  check(w2_globals, at::kFloat, e);
+  auto out = at::empty_like(x);
+  // Routed activations and outputs, and 1 MiB plus 12 bytes a slot of indices.
+  auto scratch =
+      at::empty({m * k * ((i + h) * 2 + 12) + (1 << 20)}, w2_scales.options());
+  OnecatMoeNvfp4GroupedDesc d{};
+  d.hidden_states = x.data_ptr();
+  d.w13_codes = w13.data_ptr();
+  d.w13_scales = w13_scales.data_ptr();
+  d.w13_gscales = w13_globals.data_ptr<float>();
+  d.w2_codes = w2.data_ptr();
+  d.w2_scales = w2_scales.data_ptr();
+  d.w2_gscales = w2_globals.data_ptr<float>();
+  d.expert_ids = ids.data_ptr<int>();
+  d.expert_weights = weights.data_ptr<float>();
+  d.output = out.data_ptr();
+  d.workspace = scratch.data_ptr();
+  d.workspace_bytes = scratch.nbytes();
+  d.num_tokens = m;
+  d.num_experts = e;
+  d.top_k = k;
+  d.hidden_size = h;
+  d.intermediate_size = i;
+  TORCH_CHECK(onecat::sm70::nvfp4_moe_detail::launch_moe_nvfp4_prefill(
+                  &d, stream.device_index(), stream.stream()) == ONECAT_OK,
+              onecat_last_error());
+  return out;
+}
 
 // Full attention inside each image: q, k and v are FP16 [tokens, heads, D] and
 // image i holds the rows from seqlens[i] up to seqlens[i + 1].
@@ -109,6 +168,7 @@ Tensor prefill_d128(const Tensor& q, const Tensor& k, const Tensor& v,
 }  // namespace
 
 PYBIND11_MODULE(_onecat_sm70, m) {
+  m.def("nvfp4_prefill", &nvfp4_prefill);
   m.def("vision_attention", &vision_attention);
   m.def("prefill_d128", &prefill_d128);
 }

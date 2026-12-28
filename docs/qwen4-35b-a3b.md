@@ -143,7 +143,7 @@ vllm serve /path/to/qwen4-fp8-mtpbf16 \
   --host 0.0.0.0 --port 8000
 ```
 
-For experimental multimodal chat with the [Rust frontend](configuration.md), set `VLLM_USE_RUST_FRONTEND=1`, enable `--no-language-model-only` and install `ffmpeg` and `ffprobe` for video. CPU tests covered the native and Hugging Face tokenizers, including a separate vision encoder. GPU validation of this Rust path is pending.
+The command above uses Python. Keep Python if you require [control token sanitization](configuration.md#chat-control-tokens-and-the-reasoning-end-of-turn-mask). The experimental [Rust frontend](configuration.md) rejects `--sanitize-control-tokens` at startup. To test without sanitization, omit that flag, set `VLLM_USE_RUST_FRONTEND=1` and install `ffmpeg` and `ffprobe` for video. CPU tests covered both tokenizers and a separate vision encoder. GPU validation of this Rust path is pending.
 
 The command uses the native entry: the checkpoint's own tokenizer and chat encoder, which Qwen recommends. `--tokenizer` points to the FP8 release downloaded above (`fp8`), whose root holds the native tokenizer and encoder files; the view carries only the compatibility tokenizer, and without `--tokenizer` chat requests fail with "requires native chat encoding". The native tokenizer is remote code and needs `--trust-remote-code` and `tiktoken` (installed with ReVolta). Without `--tokenizer-mode`, this architecture selects `qwen4` automatically. The other checkpoints run with the same command; point `--tokenizer` at a Qwen4-35B-A3B release whose root holds the native tokenizer files.
 

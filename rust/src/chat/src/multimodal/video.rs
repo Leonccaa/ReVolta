@@ -8,7 +8,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use llm_multimodal::{
-    FieldLayout, MediaConnectorError, MediaItemInfo, Modality, PreprocessedEncoderInputs,
+    FieldLayout, FrameSampling, MediaItemInfo, Modality, PreprocessedEncoderInputs,
     PromptReplacement, RgbFrameRef, VideoClip, VideoClipOptions, VideoFetchConfig, VideoSource,
 };
 use thiserror_ext::AsReport as _;
@@ -32,34 +32,26 @@ use crate::error::{Result, bail_mm_uuid_reference, bail_multimodal, multimodal};
 /// `video_grid_thw`, mirroring the HF processor output naming.
 pub(super) const VIDEO_PRIMARY_KEY: &str = "pixel_values_videos";
 
+// FFmpeg can fall back to rate-based sampling when indexed selection
+// fails. Its fallback reads the min/max fields, not the loader policy.
+fn bound_decoder_frames(cfg: &mut VideoFetchConfig) {
+    if let FrameSampling::UpTo { max_frames } = cfg.sampling {
+        cfg.max_frames = max_frames;
+        cfg.min_frames = cfg.min_frames.min(max_frames);
+    }
+}
+
 impl super::MediaLimits {
     // The managed profile admits one clip. Check the source frames before
     // processor resampling, including odd groups and short clips.
     fn check_video(self, clip: &VideoClip, mut used: u64) -> Result<()> {
-        let mut charge = |width: u32, height: u32| -> Result<()> {
-            let pixels = u64::from(width) * u64::from(height);
-            if self.max_pixels != 0 && pixels > self.max_pixels {
-                return Err(MediaConnectorError::InputBudgetExhausted(
-                    "VLLM_MAX_IMAGE_PIXELS exceeded".into(),
-                )
-                .into());
-            }
-            used = used.saturating_add(pixels.saturating_mul(4));
-            if self.decoded_bytes != 0 && used > self.decoded_bytes {
-                return Err(MediaConnectorError::InputBudgetExhausted(
-                    "VLLM_MAX_MEDIA_REQUEST_DECODE_BYTES exceeded".into(),
-                )
-                .into());
-            }
-            Ok(())
-        };
         if let Some(rgb) = clip.rgb_video() {
             for frame in &rgb.frames {
-                charge(frame.width, frame.height)?;
+                self.charge_pixels(frame.width, frame.height, &mut used)?;
             }
         } else {
             for frame in &clip.frames {
-                charge(frame.width(), frame.height())?;
+                self.charge_pixels(frame.width(), frame.height(), &mut used)?;
             }
         }
         Ok(())
@@ -91,20 +83,16 @@ impl MultimodalModelInfo {
             .as_ref()
             .ok_or_else(|| self.unsupported_modality(MmModality::Video))?;
 
-        let plan = self.plan_media(Modality::Video, sources, mm_cache);
+        let mut plan = self.plan_media(Modality::Video, sources, mm_cache);
         let mut connector = Arc::clone(&self.media_connector);
         if let Some(limits) = self.media_limits {
-            for (input, _) in &plan.pending {
+            for (input, _) in &mut plan.pending {
                 let RawMediaInput::Fetched(_, cfg) = input else {
                     bail_mm_uuid_reference!(
                         "Video cache reset during request. Retry with video data."
                     );
                 };
-                if cfg.max_long_side_pixel.is_some() {
-                    return Err(crate::error::Error::UnsupportedMultimodalContent(
-                        "video max_long_side_pixel",
-                    ));
-                }
+                bound_decoder_frames(cfg);
             }
             // Bound the decoder's own allocations before materialization. This
             // includes scratch, independently of the retained raster check.
@@ -161,13 +149,10 @@ impl MultimodalModelInfo {
         model_dtype: ModelDtype,
     ) -> Result<(PromptReplacement, PreparedItem)> {
         let mut clip = clip;
-        let pad_first = super::models::prepare_video(
-            self.context.model_type.as_deref(),
-            &support.config,
-            &mut clip,
-        );
-        let preprocessed =
-            self.preprocess_video_clip(support, Arc::clone(&clip), pad_first).await?;
+        if let Some(resample) = support.spec.video_policy.resample {
+            resample(Arc::make_mut(&mut clip));
+        }
+        let preprocessed = self.preprocess_video_clip(support, Arc::clone(&clip)).await?;
         // Hand the replacement hook the clip's decoder-side sampling so
         // temporal groups are stamped with the actually-sampled frames'
         // times. A clip whose decoder reported no sampling (`None`)
@@ -203,10 +188,10 @@ impl MultimodalModelInfo {
         &self,
         support: &VisionModalitySupport,
         clip: Arc<VideoClip>,
-        pad_first: bool,
     ) -> Result<PreprocessedEncoderInputs> {
         let processor = Arc::clone(&support.processor);
         let needs_frame_indices = support.spec.field_layout_for("frames_indices").is_some();
+        let pad_first = support.spec.video_policy.pad_before_resize;
         let temporal = support.config.temporal_patch_size.unwrap_or(2).max(1);
 
         tokio::task::spawn_blocking(move || {
@@ -341,6 +326,19 @@ mod tests {
     use super::super::{MultimodalConfigFiles, MultimodalModelInfo};
     use super::*;
     use crate::error::Error;
+
+    #[test]
+    fn decoder_fallback_respects_even_small_loader_budgets() {
+        for max_frames in [1, 2, 8] {
+            let mut cfg = VideoFetchConfig {
+                sampling: FrameSampling::UpTo { max_frames },
+                ..Default::default()
+            };
+            bound_decoder_frames(&mut cfg);
+            assert_eq!(cfg.max_frames, max_frames);
+            assert_eq!(cfg.min_frames, max_frames.min(4));
+        }
+    }
 
     #[test]
     fn shared_raster_budget_charges_video_before_resampling() {

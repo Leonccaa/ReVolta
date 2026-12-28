@@ -73,7 +73,7 @@ impl<S, Cfg> RawMediaInput<S, Cfg> {
 }
 
 /// Request-scoped fetched raw media, split per modality with tagged cache keys
-/// (`uuid:{uuid}` or `content:{hash}`) preserved in request order.
+/// (modality-specific UUIDs or `content:{hash}`) preserved in request order.
 #[derive(Default)]
 pub(super) struct TrackedRawMedia {
     pub(super) images: Vec<(RawMediaInput<ImageSource, ImageFetchConfig>, String)>,
@@ -407,7 +407,7 @@ async fn fetch_media<S>(
     let Some(budget) = budget else {
         return fetch(connector, source).await;
     };
-    let encoded_len = |s: &str| s.trim_end().trim_end_matches('=').len() * 3 / 4;
+    let encoded_len = |s: &str| s.trim().trim_end_matches('=').len() * 3 / 4;
     let bytes = match &source {
         MediaSource::Url(url) => {
             // Match the asynchronous Python deadline, including backoff.
@@ -425,7 +425,7 @@ async fn fetch_media<S>(
         MediaSource::DataUrl(data) => {
             encoded_len(llm_multimodal::data_url::data_url_payload(data)?)
         }
-        MediaSource::Base64 { data, .. } => encoded_len(data.trim()),
+        MediaSource::Base64 { data, .. } => encoded_len(data),
         MediaSource::InlineBytes(bytes) => bytes.len(),
         MediaSource::File(path) => {
             return Err(MediaConnectorError::DisallowedLocalPath(

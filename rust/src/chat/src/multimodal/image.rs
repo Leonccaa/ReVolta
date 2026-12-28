@@ -27,6 +27,7 @@ impl super::MediaLimits {
     ) -> Result<()> {
         for (input, _) in misses {
             let RawMediaInput::Fetched(raw, _) = input else {
+                // Only an explicit reset can invalidate a pinned UUID.
                 bail_mm_uuid_reference!("Image cache reset during request. Retry with image data.");
             };
             self.charge_raster(&raw.bytes, used)?;
@@ -42,17 +43,7 @@ impl super::MediaLimits {
             .map_err(|_| Error::InvalidImage("unknown format"))?
             .into_dimensions()
             .map_err(|_| Error::InvalidImage("cannot read dimensions"))?;
-        let pixels = u64::from(width) * u64::from(height);
-        if self.max_pixels != 0 && pixels > self.max_pixels {
-            return Err(Error::InvalidImage("VLLM_MAX_IMAGE_PIXELS exceeded"));
-        }
-        *used = used.saturating_add(pixels.saturating_mul(4));
-        if self.decoded_bytes != 0 && *used > self.decoded_bytes {
-            return Err(Error::InvalidImage(
-                "VLLM_MAX_MEDIA_REQUEST_DECODE_BYTES exceeded",
-            ));
-        }
-        Ok(())
+        self.charge_pixels(width, height, used)
     }
 }
 

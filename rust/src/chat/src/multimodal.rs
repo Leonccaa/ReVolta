@@ -67,6 +67,7 @@ use self::timing::MM_STAGE_TARGET;
 pub use self::timing::{mm_request_span, mm_timing_layer};
 use self::tracker::{AsyncMultiModalTracker, RawMediaInput, TrackedRawMedia};
 pub use self::tracker::{MAX_SAMPLE_FPS, MIN_SAMPLE_FPS};
+pub use llm_multimodal::media::missing_video_decoder;
 
 /// SHM sender with the prompt replacement owned by each cached media entry.
 pub type MmProcessorCache = MmProcessorShmCache<MmCacheItem>;
@@ -142,6 +143,24 @@ pub struct MediaLimits {
 }
 
 impl MediaLimits {
+    /// Charge source pixels before processor resize. The retained-raster
+    /// budget covers four bytes per pixel for images and video frames alike.
+    fn charge_pixels(self, width: u32, height: u32, used: &mut u64) -> Result<()> {
+        use llm_multimodal::MediaConnectorError::InputBudgetExhausted;
+        let pixels = u64::from(width) * u64::from(height);
+        if self.max_pixels != 0 && pixels > self.max_pixels {
+            return Err(InputBudgetExhausted("VLLM_MAX_IMAGE_PIXELS exceeded".into()).into());
+        }
+        *used = used.saturating_add(pixels.saturating_mul(4));
+        if self.decoded_bytes != 0 && *used > self.decoded_bytes {
+            return Err(InputBudgetExhausted(
+                "VLLM_MAX_MEDIA_REQUEST_DECODE_BYTES exceeded".into(),
+            )
+            .into());
+        }
+        Ok(())
+    }
+
     fn video_fetch_timeout(self) -> std::time::Duration {
         std::time::Duration::from_secs(u64::from(self.video_fetch_timeout_secs))
     }
@@ -299,6 +318,7 @@ struct ResolvedMultimodalSpec {
     renamed_metadata: HashMap<String, String>,
     /// Whether each item is preprocessed on its own rather than in one batch.
     separate_items: bool,
+    video_policy: registry::VideoPolicy,
 }
 
 impl ResolvedMultimodalSpec {
@@ -311,6 +331,7 @@ impl ResolvedMultimodalSpec {
             encoder_input_key: raw.encoder_input_key_for(modality),
             renamed_metadata: HashMap::new(),
             separate_items: false,
+            video_policy: registry::VideoPolicy::default(),
         }
     }
 
@@ -932,6 +953,8 @@ impl MultimodalModelInfo {
                     )?
                     .map(|processor| VisionModalitySupport {
                         spec: ResolvedMultimodalSpec {
+                            video_policy: registry
+                                .video_policy(&context.metadata(), &video_preprocessor_config),
                             renamed_metadata: registry.renamed_video_metadata(&context.metadata()),
                             ..ResolvedMultimodalSpec::new(raw_spec, Modality::Video)
                         },
@@ -1641,10 +1664,8 @@ impl MultimodalModelInfo {
     fn video_sampling_policy(&self) -> Option<(FrameSampling, Option<f64>)> {
         let video = self.video.as_ref()?;
         let config = &video.config;
-        if let Some(max_frames) =
-            models::video_frame_budget(self.context.model_type.as_deref(), config)
-        {
-            return Some((FrameSampling::UpTo { max_frames }, None));
+        if let Some(sampling) = video.spec.video_policy.sampling {
+            return Some((sampling, None));
         }
         Some((
             video.spec.raw.video_frame_sampling_with(config),
@@ -1691,6 +1712,19 @@ impl MultimodalModelInfo {
                 if !supported {
                     return Err(self.unsupported_modality(modality));
                 }
+            }
+            if self.media_limits.is_some()
+                && matches!(
+                    part,
+                    MediaContentPart::VideoUrl {
+                        max_long_side_pixel: Some(_),
+                        ..
+                    }
+                )
+            {
+                return Err(Error::UnsupportedMultimodalContent(
+                    "video max_long_side_pixel",
+                ));
             }
             apply_video_fps(part, video_sampling)?;
         }

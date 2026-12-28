@@ -68,7 +68,8 @@ def rust_media_options(
             raise ValueError("video num_frames must be a positive integer")
         if envs.VLLM_MAX_VIDEO_FRAMES and frames > envs.VLLM_MAX_VIDEO_FRAMES:
             raise ValueError("video num_frames exceeds VLLM_MAX_VIDEO_FRAMES")
-        if not shutil.which("ffmpeg") or not shutil.which("ffprobe"):
+        # The Rust dry-run probes the selected decoder and ffmpeg itself.
+        if not shutil.which("ffprobe"):
             raise ValueError("Rust video requires ffmpeg and ffprobe on PATH")
         processor["videos_kwargs"] = pixel_options(
             "videos_kwargs", profile.RUST_VIDEO_MAX_PIXELS
@@ -85,6 +86,7 @@ def rust_media_options(
         "media_url_allow_redirects": envs.VLLM_MEDIA_URL_ALLOW_REDIRECTS,
         "media_fetch_max_retries": envs.VLLM_MEDIA_FETCH_MAX_RETRIES,
         "media_connector": envs.VLLM_MEDIA_CONNECTOR,
+        "video_loader_backend": envs.VLLM_VIDEO_LOADER_BACKEND if videos else None,
         "limit_mm_per_prompt": {"image": images, "video": videos},
         "mm_processor_kwargs": processor,
         "media_limits": {

@@ -282,6 +282,7 @@ def test_video_service_resolves_media_options(image_service, monkeypatch, frames
     args, model = image_service
     monkeypatch.setattr("shutil.which", lambda name: name)
     monkeypatch.setenv("VLLM_VIDEO_FETCH_TIMEOUT", "17")
+    monkeypatch.setenv("VLLM_VIDEO_LOADER_BACKEND", "opencv_dynamic")
     mm = model.multimodal_config
     mm.limit_per_prompt["video"].count = 1
     if frames:
@@ -297,6 +298,7 @@ def test_video_service_resolves_media_options(image_service, monkeypatch, frames
         "num_frames": frames or 8,
     }
     assert payload["media_limits"]["video_fetch_timeout_secs"] == 17
+    assert payload["video_loader_backend"] == "opencv_dynamic"
 
 
 @pytest.mark.parametrize("case", ["decoder", "frames", "fps", "resize"])

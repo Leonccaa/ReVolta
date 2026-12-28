@@ -3,11 +3,26 @@
 
 //! Flash-Next video sampling and temporal padding.
 
-use llm_multimodal::{FrameSampling, VideoClip, VideoFetchConfig, media::sampled_frame_indices};
+use llm_multimodal::{
+    FrameSampling, PreProcessorConfig, VideoClip, VideoFetchConfig, media::sampled_frame_indices,
+};
+
+use super::super::registry::VideoPolicy;
+
+pub(super) fn video_policy(config: &PreProcessorConfig) -> VideoPolicy {
+    let max_frames = config.get_extra::<usize>("num_frames").filter(|n| *n > 0);
+    VideoPolicy {
+        sampling: max_frames.map(|max_frames| FrameSampling::UpTo { max_frames }),
+        resample: max_frames.map(|_| resample as fn(&mut VideoClip)),
+        // The checkpoint computes its resize grid from complete temporal
+        // groups, including when the loader uses the upstream frame count.
+        pad_before_resize: true,
+    }
+}
 
 /// The Python loader lets the processor resample only when it read every
 /// frame. Preserve source indices for the timestamp tokens.
-pub(super) fn resample(clip: &mut VideoClip) {
+fn resample(clip: &mut VideoClip) {
     let Some(sampling) = &mut clip.sampling else {
         return;
     };
@@ -46,6 +61,22 @@ mod tests {
     use llm_multimodal::{VideoSamplingInfo, VideoSource};
 
     use super::*;
+
+    #[test]
+    fn temporal_padding_is_independent_of_loader_frame_count() {
+        let defaults = video_policy(&PreProcessorConfig::default());
+        assert!(
+            defaults.pad_before_resize
+                && defaults.sampling.is_none()
+                && defaults.resample.is_none()
+        );
+        let configured = video_policy(&serde_json::from_str(r#"{"num_frames":8}"#).unwrap());
+        assert!(configured.pad_before_resize && configured.resample.is_some());
+        assert_eq!(
+            configured.sampling,
+            Some(FrameSampling::UpTo { max_frames: 8 })
+        );
+    }
 
     #[test]
     fn only_resample_when_the_loader_read_every_frame() {

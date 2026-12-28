@@ -495,3 +495,33 @@ def test_nano_worker_lane_to_mtp(monkeypatch):
     finally:
         clear_layer_kv_caches(layers.values())
         store.close()
+
+
+@torch.inference_mode()
+def test_nano_hot_wake_up():
+    from vllm.v1.kv_offload.host.device.history import HostHistoryStore
+    from vllm.v1.worker.gpu.model_runner import GPUModelRunner
+
+    runner = GPUModelRunner.__new__(GPUModelRunner)
+    runner.block_tables = NS(init_block_table_layout_tensors=lambda: None)
+    shape = nano_hot_shape(4, 352, 1, 1)
+    store = runner.nano_hot = HostHistoryStore(shape, ["a"], device=device)
+    try:
+        # CuMem discards the KV allocation, but graphs retain its addresses.
+        page_of = store.page_of
+        page_of.zero_()
+        store.wanted_count.fill_(13)
+        store.group_to_slot.zero_()
+        runner.post_kv_cache_wake_up()
+        runner._zero_block_ids([1])
+        slots = torch.tensor([352], device=device)
+        row = torch.full((1, 512), 42, dtype=torch.int8, device=device)
+        layer = store.layer("a")
+        layer.write_rows(row, slots)
+        assert store.page_of is page_of
+        assert torch.equal(layer.host_device[1, 0, 0], row[0])
+        assert store.wanted_count.item() == 0
+        ids = layer.gather_slots(slots.view(1, 1))
+        assert torch.equal(layer.hot_rows[ids.long().item(), 0], row[0])
+    finally:
+        store.close()

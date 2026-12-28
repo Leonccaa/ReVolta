@@ -1319,8 +1319,17 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         self.reset_encoder_cache()
         gc.collect()
 
+    @torch.inference_mode()
     def post_kv_cache_wake_up(self) -> None:
         self.block_tables.init_block_table_layout_tensors()
+        store = self.nano_hot
+        if store is not None:
+            # CuMem drops KV contents. Restore the identity map in place for
+            # captured graphs before the first post-wake write or gather.
+            torch.arange(store.shape.num_blocks, out=store.page_of, device=store.device)
+            store.wanted_count.zero_()
+            store.generation.zero_()
+            store.reset_hot_state()
 
     def reset_mm_cache(self) -> None:
         if self.encoder_cache is not None:

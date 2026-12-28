@@ -128,10 +128,12 @@ impl From<(MmKwargsItem, MmCacheLocal)> for MmCacheItem {
     }
 }
 
-/// Original image limits and download timeout from the supervised launcher.
+/// Original media limits and download timeout from the supervised launcher.
 /// Zero disables an individual size limit.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
-pub struct ImageLimits {
+pub struct MediaLimits {
+    pub max_items: usize,
+    pub video_fetch_timeout_secs: u32,
     pub max_pixels: u64,
     pub encoded_bytes: u64,
     pub download_bytes: u64,
@@ -139,7 +141,11 @@ pub struct ImageLimits {
     pub decoded_bytes: u64,
 }
 
-impl ImageLimits {
+impl MediaLimits {
+    fn video_fetch_timeout(self) -> std::time::Duration {
+        std::time::Duration::from_secs(u64::from(self.video_fetch_timeout_secs))
+    }
+
     fn fetch_timeout(self) -> std::time::Duration {
         std::time::Duration::from_secs(u64::from(self.fetch_timeout_secs))
     }
@@ -157,7 +163,7 @@ pub struct MediaAccess {
     /// Additional attempts after a transient HTTP fetch failure.
     pub fetch_max_retries: u32,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub image_limits: Option<ImageLimits>,
+    pub media_limits: Option<MediaLimits>,
 }
 
 /// Resolved multimodal support for one loaded model.
@@ -173,7 +179,7 @@ pub struct MultimodalModelInfo {
     /// serves, so requests carrying them name the Rust frontend.
     unserved_modalities: Vec<MmModality>,
     media_connector: Arc<MediaConnector>,
-    image_limits: Option<ImageLimits>,
+    media_limits: Option<MediaLimits>,
     /// Maximum number of input items allowed per prompt for each modality:
     /// the `--limit-mm-per-prompt` count, else the model's default, else 999.
     item_limits: HashMap<MmModality, usize>,
@@ -795,9 +801,13 @@ impl MultimodalModelInfo {
             allow_private_hosts: allowed_domains.is_some(),
             allowed_domains,
             allowed_local_media_path: media_access.allowed_local_media_path.clone(),
-            fetch_timeout: media_access.image_limits.map_or(
+            video_fetch_timeout: media_access.media_limits.map_or(
+                llm_multimodal::media::DEFAULT_VIDEO_FETCH_TIMEOUT,
+                MediaLimits::video_fetch_timeout,
+            ),
+            fetch_timeout: media_access.media_limits.map_or(
                 llm_multimodal::media::DEFAULT_FETCH_TIMEOUT,
-                ImageLimits::fetch_timeout,
+                MediaLimits::fetch_timeout,
             ),
             fetch_retry: MediaFetchRetryConfig {
                 max_retries: media_access.fetch_max_retries,
@@ -836,7 +846,7 @@ impl MultimodalModelInfo {
             audio,
             unserved_modalities,
             media_connector,
-            image_limits: media_access.image_limits,
+            media_limits: media_access.media_limits,
             item_limits,
         }))
     }
@@ -1263,6 +1273,15 @@ impl MultimodalModelInfo {
             *counts.entry(modality).or_default() += 1;
         }
 
+        if let Some(MediaLimits { max_items, .. }) = self.media_limits
+            && max_items != 0
+            && counts.values().sum::<usize>() > max_items
+        {
+            return Err(Error::MmLimitExceeded {
+                modality: "media item".into(),
+                limit: max_items,
+            });
+        }
         for (modality, count) in counts {
             let limit = self.item_limits[&modality];
             if count > limit {
@@ -1590,15 +1609,22 @@ impl MultimodalModelInfo {
         mm_cache: Option<&MmCachePins>,
     ) -> Result<Vec<PreparedMedia>> {
         let mut prepared = Vec::new();
-        if !fetched.images.is_empty() {
-            prepared.push(
-                self.prepare_images(fetched.images, model_dtype, vision_context, mm_cache)
-                    .await?,
-            );
+        // Plan the exact image misses once. Charge their source dimensions
+        // before the video decoder runs, and admit both before caching either.
+        let images = self.plan_media(Modality::Image, fetched.images, mm_cache);
+        let mut decoded = 0;
+        if let Some(limits) = self.media_limits {
+            limits.charge_images(&images.pending, &mut decoded)?;
         }
-        if !fetched.videos.is_empty() {
-            prepared.push(self.prepare_videos(fetched.videos, model_dtype, mm_cache).await?);
+        let video = if fetched.videos.is_empty() {
+            None
+        } else {
+            Some(self.prepare_videos(fetched.videos, model_dtype, mm_cache, decoded).await?)
+        };
+        if !images.is_empty() {
+            prepared.push(self.prepare_images(images, model_dtype, vision_context).await?);
         }
+        prepared.extend(video);
         if !fetched.audios.is_empty() {
             prepared.push(self.prepare_audios(fetched.audios, mm_cache).await?);
         }
@@ -1615,6 +1641,11 @@ impl MultimodalModelInfo {
     fn video_sampling_policy(&self) -> Option<(FrameSampling, Option<f64>)> {
         let video = self.video.as_ref()?;
         let config = &video.config;
+        if let Some(max_frames) =
+            models::video_frame_budget(self.context.model_type.as_deref(), config)
+        {
+            return Some((FrameSampling::UpTo { max_frames }, None));
+        }
         Some((
             video.spec.raw.video_frame_sampling_with(config),
             video.spec.raw.default_video_sample_fps_with(config),
@@ -1664,11 +1695,11 @@ impl MultimodalModelInfo {
             apply_video_fps(part, video_sampling)?;
         }
         tracker
-            .fetch_all(media_parts, self.image_limits, |modality, key| {
+            .fetch_all(media_parts, self.media_limits, |modality, key| {
                 self.mm_cache_for(modality, mm_cache).is_some_and(|cache| {
-                    // Keep a warm UUID alive while fetching the other images.
+                    // Keep a warm UUID alive while fetching the other items.
                     // A later fetch would miss the request's download budget.
-                    if self.image_limits.is_some() && modality == Modality::Image {
+                    if self.media_limits.is_some() {
                         cache.get_cached(key).is_some()
                     } else {
                         cache.is_cached(key)
@@ -2518,14 +2549,16 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn supervised_image_limits_apply_before_resize_and_reset_per_request() {
+    async fn supervised_media_limits_apply_before_resize_and_reset_per_request() {
         let mut info = qwen3_vl_info();
-        let mut limits = ImageLimits {
+        let mut limits = MediaLimits {
             max_pixels: 640 * 480,
             decoded_bytes: 640 * 480 * 4,
             encoded_bytes: 0,
             download_bytes: 0,
             fetch_timeout_secs: 5,
+            max_items: 0,
+            video_fetch_timeout_secs: 30,
         };
         async fn prepare(info: &MultimodalModelInfo, count: usize) -> Result<usize> {
             let parts = (0..count).map(|_| png_640x480()).collect();
@@ -2535,23 +2568,23 @@ mod tests {
                 .await?;
             Ok(features.len())
         }
-        info.image_limits = Some(limits);
+        info.media_limits = Some(limits);
         assert_eq!(prepare(&info, 1).await.unwrap(), 1);
         let error = prepare(&info, 2).await.unwrap_err();
         assert!(error.to_string().contains("VLLM_MAX_MEDIA_REQUEST_DECODE_BYTES"));
         assert_eq!(prepare(&info, 1).await.unwrap(), 1);
         limits.decoded_bytes = 0;
         limits.max_pixels -= 1;
-        info.image_limits = Some(limits);
+        info.media_limits = Some(limits);
         let error = prepare(&info, 1).await.unwrap_err();
         assert!(error.to_string().contains("VLLM_MAX_IMAGE_PIXELS"));
         limits.max_pixels = 0;
         limits.encoded_bytes = 1;
-        info.image_limits = Some(limits);
+        info.media_limits = Some(limits);
         let error = prepare(&info, 1).await.unwrap_err();
         assert!(error.to_string().contains("VLLM_MAX_MEDIA_REQUEST_BYTES"));
         limits.encoded_bytes = 0;
-        info.image_limits = Some(limits);
+        info.media_limits = Some(limits);
         assert_eq!(prepare(&info, 2).await.unwrap(), 2);
     }
 
@@ -3343,7 +3376,7 @@ mod tests {
         );
 
         let error = info
-            .prepare_videos(Vec::new(), ModelDtype::Float32, None)
+            .prepare_videos(Vec::new(), ModelDtype::Float32, None, 0)
             .await
             .err()
             .expect("video input should be rejected");

@@ -18,7 +18,31 @@ use super::{MmModality, MultimodalRegistry};
 mod hy_v4_vl;
 mod inkling2;
 mod muse_spark;
+mod qwen4_exp;
 mod step3_vl;
+
+pub(super) fn video_frame_budget(
+    model_type: Option<&str>,
+    config: &PreProcessorConfig,
+) -> Option<usize> {
+    match model_type {
+        Some("qwen4_exp") => config.get_extra::<usize>("num_frames").filter(|n| *n > 0),
+        _ => None,
+    }
+}
+
+/// Apply processor sampling and report whether resize needs temporal padding first.
+pub(super) fn prepare_video(
+    model_type: Option<&str>,
+    config: &PreProcessorConfig,
+    clip: &mut std::sync::Arc<llm_multimodal::VideoClip>,
+) -> bool {
+    if video_frame_budget(model_type, config).is_some() {
+        qwen4_exp::resample(std::sync::Arc::make_mut(clip));
+        return true;
+    }
+    false
+}
 
 /// Register the built-in multimodal specs, model type aliases, and default
 /// item limits.

@@ -12,7 +12,7 @@ use std::path::PathBuf;
 use clap::builder::TypedValueParser as _;
 use clap::{Args, ValueEnum};
 use serde::Deserialize;
-use vllm_chat::multimodal::{ImageLimits, MediaAccess};
+use vllm_chat::multimodal::{MediaAccess, MediaLimits};
 
 use super::unsupported::{AtMost, Fixed, Noop, Unsupported};
 use super::{parse_int, parse_int_flag};
@@ -21,10 +21,10 @@ use super::{parse_int, parse_int_flag};
 /// which both fetch media.
 #[derive(Clone, Debug, Default, Args, PartialEq, Eq, Deserialize)]
 pub struct MediaArgs {
-    /// Image budgets resolved by the Python launcher for this service.
+    /// Media budgets resolved by the Python launcher for this service.
     #[arg(skip)]
     #[serde(default)]
-    pub image_limits: Option<ImageLimits>,
+    pub media_limits: Option<MediaLimits>,
 
     /// Allowing API requests to read local images or videos from directories
     /// specified by the server file system. This is a security risk. Should
@@ -126,7 +126,7 @@ impl MediaArgs {
     /// Access and retry policy for media requests.
     pub fn media_access(&self) -> MediaAccess {
         MediaAccess {
-            image_limits: self.image_limits,
+            media_limits: self.media_limits,
             allowed_domains: self.allowed_media_domains.clone(),
             allowed_local_media_path: self.allowed_local_media_path.clone(),
             fetch_max_retries: self.media_fetch_max_retries.map_or(0, |retries| retries.0),

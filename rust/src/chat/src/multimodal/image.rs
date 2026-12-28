@@ -13,16 +13,27 @@ use llm_multimodal::{
 use vllm_engine_core_client::protocol::dtype::ModelDtype;
 
 use super::timing::MM_STAGE_TARGET;
-use super::{
-    MmCachePins, MmModality, MultimodalModelInfo, PreparedMedia, RawMediaInput,
-    VisionModalitySupport,
-};
+use super::{MmModality, MultimodalModelInfo, PreparedMedia, RawMediaInput, VisionModalitySupport};
 use crate::error::{Error, Result, bail_mm_uuid_reference, multimodal};
 
 /// Forward-kwargs name of the primary image encoder input.
 pub(super) const IMAGE_PRIMARY_KEY: &str = "pixel_values";
 
-impl super::ImageLimits {
+impl super::MediaLimits {
+    pub(super) fn charge_images(
+        self,
+        misses: &[(RawMediaInput<ImageSource, ImageFetchConfig>, String)],
+        used: &mut u64,
+    ) -> Result<()> {
+        for (input, _) in misses {
+            let RawMediaInput::Fetched(raw, _) = input else {
+                bail_mm_uuid_reference!("Image cache reset during request. Retry with image data.");
+            };
+            self.charge_raster(&raw.bytes, used)?;
+        }
+        Ok(())
+    }
+
     fn charge_raster(self, bytes: &[u8], used: &mut u64) -> Result<()> {
         // Use the decoder's header dimensions, before allocating a raster or
         // applying any resize. Match Python's four bytes per source pixel.
@@ -57,10 +68,9 @@ impl MultimodalModelInfo {
     )]
     pub(super) async fn prepare_images(
         &self,
-        sources: Vec<(RawMediaInput<ImageSource, ImageFetchConfig>, String)>,
+        plan: super::cache::MediaPlan<'_, RawMediaInput<ImageSource, ImageFetchConfig>>,
         model_dtype: ModelDtype,
         preprocessing_context: VisionPreprocessingContext,
-        mm_cache: Option<&MmCachePins>,
     ) -> Result<PreparedMedia> {
         let support = self
             .image
@@ -70,29 +80,12 @@ impl MultimodalModelInfo {
         self.prepare_media(
             Modality::Image,
             &support.placeholder,
-            sources,
-            mm_cache,
-            |misses| {
-                let Some(limits) = self.image_limits else {
-                    return Ok(());
-                };
-                let mut used = 0;
-                for (input, _) in misses {
-                    let RawMediaInput::Fetched(raw, _) = input else {
-                        // Only an explicit reset can invalidate a pinned UUID.
-                        bail_mm_uuid_reference!(
-                            "Image cache reset during request. Retry with image data."
-                        );
-                    };
-                    limits.charge_raster(&raw.bytes, &mut used)?;
-                }
-                Ok(())
-            },
+            plan,
             async |misses| {
                 // A bounded image service releases decoded rasters and processor
                 // scratch space between items. Keep the upstream batch path for
                 // other models, including processors with cross-image padding.
-                let batch_size = if self.image_limits.is_some() || support.spec.separate_items {
+                let batch_size = if self.media_limits.is_some() || support.spec.separate_items {
                     1
                 } else {
                     misses.len()

@@ -1659,7 +1659,7 @@ impl FrontendArgs {
         let mm_cache = if runtime.mm_shm_cache_enabled() {
             if self.engine_count != 1
                 || data_parallel_size != 1
-                || runtime.media.image_limits.is_none()
+                || runtime.media.media_limits.is_none()
             {
                 return Err(ArgsJsonError::Rejected(
                     "supervised shm requires a single local image engine".into(),

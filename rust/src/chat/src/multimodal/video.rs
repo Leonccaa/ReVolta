@@ -5,10 +5,11 @@
 //! and per-item feature build.
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use llm_multimodal::{
-    FieldLayout, MediaItemInfo, Modality, PreprocessedEncoderInputs, PromptReplacement,
-    RgbFrameRef, VideoClip, VideoClipOptions, VideoFetchConfig, VideoSource,
+    FieldLayout, MediaConnectorError, MediaItemInfo, Modality, PreprocessedEncoderInputs,
+    PromptReplacement, RgbFrameRef, VideoClip, VideoClipOptions, VideoFetchConfig, VideoSource,
 };
 use thiserror_ext::AsReport as _;
 use tracing::warn;
@@ -23,13 +24,47 @@ use super::{
     MmCachePins, MultimodalModelInfo, PreparedItem, PreparedMedia, RawMediaInput,
     VisionModalitySupport, tensor,
 };
-use crate::error::{Result, bail_multimodal, multimodal};
+use crate::error::{Result, bail_mm_uuid_reference, bail_multimodal, multimodal};
 
 /// Forward-kwargs name of the primary video encoder input.
 ///
 /// Video-capable vLLM models read `pixel_values_videos` alongside
 /// `video_grid_thw`, mirroring the HF processor output naming.
 pub(super) const VIDEO_PRIMARY_KEY: &str = "pixel_values_videos";
+
+impl super::MediaLimits {
+    // The managed profile admits one clip. Check the source frames before
+    // processor resampling, including odd groups and short clips.
+    fn check_video(self, clip: &VideoClip, mut used: u64) -> Result<()> {
+        let mut charge = |width: u32, height: u32| -> Result<()> {
+            let pixels = u64::from(width) * u64::from(height);
+            if self.max_pixels != 0 && pixels > self.max_pixels {
+                return Err(MediaConnectorError::InputBudgetExhausted(
+                    "VLLM_MAX_IMAGE_PIXELS exceeded".into(),
+                )
+                .into());
+            }
+            used = used.saturating_add(pixels.saturating_mul(4));
+            if self.decoded_bytes != 0 && used > self.decoded_bytes {
+                return Err(MediaConnectorError::InputBudgetExhausted(
+                    "VLLM_MAX_MEDIA_REQUEST_DECODE_BYTES exceeded".into(),
+                )
+                .into());
+            }
+            Ok(())
+        };
+        if let Some(rgb) = clip.rgb_video() {
+            for frame in &rgb.frames {
+                charge(frame.width, frame.height)?;
+            }
+        } else {
+            for frame in &clip.frames {
+                charge(frame.width(), frame.height())?;
+            }
+        }
+        Ok(())
+    }
+}
 
 impl MultimodalModelInfo {
     /// Decode and preprocess fetched video inputs, skipping decode and
@@ -49,12 +84,44 @@ impl MultimodalModelInfo {
         sources: Vec<(RawMediaInput<VideoSource, VideoFetchConfig>, String)>,
         model_dtype: ModelDtype,
         mm_cache: Option<&MmCachePins>,
+        image_bytes: u64,
     ) -> Result<PreparedMedia> {
         let support = self
             .video
             .as_ref()
             .ok_or_else(|| self.unsupported_modality(MmModality::Video))?;
 
+        let plan = self.plan_media(Modality::Video, sources, mm_cache);
+        let mut connector = Arc::clone(&self.media_connector);
+        if let Some(limits) = self.media_limits {
+            for (input, _) in &plan.pending {
+                let RawMediaInput::Fetched(_, cfg) = input else {
+                    bail_mm_uuid_reference!(
+                        "Video cache reset during request. Retry with video data."
+                    );
+                };
+                if cfg.max_long_side_pixel.is_some() {
+                    return Err(crate::error::Error::UnsupportedMultimodalContent(
+                        "video max_long_side_pixel",
+                    ));
+                }
+            }
+            // Bound the decoder's own allocations before materialization. This
+            // includes scratch, independently of the retained raster check.
+            if limits.decoded_bytes != 0 {
+                let remaining = AtomicU64::new(limits.decoded_bytes - image_bytes);
+                connector = Arc::new(connector.with_byte_reservation(move |bytes| {
+                    // A refused seek may retry with the smaller sequential decoder.
+                    remaining
+                        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
+                            n.checked_sub(bytes as u64)
+                        })
+                        .map(|_| ())
+                        .map_err(|_| "VLLM_MAX_MEDIA_REQUEST_DECODE_BYTES exceeded".into())
+                }));
+            }
+        }
+        let connector = &connector;
         let compute =
             async |misses: Vec<(RawMediaInput<VideoSource, VideoFetchConfig>, String)>| {
                 let (inputs, hashes): (Vec<_>, Vec<_>) = misses.into_iter().unzip();
@@ -65,8 +132,10 @@ impl MultimodalModelInfo {
                                 self.media_connector.fetch_video_bytes(s)
                             })
                             .await?;
-                        let clip =
-                            self.media_connector.decode_video(raw.bytes, cfg, raw.source).await?;
+                        let clip = connector.decode_video(raw.bytes, cfg, raw.source).await?;
+                        if let Some(limits) = self.media_limits {
+                            limits.check_video(&clip, image_bytes)?;
+                        }
                         debug_assert!(key.strip_prefix("content:").is_none_or(|h| clip.hash == h));
                         Ok::<_, crate::error::Error>(clip)
                     },
@@ -80,15 +149,7 @@ impl MultimodalModelInfo {
                 }
                 Ok(computed.into_iter().unzip())
             };
-        self.prepare_media(
-            Modality::Video,
-            &support.placeholder,
-            sources,
-            mm_cache,
-            |_| Ok(()),
-            compute,
-        )
-        .await
+        self.prepare_media(Modality::Video, &support.placeholder, plan, compute).await
     }
 
     /// Preprocess one video clip and build its replacement and engine kwargs.
@@ -99,7 +160,14 @@ impl MultimodalModelInfo {
         mm_hash: String,
         model_dtype: ModelDtype,
     ) -> Result<(PromptReplacement, PreparedItem)> {
-        let preprocessed = self.preprocess_video_clip(support, Arc::clone(&clip)).await?;
+        let mut clip = clip;
+        let pad_first = super::models::prepare_video(
+            self.context.model_type.as_deref(),
+            &support.config,
+            &mut clip,
+        );
+        let preprocessed =
+            self.preprocess_video_clip(support, Arc::clone(&clip), pad_first).await?;
         // Hand the replacement hook the clip's decoder-side sampling so
         // temporal groups are stamped with the actually-sampled frames'
         // times. A clip whose decoder reported no sampling (`None`)
@@ -135,9 +203,11 @@ impl MultimodalModelInfo {
         &self,
         support: &VisionModalitySupport,
         clip: Arc<VideoClip>,
+        pad_first: bool,
     ) -> Result<PreprocessedEncoderInputs> {
         let processor = Arc::clone(&support.processor);
         let needs_frame_indices = support.spec.field_layout_for("frames_indices").is_some();
+        let temporal = support.config.temporal_patch_size.unwrap_or(2).max(1);
 
         tokio::task::spawn_blocking(move || {
             // Request-scoped clip facts travel per call; the checkpoint's
@@ -146,16 +216,19 @@ impl MultimodalModelInfo {
                 sample_fps: clip.sample_fps,
                 max_long_side_pixel: clip.max_long_side_pixel,
             };
+            let preprocess_rgb = |mut frames: Vec<RgbFrameRef<'_>>| {
+                // Only pad the borrowed references. Timestamps keep the original indices.
+                if pad_first && let Some(&last) = frames.last() {
+                    frames.resize(frames.len().next_multiple_of(temporal), last);
+                }
+                processor.preprocess_video_rgb_sampled(&frames, &clip_options, clip.sampling.as_ref())
+            };
             // Prefer the borrowed-RGB fast path, which avoids materializing a
             // `DynamicImage` per sampled frame after media decode.
             if let Some(rgb_video) = clip.rgb_video() {
                 match rgb_video.frame_refs() {
                     Ok(frame_refs) => {
-                        match processor.preprocess_video_rgb_sampled(
-                            &frame_refs,
-                            &clip_options,
-                            clip.sampling.as_ref(),
-                        ) {
+                        match preprocess_rgb(frame_refs) {
                             Ok(preprocessed) => return Ok(preprocessed),
                             Err(error) => warn!(
                                 error = %error.as_report(),
@@ -171,7 +244,7 @@ impl MultimodalModelInfo {
             }
 
             let frames = clip.materialized_frames().map_err(|error| multimodal!("{error}"))?;
-            if needs_frame_indices {
+            if needs_frame_indices || pad_first {
                 let frames = frames.iter().map(|frame| frame.to_rgb8()).collect::<Vec<_>>();
                 let frame_refs = frames
                     .iter()
@@ -181,11 +254,7 @@ impl MultimodalModelInfo {
                         data: frame.as_raw(),
                     })
                     .collect::<Vec<_>>();
-                Ok(processor.preprocess_video_rgb_sampled(
-                    &frame_refs,
-                    &clip_options,
-                    clip.sampling.as_ref(),
-                )?)
+                Ok(preprocess_rgb(frame_refs)?)
             } else {
                 Ok(processor.preprocess_video(&frames, &clip_options)?)
             }
@@ -272,6 +341,42 @@ mod tests {
     use super::super::{MultimodalConfigFiles, MultimodalModelInfo};
     use super::*;
     use crate::error::Error;
+
+    #[test]
+    fn shared_raster_budget_charges_video_before_resampling() {
+        use super::super::MediaLimits;
+        let clip = VideoClip::new(
+            vec![image::DynamicImage::new_rgb8(192, 128); 8],
+            Default::default(),
+            VideoSource::InlineBytes,
+            String::new(),
+        );
+        let mut limits = MediaLimits {
+            max_pixels: 192 * 128,
+            max_items: 2,
+            encoded_bytes: 0,
+            download_bytes: 0,
+            decoded_bytes: 1024 * 1024,
+            fetch_timeout_secs: 5,
+            video_fetch_timeout_secs: 30,
+        };
+        let image = 256 * 256 * 4;
+        limits.check_video(&clip, image).unwrap();
+        assert!(limits.check_video(&clip, image + 1).unwrap_err().kind().is_invalid_request());
+        limits.max_pixels -= 1;
+        assert!(limits.check_video(&clip, 0).unwrap_err().kind().is_invalid_request());
+        let mut info = qwen3_vl_info();
+        info.media_limits = Some(limits);
+        info.validate_modality_limits([MmModality::Image, MmModality::Video]).unwrap();
+        assert!(
+            info.validate_modality_limits([
+                MmModality::Image,
+                MmModality::Video,
+                MmModality::Image
+            ])
+            .is_err()
+        );
+    }
 
     #[test]
     fn from_paths_resolves_video_config_from_dedicated_file_or_processor_config() {

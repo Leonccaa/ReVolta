@@ -123,8 +123,14 @@ def test_rust_serve_defaults(monkeypatch):
         with pytest.raises(ValueError, match=option[0]):
             rust_frontend_args(parser.parse_args(["example", *option]))
     args.sanitize_control_tokens = True
-    with pytest.raises(ValueError, match="--sanitize-control-tokens"):
-        rust_frontend_args(args)
+    for mode in ("auto", "hf"):
+        args.tokenizer_mode = mode
+        with pytest.raises(ValueError, match="--sanitize-control-tokens"):
+            rust_frontend_args(args)
+    args.tokenizer_mode = "qwen4"
+    payload = json.loads(rust_frontend_args(args))
+    assert payload["tokenizer_mode"] == "qwen4"
+    assert payload["sanitize_control_tokens"] is True
 
 
 def test_rust_dry_run_timeout(monkeypatch):

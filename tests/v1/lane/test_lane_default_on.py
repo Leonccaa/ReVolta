@@ -31,6 +31,37 @@ def test_profiles_turn_the_lane_on_and_an_explicit_off_wins():
     assert config.enabled is False and config.multimodal is False
 
 
+@pytest.mark.parametrize(
+    "rust, enabled, multimodal, expected",
+    [
+        (False, True, True, "lru"),
+        (True, True, True, "shm"),
+        (False, False, True, "shm"),
+        (False, True, False, "shm"),
+    ],
+)
+def test_lane_processor_cache(monkeypatch, rust, enabled, multimodal, expected):
+    from vllm import envs
+    from vllm.config import VllmConfig
+    from vllm.config.multimodal import MultiModalConfig
+
+    monkeypatch.setattr(envs, "VLLM_USE_RUST_FRONTEND", rust)
+    mm = MultiModalConfig(
+        mm_processor_cache_type="shm", mm_shm_cache_max_object_size_mb=64
+    )
+    config = SimpleNamespace(
+        model_config=SimpleNamespace(multimodal_config=mm, hf_config=None),
+        prefill_lane_config=PrefillLaneConfig(enabled=enabled, multimodal=multimodal),
+        scheduler_config=SimpleNamespace(disable_chunked_mm_input=False),
+        ec_transfer_config=None,
+    )
+    VllmConfig._resolve_lane_mm_cache(config)
+    assert mm.mm_processor_cache_type == expected
+    assert mm.mm_shm_cache_max_object_size_mb == (
+        MultiModalConfig.mm_shm_cache_max_object_size_mb if expected == "lru" else 64
+    )
+
+
 @pytest.mark.parametrize("max_num_seqs, off", [(1, True), (2, False)])
 def test_lane_off_with_a_single_request_slot(monkeypatch, max_num_seqs, off):
     from vllm.v1 import lane

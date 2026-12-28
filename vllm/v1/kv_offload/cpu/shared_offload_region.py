@@ -266,7 +266,8 @@ class SharedOffloadRegion:
         )
         return memoryview(np_arr)
 
-    def cleanup(self) -> None:
+    def unmap(self) -> None:
+        """Drop local views and the mapping, keeping the backing fd open."""
         if self.is_pinned and self._base is not None:
             base_ptr = self._base.data_ptr()
             err = unregister_host_range(base_ptr)
@@ -290,6 +291,9 @@ class SharedOffloadRegion:
             except Exception:
                 logger.warning("Failed to close mmap_obj", exc_info=True)
             self.mmap_obj = None
+
+    def cleanup(self) -> None:
+        self.unmap()
         if self.fd is not None:
             try:
                 os.close(self.fd)

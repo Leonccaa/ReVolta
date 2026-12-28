@@ -321,6 +321,7 @@ def test_process_exit_releases_host_region_after_retirement_receipt(
     release = scheduler.release_host_region
 
     def stop():
+        assert mapping.closed
         if multiproc:
             assert executor._defer_worker_reap
             events.append("executor-stop")

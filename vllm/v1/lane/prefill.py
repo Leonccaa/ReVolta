@@ -1004,27 +1004,10 @@ class PrefillLaneRunner(GPUModelRunner):
             self._host_job = None
 
     def _set_host_kv_plan(self, scheduler_output, input_batch) -> None:
-        """The chunk's passes over the job's hot slots, planned as the main
-        runner plans a scheduler step's."""
-        view = self.host_history
-        if view is None:
-            return
-        from vllm.v1.kv_offload.host.device.planning import history_groups
-        from vllm.v1.kv_offload.host.page_table import HostKVStep
+        if self.host_history is not None:
+            from vllm.v1.kv_offload.host.device.execution import plan_lane
 
-        s = view.shape
-        # One prefill request; G_q as the scheduler counts it for a step.
-        rows = int(input_batch.num_scheduled_tokens[0])
-        hi = int(input_batch.num_computed_tokens_np[0]) + rows
-        groups = history_groups(hi, s.dcp_world_size, s.interleave, s.group_tokens)
-        scheduler_output.host_kv = HostKVStep(
-            0,
-            [],
-            [],
-            hot_slots=view.available_slots,  # type: ignore[attr-defined]
-            requests={input_batch.req_ids[0]: (rows, groups, 1)},
-        )
-        super()._set_host_kv_plan(scheduler_output, input_batch)
+            plan_lane(self.host_history, input_batch)
 
     def run_chunk(
         self, new_req: NewRequestData, lo: int, hi: int, fresh: bool = False

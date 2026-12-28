@@ -393,6 +393,39 @@ def _host_kv_shape(slots_per_block: int) -> HostHistoryShape:
     )
 
 
+@pytest.mark.parametrize("gather", ["passes", "union"])
+def test_host_kv_lane_chunk_matches_main_plan(gather: str) -> None:
+    from vllm.v1.kv_offload.host.device.history import UnionStepInfo
+    from vllm.v1.kv_offload.host.page_table import HostKVStep
+    from vllm.v1.lane.prefill import PrefillLaneRunner
+    from vllm.v1.worker.gpu.model_runner import GPUModelRunner
+
+    # Rank-local length 81, hence 21 groups. The lane has only 32 slots.
+    shape = replace(_host_kv_shape(8), prefill_gather=gather, read_rows=8)
+    store = SimpleNamespace(shape=shape, available_slots=32, set_step_plan=Mock())
+    runner = SimpleNamespace(host_history=store)
+    batch = SimpleNamespace(
+        req_ids=["r"],
+        num_tokens=17,
+        num_scheduled_tokens=np.array([17]),
+        num_computed_tokens_np=np.array([145]),
+    )
+    step = HostKVStep(1, [], [], hot_slots=32, requests={"r": (17, 21, 1)})
+    output = SimpleNamespace(host_kv=step)
+    GPUModelRunner._set_host_kv_plan(runner, output, batch)  # type: ignore[arg-type]
+    if gather == "union":
+        store.set_step_plan.assert_called_once_with(
+            32, None, UnionStepInfo(32, (17,), (21,), (False,))
+        )
+    else:
+        store.set_step_plan.assert_called_once_with(32, [(0, 8), (8, 16), (16, 17)])
+    expected = store.set_step_plan.call_args
+    store.set_step_plan.reset_mock()
+    PrefillLaneRunner._set_host_kv_plan(runner, output, batch)  # type: ignore[arg-type]
+    assert store.set_step_plan.call_args == expected
+    assert output.host_kv is step
+
+
 def _host_kv_runner(
     slots_per_block: int = 8, max_captured_tokens: int = 64
 ) -> tuple[Any, list[Any]]:

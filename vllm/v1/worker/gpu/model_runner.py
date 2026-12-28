@@ -74,6 +74,7 @@ from vllm.v1.kv_cache_interface import (
     MambaSpec,
     UniformTypeKVCacheSpecs,
 )
+from vllm.v1.kv_offload.host.device import execution as host_execution
 from vllm.v1.lane.scope import scoped_max_tokens
 from vllm.v1.outputs import (
     DraftTokenIds,
@@ -845,8 +846,8 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         )
         self.host_history = None
         if getattr(self.kv_cache_config, "host_kv_layers", None):
-            # Long-context mode with the main QSA K/V in host memory: one page
-            # per history block ID, bound to the QSA layers before any capture.
+            # Long-context mode with main K/V in host memory: one page
+            # per history block ID, bound to attention layers before capture.
             from vllm.v1.kv_offload.host.device.engine import (
                 build_host_history_store,
             )
@@ -894,82 +895,21 @@ class GPUModelRunner(LoRAModelRunnerMixin):
 
     def _set_host_write_plan(self, input_batch, cg_mode) -> None:
         store = getattr(self, "host_history", None)
-        if store is None or not store.shape.staged_writethrough:
-            return
-        store.write_plan = None
-        store.write_plan_kind = "none"
-        store.write_plan_all_prefill = False
-        if cg_mode != CUDAGraphMode.NONE or not input_batch.is_prefilling_np.any():
-            return
-        store.prepare_prefill_write(
-            self.block_tables.cpu_mirrors[self._host_write_group],
-            input_batch.idx_mapping_np,
-            input_batch.num_scheduled_tokens,
-            input_batch.num_computed_prefill_tokens_np,
-            input_batch.is_prefilling_np,
-            input_batch.num_tokens_after_padding,
-            *self.block_tables.group_cp(self._host_write_group),
-            self.block_tables.cp_interleave,
-        )
+        if store is not None:
+            host_execution.plan_writes(
+                store,
+                input_batch,
+                eager=cg_mode == CUDAGraphMode.NONE,
+                tables=self.block_tables,
+                group=getattr(self, "_host_write_group", None),
+            )
 
     def _set_host_kv_plan(self, scheduler_output, input_batch) -> None:
-        """shared hot region: this rank's mixed-step pass intervals from scheduler
-        metadata.
-
-        Every rank has the same batch order, U_step and (rows, G_q), so the
-        intervals match across ranks; no device value is read."""
         store = getattr(self, "host_history", None)
-        host_step = getattr(scheduler_output, "host_kv", None)
-        if store is None or host_step is None or not host_step.requests:
-            if store is not None:
-                store.set_step_plan(None, None)
-            return
-        from vllm.v1.kv_offload.host.device.planning import plan_step_passes
-
-        s = store.shape
-        rows = [host_step.requests[req_id][0] for req_id in input_batch.req_ids]
-        # Hy4 (one-plane MLA rows) keeps the single-pass graph path only where
-        # its attention decodes: every request has 1 or decode_rows rows and
-        # none prefills. Any other short step plans its passes.
-        hy4_planned = s.planes == 1 and (
-            len(set(rows)) > 1
-            or rows[0] not in (1, s.decode_rows)
-            or bool(input_batch.is_prefilling_np.any())
-        )
-        if max(rows, default=0) <= s.decode_rows and not hy4_planned:
-            store.set_step_plan(host_step.hot_slots or None, None)
-            return
-        if s.prefill_gather == "union":
-            # selection-union gather: the union path plans its own windows from (rows,
-            # G_q,
-            # class) and U_step, identically on every rank.
-            from vllm.v1.kv_offload.host.device.history import UnionStepInfo
-
-            batch = [host_step.requests[req_id] for req_id in input_batch.req_ids]
-            store.set_step_plan(
-                host_step.hot_slots or None,
-                None,
-                UnionStepInfo(
-                    capacity=host_step.hot_slots or store.available_slots,
-                    rows_by_req=tuple(rows),
-                    groups=tuple(groups for _, groups, _ in batch),
-                    decode=tuple(kind == 0 for _, _, kind in batch),
-                ),
+        if store is not None:
+            host_execution.plan_main(
+                store, getattr(scheduler_output, "host_kv", None), input_batch
             )
-            return
-        store.set_step_plan(
-            host_step.hot_slots or None,
-            plan_step_passes(
-                input_batch.req_ids,
-                input_batch.num_tokens,
-                host_step.requests,
-                host_step.hot_slots or store.available_slots,
-                s.read_rows,
-                row_groups=s.row_groups,
-                tail_groups=s.tail_groups,
-                single_request_fast=s.staged_writethrough,
-            ),
-        )
 
     def _zero_block_ids(self, block_ids: list[int]) -> None:
         """Clear cache blocks before their first use after allocation."""
@@ -2153,31 +2093,13 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             host_step = getattr(scheduler_output, "host_kv", None)
             if host_step is not None:
                 assert self.host_history is not None
-                if not getattr(self, "_host_history_live", False):
-                    # Profiling, warmup and capture ran dummy batches over the
-                    # shared index pages: start serving from the scheduler's
-                    # initial roles (every non-null ID DONATED, no binding).
-                    if self.host_history.shape.slots_per_block:
-                        self.host_history.reset_hot_state()
-                    self._host_history_live = True
-                self.host_history.bind_pages(host_step.bindings)
-                # shared hot region step head: donate, claim, then zero/begin new IDs
-                # below. host_hot_mode=shared: the lend role must stay in this
-                # call, before submit_lane_jobs below. LaneRuntime.submit
-                # records each job's ready event after that call and the lane
-                # waits on it before the job's first forward, so the lane never
-                # sees its IDs while they are still in the main partition.
-                self.host_history.apply_roles(
-                    host_step.donate,
-                    host_step.claim,
-                    lend=host_step.lend,
-                    unlend=host_step.unlend,
+                # Apply roles before zeroing IDs and recording lane ready events.
+                host_execution.begin_step(
+                    self.host_history,
+                    host_step,
+                    first=not getattr(self, "_host_history_live", False),
                 )
-                if self.host_history.shared and envs.VLLM_SM70_HOST_KV_SHARED_CHECK:
-                    self.host_history.check_shared_invariants()
-                self.host_history.set_step_plan(
-                    getattr(host_step, "hot_slots", 0) or None, None
-                )
+                self._host_history_live = True
             if scheduler_output.new_block_ids_to_zero:
                 self._zero_block_ids(scheduler_output.new_block_ids_to_zero)
             if scheduler_output.lane_jobs:
@@ -2281,7 +2203,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             host_history = getattr(self, "host_history", None)
             if host_history is not None:
                 host_history.set_step_plan(None, None)
-                host_history.write_plan = None
+                host_execution.clear_write_plan(host_history)
             input_batch = InputBatch.make_dummy(
                 batch_desc.num_reqs or num_reqs,
                 batch_desc.num_tokens,
@@ -2690,9 +2612,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 # An MTP draft layer in the host store writes its own rows:
                 # the target's staged prefill write plan does not describe
                 # the draft's recursive positions.
-                store.write_plan = None
-                store.write_plan_kind = "none"
-                store.write_plan_all_prefill = False
+                host_execution.clear_write_plan(store)
             mtp_draft_start = self._sm70_v2_mtp_profile_start(mtp_profile_ctx)
             update_tail = getattr(self.speculator, "update_draft_vocab_tail", None)
             if update_tail is not None:

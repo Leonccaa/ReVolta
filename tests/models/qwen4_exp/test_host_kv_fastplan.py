@@ -285,15 +285,20 @@ def test_runner_does_not_plan_or_upload_for_legacy_decode_capture(mode):
     store = SimpleNamespace(
         shape=SimpleNamespace(staged_writethrough=mode != "off"),
         write_plan=None,
+        write_plan_kind="runs",
+        write_plan_all_prefill=True,
         prepare_prefill_write=Mock(),
     )
     batch = SimpleNamespace(is_prefilling_np=np.array([mode != "decode"]))
     graph = CUDAGraphMode.FULL if mode == "capture" else CUDAGraphMode.NONE
     GPUModelRunner._set_host_write_plan(
-        SimpleNamespace(host_history=store), batch, graph
+        SimpleNamespace(host_history=store, block_tables=None), batch, graph
     )
     store.prepare_prefill_write.assert_not_called()
     assert store.write_plan is None
+    if mode != "off":
+        assert store.write_plan_kind == "none"
+        assert not store.write_plan_all_prefill
 
 
 def test_disjoint_aliases_use_the_reference_run_join():

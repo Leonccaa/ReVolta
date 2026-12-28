@@ -10,7 +10,8 @@ from torch.nn.parameter import Parameter
 
 import vllm.model_executor.layers.fused_moe.modular_kernel as mk
 from vllm import envs
-from vllm.config import get_current_vllm_config
+from vllm.config import get_current_vllm_config, get_current_vllm_config_or_none
+from vllm.config.kernel import Sm70NvFp4Config
 from vllm.logger import init_logger
 from vllm.model_executor.kernels.linear import (
     MarlinNvFp4LinearKernel,
@@ -19,6 +20,8 @@ from vllm.model_executor.kernels.linear import (
     init_mxfp8_linear_kernel,
     init_nvfp4_linear_kernel,
 )
+from vllm.model_executor.kernels.linear.nvfp4 import NvFp4LinearKernel
+from vllm.model_executor.kernels.linear.nvfp4.sm70 import Sm70NvFp4LinearLayerConfig
 from vllm.model_executor.kernels.linear.pre_ampere_qpn import (
     TuringNvFp4LinearLayerConfig,
     TuringQpn2NvFp4LinearKernel,
@@ -1131,8 +1134,6 @@ def _explicit_nvfp4_emulation_requested() -> bool:
     if envs.VLLM_USE_NVFP4_CT_EMULATIONS or envs.VLLM_NVFP4_GEMM_BACKEND == "emulation":
         return True
 
-    from vllm.config import get_current_vllm_config_or_none
-
     vllm_config = get_current_vllm_config_or_none()
     return (
         vllm_config is not None
@@ -1140,19 +1141,38 @@ def _explicit_nvfp4_emulation_requested() -> bool:
     )
 
 
-def _try_prepare_sm70_modelopt_nvfp4(layer: torch.nn.Module) -> bool:
-    """Prepare exact-SM70 TurboMind NVFP4 weights for a ModelOpt linear.
+def _sm70_nvfp4_policy() -> Sm70NvFp4Config:
+    """Policy to keep on a layer: weight updates run without an engine config.
+
+    A layer built without one stays on TurboMind.
+    """
+    vllm_config = get_current_vllm_config_or_none()
+    return vllm_config.kernel_config.sm70_nvfp4 if vllm_config else Sm70NvFp4Config()
+
+
+def _prepare_sm70_modelopt_nvfp4(layer: torch.nn.Module) -> NvFp4LinearKernel | None:
+    """Prepare native Volta or Turing NVFP4 weights for a ModelOpt linear.
+
+    Returns the kernel that owns them, or None when no native kernel applies.
 
     ModelOpt stores ``weight_scale_2`` / ``weight_global_scale`` as
     ``amax / (6 * 448)`` (the Marlin multiplier). TurboMind combine is
     ``block * global``. Do not infer convention from scale magnitude.
     """
     if sm70_tm.should_prepare_turbomind(layer.weight, envs.VLLM_SM70_NVFP4_TURBOMIND):
-        logger.info_once(
-            "SM70 ModelOpt NVFP4 TurboMind dense path enabled "
-            "(weight-only; activations remain half)."
+        from vllm.model_executor.models.config import sm70_nvfp4_projection_qualified
+
+        kernel = init_nvfp4_linear_kernel(
+            Sm70NvFp4LinearLayerConfig(
+                input_size=layer.input_size_per_partition,
+                output_size=layer.output_size_per_partition,
+                weight_shape=tuple(layer.weight.shape),
+                policy=layer.sm70_nvfp4_policy,
+                qpn2_qualified=sm70_nvfp4_projection_qualified(layer.prefix),
+                qpn4_qualified=False,
+                gated_silu=False,
+            )
         )
-        sm70_tm.prepare_nvfp4_linear(layer)
     elif sm70_tm.is_turing_cuda_platform():
         config = TuringNvFp4LinearLayerConfig(
             input_dtype=get_current_vllm_config().model_config.dtype,
@@ -1163,21 +1183,11 @@ def _try_prepare_sm70_modelopt_nvfp4(layer: torch.nn.Module) -> bool:
         )
         kernel = init_nvfp4_linear_kernel(config)
         if not isinstance(kernel, TuringQpn2NvFp4LinearKernel):
-            return False
-        kernel.process_weights_after_loading(layer)
-        layer.sm75_nvfp4_kernel = kernel
-        return True
+            return None
     else:
-        return False
-    layer.weight = Parameter(
-        torch.empty(0, dtype=torch.uint8, device=layer.weight.device),
-        requires_grad=False,
-    )
-    layer.weight_scale = Parameter(
-        torch.empty(0, dtype=torch.float8_e4m3fn, device=layer.weight_scale.device),
-        requires_grad=False,
-    )
-    return True
+        return None
+    kernel.process_weights_after_loading(layer)
+    return kernel
 
 
 class ModelOptNvFp4Config(ModelOptQuantConfigBase):
@@ -1362,6 +1372,7 @@ class ModelOptNvFp4LinearMethod(LinearMethodBase):
         layer.logical_widths = output_partition_sizes
         layer.input_size_per_partition = input_size_per_partition
         layer.output_size_per_partition = output_size_per_partition
+        layer.sm70_nvfp4_policy = _sm70_nvfp4_policy()
 
         if input_size_per_partition % 16 != 0:
             raise ValueError(
@@ -1455,9 +1466,8 @@ class ModelOptNvFp4LinearMethod(LinearMethodBase):
             (1.0 / layer.input_global_scale).to(torch.float32), requires_grad=False
         )
 
-        if _try_prepare_sm70_modelopt_nvfp4(layer):
-            if hasattr(layer, "sm75_nvfp4_kernel"):
-                self.kernel = layer.sm75_nvfp4_kernel
+        if (kernel := _prepare_sm70_modelopt_nvfp4(layer)) is not None:
+            self.kernel = kernel
             return
 
         # Convert layer to NVFP4 linear kernel format
@@ -1470,8 +1480,6 @@ class ModelOptNvFp4LinearMethod(LinearMethodBase):
         x: torch.Tensor,
         bias: torch.Tensor | None = None,
     ) -> torch.Tensor:
-        if sm70_tm.has_prepared_linear(layer):
-            return sm70_tm.apply_prepared_linear(layer, x, bias)
         assert self.kernel is not None
         return self.kernel.apply_weights(layer=layer, x=x, bias=bias)
 
@@ -1510,7 +1518,9 @@ class ModelOptNvFp4W4A16LinearMethod(LinearMethodBase):
         # cutlass W4A4 kernel as first-pick on this hardware, which would
         # silently try to quantize activations (we have no input_scale). For
         # W4A16 there is exactly one valid kernel, so we pin it.
-        self.kernel = MarlinNvFp4LinearKernel(NvFp4LinearLayerConfig())
+        self.kernel: NvFp4LinearKernel = MarlinNvFp4LinearKernel(
+            NvFp4LinearLayerConfig()
+        )
 
     def create_weights(
         self,
@@ -1533,6 +1543,7 @@ class ModelOptNvFp4W4A16LinearMethod(LinearMethodBase):
         layer.logical_widths = output_partition_sizes
         layer.input_size_per_partition = input_size_per_partition
         layer.output_size_per_partition = output_size_per_partition
+        layer.sm70_nvfp4_policy = _sm70_nvfp4_policy()
 
         if input_size_per_partition % 16 != 0:
             raise ValueError(
@@ -1611,7 +1622,8 @@ class ModelOptNvFp4W4A16LinearMethod(LinearMethodBase):
         )
         del layer.weight_scale_2
 
-        if _try_prepare_sm70_modelopt_nvfp4(layer):
+        if (kernel := _prepare_sm70_modelopt_nvfp4(layer)) is not None:
+            self.kernel = kernel
             return
 
         self.kernel.process_weights_after_loading(layer)
@@ -1622,8 +1634,6 @@ class ModelOptNvFp4W4A16LinearMethod(LinearMethodBase):
         x: torch.Tensor,
         bias: torch.Tensor | None = None,
     ) -> torch.Tensor:
-        if sm70_tm.has_prepared_linear(layer):
-            return sm70_tm.apply_prepared_linear(layer, x, bias)
         return self.kernel.apply_weights(layer=layer, x=x, bias=bias)
 
 

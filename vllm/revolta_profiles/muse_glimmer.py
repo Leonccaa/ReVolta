@@ -33,9 +33,8 @@ class MuseGlimmerProfile(RevoltaModelProfile):
     # DFlash2 drafts by running requests: verification costs grow with the
     # rows, and few drafts beyond the seventh are accepted.
     DFLASH2_SCHEDULE = [(1, 2, 7), (3, 4, 4), (5, 8, 3)]
-    # Target and draft graphs took 0.79 GiB per GPU with this schedule and
-    # 0.85 GiB with one more width (TP4).
-    DFLASH2_GRAPH_MEM_MIB = "1000"
+    # Target and draft graphs took 1.12 GiB per GPU (TP4).
+    DFLASH2_GRAPH_MEM_MIB = "1200"
 
     @classmethod
     def admits_parallel(

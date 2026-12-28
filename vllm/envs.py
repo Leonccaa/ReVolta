@@ -5408,13 +5408,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
         declared_default="False",
         effective_default=(
             "False at the env getter; per-engine auto=True only for the "
-            "qualified DFlash workload."
+            "qualified DFlash workload and for Muse Glimmer."
         ),
         automatic_conditions=(
             (
-                "DFlash draft method=dflash, 7 speculative tokens, selector "
-                "top-k=16, PP=1, DBO disabled and ubatch<=1; see "
-                "sm70_dflash2_nvfp4_qualified in "
+                "Muse Glimmer, or DFlash draft method=dflash, 7 speculative "
+                "tokens, selector top-k=16, PP=1, DBO disabled and ubatch<=1; "
+                "see sm70_dflash2_nvfp4_qualified in "
                 "vllm/model_executor/models/config.py."
             ),
         ),
@@ -5449,14 +5449,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
         declared_default="True",
         effective_default=(
             "True is permission; batch GEMM layouts take precedence, and "
-            "compact scales require native ABI>=1 and the qualified DFlash "
-            "workload."
+            "compact scales require native ABI>=1 and a qualified workload."
         ),
         automatic_conditions=(
             (
-                "DFlash draft method=dflash, 7 speculative tokens, selector "
-                "top-k=16, PP=1, DBO disabled and ubatch<=1; see "
-                "sm70_dflash2_nvfp4_qualified in "
+                "Muse Glimmer, or DFlash draft method=dflash, 7 speculative "
+                "tokens, selector top-k=16, PP=1, DBO disabled and ubatch<=1; "
+                "see sm70_dflash2_nvfp4_qualified in "
                 "vllm/model_executor/models/config.py."
             ),
         ),
@@ -5495,13 +5494,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
         declared_default="False",
         effective_default=(
             "False at the env getter; per-engine auto=True only for the "
-            "qualified DFlash workload."
+            "qualified DFlash workload and for Muse Glimmer."
         ),
         automatic_conditions=(
             (
-                "DFlash draft method=dflash, 7 speculative tokens, selector "
-                "top-k=16, PP=1, DBO disabled and ubatch<=1; see "
-                "sm70_dflash2_nvfp4_qualified in "
+                "Muse Glimmer, or DFlash draft method=dflash, 7 speculative "
+                "tokens, selector top-k=16, PP=1, DBO disabled and ubatch<=1; "
+                "see sm70_dflash2_nvfp4_qualified in "
                 "vllm/model_executor/models/config.py."
             ),
         ),

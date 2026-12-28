@@ -34,14 +34,14 @@ When `vllm serve` starts on V100 with `--dtype half` and `--tensor-parallel-size
 | `--max-num-seqs` | 8 |
 | `--max-num-batched-tokens` | 2048 |
 | `--limit-mm-per-prompt` | 16 images, no video |
-| `VLLM_V2_CUDAGRAPH_MEM_MIB` | 1000, with DFlash2; left to the estimate when the profile finds that the GPUs of a TP2 or TP4 group cannot use peer-to-peer |
+| `VLLM_V2_CUDAGRAPH_MEM_MIB` | 1200, with DFlash2; left to the estimate when the profile finds that the GPUs of a TP2 or TP4 group cannot use peer-to-peer |
 | `num_speculative_tokens_per_batch_size` in `--speculative-config` | `[[1,2,7],[3,4,4],[5,8,3]]`, with DFlash2 |
 
 - **Thinking** is always on. Set its length per request with `reasoning_effort`: `low`, `medium`, `high` or `xhigh` (default). The template rejects other values. The reasoning is returned in the `reasoning` field.
 - **Sampling** follows the checkpoint's `generation_config.json` (`temperature=1.0`, `top_p=0.95`, `top_k=64`) when a request does not set it.
 - **KV cache.** The default is FP16. `--kv-cache-dtype int8` also works, but it is slower on long prompts, and with DFlash2 it holds fewer tokens than FP16 (see [Known limits](#known-limits)).
 - **Speculative decoding.** The draft model always proposes 15 tokens. The schedule decides how many of them the target verifies: 7 for 1–2 running requests, 4 for 3–4 and 3 for 5–8. More verified tokens cost more per step than they return. Set `num_speculative_tokens_per_batch_size` to use another schedule, or to `null` to always verify `num_speculative_tokens`.
-- **Video.** Start the server with `--limit-mm-per-prompt '{"image":16,"video":1}'`. The processor accepts up to 600 frames, so the startup memory profile takes about eight minutes longer and reserves about 6 GiB more per GPU: the KV cache then holds about 1.7 million tokens instead of 2.5 million. The prompt states the source time of the frames, so offline callers have to pass `fps` and `frames_indices` with the frames.
+- **Video.** Start the server with `--limit-mm-per-prompt '{"image":16,"video":1}'`. The processor accepts up to 600 frames, so the startup memory profile takes about eight minutes longer and reserves about 6 GiB more per GPU: the KV cache then held about 1.7 million tokens instead of 2.5 million, measured before the [change of the NVFP4 projections](#measurements). The prompt states the source time of the frames, so offline callers have to pass `fps` and `frames_indices` with the frames.
 
 ## Measurements
 
@@ -57,7 +57,8 @@ Measured on 2026-12-23 on four V100 32 GB PCIe GPUs (TP4, P2P) with a pre-releas
 | Decode after a 212,000-token prompt | 27 tok/s | 37 tok/s |
 
 - **Acceptance.** On the 97 sampled prompts of RevBench-Accept v1, one request at a time, each step advanced 3.27 tokens on average and the median request decoded at 103 tok/s. Tool calls and math gain most, open-ended chat least.
-- **Capacity.** The GPU KV cache holds about 2.5 million tokens with DFlash2.
+- **NVFP4 projections.** After these measurements the attention and MLP projections moved to the kernels that compressed-tensors NVFP4 checkpoints already use: QPN2 for up to 32 rows, and weights expanded to FP16 for the duration of the call from 256 rows. In a same-day comparison, one start each and with a faster attention kernel than the table, the time to first token fell from 15.0 to 13.6 s for 34,000 tokens and from 109 to 101 s for 212,000 tokens. Decode speed showed no consistent change.
+- **Capacity.** The GPU KV cache holds about 2.3 million tokens with DFlash2, against 2.5 million before the change above.
 - **Quality.** 28 checks passed with the default limits: text, reasoning, code, tool calls and images, streaming and not. The two video checks passed with video enabled. All three facts were found in prompts of 34,000, 212,000 and 952,575 tokens; the longest needed `--max-model-len 1048576` and took 49 minutes to the first token.
 
 ## Known limits
@@ -65,7 +66,7 @@ Measured on 2026-12-23 on four V100 32 GB PCIe GPUs (TP4, P2P) with a pre-releas
 - Tested on four V100 32 GB PCIe GPUs only. The profile also covers `--tensor-parallel-size` 1 and 2, but the full model was not run there, and NVLink was not tested.
 - The checkpoint accepts up to 1,048,576 tokens, but set `--max-model-len` no higher than you need. The FP16 decode kernels split their work by this limit, not by the prompt: with 1,048,576 instead of 262,144, four and eight running requests decoded about 20% slower, also with short prompts.
 - `--kv-cache-dtype int8` reads the full-attention layers through a generic kernel whose cost grows with the square of the prompt length. The first token took 51 s for a 34,000-token prompt and 1,171 s for a 212,000-token prompt, against 18 s and 215 s with FP16.
-- With `--kv-cache-dtype int8` and DFlash2, the draft model keeps FP16 KV and shares the page pool with the target. The pages are padded to one size, so the pool holds about 1.3 million tokens, against 2.5 million with FP16.
+- With `--kv-cache-dtype int8` and DFlash2, the draft model keeps FP16 KV and shares the page pool with the target. The pages are padded to one size, so the pool held about 1.3 million tokens, against 2.5 million with FP16, before the [change of the NVFP4 projections](#measurements).
 - `tool_choice` set to `required` or to a named function constrains the output to a call. It does not check every argument: see [Forced tool calls](configuration.md#forced-tool-calls).
 - There is no Muse-specific kernel yet: attention, MLP and the vision encoder use the general V100 paths.
 

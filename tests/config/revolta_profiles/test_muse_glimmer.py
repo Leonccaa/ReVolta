@@ -134,7 +134,7 @@ def test_draft_schedule(profile, given, serving, expected):
         expected = profile.DFLASH2_SCHEDULE
     assert args.speculative_config.get(SCHEDULE, "unset") == expected
     drafts = serving and given["method"] == "dflash"
-    assert os.environ.get(GRAPH_MEM) == ("1000" if drafts else None)
+    assert os.environ.get(GRAPH_MEM) == ("1200" if drafts else None)
 
 
 def test_without_speculation(profile):

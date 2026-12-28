@@ -47,6 +47,7 @@ if (root / (role + '.ignore-term')).exists():
     json.dumps({'pid': os.getpid(), 'address': sock.getsockname(),
                 'argv': json.loads(arguments)['argv'],
                 'inherited': json.loads(arguments)['inherited'],
+                'frontend': os.environ.get('VLLM_USE_RUST_FRONTEND'),
                 'device': os.environ.get('VLLM_TARGET_DEVICE')}))
 while True:
     signal.pause()
@@ -128,6 +129,7 @@ async def test_real_processes_stop_together(tmp_path, cause):
         str(tmp_path),
         *(str(port) for port in ports),
         "1" if cause == "SIGINT" else "0",
+        env={**os.environ, "VLLM_USE_RUST_FRONTEND": "1"},
         stdout=asyncio.subprocess.DEVNULL,
         stderr=asyncio.subprocess.DEVNULL,
         start_new_session=True,
@@ -171,6 +173,8 @@ async def test_real_processes_stop_together(tmp_path, cause):
         assert "--trust-remote-code" in encoder_argv
         assert "--mm-encoder-only" in encoder_argv
         assert children["encoder"]["device"] == "cpu"
+        assert children["encoder"]["frontend"] == "0"
+        assert children["engine"]["frontend"] == "1"
         if cause in roles:
             os.kill(children[cause]["pid"], signal.SIGKILL)
         else:

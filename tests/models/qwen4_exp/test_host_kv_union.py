@@ -773,7 +773,7 @@ def test_exact_windows_never_exceed_the_cpu_bound_windows(seed):
     capacity = rng.randint(3 * WIDTH + 18, 6 * WIDTH + 18)
     result, (reqs, *_rest) = engine.union_step(rows, capacity=capacity)
     rows_by_req = [sum(1 for r, _ in rows if r == req) for req in reqs]
-    groups = [history_groups(engine.length[req]) for req in reqs]
+    groups = [history_groups(engine.length[req], 1, 1, 4) for req in reqs]
     upper = plan_union_windows_upper(
         rows_by_req, groups, capacity, row_groups=WIDTH, tail_groups=9
     )

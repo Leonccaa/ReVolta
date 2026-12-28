@@ -895,13 +895,13 @@ class GPUModelRunner(LoRAModelRunnerMixin):
 
     def _set_host_write_plan(self, input_batch, cg_mode) -> None:
         store = getattr(self, "host_history", None)
-        if store is not None:
+        if store is not None and store.shape.staged_writethrough:
             host_execution.plan_writes(
                 store,
                 input_batch,
                 eager=cg_mode == CUDAGraphMode.NONE,
                 tables=self.block_tables,
-                group=getattr(self, "_host_write_group", None),
+                group=self._host_write_group,
             )
 
     def _set_host_kv_plan(self, scheduler_output, input_batch) -> None:

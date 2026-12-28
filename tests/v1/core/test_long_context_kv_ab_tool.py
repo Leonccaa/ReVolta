@@ -109,10 +109,10 @@ def test_hot_pool_arithmetic_matches_the_probe():
 
 def _geometry_object(geometry):
     from vllm.v1.core.long_context_kv import LongContextGeometry
-    from vllm.v1.kv_offload.host.device.layout import HostKVLayout
+    from vllm.v1.kv_offload.host.device.layout import HotSlotLayout
 
     fields = dict(geometry)
-    fields["hot_layout"] = HostKVLayout(
+    fields["hot_layout"] = HotSlotLayout(
         "qsa", fields.pop("hot_group_tokens"), fields.pop("hot_row_groups")
     )
     fields.setdefault("hot_read_rows", None)

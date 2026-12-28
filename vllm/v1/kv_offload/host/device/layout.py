@@ -14,7 +14,7 @@ if TYPE_CHECKING:
 
 
 @dataclass(frozen=True)
-class HostKVLayout:
+class HotSlotLayout:
     """One hot slot holds group_tokens local tokens for one layer."""
 
     kind: Literal["qsa", "mla"]
@@ -22,7 +22,7 @@ class HostKVLayout:
     row_groups: int
 
     @classmethod
-    def qsa(cls, ratio: int, budget: int) -> HostKVLayout:
+    def qsa(cls, ratio: int, budget: int) -> HotSlotLayout:
         if ratio != 4 or budget % 4 or not 4 <= budget <= 2048:
             raise ValueError(
                 "long-context hot slots require four-token QSA groups and "
@@ -32,7 +32,7 @@ class HostKVLayout:
         return cls("qsa", ratio, budget // ratio + 1)
 
     @classmethod
-    def mla(cls, ratio: int, group_topk: int, dcp: int) -> HostKVLayout:
+    def mla(cls, ratio: int, group_topk: int, dcp: int) -> HotSlotLayout:
         if ratio % dcp:
             raise ValueError(
                 f"Hy4 long-context KV needs the compress ratio {ratio} "
@@ -85,4 +85,4 @@ class HostKVPayload:
 
 
 # Convenience defaults for standalone QSA stores. Engine paths pass their layout.
-DEFAULT_QSA = HostKVLayout.qsa(4, 2048)
+DEFAULT_QSA = HotSlotLayout.qsa(4, 2048)

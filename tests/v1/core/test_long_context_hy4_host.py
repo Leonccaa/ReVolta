@@ -346,21 +346,15 @@ def test_hy4_worker_binds_planned_single_token_slots(
 
 
 def test_host_kv_batch_uses_the_hot_group_size(vllm_config, monkeypatch):  # noqa: F811
-    from vllm.v1.core.sched.scheduler import Scheduler
     from vllm.v1.kv_offload.host.device.planning import max_local_tokens
+    from vllm.v1.kv_offload.host.step import batch
 
     specs, groups = hy4_groups(vllm_config, monkeypatch, 4, "fp8_ds_mla", 0)
     configure(vllm_config, settings=host_settings())
     geo = get_long_context_geometry(vllm_config, groups)
     request = SimpleNamespace(num_computed_tokens=1000)
-    fake = SimpleNamespace(
-        requests={"r": request},
-        kv_cache_manager=SimpleNamespace(
-            admission_ledger=SimpleNamespace(plan=SimpleNamespace(geometry=geo))
-        ),
-    )
     local = max_local_tokens(1001, geo.dcp_world_size, geo.dcp_interleave)
-    ((rows, g_q, kind),) = Scheduler._host_kv_batch(fake, {"r": 1}).values()
+    ((rows, g_q, kind),) = batch(geo, {"r": request}, {"r": 1}).values()
     # One-token hot groups: one group per local token, not one per four.
     assert (rows, g_q, kind) == (1, local, 0) and local > 4
 

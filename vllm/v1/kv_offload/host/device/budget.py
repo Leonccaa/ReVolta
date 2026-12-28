@@ -19,10 +19,6 @@ from .layout import DEFAULT_QSA
 if TYPE_CHECKING:
     from vllm.v1.attention.kv_cache_view import KVPageLayout
 
-# 512 selected groups plus one open group per row; the newest 32 tokens of a
-# request touch at most nine four-token groups.
-QSA_ROW_GROUPS = DEFAULT_QSA.row_groups
-TAIL_GROUPS = DEFAULT_QSA.tail_groups
 READ_ROWS = 256
 HISTORY_METADATA = frozenset(
     {"ready", "generation", "group_to_slot", "wanted", "page_of"}
@@ -63,8 +59,8 @@ def history_fixed_memory_bytes(
     max_requests: int,
     selection_width: int,
     max_write_rows: int,
-    row_groups: int = QSA_ROW_GROUPS,
-    tail_groups: int = TAIL_GROUPS,
+    row_groups: int = DEFAULT_QSA.row_groups,
+    tail_groups: int = DEFAULT_QSA.tail_groups,
     read_rows: int | None = READ_ROWS,
     staged_writethrough: bool = False,
     page_layout: KVPageLayout | None = None,

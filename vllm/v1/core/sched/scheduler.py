@@ -2082,7 +2082,8 @@ class Scheduler(SchedulerInterface):
                 self.current_step,
                 scheduler_output,
                 self._value_arbiter_step,
-                self._host_kv_batch,
+                self.kv_cache_manager.admission_ledger,
+                self.requests,
             )
 
         self._pending_preempted_req_ids = set()
@@ -2219,15 +2220,6 @@ class Scheduler(SchedulerInterface):
         )
         return epoch
 
-    def _host_kv_batch(
-        self, num_scheduled_tokens: dict[str, int]
-    ) -> dict[str, tuple[int, int, int]]:
-        ledger = self.kv_cache_manager.admission_ledger
-        assert ledger is not None
-        return host_step.batch(
-            ledger.plan.geometry, self.requests, num_scheduled_tokens
-        )
-
     def _build_kv_connector_meta(
         self, connector: KVConnectorBase_V1, scheduler_output: SchedulerOutput
     ) -> KVConnectorMetadata:
@@ -2304,10 +2296,17 @@ class Scheduler(SchedulerInterface):
         ledger = self.kv_cache_manager.admission_ledger
         if ledger is None:
             return False
+        from vllm.v1.core.long_context_kv import HOT
+
+        empty_demand = [0] * len(ledger.group_domains)
+        if ledger.blocking_domain(request, empty_demand) != HOT:
+            return False
         reclaimed = 0
-        for peer in host_policy.idle_hot_victims(ledger, request, self.requests):
+        for peer in host_policy.idle_victims(request, self.requests):
             self._preempt_request(peer, timestamp, enqueue=False)
             reclaimed += 1
+            if ledger.blocking_domain(request, empty_demand) != HOT:
+                break
         if reclaimed:
             logger.debug(
                 "Long-context HOT reclamation: request=%s peers=%d "

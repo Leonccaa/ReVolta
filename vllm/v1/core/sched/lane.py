@@ -380,15 +380,15 @@ class PrefillLaneScheduler:
             if num_blocks is None:
                 if tail:
                     return None
-                action = host_policy.lane_shortfall(
-                    pending_jobs=any(not state.settled for state in self.jobs.values()),
-                    main_busy=self.main_busy,
-                    waited=request.lane_hot_wait_steps,
-                    limit=self.config.host_hot_wait_steps,
-                )
-                if action == "wait":
+                # Wait at the head only while lane jobs can return IDs.
+                # Otherwise bound deferrals before falling back to main.
+                if any(not state.settled for state in self.jobs.values()):
                     return LANE_WAIT
-                if action == "defer":
+                if (
+                    self.main_busy is not None
+                    and self.main_busy()
+                    and request.lane_hot_wait_steps < self.config.host_hot_wait_steps
+                ):
                     request.lane_hot_wait_steps += 1
                     self.deferred = True
                     return None

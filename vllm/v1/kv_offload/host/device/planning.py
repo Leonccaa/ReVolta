@@ -4,7 +4,6 @@
 
 from collections.abc import Sequence
 
-from .budget import QSA_ROW_GROUPS, TAIL_GROUPS
 from .layout import DEFAULT_QSA
 
 
@@ -18,9 +17,9 @@ def max_local_tokens(length: int, dcp: int = 1, interleave: int = 1) -> int:
 
 def history_groups(
     length: int,
-    dcp: int = 1,
-    interleave: int = 1,
-    group_tokens: int = DEFAULT_QSA.group_tokens,
+    dcp: int,
+    interleave: int,
+    group_tokens: int,
 ) -> int:
     return (
         max_local_tokens(length, dcp, interleave) + group_tokens - 1
@@ -33,8 +32,8 @@ def plan_passes(
     avail: int,
     R_cap: int,
     *,
-    row_groups: int = QSA_ROW_GROUPS,
-    tail_groups: int = TAIL_GROUPS,
+    row_groups: int = DEFAULT_QSA.row_groups,
+    tail_groups: int = DEFAULT_QSA.tail_groups,
     single_request_fast: bool = False,
 ) -> list[tuple[int, int]]:
     """Greedily take the longest contiguous interval in request/query order.
@@ -111,8 +110,8 @@ def union_bound(
     rows_by_req: Sequence[int],
     G: Sequence[int],
     *,
-    row_groups: int = QSA_ROW_GROUPS,
-    tail_groups: int = TAIL_GROUPS,
+    row_groups: int = DEFAULT_QSA.row_groups,
+    tail_groups: int = DEFAULT_QSA.tail_groups,
 ) -> int:
     """Upper bound on one call's union, every request's tail included once.
 
@@ -130,8 +129,8 @@ def union_fast_path(
     G: Sequence[int],
     U: int,
     *,
-    row_groups: int = QSA_ROW_GROUPS,
-    tail_groups: int = TAIL_GROUPS,
+    row_groups: int = DEFAULT_QSA.row_groups,
+    tail_groups: int = DEFAULT_QSA.tail_groups,
 ) -> bool:
     """L0: the whole mixed step fits one window by a CPU bound (no sync).
 
@@ -147,8 +146,8 @@ def plan_union_windows_upper(
     G: Sequence[int],
     U: int,
     *,
-    row_groups: int = QSA_ROW_GROUPS,
-    tail_groups: int = TAIL_GROUPS,
+    row_groups: int = DEFAULT_QSA.row_groups,
+    tail_groups: int = DEFAULT_QSA.tail_groups,
 ) -> list[tuple[int, int]] | None:
     """Greedy windows of whole eight-row groups by the CPU bound.
 
@@ -208,8 +207,8 @@ def plan_step_passes(
     hot_slots: int,
     R_cap: int,
     *,
-    row_groups: int = QSA_ROW_GROUPS,
-    tail_groups: int = TAIL_GROUPS,
+    row_groups: int = DEFAULT_QSA.row_groups,
+    tail_groups: int = DEFAULT_QSA.tail_groups,
     single_request_fast: bool = False,
 ) -> list[tuple[int, int]]:
     """A mixed step's pass intervals from scheduler metadata (shared hot region).

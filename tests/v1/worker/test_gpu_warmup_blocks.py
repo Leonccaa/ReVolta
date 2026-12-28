@@ -519,7 +519,9 @@ def test_host_kv_warmup_runs_host_steps(monkeypatch: pytest.MonkeyPatch) -> None
     assert len(req_ids) == 1
     rows, groups, kind = step.requests[req_ids[0]]
     assert (rows, kind) == (65, 1)
-    assert groups == history_groups(65, shape.dcp_world_size, shape.interleave)
+    assert groups == history_groups(
+        65, shape.dcp_world_size, shape.interleave, shape.group_tokens
+    )
     claim = list(prefill.scheduled_new_reqs[0].block_ids[0])
     assert step.claim == claim
     assert step.bindings == [(hid, hid) for hid in claim]
@@ -530,7 +532,9 @@ def test_host_kv_warmup_runs_host_steps(monkeypatch: pytest.MonkeyPatch) -> None
     for req_id in decode.num_scheduled_tokens:
         rows, groups, kind = decode_step.requests[req_id]
         assert (rows, kind) == (5, 0)
-        assert groups == history_groups(70, shape.dcp_world_size, shape.interleave)
+        assert groups == history_groups(
+            70, shape.dcp_world_size, shape.interleave, shape.group_tokens
+        )
 
     cleanup = executions[8]
     assert sorted(cleanup.host_kv.donate) == sorted(claim)

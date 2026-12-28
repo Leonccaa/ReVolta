@@ -54,14 +54,11 @@ def plan_writes(
     *,
     eager: bool,
     tables: BlockTables,
-    group: int | None,
+    group: int,
 ) -> None:
-    if not store.shape.staged_writethrough:
-        return
     clear_write_plan(store)
     if not eager or not batch.is_prefilling_np.any():
         return
-    assert group is not None
     store.prepare_prefill_write(
         tables.cpu_mirrors[group],
         batch.idx_mapping_np,

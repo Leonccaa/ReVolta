@@ -195,7 +195,7 @@ def _host_kv_warmup_step(
     (rows, G_q, class) planner input at the length after this step, plus
     this step's shared hot region roles and page bindings.
 
-    Mirrors the scheduler's ``_host_kv_batch`` step metadata for the
+    Mirrors the scheduler's Host KV step metadata for the
     hand-built warmup batches; block IDs stand in for their own host pages.
     """
     from vllm.v1.kv_offload.host.device.planning import history_groups

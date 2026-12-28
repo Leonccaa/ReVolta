@@ -4,7 +4,7 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Literal
+from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterable, Iterator, Mapping, Set
@@ -39,23 +39,6 @@ def idle_victims(
         ):
             continue
         yield peer
-
-
-def idle_hot_victims(
-    ledger: LongContextAdmissionLedger,
-    request: Request,
-    requests: Mapping[str, Request],
-) -> Iterator[Request]:
-    """Recheck demand after each victim is released, newest idle peer first."""
-    from vllm.v1.core.long_context_kv import HOT
-
-    empty_demand = [0] * len(ledger.group_domains)
-    if ledger.blocking_domain(request, empty_demand) != HOT:
-        return
-    for peer in idle_victims(request, requests):
-        yield peer
-        if ledger.blocking_domain(request, empty_demand) != HOT:
-            break
 
 
 def lane_startup_need(
@@ -162,17 +145,6 @@ def lane_shortage(
         f"set of {working_set} (hot_row_groups {geo.hot_row_groups} + "
         f"hot_tail_groups {geo.hot_tail_groups})"
     )
-
-
-def lane_shortfall(
-    *, pending_jobs: bool, main_busy: Callable[[], bool] | None, waited: int, limit: int
-) -> Literal["wait", "defer", "main"]:
-    """Only wait at the head while running jobs can return IDs."""
-    if pending_jobs:
-        return "wait"
-    if main_busy is not None and main_busy() and waited < limit:
-        return "defer"
-    return "main"
 
 
 def bind_arbiter(

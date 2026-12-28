@@ -84,7 +84,7 @@ def test_short_history_still_obeys_row_cap():
 
 @pytest.mark.parametrize("dcp,interleave", product((1, 2), (1, 4, 16)))
 def test_128_token_requests_make_progress(dcp, interleave):
-    groups = [history_groups(128, dcp, interleave)] * 8
+    groups = [history_groups(128, dcp, interleave, 4)] * 8
     plan = _check([128] * 8, groups, sum(groups), 256)
     assert plan and all(end > start for start, end in plan)
 
@@ -135,11 +135,11 @@ def test_interleave_matches_maximum_over_ranks_and_ledger():
         ]
         assert max_local_tokens(length, dcp, il) == max(lengths) == lengths[0]
         groups = (max(lengths) + 3) // 4
-        assert history_groups(length, dcp, il) == groups
+        assert history_groups(length, dcp, il, 4) == groups
         g = replace(geo, dcp_world_size=dcp, dcp_interleave=il)
         assert g.hot_reserve_groups(length) == min(groups, 8 * 513 + 9)
     # ceil(17 / 2) would give 9 tokens / 3 groups, but rank 0 holds 16 / 4.
-    assert history_groups(17, 2, 16) == 4
+    assert history_groups(17, 2, 16, 4) == 4
 
 
 @pytest.mark.parametrize(

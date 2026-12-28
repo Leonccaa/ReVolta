@@ -292,7 +292,9 @@ def test_runner_does_not_plan_or_upload_for_legacy_decode_capture(mode):
     batch = SimpleNamespace(is_prefilling_np=np.array([mode != "decode"]))
     graph = CUDAGraphMode.FULL if mode == "capture" else CUDAGraphMode.NONE
     GPUModelRunner._set_host_write_plan(
-        SimpleNamespace(host_history=store, block_tables=None), batch, graph
+        SimpleNamespace(host_history=store, block_tables=None, _host_write_group=0),
+        batch,
+        graph,
     )
     store.prepare_prefill_write.assert_not_called()
     assert store.write_plan is None

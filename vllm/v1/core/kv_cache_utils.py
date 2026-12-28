@@ -3717,10 +3717,10 @@ def get_long_context_geometry(
     if compress_ratio <= 1:
         raise ValueError("long-context mode needs a compressed indexer cache.")
 
-    from vllm.v1.kv_offload.host.device.layout import HostKVLayout
+    from vllm.v1.kv_offload.host.device.layout import HotSlotLayout
 
     if is_mla:
-        hot_layout = HostKVLayout.mla(
+        hot_layout = HotSlotLayout.mla(
             compress_ratio,
             vllm_config.model_config.hf_text_config.compressed_indexer_group_topk,
             main_kv_dcp,
@@ -3728,7 +3728,7 @@ def get_long_context_geometry(
     else:
         text_config = getattr(vllm_config.model_config, "hf_text_config", None)
         budget = int(getattr(text_config, "indexer_budget", None) or 2048)
-        hot_layout = HostKVLayout.qsa(compress_ratio, budget)
+        hot_layout = HotSlotLayout.qsa(compress_ratio, budget)
     owned = {i for owner in layout.main_kv_owners for i in owner}
     owner_bytes = sum(
         layout.owner_page_size(i) for i in range(len(layout.main_kv_owners))

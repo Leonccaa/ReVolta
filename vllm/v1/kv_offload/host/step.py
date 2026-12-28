@@ -10,7 +10,10 @@ if TYPE_CHECKING:
     from collections.abc import Callable, Mapping
 
     from vllm.v1.core.history_block_pool import HistoryBlockPool
-    from vllm.v1.core.long_context_kv import LongContextGeometry
+    from vllm.v1.core.long_context_kv import (
+        LongContextAdmissionLedger,
+        LongContextGeometry,
+    )
     from vllm.v1.core.sched.output import SchedulerOutput
     from vllm.v1.core.value_arbiter import ValueArbiter
     from vllm.v1.kv_offload.host.receive import ReceiveTxn
@@ -43,7 +46,8 @@ def publish(
     step: int,
     scheduler_output: SchedulerOutput,
     arbitrate: Callable[[], int | None],
-    build_batch: Callable[[dict[str, int]], dict[str, tuple[int, int, int]]],
+    ledger: LongContextAdmissionLedger | None,
+    requests: Mapping[str, Request],
 ) -> None:
     from vllm.distributed.kv_transfer.kv_connector.v1.offloading.common import (
         OffloadingConnectorMetadata,
@@ -72,6 +76,10 @@ def publish(
     # Roles after job tracking: an ID with an in-flight transfer is
     # held, never donated to the hot region this step.
     roles = host_pool.finish_roles()
+    inputs = {}
+    if host_pool.elastic:
+        assert ledger is not None
+        inputs = batch(ledger.plan.geometry, requests, num_scheduled_tokens)
     scheduler_output.host_kv = HostKVStep(
         step,
         list(host_pool.binding_updates.items()),
@@ -82,7 +90,7 @@ def publish(
         unlend=roles.unlend,
         hot_slots=roles.hot_slots,
         floor_slots=roles.floor_slots,
-        requests=build_batch(num_scheduled_tokens) if host_pool.elastic else {},
+        requests=inputs,
         arbiter_epoch=arbiter_epoch,
     )
     host_pool.binding_updates.clear()
@@ -112,16 +120,13 @@ def retire(
             continue
         if page.ticket != ticket:
             continue
-        if ticket in meta.seal_bytes:
-            pool.host_pages.seal_result(
-                ticket,
-                completed,
-                failed,
-                compute_failed,
-                dma_bytes=meta.seal_bytes[ticket],
-            )
-        else:
-            pool.host_pages.seal_result(ticket, completed, failed, compute_failed)
+        pool.host_pages.seal_result(
+            ticket,
+            completed,
+            failed,
+            compute_failed,
+            dma_bytes=meta.seal_bytes.get(ticket),
+        )
         if compute_failed and pool.hgen[ticket.hid] == ticket.hgen:
             pool.evict_blocks({ticket.hid})
             if pool.blocks[ticket.hid].ref_cnt == 0:

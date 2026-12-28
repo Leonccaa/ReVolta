@@ -64,10 +64,8 @@ from . import kernels
 from .active import ActiveDirectory
 from .budget import (
     HISTORY_METADATA,
-    QSA_ROW_GROUPS,
     READ_ROWS,
     SHARED_PER_SLOT,
-    TAIL_GROUPS,
     history_fixed_memory_bytes,
 )
 from .layout import DEFAULT_QSA
@@ -150,8 +148,8 @@ class HostHistoryShape:
     """Tokens written per layer per forward: the main path's largest step
     (``VllmConfig.main_step_max_tokens``), or the lane's largest chunk
     for its view."""
-    row_groups: int = QSA_ROW_GROUPS
-    tail_groups: int = TAIL_GROUPS
+    row_groups: int = DEFAULT_QSA.row_groups
+    tail_groups: int = DEFAULT_QSA.tail_groups
     dcp_world_size: int = 1
     dcp_rank: int = 0
     interleave: int = 1

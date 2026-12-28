@@ -49,7 +49,7 @@ from typing import TYPE_CHECKING, Any, Literal
 
 from vllm.logger import init_logger
 from vllm.utils.math_utils import cdiv
-from vllm.v1.kv_offload.host.device.layout import HostKVLayout
+from vllm.v1.kv_offload.host.device.layout import HotSlotLayout
 
 if TYPE_CHECKING:
     from vllm.config.kernel import LongContextKVConfig
@@ -115,7 +115,7 @@ class LongContextGeometry:
     """History block IDs a request holds for its compressor ring(s)."""
     max_model_len: int
     """Context limit the startup check must cover."""
-    hot_layout: HostKVLayout
+    hot_layout: HotSlotLayout
     decode_rows_per_request: int
     """Query rows of one request in a decode/verify step (1 + draft tokens)."""
     group_domains: tuple[tuple[int, ...], ...]

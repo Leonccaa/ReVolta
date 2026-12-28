@@ -374,12 +374,12 @@ def _local_block_tokens(geometry: dict[str, Any]) -> int:
 
 
 def _host_layout(geometry: dict[str, Any]):
-    from vllm.v1.kv_offload.host.device.layout import HostKVLayout
+    from vllm.v1.kv_offload.host.device.layout import HotSlotLayout
 
     if "hot_layout" in geometry:
-        return HostKVLayout(**geometry["hot_layout"])
+        return HotSlotLayout(**geometry["hot_layout"])
     # Flat receipts before the layout contract had an explicit width only for MLA.
-    return HostKVLayout(
+    return HotSlotLayout(
         "mla" if geometry.get("hot_selection_width") is not None else "qsa",
         int(geometry["hot_group_tokens"]),
         int(geometry["hot_row_groups"]),

@@ -82,18 +82,18 @@ impl MultimodalModelInfo {
                     misses.len()
                 };
                 let (mut replacements, mut items) = (Vec::new(), Vec::new());
-                let mut used = 0;
+                if let Some(limits) = self.image_limits {
+                    let mut used = 0;
+                    for (input, _) in &misses {
+                        if let RawMediaInput::Fetched(raw, _) = input {
+                            limits.charge_raster(&raw.bytes, &mut used)?;
+                        }
+                    }
+                }
                 let mut pending = misses.into_iter();
                 while pending.len() > 0 {
                     let (inputs, hashes): (Vec<_>, Vec<_>) =
                         pending.by_ref().take(batch_size).unzip();
-                    if let Some(limits) = self.image_limits {
-                        for input in &inputs {
-                            if let RawMediaInput::Fetched(raw, _) = input {
-                                limits.charge_raster(&raw.bytes, &mut used)?;
-                            }
-                        }
-                    }
                     let frames = futures::future::try_join_all(
                         inputs
                             .into_iter()

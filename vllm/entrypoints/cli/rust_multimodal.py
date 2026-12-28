@@ -18,6 +18,9 @@ def rust_image_options(
     mm = model.get_multimodal_config()
     if profile is None or profile.RUST_IMAGE_MAX_PIXELS is None:
         raise ValueError("Rust image input is not enabled for this model")
+    # The upstream connector's file reader cannot reserve bytes before I/O.
+    if args.allowed_local_media_path:
+        raise ValueError("Use Python for --allowed-local-media-path")
     if args.ec_transfer_config is not None or mm.enable_mm_embeds:
         raise ValueError("Use Python for external encoders or embedding inputs")
     if args.mm_max_new_images is not None or args.trust_request_mm_kwargs:
@@ -48,6 +51,9 @@ def rust_image_options(
         raise ValueError("max_pixels must be a positive integer")
 
     return {
+        "media_url_allow_redirects": envs.VLLM_MEDIA_URL_ALLOW_REDIRECTS,
+        "media_fetch_max_retries": envs.VLLM_MEDIA_FETCH_MAX_RETRIES,
+        "media_connector": envs.VLLM_MEDIA_CONNECTOR,
         "limit_mm_per_prompt": {"image": count, "video": 0},
         "mm_processor_kwargs": {"images_kwargs": {"max_pixels": pixels}},
         "image_limits": {

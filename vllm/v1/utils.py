@@ -397,6 +397,8 @@ def rust_frontend_args(
     payload["enable_responses_api_store"] = envs.VLLM_ENABLE_RESPONSES_API_STORE
     payload["max_n_sequences"] = envs.VLLM_MAX_N_SEQUENCES
     payload["server_dev_mode"] = envs.VLLM_SERVER_DEV_MODE
+    if envs.is_set("VLLM_HTTP_MAX_REQUEST_BODY_SIZE"):
+        payload["http_max_request_body_size"] = envs.VLLM_HTTP_MAX_REQUEST_BODY_SIZE
     if image_options is not None:
         payload.update(image_options)
     return json.dumps(payload, sort_keys=True)

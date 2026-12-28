@@ -494,3 +494,32 @@ def test_responses_forced_tool_admission(monkeypatch, marker, forced):
     assert seen == [req]
     assert req.structured_output_request.forced_tools is forced
     assert req.sampling_params.extra_args == {"keep": 42}
+
+
+def test_rust_encoder_budget_checks_each_item_before_cache(monkeypatch):
+    from types import SimpleNamespace
+
+    from vllm.exceptions import VLLMValidationError
+    from vllm.multimodal.inputs import MultiModalFeatureSpec, PlaceholderRange
+    from vllm.v1.engine.core import EngineCore
+
+    monkeypatch.setattr(envs, "VLLM_USE_RUST_FRONTEND", True)
+    core = SimpleNamespace(
+        scheduler=SimpleNamespace(mm_encoder_budget=64),
+        mm_receiver_cache=None,
+        request_block_hasher=None,
+    )
+    request = _request([1] * 160)
+    request.mm_features = [
+        MultiModalFeatureSpec(None, "image", "a", PlaceholderRange(12, 72))
+    ]
+    with pytest.raises(VLLMValidationError, match="72 .*budget 64"):
+        EngineCore.preprocess_add_request(core, request)
+
+    # The sum may exceed the cache capacity when each item fits.
+    request.mm_features = [
+        MultiModalFeatureSpec(None, "image", str(i), PlaceholderRange(i, 64))
+        for i in (12, 88)
+    ]
+    req, _ = EngineCore.preprocess_add_request(core, request)
+    assert len(req.mm_features) == 2

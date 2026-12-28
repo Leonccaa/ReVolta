@@ -197,6 +197,9 @@ def image_service(serve, monkeypatch):
 
 def test_image_service_passes_resolved_limits(image_service, monkeypatch):
     args, _ = image_service
+    monkeypatch.setenv("VLLM_MEDIA_URL_ALLOW_REDIRECTS", "0")
+    monkeypatch.setenv("VLLM_MEDIA_FETCH_MAX_RETRIES", "5")
+    monkeypatch.setenv("VLLM_HTTP_MAX_REQUEST_BODY_SIZE", "167772160")
     monkeypatch.setenv("VLLM_MAX_MEDIA_REQUEST_ITEMS", "8")
     monkeypatch.setenv("VLLM_MAX_MEDIA_REQUEST_DECODE_BYTES", "4194304")
     frontend = selection.select_frontend(args)
@@ -204,6 +207,9 @@ def test_image_service_passes_resolved_limits(image_service, monkeypatch):
     payload = json.loads(frontend.args_json)
     assert payload["limit_mm_per_prompt"] == {"image": 8, "video": 0}
     assert payload["mm_processor_kwargs"] == {"images_kwargs": {"max_pixels": 1048576}}
+    assert payload["http_max_request_body_size"] == 167772160
+    assert payload["media_url_allow_redirects"] is False
+    assert payload["media_fetch_max_retries"] == 5
     assert payload["image_limits"]["decoded_bytes"] == 4194304
     assert args.limit_mm_per_prompt == {"image": 16, "video": 0}
     assert not args.mm_processor_kwargs
@@ -228,7 +234,7 @@ def test_image_service_uses_model_count_and_operator_pixels(image_service, monke
 
 
 @pytest.mark.parametrize(
-    "case", ["model", "video", "epd", "embeds", "new", "resize", "trusted"]
+    "case", ["model", "video", "epd", "embeds", "new", "resize", "trusted", "local"]
 )
 def test_image_service_keeps_unhandled_configurations_on_python(
     image_service, monkeypatch, case
@@ -246,6 +252,8 @@ def test_image_service_keeps_unhandled_configurations_on_python(
         args.mm_max_new_images = 0
     elif case == "resize":
         args.mm_processor_kwargs = {"do_resize": False}
+    elif case == "local":
+        args.allowed_local_media_path = "/images"
     elif case == "trusted":
         args.trust_request_mm_kwargs = True
     with pytest.raises(ValueError):

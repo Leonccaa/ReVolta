@@ -1443,6 +1443,21 @@ class EngineCore:
         # Note on thread safety: no race condition.
         # `mm_receiver_cache` is reset at the end of LLMEngine init,
         # and will only be accessed in the input processing thread afterwards.
+        # Rust bypasses InputProcessor. A single oversize item cannot be
+        # split across encoder steps, even when chunked prefill is enabled.
+        if request.mm_features and envs.VLLM_USE_RUST_FRONTEND:
+            budget = self.scheduler.mm_encoder_budget
+            if budget is not None:
+                for feature in request.mm_features:
+                    size = feature.mm_position.get_num_embeds()
+                    if size > budget:
+                        raise VLLMValidationError(
+                            f"{feature.modality} item with {size} embedding tokens "
+                            f"exceeds the encoder budget {budget}. Reduce the input "
+                            "size or increase --max-num-batched-tokens and "
+                            "--encoder-cache-size."
+                        )
+
         if self.mm_receiver_cache is not None and request.mm_features:
             request.mm_features = self.mm_receiver_cache.get_and_update_features(
                 request.mm_features

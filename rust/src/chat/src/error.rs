@@ -305,6 +305,8 @@ fn media_error_kind(error: &llm_multimodal::MultiModalError) -> ErrorKind {
     use llm_multimodal::{MediaConnectorError, MediaErrorCode, MediaFault, MultiModalError};
     match error {
         MultiModalError::Media(error) => match (error.fault(), error) {
+            // The frontend installs reservations for request byte limits.
+            (_, MediaConnectorError::InputBudgetExhausted(_)) => ErrorKind::invalid_request(),
             (MediaFault::Internal, _) => ErrorKind::Internal,
             (
                 _,

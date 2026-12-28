@@ -11,6 +11,7 @@
 use std::future::Future;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use llm_multimodal::{
     AudioSource, FetchSourceKind, FrameSampling, ImageDetail, ImageFetchConfig, ImageSource,
@@ -19,7 +20,7 @@ use llm_multimodal::{
 };
 
 use super::ImageLimits;
-use crate::error::{Error, Result, bail_mm_uuid_reference};
+use crate::error::{Result, bail_mm_uuid_reference};
 
 // The MiniMax-M3 media extension bounds `llm-multimodal` enforces.
 /// Multiple of a requested image `max_long_side_pixel`.
@@ -123,11 +124,11 @@ impl AsyncMultiModalTracker {
     ) -> Result<TrackedRawMedia> {
         let (image_plans, video_plans, audio_plans) = self.plan_parts(parts, is_cached)?;
 
+        let budget = image_limits.map(ImageBudget::new);
         let (images, videos, audios) = tokio::try_join!(
             fetch_plans(
                 image_plans,
-                image_limits,
-                |s| self.connector.fetch_image_bytes(s),
+                |s| fetch_image(&self.connector, s, budget.as_ref()),
                 |b, c| {
                     llm_multimodal::hasher::hash_image_with_transparency(
                         b,
@@ -138,7 +139,6 @@ impl AsyncMultiModalTracker {
             ),
             fetch_plans(
                 video_plans,
-                None,
                 |s| self.connector.fetch_video_bytes(s),
                 |b, c| {
                     llm_multimodal::hasher::hash_video_with_sampling(
@@ -151,7 +151,6 @@ impl AsyncMultiModalTracker {
             ),
             fetch_plans(
                 audio_plans,
-                None,
                 |s| self.connector.fetch_audio_bytes(s),
                 |b, _| llm_multimodal::hasher::hash_audio(b),
             ),
@@ -330,16 +329,81 @@ enum FetchPlan {
     Deferred(Option<MediaSource>, usize, String),
 }
 
+/// The connector reserves a declared HTTP length or each chunk before
+/// buffering it, carrying the peak across retries. Share only the request
+/// counter between concurrent downloads.
+struct ImageBudget {
+    limits: ImageLimits,
+    used: Arc<AtomicU64>,
+}
+
+impl ImageBudget {
+    fn new(limits: ImageLimits) -> Self {
+        Self {
+            limits,
+            used: Arc::default(),
+        }
+    }
+
+    fn reservation(
+        &self,
+        source: &MediaSource,
+    ) -> impl Fn(usize) -> std::result::Result<(), String> + use<> {
+        let total = Arc::clone(&self.used);
+        let request_limit = self.limits.encoded_bytes;
+        let download_limit = if matches!(source, MediaSource::Url(_)) {
+            self.limits.download_bytes
+        } else {
+            0
+        };
+        let downloaded = AtomicU64::new(0);
+        // The connector reserves three bytes per quartet once before base64
+        // decoding. Exclude padding so an exact byte limit still fits.
+        let padding = match source {
+            MediaSource::DataUrl(data) | MediaSource::Base64 { data, .. } => {
+                data.trim_end().bytes().rev().take(2).take_while(|&b| b == b'=').count()
+            }
+            _ => 0,
+        };
+        move |n| {
+            let n = n.saturating_sub(padding) as u64;
+            if download_limit != 0
+                && downloaded.fetch_add(n, Ordering::Relaxed) + n > download_limit
+            {
+                return Err("VLLM_MAX_MEDIA_DOWNLOAD_SIZE_MB exceeded".into());
+            }
+            if request_limit != 0 && total.fetch_add(n, Ordering::Relaxed) + n > request_limit {
+                return Err("VLLM_MAX_MEDIA_REQUEST_BYTES exceeded".into());
+            }
+            Ok(())
+        }
+    }
+}
+
+async fn fetch_image(
+    connector: &MediaConnector,
+    source: MediaSource,
+    budget: Option<&ImageBudget>,
+) -> std::result::Result<RawMedia<ImageSource>, MediaConnectorError> {
+    let Some(budget) = budget else {
+        return connector.fetch_image_bytes(source).await;
+    };
+    let reserve = budget.reservation(&source);
+    if let MediaSource::InlineBytes(bytes) = &source {
+        reserve(bytes.len()).map_err(MediaConnectorError::InputBudgetExhausted)?;
+    }
+    connector.with_byte_reservation(reserve).fetch_image_bytes(source).await
+}
+
 async fn fetch_plans<S, Cfg, Fut>(
     plans: Vec<(FetchPlan, Cfg)>,
-    limits: Option<ImageLimits>,
     fetch: impl Fn(MediaSource) -> Fut,
     hash: impl Fn(&[u8], &Cfg) -> String,
 ) -> Result<Vec<(RawMediaInput<S, Cfg>, String)>>
 where
     Fut: Future<Output = std::result::Result<RawMedia<S>, MediaConnectorError>>,
 {
-    let tasks = plans.into_iter().map(|(plan, cfg)| {
+    futures::future::try_join_all(plans.into_iter().map(|(plan, cfg)| {
         let (fetch, hash) = (&fetch, &hash);
         async move {
             match plan {
@@ -352,43 +416,15 @@ where
                     key,
                 )),
                 FetchPlan::Fetch(source, uuid_key) => {
-                    let remote = matches!(source, MediaSource::Url(_));
                     let raw = fetch(source).await?;
-                    if remote
-                        && let Some(limit) = limits.map(|l| l.download_bytes)
-                        && limit != 0
-                        && raw.bytes.len() as u64 > limit
-                    {
-                        return Err(Error::InvalidImage(
-                            "VLLM_MAX_MEDIA_DOWNLOAD_SIZE_MB exceeded",
-                        ));
-                    }
                     let key =
                         uuid_key.unwrap_or_else(|| format!("content:{}", hash(&raw.bytes, &cfg)));
                     Ok((RawMediaInput::Fetched(raw, cfg), key))
                 }
             }
         }
-    });
-    let Some(limits) = limits else {
-        return futures::future::try_join_all(tasks).await;
-    };
-    // Charge each response before starting the next fetch. Do not retain an
-    // entire over-budget batch just to discover its total size.
-    let mut total = 0;
-    let mut items = Vec::new();
-    for task in tasks {
-        let item = task.await?;
-        if let RawMediaInput::Fetched(raw, _) = &item.0 {
-            let size = raw.bytes.len() as u64;
-            total += size;
-            if limits.encoded_bytes != 0 && total > limits.encoded_bytes {
-                return Err(Error::InvalidImage("VLLM_MAX_MEDIA_REQUEST_BYTES exceeded"));
-            }
-        }
-        items.push(item);
-    }
-    Ok(items)
+    }))
+    .await
 }
 
 fn image_fetch_config(
@@ -478,6 +514,24 @@ fn local_file_path(url: &str) -> Result<Option<PathBuf>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn image_budget_counts_chunks_per_download_and_across_items() {
+        let budget = ImageBudget::new(ImageLimits {
+            encoded_bytes: 10,
+            download_bytes: 8,
+            max_pixels: 0,
+            decoded_bytes: 0,
+        });
+        let url = MediaSource::Url(Arc::new("https://example.org/image".into()));
+        let first = budget.reservation(&url);
+        first(5).unwrap();
+        first(3).unwrap();
+        assert!(first(1).unwrap_err().contains("DOWNLOAD_SIZE"));
+        let second = budget.reservation(&url);
+        second(2).unwrap();
+        assert!(second(1).unwrap_err().contains("REQUEST_BYTES"));
+    }
 
     #[test]
     fn long_side_pixel_bounds_match_upstream() {

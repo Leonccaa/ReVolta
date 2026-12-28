@@ -62,7 +62,7 @@ enum ShutdownReason {
     EngineExited(ExitStatus),
 }
 
-/// Cancellation token tripped by Ctrl-C, SIGTERM, or SIGHUP.
+/// Cancellation token tripped by Ctrl-C or SIGTERM.
 fn shutdown_signal() -> CancellationToken {
     use tokio::signal::unix::{SignalKind, signal};
 
@@ -70,13 +70,11 @@ fn shutdown_signal() -> CancellationToken {
     let shutdown = token.clone();
     let mut sigint = signal(SignalKind::interrupt()).expect("failed to install SIGINT handler");
     let mut sigterm = signal(SignalKind::terminate()).expect("failed to install SIGTERM handler");
-    let mut sighup = signal(SignalKind::hangup()).expect("failed to install SIGHUP handler");
 
     tokio::spawn(async move {
         tokio::select! {
             _ = sigint.recv() => info!("received shutdown signal (Ctrl-C), shutting down..."),
             _ = sigterm.recv() => info!("received shutdown signal (SIGTERM), shutting down..."),
-            _ = sighup.recv() => info!("received shutdown signal (SIGHUP), shutting down..."),
         }
 
         shutdown.cancel();
@@ -301,7 +299,7 @@ async fn async_main(cli: Cli) -> Result<()> {
             let shutdown_reason = tokio::select! {
                 biased;
 
-                // Received shutdown signal.
+                // Received shutdown signal via Ctrl-C or SIGTERM.
                 _ = shutdown.cancelled() => ShutdownReason::Signal,
 
                 // Engine process exited unexpectedly.
@@ -336,11 +334,13 @@ async fn async_main(cli: Cli) -> Result<()> {
                 serve_task.await.context("serve task join failed").and_then(|result| result)
             };
             let remaining = shutdown_deadline.saturating_duration_since(Instant::now());
-            engine.shutdown(remaining).await?;
+            // Cleanup must not replace the original server or engine failure.
+            let engine_result = engine.shutdown(remaining).await;
             serve_result?;
 
             match shutdown_reason {
                 ShutdownReason::Signal => {
+                    engine_result?;
                     info!("managed engine shut down gracefully");
                     Ok(())
                 }
@@ -382,7 +382,7 @@ mod tests {
             return;
         }
 
-        for signum in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP] {
+        for signum in [libc::SIGINT, libc::SIGTERM] {
             let status = std::process::Command::new(env::current_exe().unwrap())
                 .args([
                     "--exact",

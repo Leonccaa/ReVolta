@@ -3,6 +3,7 @@
 
 use std::io;
 use std::net::TcpListener;
+use std::os::unix::process::ExitStatusExt;
 use std::process::{Command as StdCommand, ExitStatus, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -240,8 +241,10 @@ impl ManagedEngineHandle {
         match tokio::time::timeout(shutdown_timeout, self.wait_for_exit()).await {
             Ok(status) => {
                 let status = status?;
+                // A launcher still importing Python may receive our SIGTERM
+                // before it installs its graceful shutdown handler.
                 anyhow::ensure!(
-                    status.success(),
+                    status.success() || status.signal() == Some(libc::SIGTERM),
                     "managed engine failed during shutdown: {status}"
                 );
             }
@@ -651,6 +654,13 @@ mod tests {
 
         let error = handle.wait_for_exit().await.unwrap_err();
         assert!(error.to_string().contains("polling managed engine status"));
+    }
+
+    #[tokio::test]
+    async fn shutdown_accepts_our_sigterm_before_handler_installation() {
+        let dir = tempfile::tempdir().unwrap();
+        let handle = spawn_script(dir.path(), "#!/bin/sh\nexec sleep 60\n").await;
+        handle.shutdown(Duration::from_secs(10)).await.unwrap();
     }
 
     #[tokio::test]

@@ -169,11 +169,11 @@ def cmd_init() -> list[CLISubcommand]:
 def _check_shutdown_status(
     manager: CoreEngineProcManager | RustFrontendProcessManager,
 ) -> None:
-    # The liveness monitor can miss a child failure
-    # while draining requests or flushing Host KV.
+    # Check late failures after a requested stop. During startup our SIGTERM
+    # can kill the child directly or trigger EngineCore's 128 + signum rollback.
     for proc in manager.processes:
         code = proc.exitcode
-        if code != 0:
+        if code not in (0, -signal.SIGTERM, 128 + signal.SIGTERM):
             raise RuntimeError(
                 f"{proc.name} did not shut down cleanly (exit code {code})"
             )

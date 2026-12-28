@@ -13,7 +13,8 @@ pub(super) fn video_policy(config: &PreProcessorConfig) -> VideoPolicy {
     let max_frames = config.get_extra::<usize>("num_frames").filter(|n| *n > 0);
     VideoPolicy {
         sampling: max_frames.map(|max_frames| FrameSampling::UpTo { max_frames }),
-        resample: max_frames.map(|_| resample as fn(&mut VideoClip)),
+        resample: max_frames.map(|_| resample as fn(&mut VideoClip, &PreProcessorConfig)),
+        write_sampling: None,
         // The checkpoint computes its resize grid from complete temporal
         // groups, including when the loader uses the upstream frame count.
         pad_before_resize: true,
@@ -22,7 +23,7 @@ pub(super) fn video_policy(config: &PreProcessorConfig) -> VideoPolicy {
 
 /// The Python loader lets the processor resample only when it read every
 /// frame. Preserve source indices for the timestamp tokens.
-fn resample(clip: &mut VideoClip) {
+fn resample(clip: &mut VideoClip, _: &PreProcessorConfig) {
     let Some(sampling) = &mut clip.sampling else {
         return;
     };
@@ -204,7 +205,7 @@ mod tests {
                 source_fps: fps,
                 frame_indices: picked,
             }));
-            resample(&mut clip);
+            resample(&mut clip, &PreProcessorConfig::default());
             assert_eq!(clip.sampling.unwrap().frame_indices, expected);
             assert_eq!(
                 clip.frames.iter().map(|f| f.width() as usize - 1).collect::<Vec<_>>(),

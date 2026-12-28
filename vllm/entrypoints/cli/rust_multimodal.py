@@ -69,9 +69,16 @@ def rust_media_options(
             raise ValueError(
                 "Rust video requires a supported model and one video per prompt"
             )
-        frames = io.get("video", {}).get("num_frames", profile.MM_VIDEO_NUM_FRAMES)
+        maximum = profile.RUST_VIDEO_MAX_FRAMES
+        frames = io.get("video", {}).get(
+            "num_frames", profile.MM_VIDEO_NUM_FRAMES or maximum
+        )
         if type(frames) is not int or frames <= 0:
             raise ValueError("video num_frames must be a positive integer")
+        if maximum is not None and frames > maximum:
+            raise ValueError(
+                f"Rust video supports at most {maximum} frames for this model"
+            )
         if envs.VLLM_MAX_VIDEO_FRAMES and frames > envs.VLLM_MAX_VIDEO_FRAMES:
             raise ValueError("video num_frames exceeds VLLM_MAX_VIDEO_FRAMES")
         # The Rust dry-run probes the selected decoder and ffmpeg itself.

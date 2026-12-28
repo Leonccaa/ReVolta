@@ -266,7 +266,7 @@ def test_image_service_keeps_unhandled_configurations_on_python(
 ):
     args, model = image_service
     if case == "model":
-        model.architectures = ["HYV4FlashVLForConditionalGeneration"]
+        model.architectures = ["Qwen4MoeForConditionalGeneration"]
     elif case == "video":
         model.multimodal_config.limit_per_prompt["video"].count = 2
     elif case == "epd":
@@ -331,4 +331,22 @@ def test_video_service_rejects_unsupported_settings(image_service, monkeypatch, 
     elif case == "resize":
         args.mm_processor_kwargs = {"videos_kwargs": {"min_pixels": 1024}}
     with pytest.raises(ValueError):
+        selection.select_frontend(args)
+
+
+def test_hy4_video_service_uses_processor_limits(image_service, monkeypatch):
+    args, model = image_service
+    model.architectures = ["HYV4FlashVLForConditionalGeneration"]
+    monkeypatch.setattr("shutil.which", lambda name: name)
+    mm = model.multimodal_config
+    mm.limit_per_prompt["video"].count = 1
+    frontend = selection.select_frontend(args)
+    assert frontend is not None
+    payload = json.loads(frontend.args_json)
+    assert payload["mm_processor_kwargs"] == {
+        "images_kwargs": {"max_pixels": 1048576},
+        "videos_kwargs": {"max_pixels": 12582912, "num_frames": 16},
+    }
+    mm.media_io_kwargs = {"video": {"num_frames": 17}}
+    with pytest.raises(ValueError, match="at most 16 frames"):
         selection.select_frontend(args)

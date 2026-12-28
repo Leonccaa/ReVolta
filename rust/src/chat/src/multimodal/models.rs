@@ -28,6 +28,9 @@ pub(super) fn prepare_reference(
     remaining: usize,
 ) -> crate::error::Result<(llm_multimodal::PromptReplacement, super::PreparedItem)> {
     match support.spec.raw.name() {
+        "hy_v4_vl" => {
+            hy_v4_vl::reference::prepare_reference(context, support, reference, remaining)
+        }
         "qwen3_vl" => qwen4_exp::prepare_reference(context, support, reference, remaining),
         _ => Err(invalid_preprocessed_multimodal!(
             "metadata-only media is unsupported for this model"
@@ -56,6 +59,7 @@ pub(crate) fn register_builtin(registry: &mut MultimodalRegistry) {
         .alias_model_type("qwen2_5_vl", "qwen2_vl");
 
     registry.register_video_policy("qwen4_exp", qwen4_exp::video_policy);
+    registry.register_video_policy("hy_v4_flash", hy_v4_vl::sampling::video_policy);
 
     // The video limit of Python's `Qwen3VLProcessingInfo`, for the model types
     // it serves. Their HF processor gives every frame its own markers and, from

@@ -10,19 +10,9 @@
 //!   512^2..2048^2 pixel budget, a torchvision-exact bicubic resize, and
 //!   `patchify` into row-major (h, w), channel-first 768-vectors.
 //! - [`HyV4VLVideoProcessor`] mirrors `HYV4VLVideoProcessor._preprocess`:
-//!   frames arrive pre-sampled by the media connector (the reference
-//!   `sample_frames` rule — fps 2, 4..100 frames, midpoint-of-segment
-//!   indices — is ported in `sampling.rs` for the upcoming
-//!   `fetch_video_frames` integration; until it lands the connector keeps
-//!   the spec-declared sampling, not re-run here); each clip is
-//!   resized once per the `adaptive_resize` token budget, patchified per
-//!   frame, and stamped with one timestamp per merged frame (the default
-//!   branch of `HYV4VLProcessor.__call__`, `sum(indices[i:i+tau])/tau/fps`).
-//!   Those synthesized stamps are a fallback: the spec's media-aware
-//!   replacement path overrides the stamp VALUES with the actually-served
-//!   frames' seconds whenever the decoder reported the clip's sampling,
-//!   while this emission keeps shipping as the engine's `video_timestamps`
-//!   kwarg and as the fallback when no sampling info is available.
+//!   frames arrive pre-sampled (see `sampling.rs`). Each clip is resized
+//!   within the adaptive token budget and patchified per frame. Uniform
+//!   timestamps supply a fallback when source frame indices are unavailable.
 //!
 //! Pixels are emitted NORMALIZED (rescale by 1/255, then CLIP mean/std) as
 //! f32: the Rust frontend always launches the engine with
@@ -334,7 +324,7 @@ fn append_patchified(
 /// `frames * (rows * cols + 2 * bool(cat_extra_token))` tokens — the
 /// structural start/end and timestamp tokens are not counted. Video merges
 /// `spatial_merge_size * spatial_patch_size`.
-fn vision_token_count(
+pub(super) fn vision_token_count(
     params: &HyV4VisionParams,
     t: usize,
     grid_h: usize,
@@ -367,7 +357,10 @@ fn vision_token_count(
     let cols = grid_w / merge + usize::from(params.use_image_newline_token);
     // The reference adds `2 * int(bool(cat_extra_token))`: two structural
     // tokens whenever the extra token is configured, regardless of its count.
-    Ok(frames * (rows * cols + 2 * usize::from(params.cat_extra_token > 0)))
+    rows.checked_mul(cols)
+        .and_then(|n| n.checked_add(2 * usize::from(params.cat_extra_token > 0)))
+        .and_then(|n| frames.checked_mul(n))
+        .ok_or_else(|| TransformError::ShapeError("vision token count overflow".to_string()))
 }
 
 /// HY4-VL image preprocessor; mirrors `HYV4VLImageProcessor._preprocess` in
@@ -537,9 +530,7 @@ impl HyV4VLVideoProcessor {
     /// the default 2 fps are multiples of `1 / (2*tau)` and exactly
     /// representable in the emitted f32. These are the spec's fallback
     /// stamps: its media-aware replacement path stamps from the
-    /// decoder-reported sampled frame indices when available, and only the
-    /// stamp values change — this emission always ships as the engine's
-    /// `video_timestamps` kwarg.
+    /// decoder-reported sampled frame indices when available.
     fn merged_frame_timestamps(&self, t: usize, sample_fps: f64) -> Vec<f32> {
         let tau = self.params.temporal_patch_size.max(1);
         let groups = t.div_ceil(tau);

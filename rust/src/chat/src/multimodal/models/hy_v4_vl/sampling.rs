@@ -6,12 +6,89 @@
 //! Port of `HYV4VLVideoProcessor.sample_frames` in
 //! `transformers_utils/processors/hy_v4.py` (the `fps` branch; the mutually
 //! exclusive `num_frames` branch is not ported — serving samples by rate).
-//! This is the index rule the media connector will be driven with through
-//! the upcoming `fetch_video_frames(source, cfg, indices)` integration in
-//! llm-multimodal; until that lands the connector keeps the spec-declared
-//! `FrameSampling::EvenRounded` and this module has no caller outside tests.
 
-use super::round_half_to_even;
+use super::{Hy4VLSpec, round_half_to_even};
+use crate::multimodal::registry::VideoPolicy;
+use llm_multimodal::{FrameSampling, PreProcessorConfig, VideoClip, VideoSamplingInfo};
+use vllm_engine_core_client::protocol::dtype::TensorDtype;
+use vllm_engine_core_client::protocol::multimodal::{
+    MmField, MmFieldElem, MmFlatField, MmKwargValue, MmKwargsItem, MmSlice, SliceSpec,
+};
+use vllm_engine_core_client::protocol::tensor::WireTensor;
+
+pub(in crate::multimodal) fn video_policy(config: &PreProcessorConfig) -> VideoPolicy {
+    let Some(max_frames) = config.get_extra::<usize>("num_frames").filter(|&n| n > 0) else {
+        return VideoPolicy::default();
+    };
+    VideoPolicy {
+        sampling: Some(FrameSampling::UpTo { max_frames }),
+        resample: Some(resample),
+        write_sampling: Some(write_sampling),
+        pad_before_resize: false,
+    }
+}
+
+// The loader already sampled long clips. Only a complete clip goes through
+// the processor's second selection. Segment midpoints can repeat even when
+// the selected count equals the input length.
+fn resample(clip: &mut VideoClip, config: &PreProcessorConfig) {
+    let Some(sampling) = &mut clip.sampling else {
+        return;
+    };
+    let count = sampling.frame_indices.len();
+    if !sampling.frame_indices.iter().copied().eq(0..count) {
+        return;
+    }
+    let Some(picks) = sample_frame_indices(
+        count,
+        sampling.source_fps,
+        config.get_extra("fps").unwrap_or(super::processor::DEFAULT_SAMPLING_FPS),
+        config.get_extra("min_frames").unwrap_or(4),
+        config.get_extra("max_frames").unwrap_or(100),
+    ) else {
+        return;
+    };
+    if let Some(rgb) = &mut clip.rgb_video {
+        rgb.frames = picks.iter().map(|&i| rgb.frames[i].clone()).collect();
+    } else {
+        clip.frames = picks.iter().map(|&i| clip.frames[i].clone()).collect();
+    }
+    sampling.frame_indices = picks;
+}
+
+fn write_sampling(
+    sampling: &VideoSamplingInfo,
+    config: &PreProcessorConfig,
+    data: &mut MmKwargsItem,
+) {
+    // Keep the same source times as the prompt, without the pixel dtype cast.
+    if let Some(times) =
+        Hy4VLSpec::sampled_frame_seconds(sampling, config.temporal_patch_size.unwrap_or(1))
+    {
+        data.insert("video_timestamps".into(), timestamps(times));
+    }
+}
+
+pub(super) fn timestamps(times: Vec<f64>) -> MmFieldElem {
+    let n = times.len();
+    let bytes = times.into_iter().flat_map(f64::to_ne_bytes).collect();
+    MmFieldElem {
+        data: Some(MmKwargValue::Tensor(WireTensor::from_raw(
+            TensorDtype::F64,
+            vec![n],
+            bytes,
+        ))),
+        field: MmField::Flat(MmFlatField {
+            slices: vec![MmSlice::Slice(SliceSpec {
+                start: Some(0),
+                stop: Some(n as isize),
+                step: None,
+            })],
+            dim: 0,
+            keep_on_cpu: true,
+        }),
+    }
+}
 
 /// The picked source-frame indices of the reference `sample_frames`:
 /// `count = min(total, max(min_frames, min(max_frames, floor(total /
@@ -25,8 +102,6 @@ use super::round_half_to_even;
 ///
 /// Returns `None` where the reference raises `ValueError`: no frames in the
 /// container or a non-positive/non-finite container fps.
-// TODO(fetch_video_frames): dead until the connector integration lands.
-#[allow(dead_code)]
 pub(super) fn sample_frame_indices(
     total_frames: usize,
     container_fps: f64,
@@ -58,6 +133,44 @@ pub(super) fn sample_frame_indices(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn midpoint_selection_applies_only_to_complete_clips() {
+        use image::{DynamicImage, Rgb, RgbImage};
+        use llm_multimodal::VideoSource;
+        use serde_json::json;
+
+        let config =
+            PreProcessorConfig::from_value(json!({"num_frames": 16, "min_frames": 2})).unwrap();
+        let policy = video_policy(&config);
+        assert!(matches!(
+            policy.sampling,
+            Some(FrameSampling::UpTo { max_frames: 16 })
+        ));
+        let mut clip = VideoClip::new_with_sample_fps(
+            (0..8)
+                .map(|i| DynamicImage::ImageRgb8(RgbImage::from_pixel(1, 1, Rgb([i, 0, 0]))))
+                .collect(),
+            bytes::Bytes::new(),
+            VideoSource::InlineBytes,
+            "test".into(),
+            8.0,
+        );
+        clip.sampling = Some(VideoSamplingInfo {
+            source_fps: 8.0,
+            frame_indices: (0..8).collect(),
+        });
+        let select = policy.resample.unwrap();
+        select(&mut clip, &config);
+        assert_eq!(clip.sampling.as_ref().unwrap().frame_indices, [2, 5]);
+        assert_eq!(
+            clip.frames.iter().map(|f| f.as_rgb8().unwrap().as_raw()[0]).collect::<Vec<_>>(),
+            [2, 5]
+        );
+        clip.sampling.as_mut().unwrap().frame_indices = vec![0, 31];
+        select(&mut clip, &config);
+        assert_eq!(clip.sampling.unwrap().frame_indices, [0, 31]);
+    }
 
     /// Every expected index list in this module was produced by running the
     /// reference `sample_frames` formula (`np.round` included) verbatim.

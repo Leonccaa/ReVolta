@@ -31,6 +31,11 @@ from vllm.multimodal.processing import (
     PromptUpdateDetails,
 )
 from vllm.multimodal.processing.processor import _cached_encode, replace_token_matches
+from vllm.revolta_profiles.hy4_flash import (
+    DEFAULT_IMAGE_MAX_PIXELS,
+    DEFAULT_VIDEO_MAX_FRAMES,
+    DEFAULT_VIDEO_MAX_PIXELS,
+)
 from vllm.transformers_utils.processors.hy_v4 import (
     HYV4VLProcessor,
     adaptive_resize,
@@ -39,14 +44,6 @@ from vllm.transformers_utils.processors.hy_v4 import (
 )
 
 logger = init_logger(__name__)
-
-# Out-of-the-box limits matching Qwen3.8 Flash-Next: a 1024 x 1024 image budget,
-# and the 16 frames the video loader samples by default. The checkpoint limits
-# (4 MP images, 2048 frames and 61.44 MP per video) would size the startup
-# profile for about 124k tokens per video.
-DEFAULT_IMAGE_MAX_PIXELS = 1024 * 1024
-DEFAULT_VIDEO_MAX_FRAMES = 16
-DEFAULT_VIDEO_MAX_PIXELS = 12_582_912
 
 
 def _get_vision_fields(inputs, temporal_patch_size):

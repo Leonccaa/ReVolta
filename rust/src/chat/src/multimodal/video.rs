@@ -4,12 +4,14 @@
 //! Video-modality preparation: per-clip preprocessing, config resolution,
 //! and per-item feature build.
 
+pub(super) mod source;
+
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use llm_multimodal::{
     FieldLayout, FrameSampling, MediaItemInfo, Modality, PreprocessedEncoderInputs,
-    PromptReplacement, RgbFrameRef, VideoClip, VideoClipOptions, VideoFetchConfig, VideoSource,
+    PromptReplacement, RgbFrameRef, VideoClip, VideoClipOptions, VideoFetchConfig,
 };
 use thiserror_ext::AsReport as _;
 use tracing::warn;
@@ -80,7 +82,7 @@ impl MultimodalModelInfo {
     )]
     pub(super) async fn prepare_videos(
         &self,
-        sources: Vec<(RawMediaInput<VideoSource, VideoFetchConfig>, String)>,
+        sources: Vec<(source::VideoInput, String)>,
         model_dtype: ModelDtype,
         mm_cache: Option<&MmCachePins>,
         image_bytes: u64,
@@ -117,34 +119,30 @@ impl MultimodalModelInfo {
             }
         }
         let connector = &connector;
-        let compute =
-            async |misses: Vec<(RawMediaInput<VideoSource, VideoFetchConfig>, String)>| {
-                let (inputs, hashes): (Vec<_>, Vec<_>) = misses.into_iter().unzip();
-                let clips = futures::future::try_join_all(inputs.into_iter().zip(&hashes).map(
-                    |(input, key)| async move {
-                        let (raw, cfg) = input
-                            .resolve_bytes(Modality::Video, |s| {
-                                self.media_connector.fetch_video_bytes(s)
-                            })
-                            .await?;
-                        let clip = connector.decode_video(raw.bytes, cfg, raw.source).await?;
-                        debug_assert!(key.strip_prefix("content:").is_none_or(|h| clip.hash == h));
-                        Ok::<_, crate::error::Error>((clip, cfg.sampling))
-                    },
-                ))
-                .await?;
-                let mut computed = Vec::with_capacity(clips.len());
-                let mut decoded = image_bytes;
-                for ((clip, sampling), mm_hash) in clips.into_iter().zip(hashes) {
-                    if let Some(limits) = self.media_limits {
-                        limits.charge_video(&clip, sampling, &mut decoded)?;
-                    }
-                    computed.push(
-                        self.preprocess_video_item(support, clip, mm_hash, model_dtype).await?,
-                    );
+        let compute = async |misses: Vec<(source::VideoInput, String)>| {
+            let (inputs, hashes): (Vec<_>, Vec<_>) = misses.into_iter().unzip();
+            let clips = futures::future::try_join_all(inputs.into_iter().zip(&hashes).map(
+                |(input, key)| async move {
+                    let (raw, cfg) = input
+                        .resolve_bytes(Modality::Video, |s| source::fetch(&self.media_connector, s))
+                        .await?;
+                    let clip = source::decode(connector, raw, cfg, self.media_limits).await?;
+                    debug_assert!(key.strip_prefix("content:").is_none_or(|h| clip.hash == h));
+                    Ok::<_, crate::error::Error>((clip, cfg.sampling))
+                },
+            ))
+            .await?;
+            let mut computed = Vec::with_capacity(clips.len());
+            let mut decoded = image_bytes;
+            for ((clip, sampling), mm_hash) in clips.into_iter().zip(hashes) {
+                if let Some(limits) = self.media_limits {
+                    limits.charge_video(&clip, sampling, &mut decoded)?;
                 }
-                Ok(computed.into_iter().unzip())
-            };
+                computed
+                    .push(self.preprocess_video_item(support, clip, mm_hash, model_dtype).await?);
+            }
+            Ok(computed.into_iter().unzip())
+        };
         self.prepare_media(Modality::Video, &support.placeholder, plan, compute).await
     }
 
@@ -359,7 +357,7 @@ mod tests {
         let clip = VideoClip::new(
             vec![image::DynamicImage::new_rgb8(192, 128); 8],
             Default::default(),
-            VideoSource::InlineBytes,
+            llm_multimodal::VideoSource::InlineBytes,
             String::new(),
         );
         let mut limits = MediaLimits {

@@ -17,10 +17,11 @@ use llm_multimodal::media::HttpBodyEvent;
 use llm_multimodal::{
     AudioSource, FetchSourceKind, FrameSampling, ImageDetail, ImageFetchConfig, ImageSource,
     MediaConnector, MediaConnectorError, MediaContentPart, MediaSource, Modality, MultiModalError,
-    RawMedia, TransparencyPolicy, VideoFetchConfig, VideoSource,
+    RawMedia, TransparencyPolicy, VideoFetchConfig,
 };
 
 use super::MediaLimits;
+use super::video::source;
 use crate::error::{Result, bail_mm_uuid_reference};
 
 // The MiniMax-M3 media extension bounds `llm-multimodal` enforces.
@@ -77,7 +78,7 @@ impl<S, Cfg> RawMediaInput<S, Cfg> {
 #[derive(Default)]
 pub(super) struct TrackedRawMedia {
     pub(super) images: Vec<(RawMediaInput<ImageSource, ImageFetchConfig>, String)>,
-    pub(super) videos: Vec<(RawMediaInput<VideoSource, VideoFetchConfig>, String)>,
+    pub(super) videos: Vec<(source::VideoInput, String)>,
     pub(super) audios: Vec<(RawMediaInput<AudioSource>, String)>,
 }
 
@@ -151,7 +152,7 @@ impl AsyncMultiModalTracker {
                     s,
                     budget.as_ref(),
                     MediaLimits::video_fetch_timeout,
-                    MediaConnector::fetch_video_bytes
+                    source::fetch
                 ),
                 |b, c| {
                     llm_multimodal::hasher::hash_video_with_sampling(
@@ -394,6 +395,20 @@ impl MediaBudget {
     }
 }
 
+fn encoded_len(s: &str) -> usize {
+    s.trim().trim_end_matches('=').len() * 3 / 4
+}
+
+fn data_url_len(url: &str) -> std::result::Result<usize, MediaConnectorError> {
+    let payload = llm_multimodal::data_url::data_url_payload(url)?;
+    Ok(if source::is_sequence(url) {
+        // Charge all supplied frames, including those beyond the loader's prefix.
+        payload.split(',').map(encoded_len).sum()
+    } else {
+        encoded_len(payload)
+    })
+}
+
 async fn fetch_media<S>(
     connector: &MediaConnector,
     source: MediaSource,
@@ -407,7 +422,6 @@ async fn fetch_media<S>(
     let Some(budget) = budget else {
         return fetch(connector, source).await;
     };
-    let encoded_len = |s: &str| s.trim().trim_end_matches('=').len() * 3 / 4;
     let bytes = match &source {
         MediaSource::Url(url) => {
             // Match the asynchronous Python deadline, including backoff.
@@ -422,9 +436,7 @@ async fn fetch_media<S>(
                 },
             )?;
         }
-        MediaSource::DataUrl(data) => {
-            encoded_len(llm_multimodal::data_url::data_url_payload(data)?)
-        }
+        MediaSource::DataUrl(data) => data_url_len(data)?,
         MediaSource::Base64 { data, .. } => encoded_len(data),
         MediaSource::InlineBytes(bytes) => bytes.len(),
         MediaSource::File(path) => {
@@ -556,6 +568,14 @@ fn local_file_path(url: &str) -> Result<Option<PathBuf>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn video_jpeg_counts_each_padded_frame_without_separators() {
+        assert_eq!(
+            data_url_len("data:video/JPEG;base64,YQ==,YWI=,YWJj").unwrap(),
+            6
+        );
+    }
 
     #[test]
     fn image_budget_charges_failed_attempts_without_charging_headers() {

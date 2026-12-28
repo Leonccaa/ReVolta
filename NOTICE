@@ -236,10 +236,14 @@ Included components
     https://github.com/mistral/Mistral5-NemoChonk-Preview at
     16916ca8d880553d3fa46e40715654c1b6d2f2c3 (Apache-2.0, see LICENSE).
     csrc/mistral5_sm70/ provides bindings to separately built 1CatRT
-    GDP and MXFP4 MoE kernels, Copyright (c) 2025-2026 1CatAI and
-    contributors. Source: https://github.com/1CatAI/1CatRT at
-    2c1fdd7dd5edd9cb9912ad006eb70be787c5a74b (Apache-2.0, see LICENSE
-    and LICENSES/1catrt-notices.txt). The checkpoint is separate.
+    attention, GDP and MXFP4 MoE kernels, Copyright (c) 2025-2026 1CatAI
+    and contributors. Source: https://github.com/1CatAI/1CatRT at
+    008994d2ff25cc0134afeb4c6f8beeb722221082.
+    License: MITNC-1.0 (LicenseRef-MITNC-1.0), LICENSES/1catrt-mitnc.txt.
+    It is not Apache-2.0: Section 2 (NO CLAUDE EXCLUSION) also applies to
+    the built _mistral5_sm70 module and must stay with every copy of it.
+    Portions under Apache-2.0 and MIT are listed in
+    LICENSES/1catrt-notices.txt. The checkpoint is separate.
 
 Retained but not built for the SM70 (7.0) release
 -------------------------------------------------

@@ -1,12 +1,14 @@
 # SPDX-License-Identifier: Apache-2.0
 # Standalone optional extension for the SM70 Nano runner.
 # 1CatRT (formerly 1Cat-vLLM V2), Copyright (c) 2025-2026 1CatAI and
-# contributors. Build against the unmodified Apache-2.0 sources and retain
-# LICENSE and NOTICE from https://github.com/1CatAI/1CatRT at this revision.
+# contributors. The kernels are MITNC-1.0 (LicenseRef-MITNC-1.0), with the
+# Apache-2.0 and MIT portions listed in their NOTICE. Build the unmodified
+# sources and ship LICENSES/1catrt-mitnc.txt and LICENSES/1catrt-notices.txt
+# with the binary.
 cmake_minimum_required(VERSION 3.24)
 project(mistral5_sm70 LANGUAGES CXX CUDA)
 set(ONECAT_SOURCE "" CACHE PATH "Path to a clean 1CatRT checkout")
-set(onecat_revision "2c1fdd7dd5edd9cb9912ad006eb70be787c5a74b")
+set(onecat_revision "008994d2ff25cc0134afeb4c6f8beeb722221082")
 if(NOT EXISTS "${ONECAT_SOURCE}/.git")
   message(FATAL_ERROR "Set ONECAT_SOURCE to a 1CatRT checkout at ${onecat_revision}")
 endif()
@@ -18,15 +20,19 @@ if(NOT rev STREQUAL onecat_revision)
   message(FATAL_ERROR "Expected 1CatRT ${onecat_revision}, got ${rev}")
 endif()
 execute_process(
-  COMMAND "${GIT_EXECUTABLE}" -C "${ONECAT_SOURCE}" diff --quiet HEAD -- csrc/sm70
+  COMMAND "${GIT_EXECUTABLE}" -C "${ONECAT_SOURCE}" diff --quiet HEAD -- csrc/sm70 csrc/core
   COMMAND_ERROR_IS_FATAL ANY)
 find_package(Python REQUIRED COMPONENTS Interpreter Development.Module)
 execute_process(COMMAND "${Python_EXECUTABLE}" -c
   "import pathlib,torch; print(pathlib.Path(torch.__file__).parent)"
   OUTPUT_VARIABLE torch OUTPUT_STRIP_TRAILING_WHITESPACE COMMAND_ERROR_IS_FATAL ANY)
 set(root "${ONECAT_SOURCE}/csrc/sm70")
+set(core "${ONECAT_SOURCE}/csrc/core")
 Python_add_library(_mistral5_sm70 MODULE bridge.cpp
-  ${root}/runtime/error.cpp
+  ${core}/runtime/error.cpp
+  ${core}/kernels/attention/mla_indexer_topk.cu
+  ${root}/kernels/attention/mla_indexer_v4.cu
+  ${root}/kernels/attention/dcp_token_sparse_mqa.cu
   ${root}/kernels/ssm/gdp_step.cu
   ${root}/kernels/moe/moe_mxfp4_decode.cu
   ${root}/kernels/moe/moe_mxfp4_latent.cu
@@ -37,7 +43,7 @@ set_target_properties(_mistral5_sm70 PROPERTIES CUDA_ARCHITECTURES 70-real
 target_compile_options(_mistral5_sm70 PRIVATE
   $<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=-fvisibility=hidden,-ffunction-sections>)
 target_link_options(_mistral5_sm70 PRIVATE -Wl,--gc-sections)
-target_include_directories(_mistral5_sm70 PRIVATE ${root} ${root}/include
+target_include_directories(_mistral5_sm70 PRIVATE ${root} ${core} ${core}/include
   ${torch}/include ${torch}/include/torch/csrc/api/include
   ${CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES})
 target_link_directories(_mistral5_sm70 PRIVATE ${torch}/lib)

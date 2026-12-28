@@ -88,6 +88,31 @@ def prepare(model):
     )
 
 
+def prefill_attention(layer, x, q, history, positions, dense):
+    """Attend one request's rows; the first ``dense`` see at most topk tokens.
+
+    ``history`` holds packed INT8 rows from position 0, in whole KV blocks.
+    """
+    ops = native()
+    k, v, index, maxima = history.split([256, 256, 128, 8], -1)
+    k, v = k.contiguous(), v.contiguous()
+    ks, vs, scale, _ = (maxima.view(torch.float16).float() / 127).T.contiguous()
+    pos = positions.int()
+    out = []
+    if dense:
+        out.append(ops.attend(q[:dense], k, v, ks, vs, pos[:dense], None))
+    if dense < x.shape[0]:
+        x, q, pos = x[dense:], q[dense:], pos[dense:]
+        idx = layer.indexer
+        query = idx.wq_b(idx.q_input_norm(x)).view(-1, 4, 128)
+        # The common factor keeps FP16 scores in range without reordering them.
+        weights = idx.weights_proj(x).float() * 512**-0.5
+        scales = scale[:, None].repeat(1, 2)
+        ids = ops.select_tokens(query, index.contiguous(), scales, weights, pos)
+        out.append(ops.attend(q, k, v, ks, vs, pos, ids))
+    return torch.cat(out)
+
+
 def latent_moe(layer, x, logits, bias):
     a, b = layer.w1, layer.w2
     if x.shape[0] <= 64:

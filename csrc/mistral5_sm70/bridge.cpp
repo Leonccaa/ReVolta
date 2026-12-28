@@ -6,6 +6,8 @@
 #include <c10/cuda/CUDAStream.h>
 #include <torch/csrc/utils/pybind.h>
 
+#include <algorithm>
+
 #include "onecat/ops.h"
 #include "runtime/internal.hpp"
 
@@ -21,6 +23,11 @@ void* unwrap_cublas_ws(OnecatSession s, size_t* bytes) {
   *bytes = s->scratch.nbytes();
   return s->scratch.data_ptr();
 }
+// Optional top-k arena for short decode batches. Prefill does not need it.
+void unwrap_mla_topk_mcta_scratch(OnecatStream, uint32_t** hist,
+                                  uint32_t** meta) {
+  *hist = *meta = nullptr;
+}
 }  // namespace onecat::detail
 
 namespace {
@@ -28,7 +35,7 @@ using at::Tensor;
 
 OnecatStreamImpl current_stream() {
   const auto s = c10::cuda::getCurrentCUDAStream();
-  return {s.stream(), s.device_index(), false};
+  return {s.stream(), s.device_index()};
 }
 
 void check(OnecatStatus status) {
@@ -179,10 +186,123 @@ Tensor gdp(const Tensor& x, const Tensor& filters, const Tensor& a,
   check(onecat_gdp_forward(&session, &d, &stream));
   return out;
 }
+// The caller gathers one request's history into contiguous rows. The kernels
+// address it as 16-row pages through an identity table.
+constexpr int kPage = 16, kTopk = 2048;
+
+Tensor identity_pages(const Tensor& x, int length) {
+  TORCH_CHECK(length % kPage == 0, "Unaligned Nano history");
+  return at::arange(length / kPage, x.options().dtype(at::kInt));
+}
+
+// Token indices [m, 2048] with the highest index scores, in no score order.
+Tensor select_tokens(const Tensor& q, const Tensor& keys, const Tensor& scales,
+                     const Tensor& weights, const Tensor& positions) {
+  const c10::cuda::CUDAGuard guard(q.device());
+  auto stream = current_stream();
+  const int m = q.size(0), length = keys.size(0);
+  require(q, q, at::kHalf, {m, 4, 128});
+  require(q, keys, at::kChar, {length, 128});
+  require(q, scales, at::kFloat, {length, 2});
+  require(q, weights, at::kFloat, {m, 4});
+  require(q, positions, at::kInt, {m});
+  const auto table = identity_pages(q, length);
+  const int pages = table.numel(), stride = (length + 31) / 32 * 32;
+  // Bound the FP16 score matrix to 64 MiB.
+  const int chunk = std::min((32 << 20) / stride, m);
+  const auto ints = table.options();
+  auto rows = at::zeros({m}, ints);
+  auto owned = at::empty({pages}, ints), count = at::empty({1}, ints);
+  auto scores = at::empty({chunk, stride}, q.options());
+  auto ids = at::empty({m, kTopk}, ints);
+  for (int i = 0; i < m; i += chunk) {
+    OnecatMlaIndexInt8Desc d{};
+    d.q_idx_fp16 = q[i].data_ptr();
+    d.k_idx_cache_i8 = keys.data_ptr();
+    d.k_idx_scales_fp32 = scales.data_ptr<float>();
+    d.q_weights_fp32 = weights[i].data_ptr<float>();
+    d.block_table = table.data_ptr<int>();
+    d.token_to_seq = rows.data_ptr<int>();
+    d.positions = positions.data_ptr<int>() + i;
+    d.out_scores_fp16 = scores.data_ptr();
+    d.out_owned_lb = owned.data_ptr<int>();
+    d.out_owned_counts = count.data_ptr<int>();
+    d.num_seqs = d.ratio = d.dcp_size = 1;
+    d.num_rows = std::min(chunk, m - i);
+    d.idx_heads = 4;
+    d.page_size_comp = kPage;
+    d.max_blocks_per_seq = d.max_owned_blocks = pages;
+    d.max_comp_len = length;
+    d.score_stride = stride;
+    check(onecat_attn_mla_index_score_int8_dcp(nullptr, &d, &stream));
+    OnecatMlaTopkLocalDesc t{};
+    t.scores_fp16 = scores.data_ptr();
+    t.token_to_seq = d.token_to_seq;
+    t.positions = d.positions;
+    t.owned_lb = d.out_owned_lb;
+    t.owned_counts = d.out_owned_counts;
+    t.out_topk_i32 = ids.data_ptr<int>() + static_cast<int64_t>(i) * kTopk;
+    t.num_rows = d.num_rows;
+    t.score_stride = stride;
+    t.max_owned_blocks = pages;
+    t.page_size_comp = kPage;
+    t.ratio = t.elem_group_size = 1;
+    t.topk = kTopk;
+    check(onecat_attn_mla_index_topk_local(&t, &stream));
+  }
+  return ids;
+}
+
+// Causal attention over the selected tokens, or over the first 2048 tokens
+// when ids is not given.
+Tensor attend(const Tensor& q, const Tensor& k, const Tensor& v,
+              const Tensor& ks, const Tensor& vs, const Tensor& positions,
+              const std::optional<Tensor>& ids) {
+  const c10::cuda::CUDAGuard guard(q.device());
+  auto stream = current_stream();
+  const int m = q.size(0), length = k.size(0);
+  require(q, q, at::kHalf, {m, 4, 256});
+  for (const auto& t : {k, v}) require(q, t, at::kChar, {length, 256});
+  for (const auto& t : {ks, vs}) require(q, t, at::kFloat, {length});
+  require(q, positions, at::kInt, {m});
+  if (ids) require(q, *ids, at::kInt, {m, kTopk});
+  const auto table = identity_pages(q, length);
+  auto lengths = at::full({1}, length, table.options());
+  // Up to 64 rows are split over idle SMs, with FP32 partial results here.
+  auto scratch = at::empty({2 << 20}, k.options());
+  auto out = at::empty_like(q);
+  OnecatDcpTokenSparseMqaDesc d{};
+  d.q = q.data_ptr();
+  d.k_cache = k.data_ptr();
+  d.v_cache = v.data_ptr();
+  d.k_scales = ks.data_ptr<float>();
+  d.v_scales = vs.data_ptr<float>();
+  d.block_table = table.data_ptr<int>();
+  d.topk_tokens = ids ? ids->data_ptr<int>() : nullptr;
+  d.seq_lens = lengths.data_ptr<int>();
+  d.query_positions = positions.data_ptr<int>();
+  d.out_local = out.data_ptr();
+  d.workspace = scratch.data_ptr();
+  d.workspace_bytes = scratch.nbytes();
+  d.num_seqs = d.num_kv_heads = d.dcp_size = 1;
+  d.num_tokens = d.max_q_len = m;
+  d.top_k = kTopk;
+  d.topk_stride = -1;
+  d.max_blocks_per_seq = table.numel();
+  d.num_q_heads = 4;
+  d.head_dim = 256;
+  d.block_size = kPage;
+  d.softmax_scale = 1.0f / 16;
+  d.kv_codec = ONECAT_KV_INT8_PER_TOKEN_HEAD;
+  check(onecat_attn_dcp_token_sparse_mqa(&d, &stream));
+  return out;
+}
 }  // namespace
 
 PYBIND11_MODULE(_mistral5_sm70, m) {
   m.def("pack", &pack);
   m.def("moe", &moe);
   m.def("gdp", &gdp);
+  m.def("select_tokens", &select_tokens);
+  m.def("attend", &attend);
 }

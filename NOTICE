@@ -236,8 +236,10 @@ Included components
     https://github.com/mistral/Mistral5-NemoChonk-Preview at
     16916ca8d880553d3fa46e40715654c1b6d2f2c3 (Apache-2.0, see LICENSE).
     csrc/mistral5_sm70/ provides bindings to separately built 1CatRT
-    attention, GDP and MXFP4 MoE kernels and to its vision attention,
-    Copyright (c) 2025-2026 1CatAI and contributors.
+    attention, GDP and MXFP4 MoE kernels, to its vision attention and to its
+    prefill attention at head size 128, whose copy is changed by
+    prefill_d128_pages.patch (MITNC-1.0 as well), Copyright (c) 2025-2026
+    1CatAI and contributors.
     Source: https://github.com/1CatAI/1CatRT at
     008994d2ff25cc0134afeb4c6f8beeb722221082.
     License: MITNC-1.0 (LicenseRef-MITNC-1.0), LICENSES/1catrt-mitnc.txt.

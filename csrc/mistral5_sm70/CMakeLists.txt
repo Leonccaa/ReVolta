@@ -1,11 +1,12 @@
 # SPDX-License-Identifier: Apache-2.0
 # Standalone optional extensions: _mistral5_sm70 for the SM70 Nano runner and
-# _onecat_sm70 for vision attention.
+# _onecat_sm70 for vision attention and prefill at head size 128.
 # 1CatRT (formerly 1Cat-vLLM V2), Copyright (c) 2025-2026 1CatAI and
 # contributors. The kernels are MITNC-1.0 (LicenseRef-MITNC-1.0), with the
 # Apache-2.0 and MIT portions listed in their NOTICE. Build the unmodified
-# sources and ship LICENSES/1catrt-mitnc.txt and LICENSES/1catrt-notices.txt
-# with the binaries.
+# sources, with prefill_d128_pages.patch applied to a copy of its kernel, and
+# ship LICENSES/1catrt-mitnc.txt and LICENSES/1catrt-notices.txt with the
+# binaries.
 cmake_minimum_required(VERSION 3.24)
 project(mistral5_sm70 LANGUAGES CXX CUDA)
 set(ONECAT_SOURCE "" CACHE PATH "Path to a clean 1CatRT checkout")
@@ -38,8 +39,18 @@ Python_add_library(_mistral5_sm70 MODULE bridge.cpp
   ${root}/kernels/moe/moe_mxfp4_decode.cu
   ${root}/kernels/moe/moe_mxfp4_latent.cu
   ${root}/kernels/moe/moe_fused_dispatch.cu)
+
+# K and V pages alternate in the KV cache: build a copy that takes the stride.
+set(copy "${CMAKE_BINARY_DIR}/patched")
+file(REMOVE_RECURSE "${copy}")
+file(COPY "${root}/kernels" DESTINATION "${copy}/csrc/sm70")
+execute_process(
+  COMMAND "${CMAKE_COMMAND}" -E env "GIT_CEILING_DIRECTORIES=${CMAKE_BINARY_DIR}"
+    "${GIT_EXECUTABLE}" apply "${CMAKE_CURRENT_SOURCE_DIR}/prefill_d128_pages.patch"
+  WORKING_DIRECTORY "${copy}" COMMAND_ERROR_IS_FATAL ANY)
 Python_add_library(_onecat_sm70 MODULE onecat_sm70.cpp
   ${core}/runtime/error.cpp
+  ${copy}/csrc/sm70/kernels/attention/paged_attn_prefill_d128.cu
   ${root}/kernels/vision/varlen_flash_attn.cu)
 
 foreach(target _mistral5_sm70 _onecat_sm70)

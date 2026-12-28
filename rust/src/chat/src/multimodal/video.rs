@@ -85,6 +85,7 @@ impl MultimodalModelInfo {
             &support.placeholder,
             sources,
             mm_cache,
+            |_| Ok(()),
             compute,
         )
         .await

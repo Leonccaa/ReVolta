@@ -42,6 +42,7 @@ impl MultimodalModelInfo {
             &support.placeholder,
             sources,
             mm_cache,
+            |_| Ok(()),
             async |misses| {
                 let (inputs, hashes): (Vec<_>, Vec<_>) = misses.into_iter().unzip();
                 let clips = futures::future::try_join_all(inputs.into_iter().zip(&hashes).map(

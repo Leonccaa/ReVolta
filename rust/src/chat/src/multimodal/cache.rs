@@ -45,12 +45,14 @@ impl MultimodalModelInfo {
         placeholder: &ResolvedPlaceholder,
         sources: Vec<(Source, String)>,
         mm_cache: Option<&MmCachePins>,
+        check: impl FnOnce(&[(Source, String)]) -> Result<()>,
         mut compute: impl FnMut(Vec<(Source, String)>) -> Fut,
     ) -> Result<PreparedMedia>
     where
         Fut: Future<Output = Result<(Vec<PromptReplacement>, Vec<PreparedItem>)>>,
     {
         let Some(cache) = self.mm_cache_for(modality, mm_cache) else {
+            check(&sources)?;
             let (replacements, items) = compute(sources).await?;
             return Ok(PreparedMedia::from_preprocessed(
                 modality,
@@ -88,6 +90,8 @@ impl MultimodalModelInfo {
             positions.push((index, Vec::new()));
         }
 
+        // Reject an over-budget batch before it can warm the cache on a retry.
+        check(&pending)?;
         // Store each bounded image before building the next tensor. Keep
         // batch preprocessing for models with cross-item dependencies.
         let mut pending = pending.into_iter();
@@ -276,6 +280,7 @@ pub(super) mod tests {
                 placeholder,
                 sources,
                 Some(&pins),
+                |_| Ok(()),
                 async |misses| {
                     assert_eq!(
                         misses.iter().map(|(i, _)| *i).collect::<Vec<_>>(),
@@ -325,6 +330,7 @@ pub(super) mod tests {
                 &info.image.as_ref().unwrap().placeholder,
                 vec![((), "content:a".to_string())],
                 Some(&cache.pins()),
+                |_| Ok(()),
                 async |_| Err(crate::Error::Multimodal("undecodable image".to_string())),
             )
             .await;
@@ -494,11 +500,13 @@ pub(super) mod tests {
         };
         let tokens = [1, QWEN3_IMAGE_PAD_ID, 2, QWEN3_IMAGE_PAD_ID, 3];
         info.image_limits = Some(limits);
-        let error = prepare_with(&info, vec![part(), part()], &tokens, Some(&cache))
-            .await
-            .unwrap_err();
-        assert!(error.to_string().contains("VLLM_MAX_MEDIA_REQUEST_DECODE_BYTES"));
-        cache.clear();
+        for _ in 0..2 {
+            let error = prepare_with(&info, vec![part(), part()], &tokens, Some(&cache))
+                .await
+                .unwrap_err();
+            assert!(error.to_string().contains("VLLM_MAX_MEDIA_REQUEST_DECODE_BYTES"));
+            assert_eq!(cache.cached_len(), 0);
+        }
         limits.decoded_bytes *= 2;
         info.image_limits = Some(limits);
         let items = prepare_with(&info, vec![part(), part()], &tokens, Some(&cache)).await.unwrap();

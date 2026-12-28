@@ -67,57 +67,60 @@ impl MultimodalModelInfo {
             .as_ref()
             .ok_or_else(|| self.unsupported_modality(MmModality::Image))?;
 
-        let mut used = 0;
         self.prepare_media(
             Modality::Image,
             &support.placeholder,
             sources,
             mm_cache,
             |misses| {
-                let check: Result<()> = misses.iter().try_for_each(|(input, _)| {
-                    if let Some(limits) = self.image_limits {
-                        let RawMediaInput::Fetched(raw, _) = input else {
-                            // Only an explicit reset can invalidate a pinned UUID.
-                            bail_mm_uuid_reference!(
-                                "Image cache reset during request. Retry with image data."
-                            );
-                        };
-                        limits.charge_raster(&raw.bytes, &mut used)?;
-                    }
-                    Ok(())
-                });
-                async move {
-                    check?;
-                    let batch_size = if self.image_limits.is_some() || support.spec.separate_items {
-                        1
-                    } else {
-                        misses.len()
+                let Some(limits) = self.image_limits else {
+                    return Ok(());
+                };
+                let mut used = 0;
+                for (input, _) in misses {
+                    let RawMediaInput::Fetched(raw, _) = input else {
+                        // Only an explicit reset can invalidate a pinned UUID.
+                        bail_mm_uuid_reference!(
+                            "Image cache reset during request. Retry with image data."
+                        );
                     };
-                    let (mut replacements, mut items) = (Vec::new(), Vec::new());
-                    let mut pending = misses.into_iter();
-                    while pending.len() > 0 {
-                        let (inputs, hashes): (Vec<_>, Vec<_>) =
-                            pending.by_ref().take(batch_size).unzip();
-                        let frames = futures::future::try_join_all(
-                            inputs
-                                .into_iter()
-                                .zip(&hashes)
-                                .map(|(input, key)| self.decode_image_input(input, key)),
-                        )
-                        .await?;
-                        let preprocessed =
-                            self.preprocess_images(support, &frames, preprocessing_context).await?;
-                        let (batch_replacements, batch_items) = support.spec.build_batch(
-                            &self.context,
-                            preprocessed,
-                            hashes,
-                            model_dtype,
-                        )?;
-                        replacements.extend(batch_replacements);
-                        items.extend(batch_items);
-                    }
-                    Ok((replacements, items))
+                    limits.charge_raster(&raw.bytes, &mut used)?;
                 }
+                Ok(())
+            },
+            async |misses| {
+                // A bounded image service releases decoded rasters and processor
+                // scratch space between items. Keep the upstream batch path for
+                // other models, including processors with cross-image padding.
+                let batch_size = if self.image_limits.is_some() || support.spec.separate_items {
+                    1
+                } else {
+                    misses.len()
+                };
+                let (mut replacements, mut items) = (Vec::new(), Vec::new());
+                let mut pending = misses.into_iter();
+                while pending.len() > 0 {
+                    let (inputs, hashes): (Vec<_>, Vec<_>) =
+                        pending.by_ref().take(batch_size).unzip();
+                    let frames = futures::future::try_join_all(
+                        inputs
+                            .into_iter()
+                            .zip(&hashes)
+                            .map(|(input, key)| self.decode_image_input(input, key)),
+                    )
+                    .await?;
+                    let preprocessed =
+                        self.preprocess_images(support, &frames, preprocessing_context).await?;
+                    let (batch_replacements, batch_items) = support.spec.build_batch(
+                        &self.context,
+                        preprocessed,
+                        hashes,
+                        model_dtype,
+                    )?;
+                    replacements.extend(batch_replacements);
+                    items.extend(batch_items);
+                }
+                Ok((replacements, items))
             },
         )
         .await

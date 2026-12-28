@@ -64,7 +64,7 @@ type(platforms.current_platform).supported_dtypes = property(
     lambda self: [torch.bfloat16, torch.float16] if bf16 == '1' else [torch.float16])
 spawn = asyncio.create_subprocess_exec
 async def start(*cmd, **kwargs):
-    role = 'proxy' if 'epd-proxy' in cmd else (
+    role = 'proxy' if 'serve' not in cmd else (
         'encoder' if '--mm-encoder-only' in cmd else 'engine')
     host = cmd[len(cmd) - 1 - cmd[::-1].index('--host') + 1]
     port = cmd[len(cmd) - 1 - cmd[::-1].index('--port') + 1]
@@ -77,7 +77,7 @@ async def start(*cmd, **kwargs):
 asyncio.create_subprocess_exec = start
 args = argparse.Namespace(model='test', host='0.0.0.0', port=int(proxy_port),
     encoder_port=int(encoder_port), engine_port=int(engine_port),
-    encoder_device='cpu', dtype='auto',
+    encoder_device='cpu', dtype='auto', router_metrics_port=29000,
     encoder_args='--host 0.0.0.0 --port 1 --dtype float',
     engine_args='--host 0.0.0.0 --port 1 --dtype float --served-model-name test '
         '--mm-processor-kwargs.max_pixels=1024 --trust-remote-code')
@@ -120,6 +120,9 @@ async def test_real_processes_stop_together(tmp_path, cause):
         ports = free_ports()
     except PermissionError:
         pytest.skip("sandbox does not permit loopback bind")
+    rust = cause != "SIGINT"
+    if rust:
+        (tmp_path / "vllm-router").symlink_to(sys.executable)
     parent = await asyncio.create_subprocess_exec(
         sys.executable,
         "-u",
@@ -129,7 +132,11 @@ async def test_real_processes_stop_together(tmp_path, cause):
         str(tmp_path),
         *(str(port) for port in ports),
         "1" if cause == "SIGINT" else "0",
-        env={**os.environ, "VLLM_USE_RUST_FRONTEND": "1"},
+        env={
+            **os.environ,
+            "VLLM_USE_RUST_FRONTEND": str(int(rust)),
+            "PATH": str(tmp_path) + os.pathsep + os.environ["PATH"],
+        },
         stdout=asyncio.subprocess.DEVNULL,
         stderr=asyncio.subprocess.DEVNULL,
         start_new_session=True,
@@ -173,8 +180,20 @@ async def test_real_processes_stop_together(tmp_path, cause):
         assert "--trust-remote-code" in encoder_argv
         assert "--mm-encoder-only" in encoder_argv
         assert children["encoder"]["device"] == "cpu"
-        assert children["encoder"]["frontend"] == "0"
-        assert children["engine"]["frontend"] == "1"
+        assert (
+            children["encoder"]["frontend"]
+            == children["engine"]["frontend"]
+            == str(int(rust))
+        )
+        proxy = children["proxy"]["argv"]
+        if rust:
+            assert proxy[0] == str(tmp_path / "vllm-router")
+            assert json.loads(_option(proxy, "--epd-config")) == {
+                "encoder_urls": [f"http://127.0.0.1:{ports[0]}"]
+            }
+            assert _option(proxy, "--worker-urls") == f"http://127.0.0.1:{ports[1]}"
+        else:
+            assert "epd-proxy" in proxy
         if cause in roles:
             os.kill(children[cause]["pid"], signal.SIGKILL)
         else:

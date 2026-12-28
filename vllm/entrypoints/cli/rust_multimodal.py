@@ -23,11 +23,18 @@ def rust_media_options(
     if args.allowed_local_media_path:
         raise ValueError("Use Python for --allowed-local-media-path")
     ec = args.ec_transfer_config
-    if ec is not None and not (
-        ec.ec_role == "ec_consumer"
-        and ec.ec_connector in ("ECExampleConnector", "ECCPUConnector")
-    ):
-        raise ValueError("Use Python for this external encoder configuration")
+    if ec is not None:
+        if args.mm_encoder_only:
+            supported = (
+                ec.ec_role == "ec_producer" and ec.ec_connector == "ECExampleConnector"
+            )
+        else:
+            supported = ec.ec_role == "ec_consumer" and ec.ec_connector in (
+                "ECExampleConnector",
+                "ECCPUConnector",
+            )
+        if not supported:
+            raise ValueError("Use Python for this external encoder configuration")
     if mm.enable_mm_embeds:
         raise ValueError("Use Python for embedding tensor inputs")
     if args.mm_max_new_images is not None or args.trust_request_mm_kwargs:
@@ -36,7 +43,7 @@ def rust_media_options(
         )
     # The real engine resolves these defaults later in VllmConfig. Resolve on
     # the probe model too so omitted limits never turn into upstream defaults.
-    _apply_default_mm_limits(model)
+    _apply_default_mm_limits(model, cpu_encoder_only=args.mm_encoder_only)
     videos = mm.get_limit_per_prompt("video")
     images = mm.get_limit_per_prompt("image")
     if envs.VLLM_MAX_MEDIA_REQUEST_ITEMS:

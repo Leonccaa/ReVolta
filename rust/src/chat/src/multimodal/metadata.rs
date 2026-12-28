@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-//! Placeholder metadata from an external encoder. The proxy supplies the
-//! encoder's key verbatim. These items never enter the raw-media cache.
+//! Placeholder metadata from an external encoder. A router can carry
+//! the original UUID and the encoder key separately. These items never enter the raw-media cache.
 
 use llm_multimodal::Modality;
 use serde_json::Value;
@@ -14,23 +14,26 @@ use vllm_engine_core_client::protocol::tensor::WireTensor;
 use super::{MmFeatures, MmModality, MultimodalModelInfo, PreparedMedia, models};
 use crate::error::{Result, bail_invalid_preprocessed_multimodal, invalid_preprocessed_multimodal};
 
-pub(super) fn missing_report(request: &crate::ChatRequest) -> bool {
-    // The proxy keys reports by the caller's UUID, which can itself
-    // be "ec_items". Inspect the reports, not the transfer list.
+fn transfer_params(request: &crate::ChatRequest) -> Option<&serde_json::Map<String, Value>> {
     request
         .sampling_params
         .vllm_xargs
-        .as_ref()
-        .and_then(|args| args.get("ec_transfer_params"))
-        .and_then(Value::as_object)
-        .is_some_and(|params| {
-            params.values().any(|entry| {
-                entry
-                    .get("metadata")
-                    .and_then(Value::as_object)
-                    .is_some_and(|fields| fields.is_empty())
-            })
+        .as_ref()?
+        .get("ec_transfer_params")?
+        .as_object()
+}
+
+pub(super) fn missing_report(request: &crate::ChatRequest) -> bool {
+    // The proxy keys reports by the caller's UUID, which can itself
+    // be "ec_items". Inspect the reports, not the transfer list.
+    transfer_params(request).is_some_and(|params| {
+        params.values().any(|entry| {
+            entry
+                .get("metadata")
+                .and_then(Value::as_object)
+                .is_some_and(|fields| fields.is_empty())
         })
+    })
 }
 
 pub(super) struct Reference<'a> {
@@ -54,6 +57,44 @@ impl<'a> Reference<'a> {
             key,
         })
     }
+}
+
+// The HTTP router keeps the user UUID in the content and orders ec_items
+// by content position. Never substitute an uncorrelated encoder key.
+pub(super) fn bind_encoder_keys<'a>(
+    request: &'a crate::ChatRequest,
+    references: &mut [Reference<'a>],
+) -> Result<()> {
+    let Some(params) = transfer_params(request) else {
+        return Ok(());
+    };
+    // Legacy references carry the complete key directly.
+    let Some(items) = params.get("ec_items").and_then(Value::as_array) else {
+        return Ok(());
+    };
+    if items.len() != references.len() {
+        bail_invalid_preprocessed_multimodal!("encoder transfer count does not match media");
+    }
+    for (reference, item) in references.iter_mut().zip(items) {
+        let Some(key) = item.get("mm_hash").and_then(Value::as_str) else {
+            bail_invalid_preprocessed_multimodal!("missing encoder transfer key");
+        };
+        let (modality, prefix) = match reference.modality {
+            MmModality::Image => ("image", "uuid:"),
+            MmModality::Video => ("video", "video-uuid:"),
+            _ => bail_invalid_preprocessed_multimodal!("unsupported encoder modality"),
+        };
+        if key != reference.key && key.strip_prefix(prefix) != Some(reference.key) {
+            bail_invalid_preprocessed_multimodal!("encoder transfer key does not match media");
+        }
+        if params.get(key).and_then(|entry| entry.get("modality")).and_then(Value::as_str)
+            != Some(modality)
+        {
+            bail_invalid_preprocessed_multimodal!("missing or mismatched encoder report");
+        }
+        reference.key = key;
+    }
+    Ok(())
 }
 
 pub(super) fn batched(value: WireTensor) -> MmFieldElem {
@@ -185,6 +226,43 @@ mod tests {
                 ("https://example.com/album/1.png", 300)
             ]
         );
+    }
+
+    #[test]
+    fn router_binds_the_encoder_keys_in_content_order() {
+        let check = |items: Value| {
+            let mut request = ChatRequest::for_test();
+            request.sampling_params.vllm_xargs = Some(HashMap::from([(
+                "ec_transfer_params".into(),
+                json!({
+                    "ec_items": items,
+                    "uuid:both":{"modality":"image"},
+                    "video-uuid:both":{"modality":"video"},
+                    "uuid:other":{"modality":"video"}
+                }),
+            )]));
+            let payload = Value::Null;
+            let mut refs = [
+                Reference::new(MmModality::Image, &payload, Some("both")).unwrap(),
+                Reference::new(MmModality::Video, &payload, Some("both")).unwrap(),
+            ];
+            bind_encoder_keys(&request, &mut refs)?;
+            Ok::<_, crate::error::Error>(refs.map(|reference| reference.key.to_owned()))
+        };
+        let image = json!({"mm_hash":"uuid:both"});
+        let video = json!({"mm_hash":"video-uuid:both"});
+        assert_eq!(
+            check(json!([image, video])).unwrap(),
+            ["uuid:both", "video-uuid:both"]
+        );
+        for items in [
+            json!([video, image]),
+            json!([image]),
+            json!([image, {}]),
+            json!([image,{"mm_hash":"uuid:other"}]),
+        ] {
+            assert!(check(items).unwrap_err().kind().is_invalid_request());
+        }
     }
 
     #[tokio::test]

@@ -40,6 +40,7 @@ from vllm.v1.attention.backends.triton_attn import (
     TritonAttentionMetadata,
     TritonAttentionMetadataBuilder,
 )
+from vllm.v1.attention.ops.native_d128 import prefill_d128
 from vllm.v1.attention.ops.sm70_e4m3_grouped import (
     MAX_GROUPS_PER_CALL,
     grouped_e4m3_fp32_allowed,
@@ -8870,6 +8871,20 @@ class FlashAttnV100Impl(TritonAttentionImpl):
                     )
                     out_view[start:end].copy_(out_seq.squeeze(0))
                     continue
+                if causal and head_dim == 128:
+                    native = prefill_d128(
+                        query[start:end],
+                        key_cache,
+                        value_cache,
+                        attn_metadata,
+                        i,
+                        window=window_size,
+                        scale=self.scale,
+                    )
+                    if native is not None:
+                        _record_route("prefill_prefix_native_d128")
+                        out_view[start:end].copy_(native)
+                        continue
                 bfla_block_mask = None
                 use_bfla = self._should_use_prefill_bfla(
                     q_len=q_len,

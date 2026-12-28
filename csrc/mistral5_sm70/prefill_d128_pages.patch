@@ -1,0 +1,104 @@
+--- a/csrc/sm70/kernels/attention/paged_attn_prefill_d128.cu
++++ b/csrc/sm70/kernels/attention/paged_attn_prefill_d128.cu
+@@ -92,7 +92,7 @@
+     int32_t kv_head, int32_t num_q_heads, int32_t num_kv_heads,
+     int32_t max_blocks_per_seq, int32_t bsh, int32_t window, int32_t split_k,
+     int32_t row0, int32_t part_rows, float scale_log2,
+-    bool is_causal) {
++    bool is_causal, int64_t page_stride) {
+   constexpr bool kFp16 = (kCodec == ONECAT_KV_FP16);
+   constexpr float kScMul = (kCodec == ONECAT_KV_INT8_PER_TOKEN_HEAD) ? 64.0f : 256.0f;
+   using KVStorageT = typename std::conditional<kFp16, __half, uint8_t>::type;
+@@ -117,7 +117,7 @@
+   const int32_t warp = tid >> 5;
+   const int32_t lane = tid & 31;
+   const int32_t kv_len = __ldg(seq_lens);
+-  const int32_t q_len = __ldg(query_start_loc + 1) - __ldg(query_start_loc);
++  const int32_t q_len = m_rows / gqa_ratio;
+   const int32_t prefix_len = max(0, kv_len - q_len);
+   auto row_hi_of = [&](int32_t row) -> int32_t {
+     if (row >= m_rows) return 0;
+@@ -207,21 +207,28 @@
+   KVLoadT k_reg[kLdRows];
+   KVLoadT v_reg[kLdRows];
+   float ks_reg = 0.0f, vs_reg = 0.0f;
++  // A slot is a page and a row in it. Pages lie page_stride elements apart, and so many bytes
++  // apart with INT8: an FP32 scale's stride is a quarter of it.
+   auto slot_of = [&](int32_t kv_pos) -> int32_t {
+     const int32_t lb = kv_pos >> bsh;
+     const int32_t pb = lb < max_blocks_per_seq ? __ldg(block_table + lb) : -1;
+-    return pb < 0 ? -1 : ((pb << bsh) + (kv_pos & bmask)) * num_kv_heads + kv_head;
++    return pb < 0 ? -1 : (pb << bsh) + (kv_pos & bmask);
+   };
++  auto row_of = [&](int32_t slot) { return (slot & bmask) * num_kv_heads + kv_head; };
+   auto ld = [&](const void* cache, int32_t slot) -> KVLoadT {
+-    return __ldcg(reinterpret_cast<const KVLoadT*>(static_cast<const KVStorageT*>(cache) +
+-                                                   static_cast<int64_t>(slot) * kD + lc8 * 8));
++    return __ldcg(reinterpret_cast<const KVLoadT*>(
++        static_cast<const KVStorageT*>(cache) + (slot >> bsh) * page_stride +
++        row_of(slot) * kD + lc8 * 8));
++  };
++  auto ld_scale = [&](const float* scales, int32_t slot) {
++    return __ldcg(scales + (slot >> bsh) * (page_stride / 4) + row_of(slot));
+   };
+   auto prefetch = [&](int32_t kv_tile, int32_t buf) {
+     if constexpr (!kFp16) {
+       if (tid < kKeys) {
+         const int32_t sh = kv_tile + tid < kv_hi ? slot_of(kv_tile + tid) : -1;
+-        ks_reg = sh >= 0 ? __ldcg(k_scales + sh) * kScMul * scale_log2 : 0.0f;
+-        vs_reg = sh >= 0 ? __ldcg(v_scales + sh) * kScMul : 0.0f;
++        ks_reg = sh >= 0 ? ld_scale(k_scales, sh) * kScMul * scale_log2 : 0.0f;
++        vs_reg = sh >= 0 ? ld_scale(v_scales, sh) * kScMul : 0.0f;
+       }
+     }
+     if (bsh >= 4 && kv_tile + kKeys <= kv_hi) {
+@@ -235,8 +242,8 @@
+       if (low >= 0) {
+ #pragma unroll
+         for (int32_t j = 0; j < kLdRows; ++j) {
+-          k_reg[j] = ld(k_cache, slot[j] + lrow0 * num_kv_heads);
+-          v_reg[j] = ld(v_cache, slot[j] + lrow0 * num_kv_heads);
++          k_reg[j] = ld(k_cache, slot[j] + lrow0);
++          v_reg[j] = ld(v_cache, slot[j] + lrow0);
+         }
+         return;
+       }
+@@ -566,7 +573,8 @@
+ 
+ template <OnecatKvCodec kCodec>
+ OnecatStatus try_launch(const OnecatPagedAttnDesc* desc, int cur_dev,
+-                        cudaStream_t cu_stream, bool& handled) {
++                        cudaStream_t cu_stream, bool& handled,
++                        int64_t page_stride) {
+   const int32_t bsh = compute_pow2_shift(desc->block_size);
+   const int32_t gqa = desc->num_q_heads / desc->num_kv_heads;
+   const int32_t m_rows = desc->max_q_len * gqa;
+@@ -648,7 +656,7 @@
+           desc->seq_lens, desc->query_start_loc, o, m, l,
+           static_cast<__half*>(desc->output), m_rows, gqa, kvh, desc->num_q_heads,
+           desc->num_kv_heads, desc->max_blocks_per_seq, bsh, desc->sliding_window, sk,
+-          row0, rows, desc->softmax_scale * kLog2E, desc->is_causal);
++          row0, rows, desc->softmax_scale * kLog2E, desc->is_causal, page_stride);
+       if (sk > 1) {
+         fa2_prefill_d128_combine_kernel<<<(rows + 15) / 16, 256, 0, cu_stream>>>(
+             o, m, l, static_cast<__half*>(desc->output), row0, rows, sk, gqa, kvh,
+@@ -668,15 +676,14 @@
+ namespace onecat::paged_attn_detail {
+ 
+ OnecatStatus try_launch_paged_prefill_d128(const OnecatPagedAttnDesc* desc, int cur_dev,
+-                                           cudaStream_t cu_stream, bool& handled) {
++                                           cudaStream_t cu_stream, bool& handled,
++                                           int64_t page_stride) {
+   handled = false;
+   switch (desc->kv_codec) {
+     case ONECAT_KV_FP16:
+-      return try_launch<ONECAT_KV_FP16>(desc, cur_dev, cu_stream, handled);
++      return try_launch<ONECAT_KV_FP16>(desc, cur_dev, cu_stream, handled, page_stride);
+     case ONECAT_KV_INT8_PER_TOKEN_HEAD:
+-      return try_launch<ONECAT_KV_INT8_PER_TOKEN_HEAD>(desc, cur_dev, cu_stream, handled);
+-    case ONECAT_KV_FP8_E4M3:
+-      return try_launch<ONECAT_KV_FP8_E4M3>(desc, cur_dev, cu_stream, handled);
++      return try_launch<ONECAT_KV_INT8_PER_TOKEN_HEAD>(desc, cur_dev, cu_stream, handled, page_stride);
+     default:
+       return ONECAT_OK;
+   }

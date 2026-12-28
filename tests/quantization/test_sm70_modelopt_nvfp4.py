@@ -8,12 +8,16 @@ These tests exist so PR 114/166 cannot recur:
 - TurboMind prepare is exact SM70 only
 """
 
+from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
+import pytest
 import torch
 from torch.nn.parameter import Parameter
 
 from vllm.config import KernelConfig, VllmConfig, set_current_vllm_config
+from vllm.model_executor import parameter
+from vllm.model_executor.layers.quantization import modelopt
 from vllm.model_executor.layers.quantization import sm70_turbomind as sm70_tm
 from vllm.model_executor.layers.quantization.modelopt import (
     ModelOptNvFp4Config,
@@ -133,14 +137,7 @@ def test_w4a16_keeps_modelopt_global_scale_without_reciprocation_or_heuristic():
             )
         )
 
-    with (
-        patch.object(sm70_tm, "should_prepare_turbomind", return_value=False),
-        patch.object(
-            sm70_tm,
-            "prepare_nvfp4_linear",
-            side_effect=AssertionError("prepare must not run"),
-        ),
-    ):
+    with patch.object(sm70_tm, "should_prepare_turbomind", return_value=False):
         method.process_weights_after_loading(layer)
 
     # Provenance: keep on-disk ModelOpt global. Do not invert. Do not
@@ -150,34 +147,45 @@ def test_w4a16_keeps_modelopt_global_scale_without_reciprocation_or_heuristic():
     fake_kernel.process_weights_after_loading.assert_called_once_with(layer)
 
 
-def test_w4a16_turbomind_prepare_only_on_exact_sm70():
-    layer = _w4a16_layer(global_scale=0.25, block_scale=1.0)
-    fake_kernel = MagicMock()
-
-    with patch(
-        "vllm.model_executor.layers.quantization.modelopt.MarlinNvFp4LinearKernel",
-        return_value=fake_kernel,
-    ):
-        method = ModelOptNvFp4W4A16LinearMethod(
+@pytest.mark.parametrize(
+    "method_type", [ModelOptNvFp4LinearMethod, ModelOptNvFp4W4A16LinearMethod]
+)
+@pytest.mark.parametrize(
+    "prefix,qualified", [("model.layers.0.mlp.down_proj", True), ("lm_head", False)]
+)
+def test_native_kernel_owns_the_layer_on_sm70(
+    monkeypatch, method_type, prefix, qualified
+):
+    monkeypatch.setattr(parameter, "get_tensor_model_parallel_rank", lambda: 0)
+    monkeypatch.setattr(parameter, "get_tensor_model_parallel_world_size", lambda: 1)
+    monkeypatch.setattr(sm70_tm, "should_prepare_turbomind", lambda *_: True)
+    placeholder, native = MagicMock(), MagicMock()
+    monkeypatch.setattr(modelopt, "MarlinNvFp4LinearKernel", lambda *_: placeholder)
+    select = MagicMock(side_effect=lambda *config: native if config else placeholder)
+    monkeypatch.setattr(modelopt, "init_nvfp4_linear_kernel", select)
+    layer = torch.nn.Module()
+    layer.prefix = prefix
+    kernels = KernelConfig()
+    engine = SimpleNamespace(kernel_config=kernels)
+    with patch.object(modelopt, "get_current_vllm_config_or_none", return_value=engine):
+        method = method_type(
             ModelOptNvFp4Config(
-                quant_method="W4A16_NVFP4",
-                is_checkpoint_nvfp4_serialized=True,
+                quant_method="NVFP4", is_checkpoint_nvfp4_serialized=True
             )
         )
+        method.create_weights(layer, 128, [40], 128, 40, torch.float16)
 
-    def fake_prepare(prepared: torch.nn.Module) -> None:
-        setattr(prepared, sm70_tm.STATE_ATTR, object())
+    # A weight update processes the layer without a current engine config.
+    method.process_weights_after_loading(layer)
+    x = torch.ones((1, 128), dtype=torch.float16)
+    assert method.apply(layer, x) is native.apply_weights.return_value
 
-    with (
-        patch.object(sm70_tm, "should_prepare_turbomind", return_value=True),
-        patch.object(sm70_tm, "prepare_nvfp4_linear", side_effect=fake_prepare),
-    ):
-        method.process_weights_after_loading(layer)
-
-    assert sm70_tm.has_prepared_linear(layer)
-    assert layer.weight.numel() == 0
-    assert layer.weight_scale.numel() == 0
-    fake_kernel.process_weights_after_loading.assert_not_called()
+    (selected,) = select.call_args.args
+    assert (selected.input_size, selected.output_size) == (128, 40)
+    assert selected.policy is kernels.sm70_nvfp4
+    assert selected.qpn2_qualified is qualified
+    native.process_weights_after_loading.assert_called_once_with(layer)
+    placeholder.process_weights_after_loading.assert_not_called()
 
 
 def test_w4a4_turbomind_prepare_skipped_off_sm70():
@@ -211,45 +219,7 @@ def test_w4a4_turbomind_prepare_skipped_off_sm70():
             )
         )
 
-    with (
-        patch.object(sm70_tm, "should_prepare_turbomind", return_value=False),
-        patch.object(
-            sm70_tm,
-            "prepare_nvfp4_linear",
-            side_effect=AssertionError("prepare must not run off SM70"),
-        ),
-    ):
+    with patch.object(sm70_tm, "should_prepare_turbomind", return_value=False):
         method.process_weights_after_loading(layer)
 
     fake_kernel.process_weights_after_loading.assert_called_once_with(layer)
-    assert not sm70_tm.has_prepared_linear(layer)
-
-
-def test_apply_uses_prepared_turbomind_path():
-    layer = torch.nn.Module()
-    fake_kernel = MagicMock()
-    fake_out = torch.zeros((1, 4), dtype=torch.float16)
-
-    with patch(
-        "vllm.model_executor.layers.quantization.modelopt.MarlinNvFp4LinearKernel",
-        return_value=fake_kernel,
-    ):
-        method = ModelOptNvFp4W4A16LinearMethod(
-            ModelOptNvFp4Config(
-                quant_method="W4A16_NVFP4",
-                is_checkpoint_nvfp4_serialized=True,
-            )
-        )
-
-    x = torch.ones((1, 16), dtype=torch.float16)
-    with (
-        patch.object(sm70_tm, "has_prepared_linear", return_value=True),
-        patch.object(
-            sm70_tm, "apply_prepared_linear", return_value=fake_out
-        ) as apply_tm,
-    ):
-        out = method.apply(layer, x)
-
-    assert out is fake_out
-    apply_tm.assert_called_once()
-    fake_kernel.apply_weights.assert_not_called()

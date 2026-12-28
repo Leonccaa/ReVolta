@@ -5,6 +5,7 @@ import json
 import os
 from dataclasses import replace
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -128,6 +129,10 @@ def test_model_policy_retains_state_contract_but_not_tp_kv_concurrency():
         assert sm70_dflash2_nvfp4_qualified(cfg)
         cfg.speculative_config.num_speculative_tokens = 5
         assert not sm70_dflash2_nvfp4_qualified(cfg)
+        cfg.model_config = SimpleNamespace(
+            architectures=["MuseGlimmerForConditionalGeneration"]
+        )
+        assert sm70_dflash2_nvfp4_qualified(cfg)
 
 
 @pytest.mark.parametrize(

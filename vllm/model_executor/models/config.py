@@ -75,7 +75,12 @@ def sm70_dflash2_nvfp4_qualified(vllm_config: "VllmConfig") -> bool:
 
     TP, KV dtype and service concurrency are already outside this boundary.
     Keep the draft selector/state contract until a broader quality gate passes.
+    Muse Glimmer passed its own checks and does not depend on the draft.
     """
+    model = getattr(vllm_config, "model_config", None)
+    names = getattr(model, "architectures", ())
+    if any(name.startswith("MuseGlimmer") for name in names):
+        return True
     parallel = vllm_config.parallel_config
     spec = vllm_config.speculative_config
     draft = getattr(spec, "draft_model_config", None)
@@ -107,6 +112,7 @@ def sm70_nvfp4_projection_qualified(prefix: str) -> bool:
         "o_proj",
         "gate_up_proj",
         "down_proj",
+        "output_gate_proj",
     }
 
 

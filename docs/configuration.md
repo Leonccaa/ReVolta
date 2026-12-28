@@ -192,7 +192,7 @@ Model Runner V2 cannot measure CUDA graph memory before it sizes the KV cache, s
 | DFlash2, AWQ | Planar | 1000 MiB (1150 MiB with a positive `--mixed-prefill-step-latency-ms`) |
 | DFlash2, NVFP4 or FP8 | Planar | 1024 MiB (FP8 takes the NVFP4 value; not measured with FP8) |
 | DFlash2 | Scalar E4M3 or FP16 | 1200 MiB |
-| DFlash2, Muse Glimmer | Any | 1000 MiB |
+| DFlash2, Muse Glimmer | Any | 1200 MiB |
 
 With DFlash2 the profile also turns off the single-request verifier tail graphs. An explicit `VLLM_V2_CUDAGRAPH_MEM_MIB` takes precedence.
 

@@ -377,6 +377,7 @@ mod tests {
         );
         let mut limits = MediaLimits {
             max_pixels: 192 * 128,
+            max_new_images: None,
             max_items: 2,
             encoded_bytes: 0,
             download_bytes: 0,

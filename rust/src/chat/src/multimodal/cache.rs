@@ -20,6 +20,7 @@ use crate::error::Result;
 
 pub(super) struct MediaPlan<'a, S> {
     cache: Option<&'a MmCachePins>,
+    pub(super) image_digests: Vec<Option<Arc<str>>>,
     pub(super) pending: Vec<(S, String)>,
     slots: Vec<Option<(Arc<PromptReplacement>, PreparedItem)>>,
     positions: Vec<(usize, Vec<usize>)>,
@@ -60,6 +61,7 @@ impl MultimodalModelInfo {
     ) -> MediaPlan<'a, S> {
         let Some(cache) = self.mm_cache_for(modality, mm_cache) else {
             return MediaPlan {
+                image_digests: Vec::new(),
                 cache: None,
                 pending: sources,
                 slots: vec![],
@@ -74,7 +76,10 @@ impl MultimodalModelInfo {
         let mut content_misses = HashMap::<String, usize>::new();
         let mut hits = 0;
         for (index, (media, key)) in sources.into_iter().enumerate() {
-            if let Some(MmCacheItem { data, replacement }) = cache.get_cached(&key) {
+            if let Some(MmCacheItem {
+                data, replacement, ..
+            }) = cache.get_cached(&key)
+            {
                 slots[index] = Some((replacement, PreparedItem { data, mm_hash: key }));
                 hits += 1;
                 continue;
@@ -97,6 +102,7 @@ impl MultimodalModelInfo {
         }
 
         MediaPlan {
+            image_digests: Vec::new(),
             cache: Some(cache),
             pending,
             slots,
@@ -117,6 +123,7 @@ impl MultimodalModelInfo {
         Fut: Future<Output = Result<(Vec<PromptReplacement>, Vec<PreparedItem>)>>,
     {
         let MediaPlan {
+            image_digests,
             cache,
             pending,
             mut slots,
@@ -147,11 +154,14 @@ impl MultimodalModelInfo {
             for ((first, duplicates), replacement, mut item) in
                 izip!(positions.by_ref().take(n), replacements, items)
             {
-                let MmCacheItem { data, replacement } = cache.put_or_inline(
+                let MmCacheItem {
+                    data, replacement, ..
+                } = cache.put_or_inline(
                     &item.mm_hash,
                     MmCacheItem {
                         data: item.data,
                         replacement: Arc::new(replacement),
+                        image_digest: image_digests.get(first).cloned().flatten(),
                     },
                 );
                 item.data = data;
@@ -223,7 +233,11 @@ pub(super) mod tests {
     }
 
     fn entry(data: MmKwargsItem, replacement: Arc<PromptReplacement>) -> MmCacheItem {
-        MmCacheItem { data, replacement }
+        MmCacheItem {
+            data,
+            replacement,
+            image_digest: None,
+        }
     }
 
     fn test_replacement() -> PromptReplacement {
@@ -265,6 +279,7 @@ pub(super) mod tests {
         let MmCacheItem {
             data: sent,
             replacement,
+            ..
         } = pins.put_or_inline(
             "uuid:uuid-1",
             entry(test_item(11), Arc::new(test_replacement())),
@@ -277,6 +292,7 @@ pub(super) mod tests {
         let MmCacheItem {
             data: inline,
             replacement: inline_replacement,
+            ..
         } = pins.put_or_inline(
             "uuid:uuid-1",
             entry(test_item(22), Arc::clone(&other_replacement)),
@@ -287,6 +303,7 @@ pub(super) mod tests {
         let Some(MmCacheItem {
             data: hit,
             replacement: cached_replacement,
+            ..
         }) = pins.get_cached("uuid:uuid-1")
         else {
             panic!("uuid-1 should be cached");
@@ -523,6 +540,85 @@ pub(super) mod tests {
     }
 
     #[tokio::test]
+    async fn failed_image_batches_do_not_commit_history_even_on_a_warm_retry() {
+        let mut info = qwen3_vl_info();
+        info.media_limits = Some(super::super::MediaLimits {
+            max_new_images: Some(2),
+            max_items: 0,
+            max_pixels: 0,
+            encoded_bytes: 0,
+            download_bytes: 0,
+            decoded_bytes: 0,
+            fetch_timeout_secs: 5,
+            video_fetch_timeout_secs: 30,
+        });
+        let cache = test_shm_cache();
+        let image = || {
+            img_url(
+                format!("data:image/png;base64,{TEST_PNG_BASE64}"),
+                Some("a"),
+            )
+        };
+        // The truncated second PNG has readable dimensions but no complete raster.
+        let broken = img_url(
+            format!("data:image/png;base64,{}", &TEST_PNG_BASE64[..60]),
+            None,
+        );
+        let result = prepare_with(
+            &info,
+            vec![image(), broken],
+            &[QWEN3_IMAGE_PAD_ID; 2],
+            Some(&cache),
+        )
+        .await;
+        assert!(result.is_err());
+        assert!(cache.is_cached("uuid:a"));
+        assert!(info.seen_images.lock().unwrap().is_empty());
+
+        // Both inline and cached paths must finish placeholder validation.
+        for shm in [None, Some(&cache)] {
+            assert!(prepare_with(&info, vec![image()], &[1], shm).await.is_err());
+            assert!(info.seen_images.lock().unwrap().is_empty());
+        }
+        // The cached UUID still counts until a batch is accepted, even when
+        // the retry omits the bytes. A pinned hit never fetches them again.
+        let reference = || img_url("", Some("a"));
+        info.media_limits.as_mut().unwrap().max_new_images = Some(0);
+        let over = prepare_with(
+            &info,
+            vec![reference()],
+            &[QWEN3_IMAGE_PAD_ID],
+            Some(&cache),
+        )
+        .await
+        .unwrap_err();
+        assert!(over.to_string().contains("At most 0 new images"));
+        info.media_limits.as_mut().unwrap().max_new_images = Some(1);
+        prepare_with(
+            &info,
+            vec![reference()],
+            &[QWEN3_IMAGE_PAD_ID],
+            Some(&cache),
+        )
+        .await
+        .unwrap();
+        assert_eq!(info.seen_images.lock().unwrap().len(), 1);
+        info.media_limits.as_mut().unwrap().encoded_bytes = 1;
+        prepare_with(&info, vec![image()], &[QWEN3_IMAGE_PAD_ID], Some(&cache))
+            .await
+            .unwrap();
+        assert_eq!(info.seen_images.lock().unwrap().len(), 1);
+        cache.clear();
+        let limits = info.media_limits.as_mut().unwrap();
+        limits.max_new_images = Some(0);
+        limits.encoded_bytes = 0;
+        let same_bytes = img_url(format!("data:image/png;base64,{TEST_PNG_BASE64}"), None);
+        prepare_with(&info, vec![same_bytes], &[QWEN3_IMAGE_PAD_ID], None)
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
     async fn supervised_images_share_one_budget_and_plan_cold_uuids_together() {
         let cache = test_shm_cache();
         let mut info = qwen3_vl_info();
@@ -532,6 +628,7 @@ pub(super) mod tests {
             download_bytes: 0,
             decoded_bytes: 64 * 64 * 4,
             fetch_timeout_secs: 5,
+            max_new_images: None,
             max_items: 0,
             video_fetch_timeout_secs: 30,
         };
@@ -567,6 +664,7 @@ pub(super) mod tests {
             download_bytes: 0,
             decoded_bytes: 1,
             fetch_timeout_secs: 5,
+            max_new_images: None,
             max_items: 0,
             video_fetch_timeout_secs: 30,
         });

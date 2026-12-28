@@ -3,6 +3,7 @@
 
 use std::io;
 use std::net::TcpListener;
+use std::os::unix::process::ExitStatusExt;
 use std::process::{Command as StdCommand, ExitStatus, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -237,20 +238,29 @@ impl ManagedEngineHandle {
             ?shutdown_timeout,
             "shutting down managed engine with SIGTERM"
         );
-        match tokio::time::timeout(shutdown_timeout, self.wait_for_exit()).await {
-            Ok(status) => {
-                status?;
-            }
-            Err(_) => {
-                info!(
-                    pid,
-                    "managed engine did not exit within timeout, sending SIGKILL"
-                );
-                let mut child = self.child.lock().await;
-                child.cleanup_group()?;
-                child.process.wait().await.context("reaping managed engine after SIGKILL")?;
-            }
-        }
+        let status = match tokio::time::timeout(shutdown_timeout, self.wait_for_exit()).await {
+            Ok(status) => Some(status?),
+            // The launcher can exit between the last poll and the deadline.
+            Err(_) => self.try_wait().await?,
+        };
+        let Some(status) = status else {
+            info!(
+                pid,
+                "managed engine did not exit within timeout, sending SIGKILL"
+            );
+            let mut child = self.child.lock().await;
+            child.cleanup_group()?;
+            child.process.wait().await.context("reaping managed engine after SIGKILL")?;
+            anyhow::bail!(
+                "managed engine exceeded {shutdown_timeout:?} shutdown timeout, forced SIGKILL"
+            );
+        };
+        // A launcher still importing Python may receive our SIGTERM
+        // before it installs its graceful shutdown handler.
+        anyhow::ensure!(
+            status.success() || status.signal() == Some(libc::SIGTERM),
+            "managed engine failed during shutdown: {status}"
+        );
         Ok(())
     }
 }
@@ -285,8 +295,24 @@ mod process_group {
     /// Place the Python child into its own process group so `serve` can tear
     /// down the whole subtree rather than just the immediate shell process.
     pub fn configure(command: &mut Command) {
+        #[cfg(target_os = "linux")]
+        let parent_pid = unsafe { libc::getpid() };
+
         unsafe {
-            command.pre_exec(|| {
+            command.pre_exec(move || {
+                #[cfg(target_os = "linux")]
+                {
+                    // Linux binds PDEATHSIG to the spawning thread. Both production
+                    // callers spawn here from their Runtime::block_on driver thread,
+                    // which remains alive for the managed engine's lifetime.
+                    if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM) != 0 {
+                        return Err(io::Error::last_os_error());
+                    }
+                    // PDEATHSIG is not delivered if the parent died before prctl.
+                    if libc::getppid() != parent_pid {
+                        return Err(io::Error::from_raw_os_error(libc::ESRCH));
+                    }
+                }
                 if libc::setpgid(0, 0) != 0 {
                     return Err(io::Error::last_os_error());
                 }
@@ -523,6 +549,38 @@ mod tests {
         }
     }
 
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn launcher_receives_sigterm_when_parent_dies() {
+        const DIR: &str = "VLLM_TEST_PARENT_DEATH_DIR";
+        if let Some(dir) = std::env::var_os(DIR) {
+            let dir = Path::new(&dir);
+            let _launcher = spawn_script(
+                dir,
+                "#!/bin/sh\ntrap 'touch \"$1/term\"; exit 0' TERM\necho $$ > \"$1/pid\"\nwhile :; do sleep 0.1; done\n",
+            )
+            .await;
+            wait_for_pid(&dir.join("pid")).await;
+            // Exit without dropping the handle, as on an abrupt supervisor exit.
+            std::process::exit(0);
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "process::tests::launcher_receives_sigterm_when_parent_dies",
+            ])
+            .env(DIR, dir.path())
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let launcher = wait_for_pid(&dir.path().join("pid")).await;
+        let _cleanup = KillGroupOnDrop(launcher);
+        assert_process_exits(launcher).await;
+        assert!(dir.path().join("term").exists());
+    }
+
     #[tokio::test]
     async fn shutdown_signals_only_launcher_and_reaps_process_group() {
         let dir = tempfile::tempdir().unwrap();
@@ -599,6 +657,27 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn shutdown_accepts_our_sigterm_before_handler_installation() {
+        let dir = tempfile::tempdir().unwrap();
+        let handle = spawn_script(dir.path(), "#!/bin/sh\nexec sleep 60\n").await;
+        handle.shutdown(Duration::from_secs(10)).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn shutdown_reports_launcher_failure_after_sigterm() {
+        let dir = tempfile::tempdir().unwrap();
+        let handle = spawn_script(
+            dir.path(),
+            "#!/bin/sh\ntrap 'exit 7' TERM\ntouch \"$1/child-ready\"\nsleep 600 & wait\n",
+        )
+        .await;
+        wait_for_file(&dir.path().join("child-ready")).await;
+
+        let error = handle.shutdown(Duration::from_secs(10)).await.unwrap_err();
+        assert!(error.to_string().contains("exit status: 7"), "{error}");
+    }
+
+    #[tokio::test]
     async fn shutdown_kills_group_when_launcher_ignores_sigterm() {
         let dir = tempfile::tempdir().unwrap();
         let handle = spawn_script(
@@ -609,7 +688,8 @@ mod tests {
         wait_for_file(&dir.path().join("child-ready")).await;
 
         let started = Instant::now();
-        handle.shutdown(Duration::from_secs(1)).await.unwrap();
+        let error = handle.shutdown(Duration::from_secs(1)).await.unwrap_err();
+        assert!(error.to_string().contains("SIGKILL"), "{error}");
         let elapsed = started.elapsed();
 
         assert!(elapsed >= MIN_SHUTDOWN_TIMEOUT);

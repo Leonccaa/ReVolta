@@ -383,8 +383,12 @@ def rust_frontend_args(
     # The Rust dry-run ignores unknown Python-only renderer options.
     if args.enable_dashboard:
         raise ValueError("Rust frontend does not support --enable-dashboard")
-    if args.sanitize_control_tokens:
-        raise ValueError("Rust frontend does not support --sanitize-control-tokens")
+    # The native Qwen4 renderer always encodes client text with encode_ordinary.
+    # Require an explicit renderer so auto cannot resolve to a Jinja template.
+    if args.sanitize_control_tokens and args.tokenizer_mode != "qwen4":
+        raise ValueError(
+            "Rust --sanitize-control-tokens requires --tokenizer-mode qwen4"
+        )
 
     payload = jsonify_non_default_args(args, exclude={"api_server_count"})
     payload["model_tag"] = args.model_tag or args.model

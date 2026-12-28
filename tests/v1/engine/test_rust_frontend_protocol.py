@@ -107,6 +107,7 @@ def test_rust_serve_defaults(monkeypatch):
     monkeypatch.setattr(envs, "VLLM_SKIP_MODEL_NAME_VALIDATION", True)
     monkeypatch.setattr(envs, "VLLM_MAX_N_SEQUENCES", 1)
     monkeypatch.setattr(envs, "VLLM_SERVER_DEV_MODE", True)
+    monkeypatch.setattr(envs, "VLLM_ENABLE_RESPONSES_API_STORE", True)
     parser = make_arg_parser(FlexibleArgumentParser())
     args = parser.parse_args(["example"])
     payload = json.loads(rust_frontend_args(args))
@@ -114,6 +115,7 @@ def test_rust_serve_defaults(monkeypatch):
     assert payload["skip_model_name_validation"] is True
     assert payload["max_n_sequences"] == 1
     assert payload["server_dev_mode"] is True
+    assert payload["enable_responses_api_store"] is True
     assert payload["default_chat_template_kwargs"] == {"enable_thinking": False}
     args.default_chat_template_kwargs = {}
     assert json.loads(rust_frontend_args(args))["default_chat_template_kwargs"] == {}

@@ -27,6 +27,7 @@ def serve(monkeypatch):
             "2",
             "--reasoning-parser",
             "qwen3",
+            "--enable-auto-tool-choice",
             "--tool-call-parser",
             "qwen3_coder",
         ]
@@ -86,6 +87,8 @@ def test_serve_reuses_checked_args(serve, monkeypatch, mode):
         ("sanitize_control_tokens", True),
         ("reasoning_parser", None),
         ("tool_call_parser", None),
+        ("enable_auto_tool_choice", False),
+        ("enable_dashboard", True),
         ("grpc", True),
     ],
 )
@@ -129,6 +132,16 @@ def test_auto_falls_back_but_forced_fails(serve, monkeypatch, result):
     assert envs.VLLM_USE_RUST_FRONTEND is False
     monkeypatch.setenv("VLLM_USE_RUST_FRONTEND", "1")
     with pytest.raises((ValueError, RuntimeError, FileNotFoundError)):
+        selection.select_frontend(args)
+
+
+def test_dp_from_environment(serve, monkeypatch):
+    args, _ = serve
+    monkeypatch.setenv("VLLM_DP_SIZE", "2")
+    monkeypatch.setattr(selection, "check_rust_frontend", lambda *_: pytest.fail())
+    assert selection.select_frontend(args) is None
+    monkeypatch.setenv("VLLM_USE_RUST_FRONTEND", "1")
+    with pytest.raises(ValueError, match="DP1"):
         selection.select_frontend(args)
 
 

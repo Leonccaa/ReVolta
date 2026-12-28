@@ -379,6 +379,8 @@ def rust_frontend_args(args: argparse.Namespace) -> str:
             "Rust forward probes do not support --enable-lora or --lora-modules"
         )
     # The Rust dry-run ignores unknown Python-only renderer options.
+    if args.enable_dashboard:
+        raise ValueError("Rust frontend does not support --enable-dashboard")
     if args.sanitize_control_tokens:
         raise ValueError("Rust frontend does not support --sanitize-control-tokens")
 
@@ -390,6 +392,7 @@ def rust_frontend_args(args: argparse.Namespace) -> str:
     payload["http_timeout_keep_alive"] = envs.VLLM_HTTP_TIMEOUT_KEEP_ALIVE
     # In managed mode serde bypasses clap's environment parsing.
     payload["skip_model_name_validation"] = envs.VLLM_SKIP_MODEL_NAME_VALIDATION
+    payload["enable_responses_api_store"] = envs.VLLM_ENABLE_RESPONSES_API_STORE
     payload["max_n_sequences"] = envs.VLLM_MAX_N_SEQUENCES
     payload["server_dev_mode"] = envs.VLLM_SERVER_DEV_MODE
     return json.dumps(payload, sort_keys=True)

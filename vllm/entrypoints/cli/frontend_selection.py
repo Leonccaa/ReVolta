@@ -36,6 +36,7 @@ def _check_scope(args: argparse.Namespace, *, automatic: bool) -> None:
         raise ValueError("Rust frontend requires a single HTTP API server")
     if (
         args.data_parallel_size != 1
+        or envs.VLLM_DP_SIZE != 1
         or args.data_parallel_size_local not in (None, 1)
         or args.data_parallel_backend == "ray"
         or args.data_parallel_multi_port_external_lb
@@ -53,9 +54,13 @@ def _check_scope(args: argparse.Namespace, *, automatic: bool) -> None:
         raise ValueError("Auto requires --language-model-only")
     if args.tensor_parallel_size != 4 or args.decode_context_parallel_size != 2:
         raise ValueError("Auto requires TP4 and DCP2")
-    if args.reasoning_parser != "qwen3" or args.tool_call_parser != "qwen3_coder":
+    if (
+        args.reasoning_parser != "qwen3"
+        or args.tool_call_parser != "qwen3_coder"
+        or not args.enable_auto_tool_choice
+    ):
         raise ValueError(
-            "Auto requires the Qwen3 reasoning and Qwen3 Coder tool parsers"
+            "Auto requires Qwen3 reasoning and Qwen3 Coder auto tool choice"
         )
     if _has_plugin(DEFAULT_PLUGINS_GROUP):
         raise ValueError("Auto excludes third-party general plugins")

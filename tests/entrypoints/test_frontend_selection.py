@@ -199,6 +199,7 @@ def test_image_service_passes_resolved_limits(image_service, monkeypatch):
     args, _ = image_service
     monkeypatch.setenv("VLLM_MEDIA_URL_ALLOW_REDIRECTS", "0")
     monkeypatch.setenv("VLLM_MEDIA_FETCH_MAX_RETRIES", "5")
+    monkeypatch.setenv("VLLM_IMAGE_FETCH_TIMEOUT", "2")
     monkeypatch.setenv("VLLM_HTTP_MAX_REQUEST_BODY_SIZE", "167772160")
     monkeypatch.setenv("VLLM_MAX_MEDIA_REQUEST_ITEMS", "8")
     monkeypatch.setenv("VLLM_MAX_MEDIA_REQUEST_DECODE_BYTES", "4194304")
@@ -210,6 +211,7 @@ def test_image_service_passes_resolved_limits(image_service, monkeypatch):
     assert payload["http_max_request_body_size"] == 167772160
     assert payload["media_url_allow_redirects"] is False
     assert payload["media_fetch_max_retries"] == 5
+    assert payload["image_limits"]["fetch_timeout_secs"] == 2
     assert payload["image_limits"]["decoded_bytes"] == 4194304
     assert args.limit_mm_per_prompt == {"image": 16, "video": 0}
     assert not args.mm_processor_kwargs

@@ -128,14 +128,21 @@ impl From<(MmKwargsItem, MmCacheLocal)> for MmCacheItem {
     }
 }
 
-/// Limits on the original images before the processor resizes them. Zero disables
-/// an individual limit. The supervised launcher supplies the operator's values.
+/// Original image limits and download timeout from the supervised launcher.
+/// Zero disables an individual size limit.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
 pub struct ImageLimits {
     pub max_pixels: u64,
     pub encoded_bytes: u64,
     pub download_bytes: u64,
+    pub fetch_timeout_secs: u32,
     pub decoded_bytes: u64,
+}
+
+impl ImageLimits {
+    fn fetch_timeout(self) -> std::time::Duration {
+        std::time::Duration::from_secs(u64::from(self.fetch_timeout_secs))
+    }
 }
 
 /// How a request may access media besides inline data.
@@ -788,6 +795,10 @@ impl MultimodalModelInfo {
             allow_private_hosts: allowed_domains.is_some(),
             allowed_domains,
             allowed_local_media_path: media_access.allowed_local_media_path.clone(),
+            fetch_timeout: media_access.image_limits.map_or(
+                llm_multimodal::media::DEFAULT_FETCH_TIMEOUT,
+                ImageLimits::fetch_timeout,
+            ),
             fetch_retry: MediaFetchRetryConfig {
                 max_retries: media_access.fetch_max_retries,
                 ..Default::default()
@@ -2506,6 +2517,7 @@ mod tests {
             decoded_bytes: 640 * 480 * 4,
             encoded_bytes: 0,
             download_bytes: 0,
+            fetch_timeout_secs: 5,
         };
         async fn prepare(info: &MultimodalModelInfo, count: usize) -> Result<usize> {
             let parts = (0..count).map(|_| png_640x480()).collect();

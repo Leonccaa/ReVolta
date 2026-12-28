@@ -60,6 +60,7 @@ def rust_image_options(
             "max_pixels": envs.VLLM_MAX_IMAGE_PIXELS,
             "encoded_bytes": envs.VLLM_MAX_MEDIA_REQUEST_BYTES,
             "decoded_bytes": envs.VLLM_MAX_MEDIA_REQUEST_DECODE_BYTES,
+            "fetch_timeout_secs": envs.VLLM_IMAGE_FETCH_TIMEOUT,
             "download_bytes": envs.VLLM_MAX_MEDIA_DOWNLOAD_SIZE_MB * 1024 * 1024,
         },
     }

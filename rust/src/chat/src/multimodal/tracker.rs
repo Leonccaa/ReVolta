@@ -13,6 +13,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use llm_multimodal::media::HttpBodyEvent;
 use llm_multimodal::{
     AudioSource, FetchSourceKind, FrameSampling, ImageDetail, ImageFetchConfig, ImageSource,
     MediaConnector, MediaConnectorError, MediaContentPart, MediaSource, Modality, MultiModalError,
@@ -329,9 +330,9 @@ enum FetchPlan {
     Deferred(Option<MediaSource>, usize, String),
 }
 
-/// The connector reserves a declared HTTP length or each chunk before
-/// buffering it, carrying the peak across retries. Share only the request
-/// counter between concurrent downloads.
+/// Charge actual input bytes across all images and all HTTP attempts.
+/// A connector memory reservation includes reallocations and cannot do this.
+#[derive(Clone)]
 struct ImageBudget {
     limits: ImageLimits,
     used: Arc<AtomicU64>,
@@ -345,37 +346,33 @@ impl ImageBudget {
         }
     }
 
-    fn reservation(
-        &self,
-        source: &MediaSource,
-    ) -> impl Fn(usize) -> std::result::Result<(), String> + use<> {
-        let total = Arc::clone(&self.used);
-        let request_limit = self.limits.encoded_bytes;
-        let download_limit = if matches!(source, MediaSource::Url(_)) {
-            self.limits.download_bytes
-        } else {
-            0
+    fn charge(&self, bytes: usize) -> std::result::Result<(), String> {
+        let limit = self.limits.encoded_bytes;
+        if limit != 0 && self.used.fetch_add(bytes as u64, Ordering::Relaxed) + bytes as u64 > limit
+        {
+            return Err("VLLM_MAX_MEDIA_REQUEST_BYTES exceeded".into());
+        }
+        Ok(())
+    }
+
+    fn observe(&self, event: HttpBodyEvent) -> std::result::Result<(), String> {
+        let response_bytes = match event {
+            HttpBodyEvent::ContentLength(n) => n,
+            HttpBodyEvent::Chunk { response_bytes, .. } => response_bytes,
         };
-        let downloaded = AtomicU64::new(0);
-        // The connector reserves three bytes per quartet once before base64
-        // decoding. Exclude padding so an exact byte limit still fits.
-        let padding = match source {
-            MediaSource::DataUrl(data) | MediaSource::Base64 { data, .. } => {
-                data.trim_end().bytes().rev().take(2).take_while(|&b| b == b'=').count()
+        if self.limits.download_bytes != 0 && response_bytes as u64 > self.limits.download_bytes {
+            return Err("VLLM_MAX_MEDIA_DOWNLOAD_SIZE_MB exceeded".into());
+        }
+        match event {
+            HttpBodyEvent::Chunk { len, .. } => self.charge(len),
+            // A failed attempt may deliver less than the declared length.
+            HttpBodyEvent::ContentLength(n) => {
+                let limit = self.limits.encoded_bytes;
+                if limit != 0 && self.used.load(Ordering::Relaxed) + n as u64 > limit {
+                    return Err("VLLM_MAX_MEDIA_REQUEST_BYTES exceeded".into());
+                }
+                Ok(())
             }
-            _ => 0,
-        };
-        move |n| {
-            let n = n.saturating_sub(padding) as u64;
-            if download_limit != 0
-                && downloaded.fetch_add(n, Ordering::Relaxed) + n > download_limit
-            {
-                return Err("VLLM_MAX_MEDIA_DOWNLOAD_SIZE_MB exceeded".into());
-            }
-            if request_limit != 0 && total.fetch_add(n, Ordering::Relaxed) + n > request_limit {
-                return Err("VLLM_MAX_MEDIA_REQUEST_BYTES exceeded".into());
-            }
-            Ok(())
         }
     }
 }
@@ -388,11 +385,34 @@ async fn fetch_image(
     let Some(budget) = budget else {
         return connector.fetch_image_bytes(source).await;
     };
-    let reserve = budget.reservation(&source);
-    if let MediaSource::InlineBytes(bytes) = &source {
-        reserve(bytes.len()).map_err(MediaConnectorError::InputBudgetExhausted)?;
-    }
-    connector.with_byte_reservation(reserve).fetch_image_bytes(source).await
+    let encoded_len = |s: &str| s.trim_end_matches('=').len() * 3 / 4;
+    let bytes = match &source {
+        MediaSource::Url(url) => {
+            // Match the asynchronous Python deadline, including backoff.
+            let timeout = budget.limits.fetch_timeout() * 2;
+            let budget = budget.clone();
+            let connector = connector.with_http_body_observer(move |event| budget.observe(event));
+            let url = Arc::clone(url);
+            return tokio::time::timeout(timeout, connector.fetch_image_bytes(source))
+                .await
+                .map_err(|_| MediaConnectorError::Timeout {
+                    url: url.to_string(),
+                    budget: timeout,
+                })?;
+        }
+        MediaSource::DataUrl(data) => {
+            encoded_len(llm_multimodal::data_url::data_url_payload(data)?)
+        }
+        MediaSource::Base64 { data, .. } => encoded_len(data.trim()),
+        MediaSource::InlineBytes(bytes) => bytes.len(),
+        MediaSource::File(path) => {
+            return Err(MediaConnectorError::DisallowedLocalPath(
+                path.display().to_string(),
+            ));
+        }
+    };
+    budget.charge(bytes).map_err(MediaConnectorError::InputBudgetExhausted)?;
+    connector.fetch_image_bytes(source).await
 }
 
 async fn fetch_plans<S, Cfg, Fut>(
@@ -516,21 +536,31 @@ mod tests {
     use super::*;
 
     #[test]
-    fn image_budget_counts_chunks_per_download_and_across_items() {
-        let budget = ImageBudget::new(ImageLimits {
+    fn image_budget_charges_failed_attempts_without_charging_headers() {
+        use HttpBodyEvent::{Chunk, ContentLength};
+        let limits = ImageLimits {
             encoded_bytes: 10,
             download_bytes: 8,
             max_pixels: 0,
             decoded_bytes: 0,
-        });
-        let url = MediaSource::Url(Arc::new("https://example.org/image".into()));
-        let first = budget.reservation(&url);
-        first(5).unwrap();
-        first(3).unwrap();
-        assert!(first(1).unwrap_err().contains("DOWNLOAD_SIZE"));
-        let second = budget.reservation(&url);
-        second(2).unwrap();
-        assert!(second(1).unwrap_err().contains("REQUEST_BYTES"));
+            fetch_timeout_secs: 5,
+        };
+        let budget = ImageBudget::new(limits);
+        let chunk = |len, response_bytes| {
+            budget.observe(Chunk {
+                len,
+                response_bytes,
+            })
+        };
+        budget.observe(ContentLength(8)).unwrap();
+        chunk(2, 2).unwrap();
+        // Only the two received bytes count against the retry.
+        budget.observe(ContentLength(8)).unwrap();
+        chunk(4, 4).unwrap();
+        chunk(4, 8).unwrap();
+        assert!(chunk(1, 9).unwrap_err().contains("DOWNLOAD_SIZE"));
+        assert!(budget.clone().observe(ContentLength(1)).unwrap_err().contains("REQUEST_BYTES"));
+        assert!(chunk(1, 1).unwrap_err().contains("REQUEST_BYTES"));
     }
 
     #[test]

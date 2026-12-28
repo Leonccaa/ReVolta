@@ -560,3 +560,258 @@ def test_optional_values(name):
         assert stream == ("", [("f", valid)])
     for wrong in ({"priority": 3}, {"priority": 1.5}, {"count": 1.5}):
         assert not model.accepts(model.format.render(("f", valid | wrong))), wrong
+
+
+def test_rust_forced_xml_preserves_sibling_constraints_and_relaxes_one_tool():
+    import logging
+
+    from vllm.tool_parsers.qwen_xml_tool_grammar import prepare_forced_xml
+
+    def tag(name, field):
+        return {
+            "type": "tag",
+            "begin": {"type": "token", "token": f"<{name}>"},
+            "content": {
+                "type": "sequence",
+                "elements": [
+                    {
+                        "type": "json_schema",
+                        "style": "qwen_xml",
+                        "json_schema": {
+                            "type": "object",
+                            "properties": {"x": field},
+                            "required": ["x"],
+                            "$defs": {
+                                "color": {"type": "string", "enum": ["red", "blue"]}
+                            },
+                        },
+                    }
+                ],
+            },
+            "end": {"type": "token", "token": f"</{name}>"},
+        }
+
+    restricted = tag("color", {"$ref": "#/$defs/color", "enum": ["red"]})
+    unsupported = tag("pattern", {"type": "string", "pattern": "^(?=.{3}$)[a-z]+$"})
+    for fmt in (
+        restricted,
+        {
+            "type": "tags_with_separator",
+            "tags": [restricted, unsupported],
+            "separator": "\n",
+            "at_least_one": True,
+        },
+    ):
+        raw = json.dumps({"type": "structural_tag", "format": fmt})
+        result = prepare_forced_xml(raw, logging.getLogger(__name__))
+        calls = json.loads(result)["format"]
+        schemas = [
+            c["content"]["elements"][0]["json_schema"]
+            for c in calls.get("tags", [calls])
+        ]
+        assert schemas[0]["properties"]["x"]["enum"] == ["red"]
+        assert "$ref" not in schemas[0]["properties"]["x"]
+        if fmt is not restricted:
+            assert schemas[1] is True
+
+
+@pytest.mark.parametrize("choice", ["required", "f"])
+@pytest.mark.parametrize(
+    "target, local, valid, invalid",
+    [
+        (
+            {"anyOf": [{"type": "string", "enum": ["red"]}, {"type": "null"}]},
+            {"type": "string"},
+            "red",
+            ["blue", "green", None],
+        ),
+        ({"type": "integer", "minimum": 5}, {"minimum": 1}, 5, [1, 0]),
+        (
+            {"type": "string", "pattern": "^red$"},
+            {"pattern": "^[a-z]+$"},
+            "red",
+            ["blue", "green"],
+        ),
+        (
+            {
+                "type": "object",
+                "properties": {"color": {"type": "string", "enum": ["red"]}},
+                "required": ["color"],
+            },
+            {"properties": {"color": {"type": "string", "description": "Color"}}},
+            {"color": "red"},
+            [{"color": "blue"}],
+        ),
+        (
+            {"anyOf": [{"$ref": "#/$defs/Range"}, {"type": "null"}]},
+            {"type": "integer", "maximum": 7},
+            5,
+            [None, 4, 8],
+        ),
+        (
+            {
+                "anyOf": [
+                    {"type": "integer", "maximum": 0},
+                    {"type": "number", "minimum": 1},
+                ]
+            },
+            {"type": "integer"},
+            2,
+            [1.5],
+        ),
+        (
+            {"anyOf": [{"type": "integer", "enum": [1, 5, 7]}, {"type": "null"}]},
+            {"type": "integer", "minimum": 5},
+            5,
+            [1],
+        ),
+        (
+            {
+                "type": "object",
+                "properties": {"color": {"$ref": "#/$defs/Color"}},
+                "required": ["color"],
+            },
+            {"properties": {"color": {"enum": ["red"]}}},
+            {"color": "red"},
+            [{"color": "blue"}],
+        ),
+        (
+            {
+                "anyOf": [
+                    {"type": "integer", "maximum": 0},
+                    {"type": "number", "minimum": 1},
+                ]
+            },
+            {"type": "integer", "minimum": 2},
+            2,
+            ["oops", 0, 1, 1.5],
+        ),
+        (
+            {
+                "anyOf": [
+                    {"type": "integer", "enum": [0, 1]},
+                    {"type": "integer", "enum": [2, 3]},
+                ]
+            },
+            {"type": "integer", "minimum": 2},
+            2,
+            ["oops", 0, 1],
+        ),
+        (
+            {"anyOf": [{"type": "number", "minimum": 1.5}, {"type": "null"}]},
+            {"type": "integer"},
+            2,
+            ["oops", 1, 1.5],
+        ),
+        ({"enum": [1, 2, 3]}, {"minimum": 2}, 2, [1]),
+        ({"type": ["integer", "null"], "enum": [1, 2, None]}, {"minimum": 2}, 2, [1]),
+        ({"type": "number", "enum": [1, 1.5, 2]}, {"type": "integer"}, 2, [1.5]),
+        (
+            {"type": ["integer", "null"], "enum": [1, 2, None]},
+            {"type": "integer", "minimum": 2},
+            2,
+            [1, None],
+        ),
+        (
+            {
+                "anyOf": [
+                    {"type": "integer", "enum": [1, 2]},
+                    {"type": "integer", "enum": [4, 5]},
+                ]
+            },
+            {"type": "integer", "enum": [1, 3, 4]},
+            4,
+            [2, 3, 5],
+        ),
+        (
+            {
+                "anyOf": [
+                    {"type": "integer", "enum": [1, 2]},
+                    {"type": "integer", "enum": [4, 5]},
+                ]
+            },
+            {"type": "integer", "enum": [1, 2]},
+            2,
+            [3, 4, 5],
+        ),
+        (
+            {
+                "type": "integer",
+                "enum": [1, 2],
+                "allOf": [
+                    {
+                        "anyOf": [
+                            {"type": "integer", "enum": [1]},
+                            {
+                                "type": "number",
+                                "anyOf": [
+                                    {"type": "integer", "enum": [4]},
+                                    {"type": "number", "enum": [1.5]},
+                                ],
+                            },
+                        ]
+                    }
+                ],
+            },
+            {"type": "integer", "maximum": 2},
+            1,
+            [0, 1.5, 2, 3, 4, 5],
+        ),
+    ],
+)
+def test_qwen_forced_reference_preserves_target(choice, target, local, valid, invalid):
+    schema = {
+        "type": "object",
+        "properties": {"city": {"$ref": "#/$defs/A", **local}},
+        "required": ["city"],
+        "$defs": {
+            "A": target,
+            "Range": {"type": "integer", "minimum": 5},
+            "Color": {"type": "string", "enum": ["blue", "red"]},
+        },
+    }
+    model = Model("qwen3_coder", make_request("chat", choice, {"f": schema}))
+
+    def accepts(value):
+        return model.accepts(model.format.render(("f", {"city": value})))
+
+    assert accepts(valid)
+    for value in invalid:
+        assert not accepts(value)
+
+
+def test_parameter_union_keeps_root_definitions_and_resolves_local_branches():
+    from vllm.tool_parsers.utils import resolve_parameters
+
+    defs = {
+        "Action": {
+            "oneOf": [
+                {"type": "object", "properties": {"p": {"$ref": "#/$defs/P"}}},
+                {"type": "object", "properties": {"q": {"type": "string"}}},
+            ]
+        },
+        "P": {"type": "integer"},
+        "Base": {"description": "Optional count"},
+    }
+    root = resolve_parameters(
+        {
+            "$defs": defs,
+            "$ref": "#/$defs/Action",
+            "type": "object",
+            "properties": {"days": {"type": "integer"}},
+        }
+    )
+    assert root["$defs"] == defs
+    assert root["properties"]["days"] == {"type": "integer"}
+    params = resolve_parameters(
+        {
+            "$defs": defs,
+            "properties": {
+                "days": {
+                    "$ref": "#/$defs/Base",
+                    "anyOf": [{"$ref": "#/$defs/P"}, {"type": "null"}],
+                }
+            },
+        }
+    )
+    assert params["properties"]["days"]["anyOf"][0] == {"type": "integer"}

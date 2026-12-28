@@ -1283,6 +1283,13 @@ def test_schedule_spec_decoding_stats(spec_tokens, output_tokens, expected):
         assert stats.num_draft_tokens == expected[1]
         assert stats.num_accepted_tokens == expected[2]
         assert stats.num_accepted_tokens_per_pos == expected[3]
+        positions = [
+            sum(len(row) > i for row in spec_tokens)
+            for i in range(stats.num_spec_tokens)
+        ]
+        assert stats.num_verified_tokens == expected[1]
+        assert stats.num_verified_tokens_per_pos == positions
+        assert stats.num_draft_tokens_per_pos == positions
 
 
 def test_spec_decoding_stats_empty_output():
@@ -2956,6 +2963,9 @@ def test_grammar_compile_error_finishes_only_request(async_grammar: bool):
     assert output.request_id == request.request_id
     assert output.finish_reason == FinishReason.ERROR
     assert output.stop_reason is None
+    assert output.error is not None
+    assert output.error.code == "validation_error"
+    assert not scheduler.grammar_compile_error_reqs
 
     healthy_request = create_requests(num_requests=1, req_ids=["healthy-request"])[0]
     scheduler.add_request(healthy_request)

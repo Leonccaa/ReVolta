@@ -4,8 +4,10 @@ import itertools
 import multiprocessing
 from collections.abc import Iterable, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor
+from functools import cached_property
 from typing import TYPE_CHECKING
 
+from vllm import envs
 from vllm.config import VllmConfig
 from vllm.logger import init_logger
 from vllm.reasoning import ReasoningParserManager
@@ -15,6 +17,7 @@ from vllm.v1.structured_output.backend_guidance import GuidanceBackend
 from vllm.v1.structured_output.backend_types import (
     StructuredOutputBackend,
     StructuredOutputGrammar,
+    StructuredOutputOptions,
 )
 from vllm.v1.structured_output.backend_xgrammar import XgrammarBackend
 
@@ -111,6 +114,32 @@ class StructuredOutputManager:
             )
         return structured_req.reasoner
 
+    @cached_property
+    def _model_eos(self) -> set[int]:
+        config = self.vllm_config.model_config.try_get_generation_config()
+        ids = config.get("eos_token_id")
+        return {ids} if isinstance(ids, int) else set(ids or ())
+
+    def apply_chat_reasoning_mask(self, req: "Request", kwargs: dict | None) -> None:
+        """Rust Chat bypasses Python serving and InputProcessor admission."""
+        params = req.sampling_params
+        if not (
+            envs.VLLM_QWEN_REASONING_EOS_MASK
+            and self.vllm_config.use_v2_model_runner
+            and self.reasoner_cls
+            and params is not None
+            and not params.allowed_token_ids
+            and req.prompt_token_ids
+        ):
+            return
+
+        from vllm.reasoning.qwen3_reasoning_parser import Qwen3ReasoningParser
+
+        if issubclass(self.reasoner_cls, Qwen3ReasoningParser):
+            parser = self.reasoner_cls(self.tokenizer, **(kwargs or {}))
+            params._qwen_reasoning_eos = parser.reasoning_eos_mask(req.prompt_token_ids)
+            params.filter_reasoning_eos(self._model_eos, params.eos_token_id)
+
     def grammar_init(self, request: "Request") -> None:
         if request.structured_output_request is None:
             return
@@ -183,6 +212,13 @@ class StructuredOutputManager:
         # scheduler so it can fail only this request.
         try:
             request_type, grammar_spec = struct_request.structured_output_key
+            if (
+                struct_request.forced_tools
+                and request_type == StructuredOutputOptions.STRUCTURAL_TAG
+            ):
+                from vllm.tool_parsers.qwen_xml_tool_grammar import prepare_forced_xml
+
+                grammar_spec = prepare_forced_xml(grammar_spec, logger)
             assert self.backend is not None
             return self.backend.compile_grammar(request_type, grammar_spec)
         except Exception:

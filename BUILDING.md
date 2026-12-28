@@ -68,6 +68,18 @@ Flash-V100 and FlashQLA are bundled into the ReVolta wheel. DeepEP is skipped on
 
 GGUF is unsupported. The CMake option `VLLM_BUILD_GGUF` is `OFF` by default, so `_C_gguf` is not built and release wheels cannot run GGUF dense or MoE models or dequantize through `_C_gguf`. For development only, set `VLLM_BUILD_GGUF=ON` or pass `CMAKE_ARGS=-DVLLM_BUILD_GGUF=ON`. GGUF modules load that extension lazily; normal imports, AWQ and NVFP4 do not need it.
 
+## Testing the optional Rust frontend
+
+The SM70 Docker build embeds the package version in `vllm-rs` and strips the executable before packaging it. Check the installed wheel in a clean environment with `"$(python -c 'import pathlib, vllm; print(pathlib.Path(vllm.__file__).with_name("vllm-rs"))')" --version`. With an explicit build version, this should match `vllm --version`.
+
+Set `VLLM_USE_RUST_FRONTEND` before starting `vllm serve`.
+
+- `0` (default) runs Python, including when the Rust executable is absent.
+- `1` requires Rust. A missing binary or an unsupported launch configuration stops startup.
+- `auto` checks eligibility and runs the Rust startup probe. Its initial scope is a single local engine and HTTP server, Flash-Next NVFP4, TP4/DCP2, `--language-model-only`, `--reasoning-parser qwen3`, `--enable-auto-tool-choice` and `--tool-call-parser qwen3_coder`. Check the frontend selection log for the result and any fallback reason.
+
+Use Python for multimodal input, stored Responses, and Responses output log probabilities. Automatic selection only examines startup options. The server never retries an in-flight request on another frontend. To switch back, restart the same build with `VLLM_USE_RUST_FRONTEND=0`. If the engine itself needs rollback, restore the previous wheel or image and its matching configuration.
+
 ## Debug symbols
 
 <a id="debug-symbols-and-verification"></a>

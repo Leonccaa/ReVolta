@@ -824,6 +824,17 @@ class OpenAIServingChat(OpenAIServing):
                     if generated_ids_per_choice is not None:
                         generated_ids_per_choice[i].extend(output.token_ids)
 
+                    # Keep parsing through the boundary, but do not expose
+                    # hidden reasoning in SSE. Token metadata is handled below.
+                    if (
+                        not request.include_reasoning
+                        and delta_message is not None
+                        and delta_message.reasoning is not None
+                    ):
+                        delta_message.reasoning = None
+                        if not delta_message.content and not delta_message.tool_calls:
+                            delta_message = None
+
                     # if the message delta is None (e.g. because it was a
                     # "control token" for tool calls or the parser otherwise
                     # wasn't ready to send a token, then

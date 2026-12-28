@@ -577,6 +577,7 @@ def test_failure_does_not_wait_for_a_main_batch():
 
 def test_rank_pipes_wake_core_with_main_result_outstanding(monkeypatch):
     core = _engine(_scheduler())
+    core.engine_index = 0
     core.tensor_ipc_receiver = core.frontend_stats_publish_address = None
     core.lookup_stats = None
     executor = core.model_executor = object.__new__(MultiprocExecutor)

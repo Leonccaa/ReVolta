@@ -106,6 +106,7 @@ def engine(monkeypatch, request, core_type):
     core.engines_running = False
     core.batch_queue = deque()
     core.shutdown_state = EngineShutdownState.RUNNING
+    core.reject_new_requests = False
     core.process_input_queue_block = True
     core.input_queue = core_type._input_queue_cls()
     core.input_queue.not_empty.wait = wait_for_input

@@ -12,17 +12,18 @@ from typing import Any, Final
 
 from fastapi import Request
 from openai.types.responses import (
+    ResponseErrorEvent,
     ResponseFunctionToolCall,
     ResponseOutputItem,
+    ResponseOutputItemDoneEvent,
     ResponseOutputMessage,
     ResponseOutputText,
     ResponseStatus,
-    response_text_delta_event,
 )
 from openai.types.responses.response_output_text import Logprob, LogprobTopLogprob
 from openai.types.responses.tool import Mcp, Tool
 from openai_harmony import Message as OpenAIHarmonyMessage
-from pydantic import TypeAdapter
+from pydantic import ValidationError
 
 from vllm import envs
 from vllm.config.utils import replace
@@ -70,6 +71,7 @@ from vllm.entrypoints.openai.responses.protocol import (
     OutputTokensDetails,
     ResponseCompletedEvent,
     ResponseCreatedEvent,
+    ResponseIncompleteEvent,
     ResponseInProgressEvent,
     ResponseInputOutputItem,
     ResponseInputOutputMessage,
@@ -293,6 +295,13 @@ class OpenAIServingResponses(OpenAIServing):
     def _validate_create_responses_input(
         self, request: ResponsesRequest
     ) -> ErrorResponse | None:
+        if not request.include_reasoning and (
+            self.use_harmony or envs.VLLM_USE_EXPERIMENTAL_PARSER_CONTEXT
+        ):
+            return self.create_error_response(
+                "include_reasoning=false requires the standard Responses parser",
+                param="include_reasoning",
+            )
         if self.use_harmony and request.is_include_output_logprobs():
             return self.create_error_response(
                 err_type="invalid_request_error",
@@ -619,7 +628,11 @@ class OpenAIServingResponses(OpenAIServing):
         prev_response: ResponsesResponse | None,
         chat_template_kwargs: dict[str, Any],
     ):
-        tool_dicts = construct_tool_dicts(request.tools, request.tool_choice)
+        tool_dicts = construct_tool_dicts(
+            request.tools,
+            request.tool_choice,
+            exclude_tools_when_tool_choice_none=self.openai_serving_render.exclude_tools_when_tool_choice_none,
+        )
         # Construct the input messages.
         messages = construct_input_messages(
             request_instructions=request.instructions,
@@ -859,13 +872,32 @@ class OpenAIServingResponses(OpenAIServing):
             if final_output.finish_reason == "length":
                 status = "incomplete"
 
-            output = self._make_response_output_items(
-                request, final_output, tokenizer, final_res.prompt_token_ids
+            # A second parse generates new item and tool call IDs.
+            streamed_items = context.streamed_output_items
+            self._log_final_output(
+                request, final_output, is_streaming=streamed_items is not None
             )
+            if streamed_items is not None:
+                output = streamed_items
+            else:
+                output = self._make_response_output_items(
+                    request, final_output, tokenizer, final_res.prompt_token_ids
+                )
+                if not request.include_reasoning:
+                    output = [item for item in output if item.type != "reasoning"]
+                for item in output:
+                    if item.type == "reasoning":
+                        item.status = "completed"
+                if status == "incomplete" and output:
+                    last = output[-1]
+                    if last.type in ("message", "function_call", "reasoning"):
+                        last.status = "incomplete"
 
             if request.enable_response_messages:
                 input_messages = context.input_messages
-                output_messages = context.output_messages
+                # The raw output includes reasoning tokens even after parsing.
+                if request.include_reasoning or not self.parser:
+                    output_messages = context.output_messages
 
             # Calculate usage.
             assert final_res.prompt_token_ids is not None
@@ -1002,32 +1034,22 @@ class OpenAIServingResponses(OpenAIServing):
             )
         return out
 
-    def _create_stream_response_logprobs(
+    def _log_final_output(
         self,
-        token_ids: Sequence[int],
-        logprobs: SampleLogprobs | None,
-        tokenizer: TokenizerLike,
-        top_logprobs: int | None = None,
-    ) -> list[response_text_delta_event.Logprob]:
-        lgs = self._create_response_logprobs(
-            token_ids=token_ids,
-            logprobs=logprobs,
-            tokenizer=tokenizer,
-            top_logprobs=top_logprobs,
-        )
-        return [
-            response_text_delta_event.Logprob(
-                token=lg.token,
-                logprob=lg.logprob,
-                top_logprobs=[
-                    response_text_delta_event.LogprobTopLogprob(
-                        token=tl.token, logprob=tl.logprob
-                    )
-                    for tl in lg.top_logprobs
-                ],
+        request: ResponsesRequest,
+        final_output: CompletionOutput,
+        is_streaming: bool,
+    ) -> None:
+        # Log complete response if output logging is enabled
+        if self.enable_log_outputs and self.request_logger:
+            self.request_logger.log_outputs(
+                request_id=request.request_id,
+                outputs=final_output.text,
+                output_token_ids=final_output.token_ids,
+                finish_reason=final_output.finish_reason,
+                is_streaming=is_streaming,
+                delta=False,
             )
-            for lg in lgs
-        ]
 
     def _make_response_output_items(
         self,
@@ -1036,20 +1058,13 @@ class OpenAIServingResponses(OpenAIServing):
         tokenizer: TokenizerLike,
         prompt_token_ids: Sequence[int] | None,
     ) -> list[ResponseOutputItem]:
-        # Log complete response if output logging is enabled
-        if self.enable_log_outputs and self.request_logger:
-            self.request_logger.log_outputs(
-                request_id=request.request_id,
-                outputs=final_output.text,
-                output_token_ids=final_output.token_ids,
-                finish_reason=final_output.finish_reason,
-                is_streaming=False,
-                delta=False,
-            )
-
         # Compute logprobs if requested
         logprobs = None
-        if request.is_include_output_logprobs() and final_output.logprobs:
+        if (
+            request.is_include_output_logprobs()
+            and final_output.logprobs
+            and (request.include_reasoning or not self.parser)
+        ):
             logprobs = self._create_response_logprobs(
                 token_ids=final_output.token_ids,
                 logprobs=final_output.logprobs,
@@ -1319,7 +1334,7 @@ class OpenAIServingResponses(OpenAIServing):
             while current_index < len(event_deque):
                 event = event_deque[current_index]
                 yield event
-                if getattr(event, "type", "unknown") == "response.completed":
+                if event.type in ("response.completed", "response.incomplete", "error"):
                     return
                 current_index += 1
 
@@ -1410,18 +1425,36 @@ class OpenAIServingResponses(OpenAIServing):
             else None
         )
 
-        def _get_logprobs(
-            output: CompletionOutput,
-        ) -> list[response_text_delta_event.Logprob]:
-            if not request.is_include_output_logprobs():
+        pending_logprobs: list[Logprob] = []
+
+        def _step_logprobs(output: CompletionOutput) -> list[Logprob]:
+            if not request.is_include_output_logprobs() or (
+                not request.include_reasoning and parser is not None
+            ):
                 return []
-            return self._create_stream_response_logprobs(
+            rows = self._create_response_logprobs(
                 token_ids=output.token_ids,
                 logprobs=output.logprobs,
                 tokenizer=tokenizer,
                 top_logprobs=request.top_logprobs,
             )
+            # A stop buffer can flush visible text in the EOS step.
+            if (
+                output.finish_reason == "stop"
+                and rows
+                and output.token_ids[-1] == tokenizer.eos_token_id
+            ):
+                rows.pop()
+            return rows
 
+        def _get_logprobs(output: CompletionOutput) -> list[Logprob]:
+            rows = _step_logprobs(output)
+            if pending_logprobs:
+                rows = pending_logprobs + rows
+                pending_logprobs.clear()
+            return rows
+
+        truncated = False
         async for ctx in result_generator:
             assert isinstance(ctx, SimpleContext)
             if ctx.last_output is None or not ctx.last_output.outputs:
@@ -1429,6 +1462,7 @@ class OpenAIServingResponses(OpenAIServing):
 
             output = ctx.last_output.outputs[0]
             self._raise_if_error(output.finish_reason, request.request_id)
+            truncated = output.finish_reason == "length"
             delta_text = output.text
             delta_token_ids = as_list(output.token_ids)
 
@@ -1443,10 +1477,20 @@ class OpenAIServingResponses(OpenAIServing):
             else:
                 delta_message = DeltaMessage(content=output.text)
 
-            if not delta_message:
+            if (
+                not delta_message
+                or processor.resolve_target_state(delta_message)[0] == _StateType.NONE
+            ):
+                # An incomplete UTF-8 sequence can have tokens but no text yet.
+                if not delta_text and output.token_ids and not output.finish_reason:
+                    pending_logprobs.extend(_step_logprobs(output))
                 continue
 
             for dm in split_delta(delta_message):
+                if dm.reasoning is not None or dm.tool_calls:
+                    pending_logprobs.clear()
+                if dm.reasoning is not None and not request.include_reasoning:
+                    continue
                 target_state, tool_call = processor.resolve_target_state(dm)
                 if target_state == _StateType.NONE:
                     continue
@@ -1461,7 +1505,11 @@ class OpenAIServingResponses(OpenAIServing):
                     yield _increment_sequence_number_and_return(event)
 
         for event in processor.close_current():
+            if truncated and isinstance(event, ResponseOutputItemDoneEvent):
+                event.item.status = "incomplete"
             yield _increment_sequence_number_and_return(event)
+        assert isinstance(context, SimpleContext)
+        context.streamed_output_items = processor.output_items
 
     async def _process_harmony_streaming_events(
         self,
@@ -1577,10 +1625,21 @@ class OpenAIServingResponses(OpenAIServing):
                     _increment_sequence_number_and_return,
                 ):
                     yield event_data
-            except GenerationError as e:
-                error_json = self._convert_generation_error_to_streaming_response(e)
+            except (GenerationError, ValueError) as e:
+                # Headers have been sent. Report late validation failures in-band.
+                if isinstance(e, ValueError):
+                    logger.exception("Error processing Responses stream")
+                error = self.create_error_response(
+                    GenerationError() if isinstance(e, ValidationError) else e
+                ).error
                 yield _increment_sequence_number_and_return(
-                    TypeAdapter(StreamingResponsesResponse).validate_json(error_json)
+                    ResponseErrorEvent(
+                        type="error",
+                        sequence_number=-1,
+                        code=str(error.code),
+                        message=error.message,
+                        param=error.param,
+                    )
                 )
                 return
 
@@ -1600,6 +1659,18 @@ class OpenAIServingResponses(OpenAIServing):
                 request_metadata,
                 created_time=created_time,
             )
+            if (
+                isinstance(final_response, ResponsesResponse)
+                and final_response.status == "incomplete"
+            ):
+                yield _increment_sequence_number_and_return(
+                    ResponseIncompleteEvent(
+                        type="response.incomplete",
+                        sequence_number=-1,
+                        response=final_response,
+                    )
+                )
+                return
             yield _increment_sequence_number_and_return(
                 ResponseCompletedEvent(
                     type="response.completed",

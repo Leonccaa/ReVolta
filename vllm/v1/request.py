@@ -8,8 +8,10 @@ from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
+import numpy as np
 import torch
 
+from vllm.exceptions import VLLMValidationError
 from vllm.multimodal.inputs import MultiModalFeatureSpec
 from vllm.pooling_params import PoolingParams
 from vllm.sampling_params import SamplingParams
@@ -225,10 +227,18 @@ class Request:
         request: EngineCoreRequest,
         block_hasher: Callable[["Request"], list["BlockHash"]] | None,
     ) -> "Request":
+        # session_id is correlation metadata. Cache directives require
+        # engine support and must not be silently ignored.
+        if request.kv_hints is not None or request.block_hashes is not None:
+            raise VLLMValidationError(
+                "Unsupported engine options: kv_hints or block_hashes"
+            )
+        # Detach the mutable prompt from the received ZMQ frame once.
+        ids = request.prompt_token_ids
         return cls(
             request_id=request.request_id,
             client_index=request.client_index,
-            prompt_token_ids=request.prompt_token_ids,
+            prompt_token_ids=ids.tolist() if isinstance(ids, np.ndarray) else ids,
             prompt_embeds=request.prompt_embeds,
             prompt_is_token_ids=request.prompt_is_token_ids,
             mm_features=request.mm_features,

@@ -33,7 +33,7 @@ repos:
   - id: markdownlint-cli2
     language_version: lts
     args: [--fix]
-    exclude: ^CLAUDE\.md$
+    exclude: ^(?:rust/(?:src/bench/)?)?CLAUDE\.md$
 - repo: https://github.com/shellcheck-py/shellcheck-py
   rev: 745eface02aef23e168a8afb6b5737818efbea95 # v0.11.0.1
   hooks:

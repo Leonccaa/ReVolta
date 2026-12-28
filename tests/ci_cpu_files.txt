@@ -6,6 +6,7 @@ tests/distributed/test_shutdown_runner_cpu.py
 tests/distributed/test_shutdown_worker_signals_cpu.py
 tests/distributed/test_wait_for_ranks_cpu.py
 tests/entrypoints/openai/test_reasoning_enable_thinking.py
+tests/entrypoints/test_frontend_selection.py
 tests/kernels/ple/test_host_result.py
 tests/kernels/ple/test_ngram_ids_interpret.py
 tests/model_executor/test_mistral5_nano.py

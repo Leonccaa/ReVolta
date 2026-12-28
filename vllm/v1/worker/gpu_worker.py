@@ -1656,6 +1656,16 @@ class Worker(WorkerBase):
                 return
             self.profiler.stop()
 
+    def probe_forward(self) -> str | None:
+        # Return failures as data so the executor drains every rank's reply.
+        try:
+            self.execute_dummy_batch()
+            torch.accelerator.synchronize(self.device)
+        except Exception as exc:
+            logger.exception("Forward probe failed")
+            return type(exc).__name__
+        return None
+
     def execute_dummy_batch(self) -> None:
         num_tokens = getattr(self.model_runner, "uniform_decode_query_len", 1)
         self.model_runner._dummy_run(num_tokens, uniform_decode=True)

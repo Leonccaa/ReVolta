@@ -9,6 +9,7 @@ import uvloop
 
 import vllm
 import vllm.envs as envs
+from vllm.entrypoints.cli.frontend_selection import RustFrontend, select_frontend
 from vllm.entrypoints.cli.types import CLISubcommand
 from vllm.entrypoints.openai.api_server import run_server, setup_server
 from vllm.entrypoints.openai.cli_args import make_arg_parser, validate_parsed_serve_args
@@ -52,6 +53,7 @@ class ServeSubcommand(CLISubcommand):
         if hasattr(args, "model_tag") and args.model_tag is not None:
             args.model = args.model_tag
 
+        frontend = select_frontend(args)
         if getattr(args, "grpc", False):
             from vllm.entrypoints.grpc_server import serve_grpc
 
@@ -103,7 +105,7 @@ class ServeSubcommand(CLISubcommand):
         # - Hybrid LB: Use local DP size (internal LB for local ranks only)
         # - Internal LB: Use full DP size
         if args.api_server_count is None:
-            if is_multi_port or is_external_lb or envs.VLLM_RUST_FRONTEND_PATH:
+            if is_multi_port or is_external_lb or frontend:
                 args.api_server_count = 1
             elif is_hybrid_lb:
                 args.api_server_count = args.data_parallel_size_local or 1
@@ -120,12 +122,6 @@ class ServeSubcommand(CLISubcommand):
                         "Defaulting api_server_count to data_parallel_size (%d).",
                         args.api_server_count,
                     )
-        elif envs.VLLM_RUST_FRONTEND_PATH and args.api_server_count > 1:
-            logger.warning(
-                "Ignoring --api-server-count=%d when using rust front-end process",
-                args.api_server_count,
-            )
-            args.api_server_count = 1
 
         # Elastic EP currently only supports running with at most one API server.
         if getattr(args, "enable_elastic_ep", False) and args.api_server_count > 1:
@@ -140,8 +136,8 @@ class ServeSubcommand(CLISubcommand):
             run_dp_supervisor(args)
         elif args.api_server_count < 1:
             run_headless(args)
-        elif args.api_server_count > 1 or envs.VLLM_RUST_FRONTEND_PATH:
-            run_multi_api_server(args)
+        elif args.api_server_count > 1 or frontend:
+            run_multi_api_server(args, frontend)
         else:
             # Single API server (this process).
             args.api_server_count = None
@@ -254,16 +250,12 @@ def run_headless(args: argparse.Namespace):
         logger.info("Shutting down.")
 
 
-def run_multi_api_server(args: argparse.Namespace):
+def run_multi_api_server(
+    args: argparse.Namespace, frontend: RustFrontend | None = None
+):
     assert not args.headless
-    rust_frontend_path = envs.VLLM_RUST_FRONTEND_PATH
     num_api_servers: int = args.api_server_count
     assert num_api_servers > 0
-
-    if rust_frontend_path and num_api_servers > 1:
-        raise ValueError(
-            "VLLM_RUST_FRONTEND_PATH does not support api_server_count > 1"
-        )
 
     if num_api_servers > 1:
         setup_multiprocess_prometheus()
@@ -308,16 +300,24 @@ def run_multi_api_server(args: argparse.Namespace):
 
     from vllm.v1.engine.utils import get_engine_zmq_addresses
 
-    # Defer port allocation to the child's bind() to avoid TOCTOU, except
-    # for Rust front-end and Ray DP, which can't see the post-bind rebind
-    # (CLI-arg subprocess / pickled-into-actor snapshot respectively) and
-    # so pre-allocate driver-side -- reintroducing the original race only
-    # there.
     is_ray_dp = parallel_config.data_parallel_backend == "ray"
+    if frontend:
+        if (
+            parallel_config.data_parallel_size != 1
+            or parallel_config.data_parallel_size_local != 1
+            or is_ray_dp
+        ):
+            raise ValueError("Rust frontend requires a single local engine (DP1)")
+        if (
+            vllm_config.model_config.is_multimodal_model
+            and not args.language_model_only
+        ):
+            raise ValueError(
+                "Rust frontend requires --language-model-only for multimodal models"
+            )
+
     addresses = get_engine_zmq_addresses(
-        vllm_config,
-        num_api_servers,
-        defer_api_server_ports=not (rust_frontend_path or is_ray_dp),
+        vllm_config, num_api_servers, defer_api_server_ports=not is_ray_dp
     )
 
     with launch_core_engines(
@@ -327,16 +327,13 @@ def run_multi_api_server(args: argparse.Namespace):
             coordinator.get_stats_publish_address() if coordinator else None
         )
 
-        if rust_frontend_path:
+        if frontend:
             # Start rust front-end process.
             api_server_manager = RustFrontendProcessManager(
-                binary_path=rust_frontend_path,
+                binary_path=frontend.binary,
                 sock=sock,
-                args=args,
-                input_address=addresses.inputs[0],
-                output_address=addresses.outputs[0],
-                engine_count=parallel_config.data_parallel_size,
-                stats_update_address=stats_update_address,
+                args_json=frontend.args_json,
+                addresses=addresses,
             )
         else:
             # Start API server(s).
@@ -368,6 +365,9 @@ def run_multi_api_server(args: argparse.Namespace):
             engine_manager=local_engine_manager,
             coordinator=coordinator,
         )
+        # A graceful exit of the sole Rust frontend also stops the engine.
+        if frontend:
+            shutdown_requested = True
     finally:
         timeout = shutdown_by = None
         if shutdown_requested:

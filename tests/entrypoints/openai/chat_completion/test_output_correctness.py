@@ -371,23 +371,25 @@ def _engine_outputs(request, tokenizer, prompt, completions):
     outputs = []
     step = 0
     while processor.has_unfinished_requests():
-        processor.process_outputs(
-            [
-                EngineCoreOutput(
-                    request_id=request_id,
-                    new_token_ids=[ids[step]],
-                    new_logprobs=None
-                    if params.logprobs is None
-                    else LogprobsLists(
-                        np.array([[ids[step]]]), np.array([[-0.5]]), np.array([1])
-                    ),
-                    # The last token hits max_tokens unless a stop string matched.
-                    finish_reason=FinishReason.LENGTH if step == len(ids) - 1 else None,
-                )
-                for request_id, ids in sampled.items()
-                if request_id in processor.request_states
-            ]
-        )
+        batch = [
+            EngineCoreOutput(
+                request_id=request_id,
+                new_token_ids=[ids[step]],
+                finish_reason=FinishReason.LENGTH if step == len(ids) - 1 else None,
+            )
+            for request_id, ids in sampled.items()
+            if request_id in processor.request_states
+        ]
+        packed = None
+        if params.logprobs is not None:
+            n = len(batch)
+            packed = LogprobsLists(
+                np.array([o.new_token_ids for o in batch]),
+                np.full((n, 1), -0.5),
+                np.ones(n, dtype=int),
+                list(range(n)),
+            )
+        processor.process_outputs(batch, packed_logprobs=packed)
         outputs.append(queue.get_nowait())
         step += 1
     return outputs
@@ -578,7 +580,9 @@ def test_split_character_logprobs_are_preserved(
     choices = _assert_empty_steps_keep_logprobs(
         chunks, outputs, sampled, ["length"], return_token_ids
     )
-    assert _text(choices[0], "reasoning") == ("想🙂" if thinking else "")
+    assert _text(choices[0], "reasoning") == (
+        "想🙂" if thinking and include_reasoning else ""
+    )
     assert _text(choices[0], "content") == ("\n\n好😀" if thinking else "好😀")
 
 
@@ -637,7 +641,9 @@ def test_stop_string_lookback_logprobs_are_preserved(
     held_back = len(_STOP) - 1
     assert [step.outputs[0].text for step in outputs[:held_back]] == [""] * held_back
     assert _text(choices[0], "content") == ("\n\n" if thinking else "") + "answer "
-    assert _text(choices[0], "reasoning") == ("planning" if thinking else "")
+    assert _text(choices[0], "reasoning") == (
+        "planning" if thinking and include_reasoning else ""
+    )
 
 
 @pytest.mark.parametrize("stop", [None, [_STOP]])

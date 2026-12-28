@@ -867,7 +867,7 @@ if TYPE_CHECKING:
     Q_SCALE_CONSTANT: int = 200
     K_SCALE_CONSTANT: int = 200
     V_SCALE_CONSTANT: int = 100
-    VLLM_USE_RUST_FRONTEND: bool = False
+    VLLM_USE_RUST_FRONTEND: bool | None = False
     VLLM_RUST_FRONTEND_PATH: str | None = "auto"
     VLLM_SERVER_DEV_MODE: bool = False
     VLLM_V1_OUTPUT_PROC_CHUNK_SIZE: int = 128
@@ -1367,36 +1367,28 @@ def get_env_or_set_default(
 logger = logging.getLogger(__name__)
 
 
-def _resolve_rust_frontend_path() -> str | None:
-    """Resolve the Rust frontend binary path.
-
-    Returns None if VLLM_USE_RUST_FRONTEND is not enabled.
-    When enabled, resolves VLLM_RUST_FRONTEND_PATH ("auto" by default)
-    to the actual binary path.
-    """
-    use_rust = bool(int(os.environ.get("VLLM_USE_RUST_FRONTEND", "0")))
-    raw = os.environ.get("VLLM_RUST_FRONTEND_PATH", "auto")
-
-    if not use_rust:
-        if os.environ.get("VLLM_RUST_FRONTEND_PATH") is not None:
-            logger.warning(
-                "VLLM_RUST_FRONTEND_PATH is set but VLLM_USE_RUST_FRONTEND "
-                "is not enabled. The Rust frontend will not be used. "
-                "Set VLLM_USE_RUST_FRONTEND=1 to enable it."
-            )
+def _use_rust_frontend() -> bool | None:
+    """As in upstream vLLM, None requests automatic selection at serve startup."""
+    value = os.getenv("VLLM_USE_RUST_FRONTEND", "0").strip().lower()
+    if value == "auto":
         return None
+    if value not in ("0", "1"):
+        raise ValueError("VLLM_USE_RUST_FRONTEND must be 0, 1 or auto")
+    return value == "1"
 
+
+def _resolve_rust_frontend_path() -> str | None:
+    """Discover the binary without requiring it during env cache setup."""
+    if _use_rust_frontend() is False:
+        return None
+    raw = os.environ.get("VLLM_RUST_FRONTEND_PATH", "auto")
     if raw.lower() in ("auto", "1", "true"):
         pkg_dir = os.path.dirname(os.path.abspath(__file__))
         candidate = os.path.join(pkg_dir, "vllm-rs")
         if os.path.isfile(candidate) and os.access(candidate, os.X_OK):
             return candidate
 
-        raise FileNotFoundError(
-            "VLLM_RUST_FRONTEND_PATH=auto but the vllm-rs binary was "
-            f"not found at {candidate}. "
-            "Build with setuptools-rust or set the path explicitly."
-        )
+        return None
     return raw
 
 
@@ -14193,10 +14185,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # If set, use the Rust frontend binary instead of the Python API server
     # process(es).
     "VLLM_USE_RUST_FRONTEND": env_var(
-        lambda: bool(int(os.getenv("VLLM_USE_RUST_FRONTEND", "0"))),
+        _use_rust_frontend,
         description=(
-            "If set, use the Rust frontend binary instead of the Python API "
-            "server process(es)."
+            "Select the serve frontend at startup. 0 uses Python, 1 requires "
+            "Rust, and auto checks the supported configuration and Rust dry run."
         ),
         category="configuration",
         declared_default="False",
@@ -14207,13 +14199,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
     ),
     # Path to the Rust frontend binary. Defaults to "auto" which discovers
     # the binary installed with the vllm package. Only used when
-    # VLLM_USE_RUST_FRONTEND=1.
+    # VLLM_USE_RUST_FRONTEND=1 or auto.
     "VLLM_RUST_FRONTEND_PATH": env_var(
         lambda: _resolve_rust_frontend_path(),
         description=(
             'Path to the Rust frontend binary. Defaults to "auto" which '
             "discovers the binary installed with the vllm package. Only used "
-            "when VLLM_USE_RUST_FRONTEND=1."
+            "when VLLM_USE_RUST_FRONTEND=1 or auto."
         ),
         category="configuration",
         declared_default="'auto'",

@@ -63,7 +63,12 @@ from vllm.v1.core.sched.request_queue import (
 )
 from vllm.v1.core.sched.utils import check_stop, remove_all
 from vllm.v1.core.value_arbiter import BusyTime
-from vllm.v1.engine import EngineCoreEventType, EngineCoreOutput, EngineCoreOutputs
+from vllm.v1.engine import (
+    EngineCoreEventType,
+    EngineCoreOutput,
+    EngineCoreOutputs,
+    RequestError,
+)
 from vllm.v1.kv_cache_interface import (
     CircularBufferSpec,
     CrossAttentionSpec,
@@ -277,7 +282,7 @@ class Scheduler(SchedulerInterface):
 
         # Grammar compilation and runtime failures to finish as per-request
         # errors in update_from_output, after consuming in-flight model output.
-        self.grammar_compile_error_reqs: set[str] = set()
+        self.grammar_compile_error_reqs: dict[str, RequestError | None] = {}
         # Requests failed because an item would be encoded here with no input.
         self.missing_encoder_input_reqs: set[str] = set()
         self._ec_metadata_resolver: PlaceholderMetadataResolver | None = None
@@ -2957,6 +2962,7 @@ class Scheduler(SchedulerInterface):
             perf_stats = self.perf_metrics.get_step_perf_stats_per_gpu(scheduler_output)
 
         outputs: dict[int, list[EngineCoreOutput]] = defaultdict(list)
+        logprob_rows: dict[int, list[tuple[int, int, int]]] = defaultdict(list)
         spec_decoding_stats: SpecDecodingStats | None = None
         kv_connector_stats = self._collect_kv_connector_stats(kv_connector_output)
 
@@ -3024,7 +3030,7 @@ class Scheduler(SchedulerInterface):
             ):
                 # Matcher failure during mask fill/draft validation. The model
                 # step is complete, so blocks can now be safely released below.
-                self.grammar_compile_error_reqs.add(req_id)
+                self.grammar_compile_error_reqs[req_id] = None
                 continue
 
             req_index = model_runner_output.req_id_to_index[req_id]
@@ -3065,7 +3071,6 @@ class Scheduler(SchedulerInterface):
                 self._free_encoder_inputs(request)
 
             stopped = False
-            new_logprobs = None
             new_token_ids = generated_token_ids
             pooler_output = pooler_outputs[req_index] if pooler_outputs else None
             kv_transfer_params = None
@@ -3177,6 +3182,15 @@ class Scheduler(SchedulerInterface):
                         # Normal decode / re-prefill: token(s) at the END.
                         routed_experts = routing_data[end - len(new_token_ids) : end]
 
+            # Streaming resumption can change sampling params on stop.
+            num_logprob_positions = None
+            if (
+                logprobs is not None
+                and request.sampling_params is not None
+                and request.sampling_params.num_logprobs is not None
+            ):
+                num_logprob_positions = len(new_token_ids)
+
             finish_reason = None
             if stopped:
                 # Capture finish_reason BEFORE _handle_stopped_request, which may
@@ -3215,14 +3229,6 @@ class Scheduler(SchedulerInterface):
                     self._adaptive_mtp_cap,
                 )
 
-            # Extract sample logprobs if needed.
-            if (
-                request.sampling_params is not None
-                and request.sampling_params.num_logprobs is not None
-                and logprobs
-            ):
-                new_logprobs = logprobs.slice_request(req_index, len(new_token_ids))
-
             if num_nans_in_logits is not None and req_id in num_nans_in_logits:
                 request.num_nans_in_logits = num_nans_in_logits[req_id]
 
@@ -3235,13 +3241,16 @@ class Scheduler(SchedulerInterface):
                 or ec_transfer_params
                 or stopped
             ):
-                # Add EngineCoreOutput for this Request.
-                outputs[request.client_index].append(
+                client_outputs = outputs[request.client_index]
+                if num_logprob_positions is not None:
+                    logprob_rows[request.client_index].append(
+                        (len(client_outputs), req_index, num_logprob_positions)
+                    )
+                client_outputs.append(
                     EngineCoreOutput(
                         request_id=req_id,
                         new_token_ids=new_token_ids,
                         finish_reason=finish_reason,
-                        new_logprobs=new_logprobs,
                         new_prompt_logprobs_tensors=prompt_logprobs_tensors,
                         pooling_output=pooler_output,
                         stop_reason=request.stop_reason,
@@ -3263,8 +3272,9 @@ class Scheduler(SchedulerInterface):
             self.running = remove_all(self.running, stopped_running_reqs)
         # Stopped preempted requests were dequeued above (rare case).
 
-        error_req_ids = set(self.grammar_compile_error_reqs)
-        self.grammar_compile_error_reqs.clear()
+        grammar_errors = self.grammar_compile_error_reqs
+        self.grammar_compile_error_reqs = {}
+        error_req_ids = set(grammar_errors)
         encoder_error_req_ids = self.missing_encoder_input_reqs
         self.missing_encoder_input_reqs = set()
         if failed_kv_load_req_ids and not self.recompute_kv_load_failures:
@@ -3285,6 +3295,7 @@ class Scheduler(SchedulerInterface):
                         request_id=request.request_id,
                         new_token_ids=[],
                         finish_reason=request.get_finished_reason(),
+                        error=grammar_errors.get(request.request_id),
                         stop_reason=(
                             "Required multimodal encoder embeddings are unavailable."
                             if self.vllm_config.is_ec_consumer_only
@@ -3317,6 +3328,11 @@ class Scheduler(SchedulerInterface):
             client_index: EngineCoreOutputs(outputs=outs)
             for client_index, outs in outputs.items()
         }
+
+        for client_index, rows in logprob_rows.items():
+            assert logprobs is not None
+            batch = engine_core_outputs[client_index]
+            batch.packed_logprobs = logprobs.gather_requests(rows, len(batch.outputs))
 
         finished_req_ids = self.finished_req_ids_dict
         if finished_req_ids:
@@ -3530,7 +3546,7 @@ class Scheduler(SchedulerInterface):
         try:
             metadata = request.structured_output_request
             if metadata is not None and isinstance(metadata.grammar, Exception):
-                self.grammar_compile_error_reqs.add(request.request_id)
+                self.grammar_compile_error_reqs[request.request_id] = None
                 return []
             if self.structured_output_manager.should_advance(request):
                 assert metadata is not None
@@ -3558,7 +3574,7 @@ class Scheduler(SchedulerInterface):
             if request.structured_output_request is None:
                 raise
             StructuredOutputManager.handle_runtime_error(request, exc)
-            self.grammar_compile_error_reqs.add(request.request_id)
+            self.grammar_compile_error_reqs[request.request_id] = None
             return []
         return spec_token_ids
 
@@ -3900,6 +3916,10 @@ class Scheduler(SchedulerInterface):
         )
         return num_waiting + len(self.running)
 
+    def has_request(self, request_id: str) -> bool:
+        """Include open streaming sessions waiting for another input."""
+        return request_id in self.requests
+
     def has_requests(self) -> bool:
         if self.lane is None or self._pause_state == PauseState.UNPAUSED:
             return super().has_requests()
@@ -4196,6 +4216,8 @@ class Scheduler(SchedulerInterface):
             return None
         if spec_decoding_stats is None:
             spec_decoding_stats = SpecDecodingStats.new(self.num_spec_tokens)
+        # The target runs all scheduled positions, including padded ones.
+        num_verified_tokens = num_draft_tokens
         if num_invalid_spec_tokens:
             num_draft_tokens -= num_invalid_spec_tokens.get(request.request_id, 0)
         # Evaluate the mask against the request's current sampling params
@@ -4205,6 +4227,7 @@ class Scheduler(SchedulerInterface):
         # classified per round.
         spec_decoding_stats.observe_draft(
             num_draft_tokens=num_draft_tokens,
+            num_verified_tokens=num_verified_tokens,
             num_accepted_tokens=num_accepted_tokens,
             hard_constrained=has_hard_token_mask(
                 request.sampling_params, len(request.output_token_ids)
@@ -4523,7 +4546,10 @@ class Scheduler(SchedulerInterface):
             if not structured_output_req or structured_output_req.grammar is None:
                 return False
             if isinstance(structured_output_req.grammar, Exception):
-                self.grammar_compile_error_reqs.add(request.request_id)
+                self.grammar_compile_error_reqs[request.request_id] = RequestError(
+                    "validation_error",
+                    "Could not compile the structured output grammar.",
+                )
                 return False
             request.status = RequestStatus.WAITING
             return True

@@ -79,13 +79,18 @@ def test_prometheus_counter_increments(monkeypatch):
         SimpleNamespace(num_speculative_tokens=2), ["model_name"], {0: ["m"]}
     )
     stats = SpecDecodingStats.new(2)
-    stats.observe_draft(num_draft_tokens=2, num_accepted_tokens=1)
+    stats.observe_draft(
+        num_draft_tokens=1, num_accepted_tokens=1, num_verified_tokens=2
+    )
     stats.num_rejection_fallbacks = 3
     prom.observe(stats, 0)
     prom.observe(SpecDecodingStats.new(2), 0)
     by_name = {c.name: c for c in _FakeCounter.created}
     assert by_name["vllm:spec_decode_num_rejection_fallbacks"].value == 3
     assert by_name["vllm:spec_decode_num_drafts"].value == 1
+    assert by_name["vllm:spec_decode_num_draft_tokens"].value == 1
+    assert by_name["vllm:spec_decode_num_verified_tokens"].value == 2
+    assert by_name["vllm:spec_decode_num_verified_tokens_per_pos"].value == 2
 
 
 def test_model_runner_output_defaults_to_no_report():
@@ -108,17 +113,28 @@ def _keyword_values(src: str, func: str, keyword: str) -> list[str]:
 
 
 def test_every_dense_rejection_call_passes_the_counter():
-    for rel, expected in (
-        ("v1/worker/gpu/spec_decode/rejection_sampler.py", "self.fallback_count"),
-        (
-            "v1/worker/gpu/spec_decode/dflash2/sparse_rejection.py",
-            "rejection_sampler.fallback_count",
-        ),
-    ):
-        src = _source(rel)
-        assert _keyword_values(src, "rejection_sample", "fallback_count") == [
-            expected
-        ], rel
+    src = _source("v1/worker/gpu/spec_decode/rejection_sampler.py")
+    assert _keyword_values(src, "rejection_sample", "fallback_count") == [
+        "self.fallback_count"
+    ]
+    src = _source("v1/worker/gpu/spec_decode/dflash2/sparse_rejection.py")
+    # Warmup uses scratch storage so it cannot inflate runtime metrics.
+    counters = {
+        fn.name: values
+        for fn in ast.parse(src).body
+        if isinstance(fn, ast.FunctionDef)
+        if (
+            values := _keyword_values(
+                ast.unparse(fn), "rejection_sample", "fallback_count"
+            )
+        )
+    }
+    assert counters == {
+        "_sample_reference_requests": ["rejection_sampler.fallback_count"],
+        "warmup_dflash2_sparse_target_rejection": [
+            "torch.zeros_like(rejection_sampler.fallback_count)"
+        ],
+    }
 
 
 def test_model_runner_copies_the_counter_with_the_step_output():

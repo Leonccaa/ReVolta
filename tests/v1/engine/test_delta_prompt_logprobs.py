@@ -75,21 +75,26 @@ def test_output_processor_merge_keeps_prompt_logprobs(flat_logprobs):
         return EngineCoreOutput(
             request_id=child_ids[child],
             new_token_ids=[token],
-            new_logprobs=LogprobsLists(
-                np.array([[token, 100]]),
-                np.array([[-0.5, -1.5]], dtype=np.float32),
-                np.array([1]),
-            ),
             new_prompt_logprobs_tensors=plp,
         )
 
-    op.process_outputs([out(0, 10, True)], time.monotonic(), None)
+    def process(outputs):
+        n = len(outputs)
+        packed = LogprobsLists(
+            np.array([[o.new_token_ids[0], 100] for o in outputs]),
+            np.array([[-0.5, -1.5]] * n, dtype=np.float32),
+            np.ones(n, dtype=int),
+            list(range(n)),
+        )
+        op.process_outputs(outputs, time.monotonic(), packed_logprobs=packed)
+
+    process([out(0, 10, True)])
     first = queue.get_nowait()
     assert [o.index for o in first.outputs] == [0]
     assert len(first.prompt_logprobs) == len(PROMPT)
 
     # child 0's 2nd token and child 1's 1st token in the same engine step
-    op.process_outputs([out(0, 11, False), out(1, 20, True)], time.monotonic(), None)
+    process([out(0, 11, False), out(1, 20, True)])
     merged = queue.get_nowait()
     assert [o.index for o in merged.outputs] == [0, 1]
     assert merged.prompt_logprobs is not None, "child 1 prompt logprobs dropped"

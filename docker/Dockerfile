@@ -294,10 +294,12 @@ ENV CARGO_BUILD_JOBS=4
 # Build the release binary. Cache cargo registry/git and target/, but copy the
 # binary out of the target/ cache mount so it persists into the image layer
 # for later COPY --from=rust-build.
+ARG SETUPTOOLS_SCM_PRETEND_VERSION
 RUN --mount=type=cache,target=/root/.cargo/registry \
     --mount=type=cache,target=/root/.cargo/git \
     --mount=type=cache,target=/workspace/rust/target \
-    VLLM_RS_TARGET_PATH=/workspace/vllm-rs bash build_rust.sh
+    VLLM_RS_TARGET_PATH=/workspace/vllm-rs bash build_rust.sh && \
+    strip --strip-unneeded /workspace/vllm-rs
 
 # Prefix-cache hash extension `vllm._prefix_hash` (standalone crate with its
 # own lock file; abi3, so no Python is needed in this stage).

@@ -350,7 +350,7 @@ class MockEngineCore:
         self.tokens_list = tokens_list
         self.prompts_list = prompts_list
         self.generated_logprobs_raw = generated_logprobs_raw
-        self.do_logprobs = generated_logprobs_raw is not None
+        self.packed_logprobs: LogprobsLists | None = None
         self.prompt_logprobs_raw = prompt_logprobs_raw
         self.do_prompt_logprobs = prompt_logprobs_raw is not None
         self.request_finished = [False for _ in range(self.num_requests)]
@@ -364,7 +364,7 @@ class MockEngineCore:
         )
 
     def get_outputs(self, num_active: int = -1) -> list[EngineCoreOutput]:
-        do_logprobs = self.do_logprobs
+        rows = []
         do_prompt_logprobs = self.do_prompt_logprobs
 
         outputs = []
@@ -375,18 +375,8 @@ class MockEngineCore:
                 break
             if not self.request_finished[req_idx]:
                 token_idx = self.request_token_idx[req_idx]
-                if do_logprobs:
-                    assert self.generated_logprobs_raw is not None
-                    (logprobs_token_ids_, logprobs_, sampled_token_ranks_) = (
-                        self.generated_logprobs_raw[req_idx][token_idx]
-                    )
-                    logprobs = LogprobsLists(
-                        np.array([logprobs_token_ids_]),
-                        np.array([logprobs_]),
-                        np.array([sampled_token_ranks_]),
-                    )
-                else:
-                    logprobs = None
+                if self.generated_logprobs_raw is not None:
+                    rows.append(self.generated_logprobs_raw[req_idx][token_idx])
                 if do_prompt_logprobs:
                     if token_idx == 0:
                         assert self.prompt_logprobs_raw is not None
@@ -411,7 +401,6 @@ class MockEngineCore:
                 output = EngineCoreOutput(
                     request_id=self.request_ids[req_idx],
                     new_token_ids=[new_token_id],
-                    new_logprobs=logprobs,
                     new_prompt_logprobs_tensors=prompt_logprobs,
                     prefill_stats=prefill_stats,
                 )
@@ -429,4 +418,10 @@ class MockEngineCore:
 
                 self.request_token_idx[req_idx] += 1
 
+        self.packed_logprobs = None
+        if rows:
+            ids, probs, ranks = zip(*rows)
+            self.packed_logprobs = LogprobsLists(
+                np.array(ids), np.array(probs), np.array(ranks), list(range(len(rows)))
+            )
         return outputs

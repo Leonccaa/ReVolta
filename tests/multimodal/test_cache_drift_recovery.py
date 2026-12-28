@@ -156,7 +156,9 @@ class _FakeOutputProcessor:
     def abort_requests(self, request_ids, internal) -> list[str]:
         return list(request_ids)
 
-    def process_outputs(self, outputs, timestamp, iteration_stats):
+    def process_outputs(
+        self, outputs, timestamp, iteration_stats, *, packed_logprobs, output_offset
+    ):
         self.events.append(("process", [o.request_id for o in outputs]))
         return SimpleNamespace(request_outputs=[], reqs_to_abort=[])
 

@@ -136,7 +136,27 @@ class TestResponsesUtils:
 
         result = convert_tool_responses_to_completions_format(input_tool)
 
-        assert result == {"type": "function", "function": input_tool}
+        assert result == {
+            "type": "function",
+            "function": {k: v for k, v in input_tool.items() if k != "type"},
+        }
+
+    def test_prompt_tools_match_chat(self):
+        from vllm.entrypoints.openai.chat_completion.protocol import (
+            ChatCompletionToolsParam,
+        )
+        from vllm.entrypoints.openai.responses.protocol import ResponsesRequest
+        from vllm.entrypoints.openai.responses.utils import construct_tool_dicts
+
+        schema = {"name": "lookup", "parameters": {"type": "object"}, "strict": False}
+        request = ResponsesRequest(input="hi", tools=[{"type": "function", **schema}])
+        chat = ChatCompletionToolsParam.model_validate(
+            {"type": "function", "function": schema}
+        )
+        expected = [chat.model_dump()]
+        assert construct_tool_dicts(request.tools, "required") == expected
+        assert construct_tool_dicts(request.tools, "none") == expected
+        assert construct_tool_dicts(request.tools, "none", True) is None
 
     def test_construct_chat_messages_with_tool_call(self):
         """Test construction of chat messages with tool calls."""

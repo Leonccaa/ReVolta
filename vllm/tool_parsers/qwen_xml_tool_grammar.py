@@ -137,6 +137,36 @@ def compile_error(tag_json: str) -> Exception | None:
     return None
 
 
+def prepare_forced_xml(tag_json: str, logger: Logger) -> str:
+    """Apply the Python forced-call schema policy to Rust Chat's XML tags."""
+    from vllm.tool_parsers.utils import resolve_parameters
+
+    tag = json.loads(tag_json)
+    # A reasoning parser can prefix the visible tool format with a sequence.
+    calls = tag["format"]
+    if calls["type"] == "sequence":
+        calls = calls["elements"][-1]
+    for call in calls.get("tags", [calls]):
+        content = call.get("content", {})
+        for part in content.get("elements", []):
+            if part.get("style") != "qwen_xml" or not isinstance(
+                part.get("json_schema"), dict
+            ):
+                continue
+            part["json_schema"] = resolve_parameters(part["json_schema"])
+            # Probe just this schema. Rust names the outer marker tokens,
+            # which Grammar.from_structural_tag cannot resolve without a vocab.
+            if error := compile_error(
+                json.dumps({"type": "structural_tag", "format": part})
+            ):
+                logger.warning(
+                    "Relaxing incompatible XML tool schema (%s).",
+                    error,
+                )
+                part["json_schema"] = True
+    return json.dumps(tag)
+
+
 def adjust_qwen_xml_tool_request(
     request: ChatCompletionRequest | ResponsesRequest,
     logger: Logger,

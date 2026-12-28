@@ -345,8 +345,17 @@ class LogprobsProcessor:
 
         return decoded_tokens_list
 
-    def update_from_output(self, output: EngineCoreOutput) -> None:
-        if output.new_logprobs is not None:
-            self._update_sample_logprobs(output.new_logprobs)
+    def update_from_output(
+        self,
+        output: EngineCoreOutput,
+        packed_logprobs: LogprobsLists | None,
+        output_index: int,
+    ) -> None:
+        if packed_logprobs is not None and self.num_logprobs is not None:
+            # Stop strings may have shortened this request within a multi-token step.
+            rows = packed_logprobs.slice_request(output_index)
+            if len(rows.logprobs) > len(output.new_token_ids):
+                rows = rows.slice_request(0, len(output.new_token_ids))
+            self._update_sample_logprobs(rows)
         if output.new_prompt_logprobs_tensors is not None:
             self._update_prompt_logprobs(output.new_prompt_logprobs_tensors)

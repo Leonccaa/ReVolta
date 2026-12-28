@@ -4,6 +4,7 @@
 //! Image-modality preparation: batch preprocessing and per-item feature
 //! build.
 
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use llm_multimodal::{
@@ -48,6 +49,41 @@ impl super::MediaLimits {
 }
 
 impl MultimodalModelInfo {
+    /// A failing batch may leave a warm UUID before its images are accepted.
+    /// Count the pinned source digest on retry without downloading it again.
+    pub(super) fn check_new_images(
+        &self,
+        images: &[(RawMediaInput<ImageSource, ImageFetchConfig>, String)],
+        cache: Option<&super::MmCachePins>,
+    ) -> Result<(HashSet<Arc<str>>, Vec<Option<Arc<str>>>)> {
+        let Some(limit) = self.media_limits.and_then(|limits| limits.max_new_images) else {
+            return Ok((HashSet::new(), Vec::new()));
+        };
+        let digests: Vec<Option<Arc<str>>> = images
+            .iter()
+            .map(|(input, key)| match input {
+                RawMediaInput::Fetched(raw, _) => {
+                    Some(llm_multimodal::hasher::hash_image(&raw.bytes).into())
+                }
+                RawMediaInput::Deferred { .. } => cache?.get_cached(key)?.image_digest,
+            })
+            .collect();
+        let new: HashSet<_> = {
+            let seen = self.seen_images.lock().unwrap();
+            digests.iter().flatten().filter(|hash| !seen.contains(*hash)).cloned().collect()
+        };
+        if new.len() > limit {
+            return Err(
+                llm_multimodal::MediaConnectorError::InputBudgetExhausted(format!(
+                    "At most {limit} new images are allowed per request. \
+                     Send the images over several turns."
+                ))
+                .into(),
+            );
+        }
+        Ok((new, digests))
+    }
+
     /// Decode and preprocess fetched image inputs, as one batch unless the
     /// model takes each image separately or image budgets are set. Skip work on
     /// SHM cache hits.

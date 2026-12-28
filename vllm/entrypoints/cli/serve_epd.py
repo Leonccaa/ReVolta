@@ -84,6 +84,17 @@ def _backend_args(encoder_args: str, engine_args: str) -> tuple[list[str], list[
             + ", ".join("--" + name for name in conflicts)
         )
 
+    # The consumer normally receives only references. Enforce this limit on
+    # the original images, in one encoder request. Keep encoder-only settings.
+    limit = engine.mm_max_new_images
+    if limit is not None:
+        if encoder.mm_max_new_images not in (None, limit):
+            raise ValueError("Conflicting --mm-max-new-images limits")
+        if limit and int(os.getenv("ENCODER_MAX_BATCH_SIZE", "0")) > 0:
+            raise ValueError("--mm-max-new-images requires ENCODER_MAX_BATCH_SIZE=0")
+        if encoder.mm_max_new_images is None:
+            encoder_tokens.append(f"--mm-max-new-images={limit}")
+
     for name in sorted(_MEDIA_OPTIONS):
         dest = name.replace("-", "_")
         value = getattr(engine, dest)

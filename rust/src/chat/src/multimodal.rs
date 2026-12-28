@@ -87,6 +87,8 @@ pub type MmCachePins = vllm_mm_cache::MmCachePins<MmCacheItem>;
 pub struct MmCacheItem {
     pub data: MmKwargsItem,
     pub replacement: Arc<PromptReplacement>,
+    /// Writer-only digest for a client UUID under the new-image limit.
+    pub image_digest: Option<Arc<str>>,
 }
 
 /// What the writer keeps beside an item's SHM payload.
@@ -94,6 +96,7 @@ pub struct MmCacheItem {
 pub struct MmCacheLocal {
     replacement: Arc<PromptReplacement>,
     cpu_fields: MmKwargsItem,
+    image_digest: Option<Arc<str>>,
 }
 
 impl MmCacheEntry for MmCacheItem {
@@ -101,7 +104,13 @@ impl MmCacheEntry for MmCacheItem {
 }
 
 impl From<MmCacheItem> for (MmKwargsItem, MmCacheLocal) {
-    fn from(MmCacheItem { data, replacement }: MmCacheItem) -> Self {
+    fn from(
+        MmCacheItem {
+            data,
+            replacement,
+            image_digest,
+        }: MmCacheItem,
+    ) -> Self {
         let cpu_fields = data
             .iter()
             .filter(|(_, elem)| elem.field.keep_on_cpu())
@@ -112,6 +121,7 @@ impl From<MmCacheItem> for (MmKwargsItem, MmCacheLocal) {
             MmCacheLocal {
                 replacement,
                 cpu_fields,
+                image_digest,
             },
         )
     }
@@ -126,6 +136,7 @@ impl From<(MmKwargsItem, MmCacheLocal)> for MmCacheItem {
         Self {
             data,
             replacement: local.replacement,
+            image_digest: local.image_digest,
         }
     }
 }
@@ -202,8 +213,8 @@ pub struct MultimodalModelInfo {
     unserved_modalities: Vec<MmModality>,
     media_connector: Arc<MediaConnector>,
     media_limits: Option<MediaLimits>,
-    // Shared by renderer clones. Processor cache eviction must not erase history.
-    seen_images: Arc<Mutex<HashSet<String>>>,
+    // Processor cache eviction must not erase history.
+    seen_images: Arc<Mutex<HashSet<Arc<str>>>>,
     /// Maximum number of input items allowed per prompt for each modality:
     /// the `--limit-mm-per-prompt` count, else the model's default, else 999.
     item_limits: HashMap<MmModality, usize>,
@@ -1416,7 +1427,7 @@ impl MultimodalModelInfo {
         // The expanded prefix takes up context the new media cannot use.
         let prepared = async {
             self.rewrite_tokenized_markers(&mut tail, &media_parts)?;
-            self.prepare_multimodal(
+            self.prepare_multimodal_timed(
                 media_parts,
                 &mut tail,
                 model_dtype,
@@ -1427,7 +1438,7 @@ impl MultimodalModelInfo {
         }
         .await;
         prompt_token_ids.append(&mut tail);
-        let appended = prepared.map_err(|source| match start {
+        let (appended, new_images) = prepared.map_err(|source| match start {
             0 => source,
             offset => Error::MediaAfterPreprocessed {
                 offset,
@@ -1437,6 +1448,7 @@ impl MultimodalModelInfo {
 
         preprocessed::validate_batching(features.iter().chain(&appended))?;
 
+        self.remember_images(new_images);
         features.extend(appended.into_iter().map(|mut feature| {
             feature.mm_position.offset += start;
             feature
@@ -1542,7 +1554,8 @@ impl MultimodalModelInfo {
         }
 
         // Every part is an image, so preprocessing yields one image batch.
-        let prepared = self.prepare_fetched(fetched, model_dtype, vision_context, mm_cache).await?;
+        let (prepared, new_images) =
+            self.prepare_fetched(fetched, model_dtype, vision_context, mm_cache).await?;
         let Ok([images]) = <[PreparedMedia; 1]>::try_from(prepared) else {
             bail_multimodal!("images at placeholders did not preprocess to one image batch");
         };
@@ -1576,6 +1589,7 @@ impl MultimodalModelInfo {
         features.extend(appended);
         features.sort_by_key(|feature| feature.mm_position.offset);
         preprocessed::validate_overlaps(features)?;
+        self.remember_images(new_images);
         Ok(())
     }
 
@@ -1605,14 +1619,23 @@ impl MultimodalModelInfo {
         if media_parts.is_empty() {
             return Ok(Vec::new());
         }
-        self.prepare_multimodal_timed(
-            media_parts,
-            prompt_token_ids,
-            model_dtype,
-            max_model_len,
-            mm_cache,
-        )
-        .await
+        let (features, new_images) = self
+            .prepare_multimodal_timed(
+                media_parts,
+                prompt_token_ids,
+                model_dtype,
+                max_model_len,
+                mm_cache,
+            )
+            .await?;
+        self.remember_images(new_images);
+        Ok(features)
+    }
+
+    fn remember_images(&self, new_images: HashSet<Arc<str>>) {
+        if !new_images.is_empty() {
+            self.seen_images.lock().unwrap().extend(new_images);
+        }
     }
 
     /// Timed body of [`Self::prepare_multimodal`]; each stage is a `tracing`
@@ -1630,14 +1653,16 @@ impl MultimodalModelInfo {
         model_dtype: ModelDtype,
         max_model_len: Option<usize>,
         mm_cache: Option<&MmCachePins>,
-    ) -> Result<MmFeatures> {
+    ) -> Result<(MmFeatures, HashSet<Arc<str>>)> {
         let media_parts_len = media_parts.len();
         self.validate_mm_limits(&media_parts)?;
         let vision_context = self.vision_preprocessing_context(prompt_token_ids, max_model_len);
         let fetched = self.fetch_raw_media(media_parts, mm_cache).await?;
-        let prepared = self.prepare_fetched(fetched, model_dtype, vision_context, mm_cache).await?;
+        let (prepared, new_images) =
+            self.prepare_fetched(fetched, model_dtype, vision_context, mm_cache).await?;
 
-        Self::expand_features(prepared, prompt_token_ids, media_parts_len)
+        let features = Self::expand_features(prepared, prompt_token_ids, media_parts_len)?;
+        Ok((features, new_images))
     }
 
     fn expand_features(
@@ -1679,12 +1704,14 @@ impl MultimodalModelInfo {
         model_dtype: ModelDtype,
         vision_context: VisionPreprocessingContext,
         mm_cache: Option<&MmCachePins>,
-    ) -> Result<Vec<PreparedMedia>> {
+    ) -> Result<(Vec<PreparedMedia>, HashSet<Arc<str>>)> {
         let mut prepared = Vec::new();
         // Plan the exact image misses once. Charge their source dimensions
         // before the video decoder runs, and admit both before caching either.
-        let new_images = self.check_new_images(&fetched.images)?;
-        let images = self.plan_media(Modality::Image, fetched.images, mm_cache);
+        let mut digests = HashMap::new();
+        let new_images = self.check_new_images(&fetched.images, mm_cache, &mut digests)?;
+        let mut images = self.plan_media(Modality::Image, fetched.images, mm_cache);
+        images.image_digests = digests;
         let mut decoded = 0;
         if let Some(limits) = self.media_limits {
             limits.charge_images(&images.pending, &mut decoded)?;
@@ -1701,10 +1728,7 @@ impl MultimodalModelInfo {
         if !fetched.audios.is_empty() {
             prepared.push(self.prepare_audios(fetched.audios, mm_cache).await?);
         }
-        if !new_images.is_empty() {
-            self.seen_images.lock().unwrap().extend(new_images);
-        }
-        Ok(prepared)
+        Ok((prepared, new_images))
     }
 
     /// The resolved video spec's sampling policy for the media tracker: how
@@ -2667,7 +2691,7 @@ mod tests {
         }
         prepare(&info, vec![small("a"), small("b")]).await.unwrap();
         info.media_limits.as_mut().unwrap().max_new_images = Some(0);
-        prepare(&info.clone(), vec![small("c")]).await.unwrap();
+        prepare(&info, vec![small("c")]).await.unwrap();
         assert!(prepare(&info, vec![png_640x480()]).await.is_err());
         info.media_limits.as_mut().unwrap().max_new_images = Some(1);
         prepare(&info, vec![small("a"), png_640x480()]).await.unwrap();

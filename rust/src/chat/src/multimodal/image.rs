@@ -4,7 +4,7 @@
 //! Image-modality preparation: batch preprocessing and per-item feature
 //! build.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use llm_multimodal::{
@@ -49,24 +49,39 @@ impl super::MediaLimits {
 }
 
 impl MultimodalModelInfo {
-    /// Count distinct source bytes before decoding, independently of cache
-    /// keys. A warm UUID already refers to processed pixels and needs no fetch.
+    /// A failing batch may leave a warm UUID before its images are accepted.
+    /// Count the pinned source digest on retry without downloading it again.
     pub(super) fn check_new_images(
         &self,
         images: &[(RawMediaInput<ImageSource, ImageFetchConfig>, String)],
-    ) -> Result<HashSet<String>> {
+        cache: Option<&super::MmCachePins>,
+        digests: &mut HashMap<usize, Arc<str>>,
+    ) -> Result<HashSet<Arc<str>>> {
+        let mut new = HashSet::new();
         let Some(limit) = self.media_limits.and_then(|limits| limits.max_new_images) else {
-            return Ok(HashSet::new());
+            return Ok(new);
         };
-        let mut new = images
-            .iter()
-            .filter_map(|(input, _)| match input {
+        for (index, (input, key)) in images.iter().enumerate() {
+            match input {
                 RawMediaInput::Fetched(raw, _) => {
-                    Some(llm_multimodal::hasher::hash_image(&raw.bytes))
+                    let hash: Arc<str> = llm_multimodal::hasher::hash_image(&raw.bytes).into();
+                    if cache.is_some() && key.starts_with("uuid:") {
+                        digests.insert(index, hash.clone());
+                    }
+                    new.insert(hash);
                 }
-                RawMediaInput::Deferred { .. } => None,
-            })
-            .collect::<HashSet<_>>();
+                RawMediaInput::Deferred {
+                    source: Some(_), ..
+                } => {
+                    if let Some(hash) =
+                        cache.and_then(|c| c.get_cached(key)).and_then(|i| i.image_digest)
+                    {
+                        new.insert(hash);
+                    }
+                }
+                RawMediaInput::Deferred { source: None, .. } => {}
+            }
+        }
         {
             let seen = self.seen_images.lock().unwrap();
             new.retain(|hash| !seen.contains(hash));

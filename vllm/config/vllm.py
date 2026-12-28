@@ -3903,6 +3903,7 @@ class VllmConfig:
         # A speculative draft's config shares the target's scheduler config.
         if not self.is_speculative_draft:
             self._drop_unsupported_default_lane()
+            self._resolve_lane_mm_cache()
             self.scheduler_config.main_step_buffer_tokens = self.main_step_max_tokens()
 
     def update_sizes_for_sequence_parallelism(self, possible_sizes: list) -> list:
@@ -3965,6 +3966,33 @@ class VllmConfig:
                 step = min(num_tokens, max(step, largest))
             num_tokens = step
         return num_tokens
+
+    def _resolve_lane_mm_cache(self) -> None:
+        # Python SHM handles are resolved in WorkerWrapperBase.execute_model,
+        # which lane jobs bypass. Resolve once before the processes split:
+        # even a later lane shutdown must leave both cache peers in sync.
+        if self.model_config is None:
+            return
+        mm = self.model_config.multimodal_config
+        if (
+            mm is None
+            or mm.mm_processor_cache_type != "shm"
+            or mm.mm_processor_cache_gb == 0
+            or not self.prefill_lane_config.enabled
+            or envs.VLLM_USE_RUST_FRONTEND
+        ):
+            return
+
+        from vllm.v1.lane import lane_takes_multimodal
+
+        if lane_takes_multimodal(self):
+            logger.warning(
+                "The multimodal prefill lane bypasses Python SHM readers. "
+                "Using the LRU processor cache so EngineCore resolves inputs."
+            )
+            mm.mm_processor_cache_type = "lru"
+            default_size = type(mm).mm_shm_cache_max_object_size_mb
+            mm.mm_shm_cache_max_object_size_mb = default_size
 
     def _drop_unsupported_default_lane(self) -> None:
         """A prefill lane on by the model profile's default that this

@@ -292,8 +292,24 @@ mod process_group {
     /// Place the Python child into its own process group so `serve` can tear
     /// down the whole subtree rather than just the immediate shell process.
     pub fn configure(command: &mut Command) {
+        #[cfg(target_os = "linux")]
+        let parent_pid = unsafe { libc::getpid() };
+
         unsafe {
-            command.pre_exec(|| {
+            command.pre_exec(move || {
+                #[cfg(target_os = "linux")]
+                {
+                    // Linux binds PDEATHSIG to the spawning thread. Both production
+                    // callers spawn here from their Runtime::block_on driver thread,
+                    // which remains alive for the managed engine's lifetime.
+                    if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM) != 0 {
+                        return Err(io::Error::last_os_error());
+                    }
+                    // PDEATHSIG is not delivered if the parent died before prctl.
+                    if libc::getppid() != parent_pid {
+                        return Err(io::Error::from_raw_os_error(libc::ESRCH));
+                    }
+                }
                 if libc::setpgid(0, 0) != 0 {
                     return Err(io::Error::last_os_error());
                 }
@@ -528,6 +544,38 @@ mod tests {
             assert!(Instant::now() < deadline, "descendant {pid} still alive");
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn launcher_receives_sigterm_when_parent_dies() {
+        const DIR: &str = "VLLM_TEST_PARENT_DEATH_DIR";
+        if let Some(dir) = std::env::var_os(DIR) {
+            let dir = Path::new(&dir);
+            let _launcher = spawn_script(
+                dir,
+                "#!/bin/sh\ntrap 'touch \"$1/term\"; exit 0' TERM\necho $$ > \"$1/pid\"\nwhile :; do sleep 0.1; done\n",
+            )
+            .await;
+            wait_for_pid(&dir.join("pid")).await;
+            // Exit without dropping the handle, as on an abrupt supervisor exit.
+            std::process::exit(0);
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "process::tests::launcher_receives_sigterm_when_parent_dies",
+            ])
+            .env(DIR, dir.path())
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let launcher = wait_for_pid(&dir.path().join("pid")).await;
+        let _cleanup = KillGroupOnDrop(launcher);
+        assert_process_exits(launcher).await;
+        assert!(dir.path().join("term").exists());
     }
 
     #[tokio::test]

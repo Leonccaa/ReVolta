@@ -1452,13 +1452,14 @@ def write_mla_rows(
             payload = tl.load(Rows + row * RS0 + x, x < D, 0)
             host = _mla_page_offset(slot, page, HS0, HSS, KBS, RATIO, D)
             tl.store(Host + host + x, payload, x < D)
-            hot = tl.load(Map + slot // G).to(tl.int64)
-            if SHARED:
-                hot = _invalidate_foreign(
-                    Map, slot // G, hot, hot >= 0, Part, Stats, KPB, MINE, STATS
-                )
-            if hot >= 0:
-                tl.store(Hot + (hot * G + slot % G) * D + x, payload, x < D)
+            if Map is not None:
+                hot = tl.load(Map + slot // G).to(tl.int64)
+                if SHARED:
+                    hot = _invalidate_foreign(
+                        Map, slot // G, hot, hot >= 0, Part, Stats, KPB, MINE, STATS
+                    )
+                if hot >= 0:
+                    tl.store(Hot + (hot * G + slot % G) * D + x, payload, x < D)
 
 
 @triton.jit

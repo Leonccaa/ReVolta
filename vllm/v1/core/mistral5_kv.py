@@ -33,6 +33,33 @@ def nano_host_kv(config) -> bool:
     )
 
 
+def nano_hot_shape(pages, block, layers, requests):
+    from vllm.v1.kv_offload.host.device.history import HostHistoryShape
+
+    # The paged kernel handles up to four query rows per request, including
+    # short prefill tails even with MTP disabled. Each can select 2048 tokens.
+    rows = requests * 4
+    return HostHistoryShape(
+        num_blocks=pages,
+        kernel_blocks_per_block=1,
+        kernel_block_tokens=block,
+        num_layers=layers,
+        kv_heads=1,
+        head_dim=512,
+        dtype=torch.int8,
+        hot_slots=requests * 8192,
+        max_requests=requests,
+        selection_width=2048,
+        max_write_rows=rows,
+        row_groups=2048,
+        tail_groups=0,
+        read_rows=rows,
+        decode_rows=4,
+        group_tokens=1,
+        planes=1,
+    )
+
+
 def plan_nano_kv(config, specs, available_memory):
     """One state pool for GDP, one history pool for the target and MTP.
 
@@ -45,14 +72,14 @@ def plan_nano_kv(config, specs, available_memory):
         or lc.draft_main_placement != "host"
         or lc.host_store_gib is not None
         or config.kv_transfer_config is not None
-        or lc.hot_pool_gib is not None
+        or lc.hot_pool_gib not in (None, "auto")
         or lc.hot_pool_ratio is not None
         or config.parallel_config.data_parallel_size != 1
         or not config.use_v2_model_runner
     ):
         raise ValueError(
             "Nano active Host KV uses V2, host_pool_tokens or host_pool_gib, "
-            "host target and draft, no hot pool, DP1, no connector"
+            "host target and draft, optional hot_pool_gib=auto, DP1, no connector"
         )
     layers = specs[0]
     attn = [k for k, spec in layers.items() if isinstance(spec, FullAttentionSpec)]
@@ -86,9 +113,24 @@ def plan_nano_kv(config, specs, available_memory):
         raise ValueError(f"Nano state_blocks must fit at least {minimum} GDP slots")
     gpu = history * index.page_size_bytes * len(attn)
     gpu += states * state.page_size_bytes * len(gdp)
+    if lc.hot_pool_gib == "auto":
+        from vllm.v1.kv_offload.host.device.budget import history_metadata_bytes
+
+        shape = nano_hot_shape(history, page, len(attn), scheduler.max_num_seqs)
+        shape.validate()
+        metadata = history_metadata_bytes(page, len(attn), shape.group_tokens)
+        hot_bytes = sum(shape.fixed_device_memory_bytes().values()) + history * sum(
+            metadata.values()
+        )
+        gpu += hot_bytes
+        logger.info(
+            "Nano hot pool: %d slots per layer, %d GPU bytes per rank incl. metadata",
+            shape.hot_slots,
+            hot_bytes,
+        )
     if gpu > min(available_memory):
         raise ValueError(
-            f"Nano Host KV needs {gpu} GPU bytes per rank for indices and GDP"
+            f"Nano Host KV needs {gpu} GPU bytes per rank including indices and GDP"
         )
     logger.info(
         "Nano Host KV: %d history pages of %d tokens, %d GDP slots, "

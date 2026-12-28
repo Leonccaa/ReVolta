@@ -5,6 +5,7 @@
 import torch
 
 from vllm.triton_utils import tl, triton
+from vllm.v1.lane.scope import in_lane
 
 from .mistral5_sm70 import project
 
@@ -159,6 +160,7 @@ def _partial(
     SPLITS: tl.constexpr,
     Host=None,
     HotIDs=None,
+    HOST_PAGE_ROWS: tl.constexpr = None,
 ):
     split = tl.program_id(0)
     # Two adjacent query heads share a single mapped K/V read. Keep their
@@ -200,6 +202,9 @@ def _partial(
             if HotIDs is None:
                 slot = _offsets(Table, row, ids, valid, table_stride, PAGE, PAGE, 1)
                 payload = slot
+                if HOST_PAGE_ROWS is not None:
+                    # A fixed store interleaves all layer payloads per page.
+                    payload = slot // PAGE * HOST_PAGE_ROWS + slot % PAGE
             else:
                 # Scales stay at the history address even after a hot eviction.
                 slot = tl.load(Selected + t * 2048 + ids).to(tl.int64)
@@ -236,8 +241,6 @@ def paged_decode(layer, x, m):
     lengths = torch.empty_like(owners)
     requests = m.seq_lens.numel()
     hot = layer.host_hot
-    if hot is not None and n > hot.rows_per_pass:
-        raise ValueError("Nano hot pool cannot fit this decode batch")
     writes = slots.new_empty(n) if hot is not None else None
     _store[(n,)](
         rows,
@@ -255,7 +258,7 @@ def paged_decode(layer, x, m):
         writes,
     )
     if hot is not None:
-        hot.write_rows(rows[:, :512], writes)
+        hot.write_rows(rows[:, :512], writes, fresh=in_lane())
     table = m.block_table_tensor
     args = (cache, cache.view(torch.float16), table, owners, lengths)
     selected = None
@@ -279,7 +282,9 @@ def paged_decode(layer, x, m):
         selected = idx.select_indices(scores, 2048)
     payload = layer.host_history
     hot_ids = None
-    if hot is not None:
+    # Only the main stream may mutate the directory or reuse gather scratch.
+    # Lane tails and oversized padded batches read the mapped host pages.
+    if hot is not None and not in_lane() and n <= hot.rows_per_pass:
         physical = owners.new_empty((n, 2048))
         _history_slots[(16, n)](
             table, owners, lengths, selected, physical, table.stride(0), page, 128
@@ -304,30 +309,22 @@ def paged_decode(layer, x, m):
         splits,
         payload,
         hot_ids,
+        layer.host_history.stride(0) // 512 if hot is not None else None,
     )
     w = torch.softmax(lse, -1).nan_to_num()
     return (w.unsqueeze(-1) * out).sum(2).flatten(1).to(x.dtype)
 
 
-def bind_hot_pool(layers, max_requests, decode_rows, hot_slots):
-    """Attach a fixed, single-stream pool to Nano layers with GPU index pages.
-
-    The caller owns the store and retires reused history IDs with begin_blocks.
-    One hot slot holds exactly one token's signed K/V bytes, without its scales.
-    """
-    from vllm.v1.kv_offload.host.device.history import (
-        HostHistoryShape,
-        HostHistoryStore,
-    )
+def bind_hot_pool(layers, shape):
+    """Bind target and draft index pages to one rank-local history store."""
+    from vllm.v1.kv_offload.host.device.history import HostHistoryStore
 
     cache = next(iter(layers.values())).kv_cache
-    pages, block, _ = cache.shape
-    # Decode addresses each GPU index row as slot * 136. A slice out of
-    # a full 648-byte row has the right width but the wrong token stride.
+    # A slice out of a full 648-byte row has the wrong token stride.
     for layer in layers.values():
         index = layer.kv_cache
         if (
-            index.shape != (pages, block, 136)
+            index.shape != (shape.num_blocks, shape.kernel_block_tokens, 136)
             or index.dtype != torch.int8
             or index.device != cache.device
             or not index.is_contiguous()
@@ -335,31 +332,8 @@ def bind_hot_pool(layers, max_requests, decode_rows, hot_slots):
             raise ValueError(
                 "Nano hot pool requires matching contiguous INT8 index pages"
             )
-    rows = max_requests * decode_rows
-    if hot_slots < rows * 2048:
-        raise ValueError("Nano hot pool needs 2048 slots per decode row")
-    shape = HostHistoryShape(
-        num_blocks=pages,
-        kernel_blocks_per_block=1,
-        kernel_block_tokens=block,
-        num_layers=len(layers),
-        kv_heads=1,
-        head_dim=512,
-        dtype=torch.int8,
-        hot_slots=hot_slots,
-        max_requests=max_requests,
-        selection_width=2048,
-        max_write_rows=rows,
-        row_groups=2048,
-        tail_groups=0,
-        read_rows=rows,
-        decode_rows=decode_rows,
-        group_tokens=1,
-        planes=1,
-    )
     store = HostHistoryStore(shape, list(layers), device=cache.device)
     for name, layer in layers.items():
         layer.host_hot = store.layer(name)
-        # Identity page bindings let prefill read the original host pages.
         layer.host_history = layer.host_hot.host_device[:, 0]
     return store

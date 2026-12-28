@@ -13,6 +13,7 @@ from vllm.forward_context import ForwardContext, override_forward_context
 from vllm.model_executor.models import mistral5_sm70 as sm
 from vllm.model_executor.models.mistral5_attention import GDP, SparseMQA, pack_int8
 from vllm.model_executor.models.mistral5_moe import Experts
+from vllm.v1.core.mistral5_kv import nano_hot_shape
 
 interp = os.getenv("TRITON_INTERPRET") == "1"
 device = "cpu" if interp else "cuda"
@@ -395,7 +396,7 @@ def test_nano_hot_decode(limit):
     history = layer.host_history
     index = layer.kv_cache.clone()
     layer.kv_cache.copy_(cold[..., 512:])
-    store = bind_hot_pool({"attn": layer}, 2, 2, 8192)
+    store = bind_hot_pool({"attn": layer}, nano_hot_shape(8, 352, 1, 2))
     try:
         store.begin_blocks(list(range(1, 8)))
         layer.host_history.copy_(cold[..., :512])
@@ -430,5 +431,67 @@ def test_nano_hot_rejects_strided_index_pages():
     view = packed[..., 512:]
     layers = {"first": NS(kv_cache=view.contiguous()), "second": NS(kv_cache=view)}
     with pytest.raises(ValueError, match="contiguous"):
-        bind_hot_pool(layers, 1, 1, 2048)
+        bind_hot_pool(layers, nano_hot_shape(2, 352, 2, 1))
     assert not hasattr(layers["first"], "host_hot")
+
+
+@torch.inference_mode()
+def test_nano_worker_lane_to_mtp(monkeypatch):
+    from vllm.distributed import parallel_state as ps
+    from vllm.model_executor.models.mistral5_paged import paged_decode
+    from vllm.v1.lane.scope import RunnerScope, lane_scope
+    from vllm.v1.worker.gpu.model_runner import GPUModelRunner
+    from vllm.v1.worker.utils import clear_layer_kv_caches
+
+    monkeypatch.setattr(ps, "_TP", NS(unique_name="main"))
+    monkeypatch.setattr(ps, "_TP_LANE", NS(unique_name="lane"))
+    cfg = NS(
+        hidden_size=64,
+        num_attention_heads=4,
+        head_dim=256,
+        dsa=dict(head_dim=128, n_heads=4, norm_eps=1e-6, topk=2048),
+    )
+    layers = {}
+    for name in ("target", "draft"):
+        layer = SparseMQA(cfg, 1, name).half().to(device)
+        layer.packed = sm.combine(layer.wq, layer.wk, layer.wv, layer.indexer.wk)
+        layer.kv_cache = torch.zeros((4, 16, 136), device=device, dtype=torch.int8)
+        layers[name] = layer
+    runner = GPUModelRunner.__new__(GPUModelRunner)
+    runner.scheduler_config = NS(max_num_seqs=1)
+    runner.compilation_config = NS(static_forward_context=layers)
+    runner.vllm_config = NS(kernel_config=NS(long_context_kv=NS(hot_pool_gib="auto")))
+    group = NS(layer_names=list(layers), kv_cache_spec=NS(block_size=16))
+    runner.kv_cache_config = NS(kv_cache_groups=[group], num_blocks=4)
+    runner._bind_nano_history()
+    store = runner.nano_hot
+    assert store is not None
+    try:
+        runner._zero_block_ids([1, 2])
+        m = meta([0, 4], [[2, 1]], 4)
+        m.max_seq_len = 32
+        m.seq_lens = torch.tensor([18], device=device, dtype=torch.int32)
+        m.slot_mapping = torch.tensor([46, 47, 16, 17], device=device)
+        x = torch.randn(4, 64, device=device).half()
+        prefix = meta([0, 14], [[2, 1]], 14)
+        prefix.slot_mapping = torch.arange(32, 46, device=device)
+        with lane_scope(RunnerScope("prefill"), workspace_manager=None):
+            for layer in layers.values():
+                layer._write_kv(x.repeat(4, 1)[:14], prefix)
+            ref = [paged_decode(layer, x, m) for layer in layers.values()]
+        assert (store.group_to_slot == -1).all()
+        assert store.ready[32:48].all() and store.ready[16:18].all()
+        for layer, expected in zip(layers.values(), ref):
+            actual = paged_decode(layer, x, m)
+            torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+            assert store.miss_count.item() == 18
+        # Reuse the prefix page. Reallocate only the rejected suffix page.
+        runner._zero_block_ids([1])
+        assert (store.group_to_slot[:, 32:48] >= 0).all()
+        assert (store.group_to_slot[:, 16:32] == -1).all()
+        for layer in layers.values():
+            paged_decode(layer, -x, m)
+            assert store.miss_count.item() == 2
+    finally:
+        clear_layer_kv_caches(layers.values())
+        store.close()

@@ -701,4 +701,7 @@ def warmup_kernels(
         # Warmup ran serving-shaped host steps; the first real step must
         # still perform the serving-start reset of the hot region.
         model_runner._host_history_live = False
+    nano_hot = getattr(model_runner, "nano_hot", None)
+    if nano_hot is not None:
+        nano_hot.reset_hot_state()
     torch.accelerator.synchronize()

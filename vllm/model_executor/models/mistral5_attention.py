@@ -26,6 +26,7 @@ from vllm.v1.attention.backends.gdn_attn import (
 from vllm.v1.attention.backends.registry import MambaAttentionBackendEnum
 from vllm.v1.attention.backends.utils import mamba_get_block_table_tensor
 from vllm.v1.kv_cache_interface import FullAttentionSpec
+from vllm.v1.lane.scope import in_lane
 
 from . import mistral5_sm70 as sm70
 from .mistral5_moe import linear, reduce_tp, rms
@@ -375,7 +376,7 @@ class SparseMQA(nn.Module, AttentionLayerBase):
             if self.host_hot is None:
                 self.host_history[addr] = rows[:, :512]
             else:
-                self.host_hot.write_rows(rows[:, :512], slots)
+                self.host_hot.write_rows(rows[:, :512], slots, fresh=in_lane())
             rows = rows[:, 512:]
         cache[addr] = rows
 

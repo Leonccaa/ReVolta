@@ -185,6 +185,11 @@ def _merge_schemas(
                 for b in selected
                 if b.get("enum") != []
                 and b.get("minimum", -math.inf) <= b.get("maximum", math.inf)
+                and (
+                    "enum" not in local
+                    or "enum" not in b
+                    or any(value in local["enum"] for value in b["enum"])
+                )
             ]
             if selected:
                 rest = {k: v for k, v in target.items() if k != union}

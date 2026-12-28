@@ -6,6 +6,7 @@ import os
 import time
 from contextlib import nullcontext
 from pathlib import Path
+from queue import Queue
 from threading import Event, Thread
 from types import SimpleNamespace
 from uuid import uuid4
@@ -352,6 +353,7 @@ def test_expired_host_drain_stops_multiproc_without_flushing(monkeypatch, timeou
         shutdown=lambda **_: events.append("flush"),
         get_num_unfinished_requests=lambda: 0,
         finish_requests=lambda *a: [],
+        requests={},
     )
     engine = _host_engine(monkeypatch, core, timeout, executor, scheduler)
     engine.lookup_stats = LookupStatsAccumulator(
@@ -390,20 +392,82 @@ def test_expired_host_drain_stops_multiproc_without_flushing(monkeypatch, timeou
     assert not getattr(engine, "_resources_shutdown_complete", False)
 
 
-def test_positive_budget_exhaustion_keeps_error_log(monkeypatch):
-    from vllm.v1.engine import core
+def test_positive_budget_exhaustion_logs_and_aborts_clients(monkeypatch):
+    from vllm.v1.engine import FinishReason, core
 
     logs = []
     monkeypatch.setattr(core.logger, "info", lambda msg, *args: logs.append(msg % args))
     monkeypatch.setattr(
         core.logger, "error", lambda msg, *args: logs.append(msg % args)
     )
+    # A positive timeout below the 5 s margin leaves no time to drain. There is
+    # no finish_requests() here: the exit must not change the scheduler state.
+    requests = {
+        name: SimpleNamespace(
+            request_id=name, client_index=client, is_finished=lambda done=done: done
+        )
+        for name, client, done in (("a", 0, False), ("b", 1, False), ("c", 0, True))
+    }
     scheduler = SimpleNamespace(
-        host_history_pool=object(), get_num_unfinished_requests=lambda: 0
+        host_history_pool=object(),
+        get_num_unfinished_requests=lambda: 2,
+        requests=requests,
     )
     engine = _host_engine(monkeypatch, core, 3, None, scheduler)
+    engine.output_queue = Queue()
     engine.shutdown_state = core.EngineShutdownState.REQUESTED
 
     assert engine._handle_shutdown() is False
+    aborts = [engine.output_queue.get_nowait() for _ in range(2)]
+    assert engine.output_queue.empty()
+    assert [
+        (client, out.request_id, out.finish_reason)
+        for client, outputs in aborts
+        for out in outputs.outputs
+    ] == [(0, "a", FinishReason.ABORT), (1, "b", FinishReason.ABORT)]
     assert "Host KV request-drain budget exhausted; entering shutdown" in logs
     assert not any("final write-back skipped" in message for message in logs)
+
+
+@pytest.mark.parametrize("timeout", [0, 3, 30])
+def test_requests_past_the_drain_deadline_are_aborted(monkeypatch, timeout):
+    """Without Host KV, requests get the whole --shutdown-timeout, then abort."""
+    from tests.v1.core.utils import create_requests, create_scheduler
+    from vllm.v1.engine import FinishReason, core
+
+    now = [100.0]
+    monkeypatch.setattr(core.time, "monotonic", lambda: now[0])
+    scheduler = create_scheduler()
+    running, waiting = create_requests(num_requests=2, max_tokens=1000)
+    scheduler.add_request(running)
+    scheduler.schedule()
+    scheduler.add_request(waiting)
+    engine = _host_engine(monkeypatch, core, timeout, None, scheduler)
+    engine.output_queue = Queue()
+    engine.engines_running = False
+    engine.shutdown_state = core.EngineShutdownState.RUNNING
+    engine.request_shutdown()
+
+    if timeout:
+        assert engine._handle_shutdown()
+        now[0] += timeout - 0.1
+        # A repeated signal does not extend the deadline.
+        engine.request_shutdown()
+        assert engine._handle_shutdown()
+        assert engine.output_queue.empty()
+        assert scheduler.get_num_unfinished_requests() == 2
+        now[0] += 0.1
+    engine._handle_shutdown()
+
+    client, outputs = engine.output_queue.get_nowait()
+    assert client == 0
+    assert {out.request_id for out in outputs.outputs} == {
+        running.request_id,
+        waiting.request_id,
+    }
+    assert all(out.finish_reason == FinishReason.ABORT for out in outputs.outputs)
+    assert scheduler.get_num_unfinished_requests() == 0
+    # The clients are told once, and the engine then exits.
+    scheduler.finished_req_ids.clear()
+    assert not engine._handle_shutdown()
+    assert engine.output_queue.empty()

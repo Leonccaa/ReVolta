@@ -2102,17 +2102,36 @@ class EngineCoreProc(EngineCore):
 
             self.shutdown_state = EngineShutdownState.SHUTTING_DOWN
 
-        deadline = self.shutdown_deadline()
-        if (
-            getattr(self.scheduler, "host_history_pool", None) is not None
-            and deadline is not None
-            and time.monotonic() >= deadline
-        ):
-            if self.vllm_config.shutdown_timeout:
-                logger.error(
-                    "Host KV request-drain budget exhausted; entering shutdown"
+        if getattr(self.scheduler, "host_history_pool", None) is not None:
+            deadline = self.shutdown_deadline()
+            if deadline is not None and time.monotonic() >= deadline:
+                if self.vllm_config.shutdown_timeout:
+                    logger.error(
+                        "Host KV request-drain budget exhausted; entering shutdown"
+                    )
+                    # The engine does not step again, so only tell the clients:
+                    # shutdown() still drains this scheduler's Host KV state.
+                    self._send_abort_outputs(
+                        [
+                            request
+                            for request in cast(Any, self.scheduler).requests.values()
+                            if not request.is_finished()
+                        ]
+                    )
+                return False
+        else:
+            requested_at = self._shutdown_requested_at
+            assert requested_at is not None
+            if time.monotonic() >= requested_at + self.vllm_config.shutdown_timeout:
+                aborted_reqs = self.scheduler.finish_requests(
+                    None, RequestStatus.FINISHED_ABORTED
                 )
-            return False
+                if aborted_reqs:
+                    logger.info(
+                        "Request-drain deadline reached, aborting %d requests",
+                        len(aborted_reqs),
+                    )
+                    self._send_abort_outputs(aborted_reqs)
 
         # Exit when no work remaining
         if not self.has_work():

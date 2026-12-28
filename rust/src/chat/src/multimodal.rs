@@ -1665,7 +1665,15 @@ impl MultimodalModelInfo {
         }
         tracker
             .fetch_all(media_parts, self.image_limits, |modality, key| {
-                self.mm_cache_for(modality, mm_cache).is_some_and(|cache| cache.is_cached(key))
+                self.mm_cache_for(modality, mm_cache).is_some_and(|cache| {
+                    // Keep a warm UUID alive while fetching the other images.
+                    // A later fetch would miss the request's download budget.
+                    if self.image_limits.is_some() && modality == Modality::Image {
+                        cache.get_cached(key).is_some()
+                    } else {
+                        cache.is_cached(key)
+                    }
+                })
             })
             .await
     }

@@ -17,7 +17,7 @@ use super::{
     MmCachePins, MmModality, MultimodalModelInfo, PreparedMedia, RawMediaInput,
     VisionModalitySupport,
 };
-use crate::error::{Error, Result, multimodal};
+use crate::error::{Error, Result, bail_mm_uuid_reference, multimodal};
 
 /// Forward-kwargs name of the primary image encoder input.
 pub(super) const IMAGE_PRIMARY_KEY: &str = "pixel_values";
@@ -72,6 +72,22 @@ impl MultimodalModelInfo {
             &support.placeholder,
             sources,
             mm_cache,
+            |misses| {
+                let Some(limits) = self.image_limits else {
+                    return Ok(());
+                };
+                let mut used = 0;
+                for (input, _) in misses {
+                    let RawMediaInput::Fetched(raw, _) = input else {
+                        // Only an explicit reset can invalidate a pinned UUID.
+                        bail_mm_uuid_reference!(
+                            "Image cache reset during request. Retry with image data."
+                        );
+                    };
+                    limits.charge_raster(&raw.bytes, &mut used)?;
+                }
+                Ok(())
+            },
             async |misses| {
                 // A bounded image service releases decoded rasters and processor
                 // scratch space between items. Keep the upstream batch path for
@@ -82,14 +98,6 @@ impl MultimodalModelInfo {
                     misses.len()
                 };
                 let (mut replacements, mut items) = (Vec::new(), Vec::new());
-                if let Some(limits) = self.image_limits {
-                    let mut used = 0;
-                    for (input, _) in &misses {
-                        if let RawMediaInput::Fetched(raw, _) = input {
-                            limits.charge_raster(&raw.bytes, &mut used)?;
-                        }
-                    }
-                }
                 let mut pending = misses.into_iter();
                 while pending.len() > 0 {
                     let (inputs, hashes): (Vec<_>, Vec<_>) =

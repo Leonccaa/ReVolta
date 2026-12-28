@@ -483,14 +483,17 @@ impl EngineCoreLlm {
         // Record internal engine-core request ID in the current tracing span.
         Span::current().record("engine_request_id", &internal_request_id);
 
-        // A send that fails after this leaves the handles counted but unread,
-        // so their items are kept rather than reclaimed before a read.
-        if let (Some(cache), Some(features)) = (&self.mm_handouts, &engine_request.mm_features) {
-            cache.hand_out(features).map_err(|error| Error::InvalidMultimodalInput {
-                message: error.to_string(),
-            })?;
-        }
-        let stream = self.client.call_observed(engine_request, Box::new(admission)).await?;
+        let stream = self
+            .client
+            .submit(engine_request, Some(Box::new(admission)), |request| {
+                if let (Some(cache), Some(features)) = (&self.mm_handouts, &request.mm_features) {
+                    cache.hand_out(features).map_err(|error| Error::InvalidMultimodalInput {
+                        message: error.to_string(),
+                    })?;
+                }
+                Ok::<_, Error>(())
+            })
+            .await?;
         let guard = self.inflight.track(external_request_id, internal_request_id);
         Ok((stream, guard))
     }

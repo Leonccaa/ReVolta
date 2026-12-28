@@ -8,6 +8,7 @@ import torch
 import torch.nn as nn
 
 import vllm.ir
+from vllm import envs
 from vllm.config import VllmConfig, set_current_vllm_config
 from vllm.logger import init_logger
 from vllm.lora.request import LoRARequest
@@ -298,7 +299,10 @@ class WorkerWrapperBase:
                 )
 
         shared_worker_lock = kwargs.pop("shared_worker_lock", None)
-        if shared_worker_lock is None:
+        if envs.VLLM_USE_RUST_FRONTEND:
+            # EngineCore resolves Rust SHM handles before scheduling.
+            self.mm_receiver_cache = None
+        elif shared_worker_lock is None:
             msg = (
                 "Missing `shared_worker_lock` argument from executor. "
                 "This argument is needed for mm_processor_cache_type='shm'."

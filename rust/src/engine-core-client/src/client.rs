@@ -802,7 +802,7 @@ impl EngineCoreClient {
     /// any held-back outputs. The stream still yields every raw output in
     /// order; batching only reduces how often the consuming task is woken.
     pub async fn call(&self, req: EngineCoreRequest) -> Result<EngineCoreOutputStream> {
-        self.submit(req, None).await
+        self.submit(req, None, |_| Ok(())).await
     }
 
     /// Like [`Self::call`], with an observer that sees each of the request's
@@ -813,14 +813,17 @@ impl EngineCoreClient {
         req: EngineCoreRequest,
         observer: Box<dyn RequestObserver>,
     ) -> Result<EngineCoreOutputStream> {
-        self.submit(req, Some(observer)).await
+        self.submit(req, Some(observer), |_| Ok(())).await
     }
 
-    async fn submit(
+    /// Register and route the request before committing resources that the
+    /// engine must consume. A rejected registration never calls the hook.
+    pub async fn submit<E: From<Error>>(
         &self,
         mut req: EngineCoreRequest,
         observer: Option<Box<dyn RequestObserver>>,
-    ) -> Result<EngineCoreOutputStream> {
+        on_registered: impl FnOnce(&EngineCoreRequest) -> std::result::Result<(), E>,
+    ) -> std::result::Result<EngineCoreOutputStream, E> {
         req.client_index = self.config.client_index;
         req.validate()?;
         if req.block_hashes.is_none()
@@ -853,6 +856,11 @@ impl EngineCoreClient {
             observer,
         )?;
 
+        if let Err(error) = on_registered(&req) {
+            self.inner.rollback_request(&request_id);
+            return Err(error);
+        }
+
         // Construct the output stream first before actually sending the request to the engine.
         // This ensures that cancelling the future will properly clean up the request registration
         // via `Drop` of the stream.
@@ -882,7 +890,7 @@ impl EngineCoreClient {
             self.inner.rollback_request(&request_id);
         }
 
-        result
+        result.map_err(E::from)
     }
 
     /// Abort currently in-flight requests by request ID. Returns how many were

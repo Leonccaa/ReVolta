@@ -8876,7 +8876,25 @@ async fn failed_chat_requests_release_shm_mm_cache_handles() {
     assert!(!cache.is_cached("uuid:chat-too-long"));
     assert!(cache.is_cached("uuid:chat-greedy-n2"));
 
-    // 3. Valid request evicts `chat-greedy-n2` and caches `chat-ok` in SHM.
+    // An unconnected rank fails at registration. There will be no reader.
+    let rejected = app
+        .call(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/chat/completions")
+                .header("content-type", "application/json")
+                .header("X-data-parallel-rank", "1")
+                .body(Body::from(
+                    chat_req("hi", "chat-rank", json!({})).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(rejected.status(), StatusCode::BAD_REQUEST);
+    assert!(cache.is_cached("uuid:chat-rank"));
+
+    // A valid request can still evict the rejected entry.
     let (status, body) = post_json(
         &mut app,
         "/v1/chat/completions",
@@ -8884,7 +8902,7 @@ async fn failed_chat_requests_release_shm_mm_cache_handles() {
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{body}");
-    assert!(!cache.is_cached("uuid:chat-greedy-n2"));
+    assert!(!cache.is_cached("uuid:chat-rank"));
     assert!(cache.is_cached("uuid:chat-ok"));
 
     engine_task.await.expect("mock engine task");

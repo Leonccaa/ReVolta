@@ -186,7 +186,18 @@ async fn async_main(cli: Cli) -> Result<()> {
             dry_run::report(outcome)
         }
         Command::Frontend(args) => {
-            args.into_config()?.into_server(model_registry()).serve(shutdown_signal()).await
+            let mut config = args.into_config()?;
+            let cache = config
+                .mm_cache
+                .take()
+                .map(MmProcessorShmCache::create)
+                .transpose()?
+                .map(Arc::new);
+            config
+                .into_server(model_registry())
+                .with_mm_processor_cache(cache)
+                .serve(shutdown_signal())
+                .await
         }
         Command::Bench(BenchCommand::Serve(bench_args)) => {
             vllm_bench::prepare_process();

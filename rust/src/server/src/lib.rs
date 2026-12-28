@@ -59,7 +59,7 @@ pub use vllm_chat::{
     ChatTemplateContentFormatOption, GenerationConfigMode, ModelRegistry, ParserSelection,
     RendererSelection,
 };
-use vllm_engine_core_client::{EngineCoreClient, EngineCoreClientConfig};
+use vllm_engine_core_client::{EngineCoreClient, EngineCoreClientConfig, TransportMode};
 pub use vllm_llm::AdmissionLimits;
 use vllm_llm::{EngineCoreLlm, Llm};
 pub use vllm_metrics::CustomHistogramBuckets;
@@ -327,9 +327,19 @@ async fn connect_engine_core(
     if let Some(cache) = mm_processor_cache {
         // A dense headless rank reports DP=1. Coordinated ranks keep the
         // deployment DP size and their workers have no shared cache receiver.
+        // In supervised mode EngineCore materializes each handout once,
+        // before scheduling. A cache hit can bypass all encoder workers.
+        let supervised = matches!(
+            engine_core.transport_mode,
+            TransportMode::Bootstrapped { .. }
+        );
         let engine = client.ready_response();
         if engine.effective_data_parallel_size == 1 {
-            let n_readers = engine.world_size as u32;
+            let n_readers = if supervised {
+                1
+            } else {
+                engine.world_size as u32
+            };
             info!(shm_name = %cache.shm_name(), n_readers, "shm mm processor cache reader count set");
             cache.set_n_readers(n_readers);
             // Only one engine is connected when there is a cache to share.
@@ -339,8 +349,10 @@ async fn connect_engine_core(
         } else {
             warn!("Sending multimodal inputs inline for coordinated data parallel ranks.");
         }
-        // Any workers using the segment have opened it by now.
-        cache.unlink_name();
+        // The supervised engine opens and unlinks it on the first handout.
+        if !supervised {
+            cache.unlink_name();
+        }
     }
 
     let llm = EngineCoreLlm::new(client)

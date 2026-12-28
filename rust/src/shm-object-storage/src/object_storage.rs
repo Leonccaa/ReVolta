@@ -110,14 +110,13 @@ impl<Metadata> SingleWriterShmObjectStorage<Metadata> {
         self.n_readers = n_readers;
     }
 
-    /// Clear the object storage.
+    /// Invalidate all keys, including handles pinned but not yet handed out.
+    /// Keep the ring and handout counts until readers have finished copying.
+    /// Forget old IDs so their eviction cannot remove a new entry for the same key.
     pub fn clear(&mut self) {
-        self.ring_buffer.clear();
         self.key_index.clear();
         self.id_index.clear();
-        self.writer_flag.clear();
         self.touched.clear();
-        tracing::debug!("object storage cleared and reinitialized");
     }
 
     /// Check if the object with the given key is cached.
@@ -553,6 +552,20 @@ mod tests {
         storage.set_reader_count(address_a, 6);
         storage.put("hash-c", &body(108), ()).unwrap();
         assert!(!storage.is_cached("hash-a"));
+    }
+
+    #[test]
+    fn clear_keeps_unread_chunks_until_acknowledged() {
+        let mut storage = create_storage(256, 128);
+        let first = put_handed_out(&mut storage, "same");
+        storage.clear();
+        assert!(!storage.is_cached("same"));
+        let second = put_handed_out(&mut storage, "same");
+        assert_ne!(first, second);
+        assert!(storage.put("third", &body(108), ()).is_err());
+        storage.set_reader_count(first, 1);
+        put_handed_out(&mut storage, "third");
+        assert!(storage.is_cached("same"));
     }
 
     #[test]

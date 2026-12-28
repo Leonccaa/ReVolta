@@ -68,6 +68,7 @@ fn frontend_config(
     topology: &DataParallelTopology,
 ) -> FrontendConfig {
     FrontendConfig {
+        mm_cache: None,
         server: args.to_server_config(),
         engine_core: args.to_engine_core_config(handshake_address, topology),
     }
@@ -465,6 +466,7 @@ fn serve_args_forward_python_flags_with_separator() {
                         exclude_tools_when_tool_choice_none: false,
                         limit_mm_per_prompt: {},
                         mm_processor_cache_type: None,
+                        mm_shm_cache_buffer_name: None,
                         mm_processor_cache_gb: 4.0,
                         mm_shm_cache_max_object_size_mb: 128,
                         mm_processor_kwargs: {},
@@ -4251,7 +4253,33 @@ fn frontend_args_json_accepts_zero_mm_processor_cache_gb() {
 }
 
 #[test]
-fn frontend_args_json_rejects_mm_processor_cache_type() {
+fn frontend_args_json_configures_supervised_image_cache() {
+    let cache = Cli::try_parse_from([
+        "vllm-rs",
+        "frontend",
+        "--dry-run",
+        "--args-json",
+        r#"{
+            "model_tag":"model",
+            "image_limits":{"max_pixels":0,"encoded_bytes":0,"decoded_bytes":0,"download_bytes":0,"fetch_timeout_secs":5},
+            "mm_processor_cache_type":"shm",
+            "mm_processor_cache_gb":0.125,
+            "mm_shm_cache_max_object_size_mb":1,
+            "mm_shm_cache_buffer_name":"sample"
+        }"#,
+    ])
+    .unwrap()
+    .frontend_config()
+    .unwrap()
+    .mm_cache
+    .unwrap();
+    assert_eq!(cache.shm_name, "sample");
+    assert_eq!(cache.data_buffer_size, 128 << 20);
+    assert_eq!(cache.max_object_size, 1 << 20);
+}
+
+#[test]
+fn frontend_args_json_rejects_shm_without_image_limits() {
     let error = Cli::try_parse_from([
         "vllm-rs",
         "frontend",
@@ -4268,8 +4296,7 @@ fn frontend_args_json_rejects_mm_processor_cache_type() {
     .frontend_config()
     .unwrap_err();
 
-    expect!["`--mm-processor-cache-type` is only supported by managed `vllm-rs serve` mode; the Python-supervised frontend cannot create the shm object-storage buffer"]
-    .assert_eq(&error.to_string());
+    expect!["supervised shm requires a single local image engine"].assert_eq(&error.to_string());
 }
 
 #[test]
@@ -4527,6 +4554,7 @@ fn serve_args_accept_handshake_aliases() {
                         exclude_tools_when_tool_choice_none: false,
                         limit_mm_per_prompt: {},
                         mm_processor_cache_type: None,
+                        mm_shm_cache_buffer_name: None,
                         mm_processor_cache_gb: 4.0,
                         mm_shm_cache_max_object_size_mb: 128,
                         mm_processor_kwargs: {},
@@ -4897,6 +4925,7 @@ fn serve_frontend_config_uses_dp_address_as_advertised_host() {
 
     expect![[r#"
         FrontendConfig {
+            mm_cache: None,
             server: ServerConfig {
                 model: "Qwen/Qwen3-0.6B",
                 revision: None,
@@ -5023,6 +5052,7 @@ fn serve_frontend_config_uses_dp_address_as_advertised_host() {
         }
     "#]]
     .assert_debug_eq(&FrontendConfig {
+        mm_cache: None,
         engine_core: EngineCoreConfig {
             transport_mode: TransportMode::HandshakeOwner {
                 handshake_address: handshake_address.clone(),
@@ -5066,6 +5096,7 @@ fn serve_frontend_config_keeps_tcp_transport_for_non_local_only_topology() {
 
     expect![[r#"
         FrontendConfig {
+            mm_cache: None,
             server: ServerConfig {
                 model: "Qwen/Qwen3-0.6B",
                 revision: None,
@@ -5342,6 +5373,7 @@ fn frontend_config_uses_external_coordinator_when_coordinator_address_is_present
 
     expect![[r#"
         FrontendConfig {
+            mm_cache: None,
             server: ServerConfig {
                 model: "Qwen/Qwen3-0.6B",
                 revision: None,

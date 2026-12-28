@@ -76,9 +76,9 @@ DeepStack features.
 NIXL transfer with `ECCPUConnector` is experimental.
 
 - Encoder and inference instances must use releases with the same EC
-  protocol version. For shared directories both ends must also use the same
-  storage layout. Upgrade both together when moving to the v2 layout and
-  start with an empty directory. NIXL is unaffected by this change. The fingerprint
+  protocol version. For shared directories both ends must also use the
+  [same layout](../../../docs/encoder-disaggregation.md#how-a-request-flows).
+  The fingerprint
   uses the protocol version instead of the full vLLM version that upstream's
   CPU connector uses. NIXL rejects incompatible fingerprints; the
   shared-directory connector reports an error for a missing or incompatible

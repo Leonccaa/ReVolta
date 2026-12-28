@@ -78,7 +78,7 @@ Set `VLLM_USE_RUST_FRONTEND` before starting `vllm serve`.
 - `1` requires Rust. A missing binary or an unsupported launch configuration stops startup.
 - `auto` checks eligibility and runs the Rust startup probe. Its initial scope is a single local engine and HTTP server, Flash-Next NVFP4, TP4/DCP2, `--language-model-only`, `--reasoning-parser qwen3`, `--enable-auto-tool-choice` and `--tool-call-parser qwen3_coder`. Check the frontend selection log for the result and any fallback reason.
 
-For the experimental [Flash-Next image path](docs/configuration.md#api-server), use the Rust executable built with this checkout. Use Python for video, separate encoders, stored Responses, and Responses output log probabilities. Automatic selection only examines startup options. The server never retries an in-flight request on another frontend. To switch back, restart the same build with `VLLM_USE_RUST_FRONTEND=0`. If the engine itself needs rollback, restore the previous wheel or image and its matching configuration.
+Use the Rust executable built with this checkout for [Flash-Next images and video](docs/configuration.md#api-server) or [inference with a separate encoder](docs/encoder-disaggregation.md#same-host-one-command). Use Python for stored Responses and Responses output log probabilities. Automatic selection only examines startup options. The server never retries an in-flight request on another frontend. To switch back, restart the same build with `VLLM_USE_RUST_FRONTEND=0`. If the engine itself needs rollback, restore the previous wheel or image and its matching configuration.
 
 ## Debug symbols
 

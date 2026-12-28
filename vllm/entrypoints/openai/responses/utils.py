@@ -26,7 +26,6 @@ from vllm.entrypoints.openai.chat_completion.protocol import (
     ChatCompletionMessageParam,
     ChatCompletionToolsParam,
 )
-from vllm.entrypoints.openai.engine.protocol import FunctionDefinition
 from vllm.entrypoints.openai.responses.protocol import ResponseInputOutputItem
 from vllm.logger import init_logger
 
@@ -293,10 +292,9 @@ def convert_tool_responses_to_completions_format(tool: dict) -> dict:
         {"type": "function", "function": {...}}
     """
     if tool["type"] == "function":
-        return ChatCompletionToolsParam(
-            function=FunctionDefinition.model_validate(
-                {k: v for k, v in tool.items() if k != "type"}
-            )
+        function = {k: v for k, v in tool.items() if k != "type"}
+        return ChatCompletionToolsParam.model_validate(
+            {"function": function}
         ).model_dump()
     return {"type": "function", "function": tool}
 

@@ -325,7 +325,9 @@ class TestValidateGeneratorInput:
         return instance
 
     @pytest.mark.asyncio
-    @pytest.mark.parametrize("finish", ["length", "stop", "error", "bad-grammar"])
+    @pytest.mark.parametrize(
+        "finish", ["length", "stop", "error", "bad-grammar", "bad-event"]
+    )
     async def test_stream_terminal(self, serving_responses_instance, finish):
         from openai.types.responses import ResponseStreamEvent
         from pydantic import TypeAdapter
@@ -335,6 +337,8 @@ class TestValidateGeneratorInput:
         context = SimpleContext()
 
         async def results():
+            if finish == "bad-event":
+                TypeAdapter(ResponseStreamEvent).validate_python({})
             if finish == "bad-grammar":
                 raise ValueError("invalid grammar")
             output = CompletionOutput(
@@ -369,9 +373,9 @@ class TestValidateGeneratorInput:
         events = [event async for event in stream]
         assert [event.sequence_number for event in events] == list(range(len(events)))
         last = events[-1]
-        if finish in ("error", "bad-grammar"):
+        if finish in ("error", "bad-grammar", "bad-event"):
             assert last.type == "error"
-            assert last.code == ("500" if finish == "error" else "400")
+            assert last.code == ("400" if finish == "bad-grammar" else "500")
         else:
             status = "incomplete" if finish == "length" else "completed"
             assert last.type == "response." + status
@@ -381,6 +385,76 @@ class TestValidateGeneratorInput:
         adapter = TypeAdapter(ResponseStreamEvent)
         for event in events:
             adapter.validate_json(event.model_dump_json(by_alias=True))
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "chunks",
+        [
+            [([9008, 248, 222], "🚀")],
+            [([9008], ""), ([248], ""), ([222], "🚀")],
+            [([9008], ""), ([248], ""), ([222], "🚀"), ([248046], "")],
+            [([32], ""), ([417], "A"), ([351], " B"), ([248046], " C")],
+        ],
+    )
+    async def test_stream_buffered_logprobs(self, serving_responses_instance, chunks):
+        from vllm.logprobs import Logprob
+
+        serving = serving_responses_instance
+        serving.parser = None
+        request = ResponsesRequest(
+            input="hi",
+            store=False,
+            stream=True,
+            include=["message.output_text.logprobs"],
+            top_logprobs=1,
+        )
+        context = SimpleContext()
+        tokenizer = MagicMock(eos_token_id=248046)
+        finish = "stop" if chunks[-1][0][-1] == tokenizer.eos_token_id else "length"
+
+        async def results():
+            count = 0
+            for i, (ids, text) in enumerate(chunks):
+                rows = []
+                for token_id in ids:
+                    count += 1
+                    rows.append(
+                        {
+                            token_id: Logprob(
+                                logprob=-count / 10, rank=1, decoded_token="x"
+                            )
+                        }
+                    )
+                last = i == len(chunks) - 1
+                output = CompletionOutput(
+                    0, text, ids, None, rows, finish_reason=finish if last else None
+                )
+                context.append_output(
+                    RequestOutput("req", "hi", [1], None, [output], last)
+                )
+                yield context
+
+        stream = serving.responses_stream_generator(
+            request,
+            request.to_sampling_params(8, {}),
+            results(),
+            context,
+            "model",
+            tokenizer,
+            RequestResponseMetadata(request_id="req"),
+        )
+        events = [event async for event in stream]
+        deltas = [
+            lp
+            for e in events
+            if e.type == "response.output_text.delta"
+            for lp in e.logprobs
+        ]
+        done = next(e for e in events if e.type == "response.output_text.done")
+        part = events[-1].response.output[0].content[0]
+        assert part.text == done.text == "".join(text for _, text in chunks)
+        for rows in (deltas, done.logprobs, part.logprobs):
+            assert [lp.logprob for lp in rows] == [-0.1, -0.2, -0.3]
 
     def test_validate_generator_input(self, serving_responses_instance):
         """Test _validate_generator_input with valid prompt length"""

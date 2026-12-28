@@ -23,6 +23,7 @@ from openai.types.responses import (
 from openai.types.responses.response_output_text import Logprob, LogprobTopLogprob
 from openai.types.responses.tool import Mcp, Tool
 from openai_harmony import Message as OpenAIHarmonyMessage
+from pydantic import ValidationError
 
 from vllm import envs
 from vllm.config.utils import replace
@@ -1424,19 +1425,34 @@ class OpenAIServingResponses(OpenAIServing):
             else None
         )
 
-        def _get_logprobs(
-            output: CompletionOutput,
-        ) -> list[Logprob]:
+        pending_logprobs: list[Logprob] = []
+
+        def _step_logprobs(output: CompletionOutput) -> list[Logprob]:
             if not request.is_include_output_logprobs() or (
                 not request.include_reasoning and parser is not None
             ):
                 return []
-            return self._create_response_logprobs(
+            rows = self._create_response_logprobs(
                 token_ids=output.token_ids,
                 logprobs=output.logprobs,
                 tokenizer=tokenizer,
                 top_logprobs=request.top_logprobs,
             )
+            # A stop buffer can flush visible text in the EOS step.
+            if (
+                output.finish_reason == "stop"
+                and rows
+                and output.token_ids[-1] == tokenizer.eos_token_id
+            ):
+                rows.pop()
+            return rows
+
+        def _get_logprobs(output: CompletionOutput) -> list[Logprob]:
+            rows = _step_logprobs(output)
+            if pending_logprobs:
+                rows = pending_logprobs + rows
+                pending_logprobs.clear()
+            return rows
 
         truncated = False
         async for ctx in result_generator:
@@ -1461,10 +1477,18 @@ class OpenAIServingResponses(OpenAIServing):
             else:
                 delta_message = DeltaMessage(content=output.text)
 
-            if not delta_message:
+            if (
+                not delta_message
+                or processor.resolve_target_state(delta_message)[0] == _StateType.NONE
+            ):
+                # An incomplete UTF-8 sequence can have tokens but no text yet.
+                if not delta_text and output.token_ids and not output.finish_reason:
+                    pending_logprobs.extend(_step_logprobs(output))
                 continue
 
             for dm in split_delta(delta_message):
+                if dm.reasoning is not None or dm.tool_calls:
+                    pending_logprobs.clear()
                 if dm.reasoning is not None and not request.include_reasoning:
                     continue
                 target_state, tool_call = processor.resolve_target_state(dm)
@@ -1603,7 +1627,11 @@ class OpenAIServingResponses(OpenAIServing):
                     yield event_data
             except (GenerationError, ValueError) as e:
                 # Headers have been sent. Report late validation failures in-band.
-                error = self.create_error_response(e).error
+                if isinstance(e, ValueError):
+                    logger.exception("Error processing Responses stream")
+                error = self.create_error_response(
+                    GenerationError() if isinstance(e, ValidationError) else e
+                ).error
                 yield _increment_sequence_number_and_return(
                     ResponseErrorEvent(
                         type="error",

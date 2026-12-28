@@ -51,10 +51,11 @@ def serve(monkeypatch):
     return args, model
 
 
-def test_spec_aliases_survive_frontend_probe():
+def test_spec_aliases_survive_frontend_probe(tmp_path):
     args = make_arg_parser(FlexibleArgumentParser()).parse_args(
         ["model", "--speculative-config", '{"method":"mtp"}', "--spec-tokens", "5"]
     )
+    args.model = str(tmp_path)
     for _ in range(2):
         engine = selection.AsyncEngineArgs.from_cli_args(args)
         assert engine.speculative_config == {

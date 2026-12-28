@@ -753,6 +753,27 @@ def _encoding_to_host(monkeypatch, num_blocks=8, lane_kwargs=None):
     return scheduler, lane, host
 
 
+@pytest.mark.parametrize("hit", [False, True])
+def test_abort_keeps_lane_encoder_transfers_running(monkeypatch, hit):
+    # The first chunk can finish before the job reaches its image. Its
+    # pending save (miss) or pinned load (hit) still needs a worker report.
+    scheduler, _, host = _encoding_to_host(monkeypatch)
+    try:
+        if hit:
+            host._cache.alloc("L-image", 1, (HOST_ROWS, 32))
+            _ready(host, "L-image")
+        scheduler.add_request(_image(num_tokens=2000, offset=1500))
+        (job,) = _step(scheduler).lane_jobs
+        meta = job.ec_metadata
+        assert meta.loads if hit else meta.saves
+        scheduler.finish_requests("L", RequestStatus.FINISHED_ABORTED)
+        out = _step(scheduler)
+        assert "L" in out.finished_req_ids
+        assert not out.aborted_lane_job_ids
+    finally:
+        host.shutdown()
+
+
 def _ready(host, *hashes):
     """The saves of these outputs have landed (rank 0's D2H completed)."""
     from vllm.distributed.ec_transfer.ec_connector.cpu.common import (

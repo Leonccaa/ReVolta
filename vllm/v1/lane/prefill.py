@@ -2219,7 +2219,7 @@ class PrefillLane:
                 )
                 tier = self._agree_max(vote)
                 if tier == stop:
-                    return
+                    break
                 limit = self.full_chunk_limit if tier == 0 else self.chunk_limit
                 if twin is not None:
                     segment = self._pipeline_segment(chunks, i, limit)

@@ -18,30 +18,13 @@ import torch
 
 from vllm.triton_utils import triton
 from vllm.utils.torch_utils import get_accelerator_view_from_cpu_tensor
-
-from . import kernels
-
-
-class UnsupportedHostKVConfig(ValueError):
-    """Valid dimensions exceed this prototype's capacity or address limits."""
-
-
-class HostKVResourceError(RuntimeError):
-    """Allocation or UVA initialization failed for an admitted configuration."""
-
-
-def _check_product(name: str, *sizes: int, limit: int = 2**31 - 1) -> None:
-    if math.prod(sizes) > limit:
-        raise UnsupportedHostKVConfig(f"{name} exceeds the supported limit {limit}")
-
-
-def _check_storage(tensor: torch.Tensor, *, index_limit: int = 2**63 - 1) -> None:
-    # Check bytes as well as element offsets before any pointer arithmetic.
-    extent = 1 + sum((n - 1) * abs(s) for n, s in zip(tensor.shape, tensor.stride()))
-    _check_product("strided tensor elements", extent, limit=index_limit)
-    _check_product(
-        "strided tensor bytes", extent, tensor.element_size(), limit=2**63 - 1
-    )
+from vllm.v1.kv_offload.host.device import kernels
+from vllm.v1.kv_offload.host.device.validation import (
+    HostKVResourceError,
+    UnsupportedHostKVConfig,
+    _check_product,
+    _check_storage,
+)
 
 
 @dataclass(frozen=True)

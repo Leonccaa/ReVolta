@@ -368,7 +368,7 @@ def test_host_kv_second_job_counts_its_own_hot_reserve_once():
     from tests.v1.core.test_long_context_admission import make_requests
     from tests.v1.lane.test_lane_host_kv import PROMPT, _lane_scheduler
     from tests.v1.lane.test_lane_host_kv import _step as host_step
-    from vllm.models.qwen4_exp.nvidia.host_kv.planning import history_groups
+    from vllm.v1.kv_offload.host.device.planning import history_groups
 
     s, pool = _lane_scheduler()
     lane = s.lane

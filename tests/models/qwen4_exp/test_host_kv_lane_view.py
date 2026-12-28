@@ -16,7 +16,7 @@ from typing import Any
 import pytest
 import torch
 
-from vllm.models.qwen4_exp.nvidia.host_kv.history import HostHistoryRunnerView
+from vllm.v1.kv_offload.host.device.history import HostHistoryRunnerView
 from vllm.v1.lane.prefill import PrefillLaneRunner
 
 from .test_host_kv_forward import _cpu_kernels as _forward_cpu_kernels  # noqa: F401
@@ -205,7 +205,7 @@ def test_lane_view_interleaves_with_the_main_store(e4m3):
 def test_lane_view_stages_its_own_chunk_rows(lane_rows):
     # The main store stages its step (128 rows here), the view one lane chunk:
     # fewer rows than the main step, or more.
-    from vllm.models.qwen4_exp.nvidia.host_kv.budget import (
+    from vllm.v1.kv_offload.host.device.budget import (
         history_fixed_memory_bytes,
     )
 

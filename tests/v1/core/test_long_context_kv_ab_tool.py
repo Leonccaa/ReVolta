@@ -157,7 +157,8 @@ def test_sizing_reads_serialized_plan_geometry_with_derived_fields(legacy):
 
 
 @pytest.mark.parametrize("hot_gib", [1.0, 0.25])
-def test_tight_settings_give_both_placements_the_same_pools(hot_gib):
+@pytest.mark.parametrize("gather", ["passes", "union"])
+def test_tight_settings_give_both_placements_the_same_pools(hot_gib, gather):
     from vllm.config.kernel import LongContextKVConfig
     from vllm.v1.core.long_context_kv import plan_long_context_capacity
 
@@ -165,7 +166,9 @@ def test_tight_settings_give_both_placements_the_same_pools(hot_gib):
     history = math.ceil(8192 / 1568)
     plans = {}
     for placement in ("gpu", "host"):
-        derived = ab.tight_settings(GEOMETRY, 8192, placement, hot_gib)
+        derived = ab.tight_settings(
+            GEOMETRY, 8192, placement, hot_gib, prefill_gather=gather
+        )
         assert derived["state_blocks"] == 12
         assert derived["target_history_blocks"] == history + 4
         assert derived["history_blocks"] >= derived["target_history_blocks"]
@@ -173,6 +176,7 @@ def test_tight_settings_give_both_placements_the_same_pools(hot_gib):
             enabled=True,
             host_pool_tokens=derived["host_pool_tokens"],
             hot_pool_gib=hot_gib,
+            prefill_gather=gather,
             state_blocks=derived["state_blocks"],
             main_kv_placement=placement,
         )
@@ -658,26 +662,26 @@ def test_route_hooks_reach_both_qsa_paths(monkeypatch):
     import inspect
 
     from vllm.models.qwen4_exp.nvidia import qsa
-    from vllm.models.qwen4_exp.nvidia.host_kv import history
     from vllm.models.qwen4_exp.nvidia.ops import qsa as qsa_ops
+    from vllm.v1.kv_offload.host.device import history
 
     impl = qsa.Qwen4ExpQSAFlashAttentionImpl
     assert "from .ops.qsa import qsa_sparse_paged_attention" in inspect.getsource(
         impl.forward_qsa
     )
-    host_source = inspect.getsource(impl.forward_qsa_host)
-    assert "from .host_kv.history import for_each_pass" in host_source
-    assert "from .ops.qsa import qsa_sparse_paged_attention" in host_source
-    # The remap passes pass neither positions nor sequence lengths; the
-    # union path (selection-union gather) makes the GPU arm's call, positions and
-    # lengths
-    # included, behind its own hook.
-    attend = host_source[host_source.index("def attend(") :]
-    attend = attend[: attend.index("if union:")]
-    assert "query_positions" not in attend and "sequence_lengths" not in attend
-    assert "from .host_kv.history import for_each_pass, run_union_windows" in (
-        host_source
+    host = impl.forward_qsa_host
+    assert "from .ops.qsa import qsa_sparse_paged_attention" in inspect.getsource(host)
+    assert {history.__name__, "for_each_pass", "run_union_windows"} <= set(
+        host.__code__.co_names
     )
+    # Remapped NVFP4 addresses use synthetic bounds. Logical positions and
+    # lengths only belong to the union path.
+    attend = next(
+        code
+        for code in host.__code__.co_consts
+        if getattr(code, "co_name", None) == "attend"
+    )
+    assert {"query_positions", "sequence_lengths"}.isdisjoint(attend.co_freevars)
     calls: list[dict[str, Any]] = []
     monkeypatch.setattr(qsa_ops, "qsa_sparse_paged_attention", _fake_attention(calls))
     monkeypatch.setattr(history, "for_each_pass", lambda *a, **k: None)

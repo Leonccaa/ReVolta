@@ -15,9 +15,9 @@ from vllm.models.qwen4_exp.nvidia.host_kv import (
     HostKVResourceError,
     LayerScales,
     UnsupportedHostKVConfig,
-    kernels,
 )
 from vllm.triton_utils import tl, triton
+from vllm.v1.kv_offload.host.device import kernels
 
 
 @triton.jit
@@ -564,7 +564,7 @@ def test_churn_preserves_stable_groups_across_query_batches(policy):
 
 
 def test_error_categories_and_payload_limit(monkeypatch):
-    from vllm.models.qwen4_exp.nvidia.host_kv.pool import _check_product
+    from vllm.v1.kv_offload.host.device.validation import _check_product
 
     with pytest.raises(ValueError) as invalid:
         _config(rows=1.5).capacities()

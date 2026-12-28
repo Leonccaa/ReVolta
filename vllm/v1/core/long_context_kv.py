@@ -203,7 +203,7 @@ class LongContextGeometry:
     @property
     def host_metadata_bytes_per_block(self) -> int:
         """Per-ID hot maps, wanted map, readiness bytes and generation."""
-        from vllm.models.qwen4_exp.nvidia.host_kv.budget import history_metadata_bytes
+        from vllm.v1.kv_offload.host.device.budget import history_metadata_bytes
 
         return sum(
             history_metadata_bytes(
@@ -250,7 +250,7 @@ class LongContextGeometry:
         reads it, and the newest tokens stay pinned. A request can never need
         more groups than its own local history has.
         """
-        from vllm.models.qwen4_exp.nvidia.host_kv.planning import max_local_tokens
+        from vllm.v1.kv_offload.host.device.planning import max_local_tokens
 
         groups = cdiv(
             max_local_tokens(num_tokens, self.dcp_world_size, self.dcp_interleave),
@@ -279,7 +279,7 @@ class LongContextGeometry:
         workspaces and CUDA graph pools outside this store are separate;
         allocator rounding is not a logical tensor allocation.
         """
-        from vllm.models.qwen4_exp.nvidia.host_kv.budget import (
+        from vllm.v1.kv_offload.host.device.budget import (
             history_fixed_memory_bytes,
         )
 
@@ -627,7 +627,7 @@ class LongContextCapacityPlan:
                 f"{hot_gib:.2f}."
             )
         if not self.main_kv_on_gpu:
-            from vllm.models.qwen4_exp.nvidia.host_kv.planning import history_groups
+            from vllm.v1.kv_offload.host.device.planning import history_groups
 
             groups = history_groups(
                 max_len, geo.dcp_world_size, geo.dcp_interleave, geo.hot_group_tokens
@@ -756,10 +756,10 @@ _UNION_READER_RESIDENT = ("grouped_plan_workspace", "grouped_scratch")
 def _union_gather_bill(
     geometry: LongContextGeometry, max_num_seqs: int, max_tokens: int | None
 ) -> dict[str, int]:
-    from vllm.models.qwen4_exp.nvidia.host_kv.budget import (
+    from vllm.models.qwen4_exp.nvidia.ops.qsa import (
         union_gather_memory_bytes,
     )
-    from vllm.models.qwen4_exp.nvidia.host_kv.planning import max_local_tokens
+    from vllm.v1.kv_offload.host.device.planning import max_local_tokens
 
     dcp = geometry.dcp_world_size
     local_block = max(geometry.block_tokens // dcp, 4)
@@ -987,7 +987,7 @@ def plan_long_context_capacity(
     # limit. Static static host allocation reserves at least the verification working
     # set too.
     if not auto and not main_kv_on_gpu:
-        from vllm.models.qwen4_exp.nvidia.host_kv.planning import history_groups
+        from vllm.v1.kv_offload.host.device.planning import history_groups
 
         groups = history_groups(
             geometry.max_model_len,
@@ -1061,7 +1061,7 @@ def shared_region_fixed_bytes(geometry: LongContextGeometry, max_num_seqs: int) 
 def _shared_region_fixed_parts(
     geometry: LongContextGeometry, max_num_seqs: int
 ) -> dict[str, int]:
-    from vllm.models.qwen4_exp.nvidia.host_kv.budget import (
+    from vllm.v1.kv_offload.host.device.budget import (
         SHARED_PER_SLOT,
         history_fixed_memory_bytes,
     )
@@ -1102,7 +1102,7 @@ def lane_view_bytes(
     after this pool. Its private scratch fits within the post-KV reserve.
     """
     # DCP1 deduplication changes the per-ID capacity formula here as well.
-    from vllm.models.qwen4_exp.nvidia.host_kv.budget import history_metadata_bytes
+    from vllm.v1.kv_offload.host.device.budget import history_metadata_bytes
 
     meta = history_metadata_bytes(
         geometry.local_block_tokens, geometry.hot_layers, geometry.hot_group_tokens

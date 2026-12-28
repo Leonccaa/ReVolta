@@ -13,15 +13,15 @@ import numpy as np
 import pytest
 import torch
 
-from vllm.models.qwen4_exp.nvidia.host_kv.history import (
+from vllm.triton_utils import HAS_TRITON
+from vllm.utils import host_memory
+from vllm.v1.attention.kv_cache_view import pack_page_payload
+from vllm.v1.kv_offload.host.device.history import (
     HostHistoryRunnerView,
     HostHistoryShape,
     HostHistoryStore,
     HostKVResourceError,
 )
-from vllm.triton_utils import HAS_TRITON
-from vllm.utils import host_memory
-from vllm.v1.attention.kv_cache_view import pack_page_payload
 from vllm.v1.kv_offload.host.page_table import PageHandle, SealTicket
 from vllm.v1.kv_offload.host.region import HostRegionLayout, HostRegionOwner
 
@@ -42,7 +42,7 @@ requires_cpu_history = pytest.mark.skipif(
 def test_constructor_failure_closes_local_mapping_but_owner_unlinks(
     monkeypatch, failure
 ):
-    from vllm.models.qwen4_exp.nvidia.host_kv import history
+    from vllm.v1.kv_offload.host.device import history
 
     shape = HostHistoryShape(
         num_blocks=4,

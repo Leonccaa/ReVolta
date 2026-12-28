@@ -15,8 +15,6 @@ import torch
 from tests.utils import set_lazy_env
 from vllm.config.speculative import SpeculativeConfig
 from vllm.config.vllm import VllmConfig
-from vllm.models.qwen4_exp.nvidia.host_kv.history import HostHistoryShape
-from vllm.models.qwen4_exp.nvidia.host_kv.planning import history_groups
 from vllm.triton_utils import HAS_TRITON
 from vllm.utils.math_utils import cdiv, next_power_of_2
 from vllm.v1.kv_cache_interface import (
@@ -26,6 +24,8 @@ from vllm.v1.kv_cache_interface import (
     MLAAttentionSpec,
     UniformTypeKVCacheSpecs,
 )
+from vllm.v1.kv_offload.host.device.history import HostHistoryShape
+from vllm.v1.kv_offload.host.device.planning import history_groups
 from vllm.v1.worker.gpu.spec_decode.dflash.speculator import (
     PREPARE_DFLASH_INPUTS_TILE_CAP,
     DFlashSpeculator,
@@ -542,9 +542,9 @@ def test_mtp_int8_host_kv_warmup_adds_divisible_prefill(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     from vllm.config.compilation import CUDAGraphMode
-    from vllm.models.qwen4_exp.nvidia.host_kv import history_kernels
-    from vllm.models.qwen4_exp.nvidia.host_kv.history import HostHistoryStore
-    from vllm.models.qwen4_exp.nvidia.host_kv.staged_write import prefill_slots
+    from vllm.v1.kv_offload.host.device import history_kernels
+    from vllm.v1.kv_offload.host.device.history import HostHistoryStore
+    from vllm.v1.kv_offload.host.device.staged_write import prefill_slots
     from vllm.v1.worker.gpu.model_runner import GPUModelRunner
 
     # The store runs real Triton kernels: on CPU only under the interpreter,

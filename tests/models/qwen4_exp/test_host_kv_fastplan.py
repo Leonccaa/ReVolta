@@ -12,12 +12,12 @@ import numpy as np
 import pytest
 import torch
 
-from vllm.models.qwen4_exp.nvidia.host_kv.history import (
+from vllm.v1.kv_offload.host.device.history import (
     HostHistoryShape,
     HostHistoryStore,
 )
-from vllm.models.qwen4_exp.nvidia.host_kv.planning import plan_passes
-from vllm.models.qwen4_exp.nvidia.host_kv.staged_write import (
+from vllm.v1.kv_offload.host.device.planning import plan_passes
+from vllm.v1.kv_offload.host.device.staged_write import (
     plan_prefill_write,
     plan_write,
     prefill_slots,
@@ -247,7 +247,7 @@ def test_pinned_buffer_waits_only_for_its_own_copy():
 
 
 def test_target_copy_event_is_recorded_after_htod(monkeypatch):
-    from vllm.models.qwen4_exp.nvidia.host_kv import history
+    from vllm.v1.kv_offload.host.device import history
 
     actions = []
     target, buffer, event = Mock(), Mock(), Mock()
@@ -321,7 +321,7 @@ def test_disjoint_aliases_use_the_reference_run_join():
 
 @pytest.mark.parametrize("cuda_metadata", [False, True])
 def test_pure_decode_retains_legacy_writer(monkeypatch, cuda_metadata):
-    from vllm.models.qwen4_exp.nvidia.host_kv import history
+    from vllm.v1.kv_offload.host.device import history
 
     shape = HostHistoryShape(
         num_blocks=3,
@@ -354,9 +354,9 @@ def test_pure_decode_retains_legacy_writer(monkeypatch, cuda_metadata):
 
     class Writer:
         def __getitem__(self, grid):
-            def call(*args):
+            def call(*args, **kwargs):
                 calls.append(grid)
-                return original[grid](*args)
+                return original[grid](*args, **kwargs)
 
             return call
 

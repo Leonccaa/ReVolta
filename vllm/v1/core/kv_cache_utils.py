@@ -18,7 +18,6 @@ from typing import TYPE_CHECKING, Any, NamedTuple, NewType, TypeAlias, cast, ove
 from vllm import envs
 from vllm.config import KVTransferConfig, VllmConfig
 from vllm.logger import init_logger
-from vllm.models.qwen4_exp.common.qsa_cache import is_mtp_draft_prefix
 from vllm.utils.hashing import sha256, sha256_cbor, xxhash_cbor
 from vllm.utils.math_utils import cdiv, round_up
 from vllm.utils.mem_utils import format_gib
@@ -55,6 +54,7 @@ from vllm.v1.kv_cache_interface import (
     SlidingWindowMLASpec,
     SlidingWindowSpec,
     UniformTypeKVCacheSpecs,
+    is_mtp_draft_prefix,
 )
 from vllm.v1.request import Request
 from vllm.v1.utils import tensor_data

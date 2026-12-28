@@ -3362,7 +3362,7 @@ def test_lane_runner_switches_host_history_between_jobs():
 
 def test_host_history_job_state_round_trips_in_place():
     # The layers hold views of these tensors: restore writes into them.
-    from vllm.models.qwen4_exp.nvidia.host_kv.history import HostHistoryRunnerView
+    from vllm.v1.kv_offload.host.device.history import HostHistoryRunnerView
 
     names = HostHistoryRunnerView._JOB_STATE
     view = SimpleNamespace(

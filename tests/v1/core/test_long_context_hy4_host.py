@@ -10,12 +10,12 @@ import pytest
 
 from tests.kernels.test_hy4_flash_paged import hy4_groups, vllm_config  # noqa: F401
 from vllm.config.kernel import LongContextKVConfig
-from vllm.models.qwen4_exp.nvidia.host_kv.budget import history_metadata_bytes
 from vllm.v1.core.kv_cache_utils import (
     get_kv_cache_configs,
     get_long_context_geometry,
 )
 from vllm.v1.kv_cache_interface import CircularBufferSpec
+from vllm.v1.kv_offload.host.device.budget import history_metadata_bytes
 from vllm.v1.kv_offload.host.region import host_region_layout
 from vllm.v1.kv_offload.tiering.fs.identity import canonical_digest
 
@@ -147,7 +147,7 @@ def test_c8_512k_fits_in_1p2_gib(vllm_config, monkeypatch, index_int8):  # noqa:
 def test_shared_shadow_bill_covers_worker_allocation(vllm_config, monkeypatch):  # noqa: F811
     import torch
 
-    from vllm.models.qwen4_exp.nvidia.host_kv.shadow import HotShadowTable
+    from vllm.v1.kv_offload.host.device.shadow import HotShadowTable
 
     specs, _ = hy4_groups(vllm_config, monkeypatch, 4, "int8_ds_mla", 5)
     set_max_len(vllm_config, 524288)
@@ -293,9 +293,54 @@ def test_gpu_placement_reports_a_real_shortfall(vllm_config, monkeypatch):  # no
     assert "GPU history segment" in str(err.value)
 
 
+def test_hy4_worker_binds_planned_single_token_slots(
+    vllm_config,  # noqa: F811
+    monkeypatch,
+    tmp_path,
+):
+    import os
+
+    import torch
+
+    from vllm.v1.kv_offload.host.device.engine import build_host_history_store
+
+    if os.environ.get("TRITON_INTERPRET") != "1":
+        pytest.skip("CPU history store needs the Triton interpreter")
+    monkeypatch.setenv("VLLM_SM70_HOST_KV_STATIC_HOT_POOL", "1")
+    specs, groups = hy4_groups(vllm_config, monkeypatch, 4, "int8_ds_mla", 0)
+    set_max_len(vllm_config, 8192)
+    settings = replace(host_settings(hot_pool_gib=0.2), host_pool_gib=0.5)
+    configure(vllm_config, settings=settings)
+    (cache,) = get_kv_cache_configs(vllm_config, [specs], [3 * GiB])
+    layout = host_region_layout(cache, vllm_config.instance_id)
+    with (tmp_path / f"vllm_offload_host_v2_{layout.instance_id}.mmap").open("wb") as f:
+        f.truncate(layout.num_pages * layout.row_bytes)
+    monkeypatch.setattr(
+        "vllm.v1.kv_offload.cpu.shared_offload_region._SHM_DIR", tmp_path
+    )
+    monkeypatch.setattr(
+        "vllm.distributed.get_world_group", lambda: SimpleNamespace(rank_in_group=0)
+    )
+    layers = vllm_config.compilation_config.static_forward_context
+    sizes = [group.kv_cache_spec.block_size for group in groups]
+    store = build_host_history_store(
+        cache, vllm_config, layers, sizes, torch.device("cpu")
+    )
+    assert store is not None
+    try:
+        s = store.shape
+        assert (s.dcp_world_size, s.group_tokens, s.planes) == (4, 1, 1)
+        assert (s.selection_width, s.head_dim) == (512, ROW_BYTES["int8_ds_mla"])
+        assert s.page_bytes == layout.main_bytes
+        for name in cache.host_kv_layers:
+            assert layers[name].host_history is store.layer(name)
+    finally:
+        store.close()
+
+
 def test_host_kv_batch_uses_the_hot_group_size(vllm_config, monkeypatch):  # noqa: F811
-    from vllm.models.qwen4_exp.nvidia.host_kv.planning import max_local_tokens
     from vllm.v1.core.sched.scheduler import Scheduler
+    from vllm.v1.kv_offload.host.device.planning import max_local_tokens
 
     specs, groups = hy4_groups(vllm_config, monkeypatch, 4, "fp8_ds_mla", 0)
     configure(vllm_config, settings=host_settings())
@@ -322,7 +367,7 @@ KBS = 8
 def _host_store():
     import torch
 
-    from vllm.models.qwen4_exp.nvidia.host_kv.history import (
+    from vllm.v1.kv_offload.host.device.history import (
         HostHistoryShape,
         HostHistoryStore,
         hot_alias_view,
@@ -367,7 +412,7 @@ def test_dfly2_gather_context_host_matches_gpu_cache(dtype):
 
     from vllm.models.hy_v4_flash.nvidia.dfly2 import DraftContext, gather_context
     from vllm.models.hy_v4_flash.sm70.kernels import pack_ds_mla_torch
-    from vllm.models.qwen4_exp.nvidia.host_kv.history import HostHistoryLayer
+    from vllm.v1.kv_offload.host.device.history import HostHistoryLayer
 
     if not hasattr(HostHistoryLayer, "read_rows"):
         pytest.skip("needs the single-plane host history rows (store lane)")
@@ -413,7 +458,7 @@ def test_dfly2_gather_context_host_matches_gpu_cache(dtype):
 def _mla_store(blocks=201, slots_per_block=4):
     import torch
 
-    from vllm.models.qwen4_exp.nvidia.host_kv.history import (
+    from vllm.v1.kv_offload.host.device.history import (
         HostHistoryShape,
         HostHistoryStore,
         hot_alias_view,
@@ -453,7 +498,7 @@ def _plan_and_read(store, rows, prefilling, read=True):
     import numpy as np
     import torch
 
-    from vllm.models.qwen4_exp.nvidia.host_kv.history import (
+    from vllm.v1.kv_offload.host.device.history import (
         for_each_slot_pass,
     )
     from vllm.v1.worker.gpu.model_runner import GPUModelRunner

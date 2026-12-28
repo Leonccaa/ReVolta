@@ -6,8 +6,8 @@ shared-arena plan."""
 import pytest
 import torch
 
-from vllm.models.qwen4_exp.nvidia.host_kv.budget import shared_history_memory_bytes
-from vllm.models.qwen4_exp.nvidia.host_kv.history import (
+from vllm.v1.kv_offload.host.device.budget import shared_history_memory_bytes
+from vllm.v1.kv_offload.host.device.history import (
     HostHistoryStore,
     tensor_storage_bytes,
 )

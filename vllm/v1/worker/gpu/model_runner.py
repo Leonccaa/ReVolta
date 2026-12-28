@@ -155,7 +155,7 @@ from vllm.v1.worker.utils import KVBlockZeroer, clear_layer_kv_caches
 if TYPE_CHECKING:
     from collections.abc import Callable
 
-    from vllm.models.qwen4_exp.nvidia.host_kv.history import HostHistoryStore
+    from vllm.v1.kv_offload.host.device.history import HostHistoryStore
     from vllm.v1.lane.jobs import LaneJob
 
 from vllm.v1.worker.workspace import lock_workspace
@@ -847,7 +847,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         if getattr(self.kv_cache_config, "host_kv_layers", None):
             # Long-context mode with the main QSA K/V in host memory: one page
             # per history block ID, bound to the QSA layers before any capture.
-            from vllm.models.qwen4_exp.nvidia.host_kv.engine import (
+            from vllm.v1.kv_offload.host.device.engine import (
                 build_host_history_store,
             )
 
@@ -924,7 +924,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             if store is not None:
                 store.set_step_plan(None, None)
             return
-        from vllm.models.qwen4_exp.nvidia.host_kv.planning import plan_step_passes
+        from vllm.v1.kv_offload.host.device.planning import plan_step_passes
 
         s = store.shape
         rows = [host_step.requests[req_id][0] for req_id in input_batch.req_ids]
@@ -943,7 +943,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             # selection-union gather: the union path plans its own windows from (rows,
             # G_q,
             # class) and U_step, identically on every rank.
-            from vllm.models.qwen4_exp.nvidia.host_kv.history import UnionStepInfo
+            from vllm.v1.kv_offload.host.device.history import UnionStepInfo
 
             batch = [host_step.requests[req_id] for req_id in input_batch.req_ids]
             store.set_step_plan(

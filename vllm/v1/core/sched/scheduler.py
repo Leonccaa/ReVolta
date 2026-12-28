@@ -2287,7 +2287,7 @@ class Scheduler(SchedulerInterface):
         """shared hot region planner inputs: rows, G_q at the length after this step and
         the
         decode/prefill class. Runs before the computed-token update."""
-        from vllm.models.qwen4_exp.nvidia.host_kv.planning import history_groups
+        from vllm.v1.kv_offload.host.device.planning import history_groups
 
         ledger = self.kv_cache_manager.admission_ledger
         assert ledger is not None

@@ -13,7 +13,7 @@ request's resident KV intact.
 
 import torch
 
-from vllm.models.qwen4_exp.nvidia.host_kv.history import HostHistoryRunnerView
+from vllm.v1.kv_offload.host.device.history import HostHistoryRunnerView
 from vllm.v1.lane.prefill import PrefillLaneRunner
 
 from .test_host_kv_forward import _cpu_kernels as _forward_cpu_kernels  # noqa: F401

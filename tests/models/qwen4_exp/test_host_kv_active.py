@@ -7,7 +7,7 @@ from functools import partial
 import pytest
 import torch
 
-from vllm.models.qwen4_exp.nvidia.host_kv.history import HostHistoryRunnerView
+from vllm.v1.kv_offload.host.device.history import HostHistoryRunnerView
 from vllm.v1.lane.prefill import PrefillLaneRunner
 
 from .test_host_kv_forward import _cpu_kernels as _forward_cpu_kernels  # noqa: F401
@@ -155,7 +155,7 @@ def test_active_loan_switches():
     [(torch.int8, "int8", 7), (torch.float16, "auto", 2)],
 )
 def test_dcp_subpages(dtype, layout, slots_per_block):
-    from vllm.models.qwen4_exp.nvidia.host_kv.history import HostHistoryStore
+    from vllm.v1.kv_offload.host.device.history import HostHistoryStore
 
     from .test_host_kv_history import _shape
 

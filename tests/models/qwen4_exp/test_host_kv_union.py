@@ -22,23 +22,23 @@ from unittest.mock import Mock
 import pytest
 import torch
 
-from vllm.models.qwen4_exp.nvidia.host_kv import history as history_mod
-from vllm.models.qwen4_exp.nvidia.host_kv import history_kernels as hk
 from vllm.models.qwen4_exp.nvidia.host_kv.attention import SparseAttentionPlan
-from vllm.models.qwen4_exp.nvidia.host_kv.history import (
+from vllm.models.qwen4_exp.nvidia.ops.qsa import (
+    qsa_dcp_sparse_paged_attention_sm70_grouped_page4,
+)
+from vllm.v1.kv_offload.host.device import history as history_mod
+from vllm.v1.kv_offload.host.device import history_kernels as hk
+from vllm.v1.kv_offload.host.device.history import (
     HostHistoryStore,
     UnionStepInfo,
     for_each_union_window,
 )
-from vllm.models.qwen4_exp.nvidia.host_kv.planning import (
+from vllm.v1.kv_offload.host.device.planning import (
     history_groups,
     plan_union_windows_upper,
     union_bound,
     union_fast_path,
     union_window_groups,
-)
-from vllm.models.qwen4_exp.nvidia.ops.qsa import (
-    qsa_dcp_sparse_paged_attention_sm70_grouped_page4,
 )
 
 from .test_host_kv_forward import Arms, _trace
@@ -892,7 +892,7 @@ def test_mutations_are_caught(monkeypatch, mutation):
 
 
 def test_union_bill_items(monkeypatch):
-    from vllm.models.qwen4_exp.nvidia.host_kv.budget import (
+    from vllm.models.qwen4_exp.nvidia.ops.qsa import (
         union_gather_memory_bytes,
     )
 
@@ -997,10 +997,10 @@ def test_bill_holds_split_k_partials_of_a_short_step(monkeypatch):
     """A DCP step under the grouped reader's row floor (255 rows of a
     256-token main step: 248 in whole groups) runs split-K with eight
     splits of FP32 partial output and LSE: 24 MiB at H12, 16 MiB at H8."""
-    from vllm.models.qwen4_exp.nvidia.host_kv.budget import (
+    from vllm.models.qwen4_exp.nvidia.ops import qsa
+    from vllm.models.qwen4_exp.nvidia.ops.qsa import (
         union_gather_memory_bytes,
     )
-    from vllm.models.qwen4_exp.nvidia.ops import qsa
 
     monkeypatch.setenv("VLLM_SM70_QSA_GROUPED_LPT", "1")
     for heads, mib in ((12, 24), (8, 16)):
@@ -1306,7 +1306,7 @@ def test_union_windows_feed_the_p4_shadow_once_per_fill():
 
 def test_prefill_gather_defaults_to_union():
     from vllm.config.kernel import LongContextKVConfig
-    from vllm.models.qwen4_exp.nvidia.host_kv.history import HostHistoryShape
+    from vllm.v1.kv_offload.host.device.history import HostHistoryShape
 
     assert LongContextKVConfig().prefill_gather == "union"
     assert HostHistoryShape.__dataclass_fields__["prefill_gather"].default == "union"

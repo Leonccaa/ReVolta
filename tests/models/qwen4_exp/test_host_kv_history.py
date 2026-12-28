@@ -24,14 +24,14 @@ import torch
 
 from vllm.models.qwen4_exp.nvidia.host_kv import LayerScales
 from vllm.models.qwen4_exp.nvidia.host_kv.attention import SparseAttentionPlan
-from vllm.models.qwen4_exp.nvidia.host_kv.history import (
+from vllm.v1.kv_offload.host.device.history import (
     HostHistoryRunnerView,
     HostHistoryShape,
     HostHistoryStore,
     for_each_pass,
     for_each_union_window,
 )
-from vllm.models.qwen4_exp.nvidia.host_kv.pool import UnsupportedHostKVConfig
+from vllm.v1.kv_offload.host.device.validation import UnsupportedHostKVConfig
 
 pytestmark = pytest.mark.skipif(
     os.environ.get("TRITON_INTERPRET") != "1",

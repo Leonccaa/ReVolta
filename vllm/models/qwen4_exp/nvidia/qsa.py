@@ -134,8 +134,7 @@ from .sm70_hc_prefill_peer import hc_prefill_peer_active
 
 if TYPE_CHECKING:
     from vllm.distributed.parallel_state import GroupCoordinator
-
-    from .host_kv.history import HostHistoryLayer
+    from vllm.v1.kv_offload.host.device.history import HostHistoryLayer
 
 logger = init_logger(__name__)
 
@@ -648,7 +647,11 @@ class Qwen4ExpQSAFlashAttentionImpl(FlashAttentionImpl):
         topk_buffer = getattr(layer, "topk_indices_buffer", None)
         if topk_buffer is None:
             raise RuntimeError("QSA owner did not provide its top-k buffer")
-        from .host_kv.history import for_each_pass, run_union_windows
+        from vllm.v1.kv_offload.host.device.history import (
+            for_each_pass,
+            run_union_windows,
+        )
+
         from .ops.qsa import qsa_sparse_paged_attention
 
         selection = topk_buffer[:num_tokens]
@@ -1987,7 +1990,8 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
         if self.qsa_dcp_sharded:
             if partial is None or local is None:
                 return
-            from .host_kv.budget import READ_ROWS
+            from vllm.v1.kv_offload.host.device.budget import READ_ROWS
+
             from .ops.qsa_dcp import qsa_dcp_local_selection_width
 
             width = local.shape[1]

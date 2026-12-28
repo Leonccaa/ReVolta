@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Main QSA K/V in physical host pages, addressed through ``page_of[hid]``.
+"""Main K/V and packed MLA rows in host pages, addressed by ``page_of[hid]``.
 
 The scheduler's HostPageTable owns allocation and retirement. A worker maps
 one shared region whose rows contain every rank's main KV and logical index
@@ -13,11 +13,11 @@ Its strides retain
 other ranks and index payload between rows. Layer views alias the registered
 backing, including when subpages cannot be flattened into a uniform stride.
 
-Reads go through a per-layer GPU hot pool of four-token groups, keyed by
+Reads go through a per-layer GPU hot pool of rank-local groups, keyed by
 ``(kernel block, group)``: select -> mark wanted groups -> evict (clock
 buckets, host KV pool) -> gather missing groups over UVA -> remap the selection to hot
-token IDs -> the unchanged QSA attention kernels with an identity page table.
-A step's query rows are processed in passes whose QSA union bound fits the
+token IDs -> the model's attention kernel.
+A step's query rows are processed in passes whose working set fits the
 hot pool, so no selection can exceed it.
 
 Writes encode with the cache's own writer into a staging row, then copy the
@@ -70,8 +70,8 @@ from .budget import (
     TAIL_GROUPS,
     history_fixed_memory_bytes,
 )
-from .pool import HostKVResourceError, UnsupportedHostKVConfig, _check_product
 from .staged_write import WritePlan
+from .validation import HostKVResourceError, UnsupportedHostKVConfig, _check_product
 
 if TYPE_CHECKING:
     from .replica_debug import ReplicaWriteDebug

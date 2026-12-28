@@ -25,17 +25,17 @@ from vllm.distributed.kv_transfer.kv_connector.v1.offloading.common import (
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading.scheduler import (
     _log_replica_write_differences,
 )
-from vllm.models.qwen4_exp.nvidia.host_kv.history import (
-    HostHistoryRunnerView,
-    HostHistoryShape,
-    HostHistoryStore,
-)
-from vllm.models.qwen4_exp.nvidia.host_kv.replica_debug import ReplicaWriteDebug
 from vllm.triton_utils import HAS_TRITON
 from vllm.v1.attention.kv_codecs import INT8
 from vllm.v1.core.sched.lane import LaneReportAggregator
 from vllm.v1.engine.core import EngineCore
 from vllm.v1.executor.multiproc_executor import FutureWrapper
+from vllm.v1.kv_offload.host.device.history import (
+    HostHistoryRunnerView,
+    HostHistoryShape,
+    HostHistoryStore,
+)
+from vllm.v1.kv_offload.host.device.replica_debug import ReplicaWriteDebug
 from vllm.v1.lane.prefill import PrefillLane
 from vllm.v1.metrics.store import StoreMetrics
 from vllm.v1.request import RequestStatus

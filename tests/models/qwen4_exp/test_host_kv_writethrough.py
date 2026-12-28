@@ -9,11 +9,11 @@ import pytest
 import torch
 
 from vllm.config.kernel import KernelConfig
-from vllm.models.qwen4_exp.nvidia.host_kv.history import (
+from vllm.v1.kv_offload.host.device.history import (
     HostHistoryShape,
     HostHistoryStore,
 )
-from vllm.models.qwen4_exp.nvidia.host_kv.staged_write import plan_write, prefill_slots
+from vllm.v1.kv_offload.host.device.staged_write import plan_write, prefill_slots
 from vllm.v1.kv_offload.host.region import HostRegionLayout, HostRegionOwner
 
 

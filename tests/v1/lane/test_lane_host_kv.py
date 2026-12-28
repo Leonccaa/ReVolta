@@ -104,7 +104,7 @@ def test_finished_job_returns_its_hot_ids_and_seals_its_pages():
     k = pool.slots_per_block
     # As many IDs as the job's local groups need, at least one row's set.
     geo = s.lane.host_geometry
-    from vllm.models.qwen4_exp.nvidia.host_kv.planning import history_groups
+    from vllm.v1.kv_offload.host.device.planning import history_groups
 
     groups = history_groups(
         job.end, geo.dcp_world_size, geo.dcp_interleave, geo.hot_group_tokens
@@ -725,7 +725,7 @@ def test_shared_share_counts_the_region_after_the_requests_own_blocks():
 
 def _history_ids(s, request):
     """The IDs a lane job for ``request`` needs for its whole history."""
-    from vllm.models.qwen4_exp.nvidia.host_kv.planning import history_groups
+    from vllm.v1.kv_offload.host.device.planning import history_groups
 
     geo, k = s.lane.host_geometry, s.host_history_pool.slots_per_block
     end = s.lane.lane_end(request)

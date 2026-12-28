@@ -27,7 +27,7 @@ import torch
 
 from vllm.models.qwen4_exp.nvidia.host_kv import LayerScales
 from vllm.models.qwen4_exp.nvidia.host_kv.attention import SparseAttentionPlan
-from vllm.models.qwen4_exp.nvidia.host_kv.history import (
+from vllm.v1.kv_offload.host.device.history import (
     HostHistoryShape,
     HostHistoryStore,
 )
@@ -323,8 +323,8 @@ def test_h4_reads_the_hot_pool(monkeypatch, heads, rows, draft, dcp, uses_h4):
 
 def test_h4_host_decode_over_row_limit_uses_sparse(monkeypatch):
     from vllm.models.qwen4_exp.nvidia import qsa
-    from vllm.models.qwen4_exp.nvidia.host_kv import history
     from vllm.models.qwen4_exp.nvidia.ops import qsa as ops
+    from vllm.v1.kv_offload.host.device import history
 
     rows = qsa.QSA_GPU_HISTORY_MAX_ROWS + 1
     arms = Arms(e4m3=False, topk=8, rows_per_pass=4, heads=4, dim=256)

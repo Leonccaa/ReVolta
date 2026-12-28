@@ -1009,7 +1009,7 @@ class PrefillLaneRunner(GPUModelRunner):
         view = self.host_history
         if view is None:
             return
-        from vllm.models.qwen4_exp.nvidia.host_kv.planning import history_groups
+        from vllm.v1.kv_offload.host.device.planning import history_groups
         from vllm.v1.kv_offload.host.page_table import HostKVStep
 
         s = view.shape

@@ -466,6 +466,8 @@ def tight_settings(
     max_model_len: int,
     placement: str,
     hot_pool_gib: float | Literal["auto"] = 1.0,
+    *,
+    prefill_gather: str | None = None,
 ) -> dict[str, int]:
     """Pool sizes that make the tight config reuse blocks and preempt.
 
@@ -501,6 +503,18 @@ def tight_settings(
     state_blocks = s_req + max(1, s_req // 2)
     target = history + ring + 3
     state_bytes = (state_blocks + 1) * int(geometry["state_bytes_per_block"])
+    # The tight arm uses the profiled budget. Only the union reader adds
+    # transient workspace beyond its already resident grouped plan.
+    staging = 0
+    if (
+        placement == "host"
+        and (prefill_gather or LongContextKVConfig().prefill_gather) == "union"
+    ):
+        from vllm.v1.core.long_context_kv import union_gather_bytes
+
+        staging = union_gather_bytes(
+            _capacity_geometry(geometry), 4, grouped_plan=False
+        )
     gpu_block = index + int(geometry["main_kv_bytes_per_block"])
     if hot_pool_gib == "auto":
         # Leave room for four full verify working sets. State remains tight
@@ -516,7 +530,7 @@ def tight_settings(
             if placement == "gpu"
             else index + host_metadata_bytes_per_block(geometry)
         )
-        override = -(-(state_bytes + hot + (target + 1) * block) // unified)
+        override = -(-(state_bytes + staging + hot + (target + 1) * block) // unified)
         return {
             "state_blocks": state_blocks,
             "num_gpu_blocks_override": override,
@@ -537,7 +551,8 @@ def tight_settings(
         )
         host_block = index + host_metadata_bytes_per_block(geometry)
         override = -(
-            -(state_bytes + hot + (history_blocks + 1) * host_block) // unified
+            -(state_bytes + staging + hot + (history_blocks + 1) * host_block)
+            // unified
         )
     return {
         "state_blocks": state_blocks,
@@ -1366,7 +1381,7 @@ def _host_store_dict(
     }
     per_slot: dict[str, int] = {}
     if aliased:
-        from vllm.models.qwen4_exp.nvidia.host_kv.budget import SHARED_PER_SLOT
+        from vllm.v1.kv_offload.host.device.budget import SHARED_PER_SLOT
 
         # Billed per history ID in the history segment, not as hot scratch.
         per_slot = {n: other.pop(n) for n in sorted(SHARED_PER_SLOT) if n in other}
@@ -1903,8 +1918,8 @@ class QSARouteProbe:
     def install(self) -> None:
         # Both callers import these names inside the function at call time,
         # so replacing the module attributes reaches them.
-        from vllm.models.qwen4_exp.nvidia.host_kv import history
         from vllm.models.qwen4_exp.nvidia.ops import qsa as qsa_ops
+        from vllm.v1.kv_offload.host.device import history
 
         qsa_ops.qsa_sparse_paged_attention = self.attention(
             qsa_ops.qsa_sparse_paged_attention
@@ -1982,7 +1997,13 @@ def resolve_long_context(
     host_tokens: int | None = config.host_pool_tokens
     if args.config == "tight" and geometry is not None:
         derived.update(
-            tight_settings(geometry, config.max_model_len, placement, hot_gib)
+            tight_settings(
+                geometry,
+                config.max_model_len,
+                placement,
+                hot_gib,
+                prefill_gather=getattr(args, "prefill_gather", None),
+            )
         )
         host_tokens = derived["host_pool_tokens"]
         if args.state_blocks is None:

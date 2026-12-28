@@ -19,7 +19,7 @@ import torch
 
 from tests.kernels.test_hy4_flash_paged import PagedLayer, make_layer, text_config
 from vllm.config import DeviceConfig, VllmConfig
-from vllm.models.qwen4_exp.nvidia.host_kv import history
+from vllm.v1.kv_offload.host.device import history
 
 CUTS = (5, 37, 300, 599)
 LENGTH = 600

@@ -29,7 +29,6 @@ from vllm.v1.kv_cache_interface import (
 )
 
 from .history import (
-    TAIL_GROUPS,
     HostHistoryRunnerView,
     HostHistoryShape,
     HostHistoryStore,
@@ -110,23 +109,12 @@ def build_host_history_store(
 
     parallel = vllm_config.parallel_config
     mla = isinstance(spec, MLAAttentionSpec)
-    sharded = (
-        spec.dcp_sharded if mla else bool(getattr(layers[0], "qsa_dcp_sharded", False))
-    )
-    dcp_world, dcp_rank = 1, 0
-    if sharded:
-        from vllm.distributed import get_dcp_group
-
-        group = get_dcp_group()
-        dcp_world, dcp_rank = group.world_size, group.rank_in_group
-    if mla:
-        # This field comes from the MLA geometry integration.
-        selection_width = getattr(plan.geometry, "hot_selection_width")  # noqa: B009
-    else:
-        widths = {layer.indexer.output_width for layer in layers}
-        if len(widths) != 1:
-            raise RuntimeError("Host main K/V layers need one selection width")
-        selection_width = widths.pop()
+    # Admission and allocation must use the same rank-local geometry.
+    geometry = plan.geometry
+    if not mla and any(
+        layer.indexer.output_width != geometry.selection_width for layer in layers
+    ):
+        raise RuntimeError("Host main K/V selection width differs from the plan")
     from vllm.config.compilation import CUDAGraphMode
 
     from .planning import validate_graph_capacity
@@ -135,7 +123,7 @@ def build_host_history_store(
     # Check that collection, not just max_num_seqs * verify width.
     compilation = getattr(vllm_config, "compilation_config", None)
     mode = getattr(compilation, "cudagraph_mode", None) or CUDAGraphMode.NONE
-    read_rows = plan.geometry.hot_read_rows
+    read_rows = geometry.hot_read_rows
     assert read_rows is not None
     validate_graph_capacity(
         read_rows,
@@ -143,12 +131,17 @@ def build_host_history_store(
         if mode.decode_mode() == CUDAGraphMode.FULL
         else (),
         vllm_config.scheduler_config.max_num_seqs,
-        plan.geometry.decode_rows_per_request,
+        geometry.decode_rows_per_request,
         mixed_full=mode.mixed_mode() == CUDAGraphMode.FULL,
     )
     long_context = getattr(
         getattr(vllm_config, "kernel_config", None), "long_context_kv", None
     )
+    dcp_world, dcp_rank = geometry.dcp_world_size, 0
+    if dcp_world > 1:
+        from vllm.distributed import get_dcp_group
+
+        dcp_rank = get_dcp_group().rank_in_group
     head_dim = spec.head_size
     if mla:
         head_dim = spec.page_size_bytes // storage_block
@@ -164,7 +157,7 @@ def build_host_history_store(
         head_dim=head_dim,
         dtype=torch.uint8 if mla else spec.dtype,
         layout_cache_dtype="auto" if mla else spec.layout_cache_dtype("auto"),
-        group_tokens=plan.geometry.hot_group_tokens if mla else 4,
+        group_tokens=geometry.hot_group_tokens,
         planes=1 if mla else 2,
         hot_slots=(
             kv_cache_config.num_blocks * plan.hot_slots_per_block
@@ -173,20 +166,20 @@ def build_host_history_store(
         ),
         slots_per_block=plan.hot_slots_per_block,
         max_requests=vllm_config.scheduler_config.max_num_seqs,
-        selection_width=selection_width,
+        selection_width=geometry.selection_width,
         # The main path's largest step, as the plan bills it.
-        max_write_rows=plan.geometry.hot_max_write_rows,
-        row_groups=plan.geometry.hot_row_groups,
-        tail_groups=plan.geometry.hot_tail_groups if mla else TAIL_GROUPS,
+        max_write_rows=geometry.hot_max_write_rows,
+        row_groups=geometry.hot_row_groups,
+        tail_groups=geometry.hot_tail_groups,
         dcp_world_size=dcp_world,
         dcp_rank=dcp_rank,
-        interleave=parallel.cp_kv_cache_interleave_size if sharded else 1,
+        interleave=geometry.dcp_interleave if dcp_world > 1 else 1,
         # One claim per selected column: robust to any selection layout; the
         # per-group claim (host KV pool perf) is an optimization left for GPU tuning.
         qsa_group_columns=0,
         read_rows=read_rows,
-        max_context_tokens=plan.geometry.max_model_len,
-        decode_rows=plan.geometry.decode_rows_per_request,
+        max_context_tokens=geometry.max_model_len,
+        decode_rows=geometry.decode_rows_per_request,
         staged_writethrough=getattr(long_context, "staged_writethrough", True),
         prefill_gather=getattr(long_context, "prefill_gather", "union"),
         prefill_insert_age=getattr(long_context, "prefill_insert_age", "old"),

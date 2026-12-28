@@ -41,7 +41,7 @@ from vllm.v1.kv_offload.worker.worker import (
 logger = init_logger(__name__)
 
 if TYPE_CHECKING:
-    from vllm.models.qwen4_exp.nvidia.host_kv.history import HostHistoryStore
+    from vllm.v1.kv_offload.host.device.history import HostHistoryStore
 
 
 class OffloadingConnectorWorker:

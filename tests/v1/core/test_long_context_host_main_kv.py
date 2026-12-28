@@ -329,8 +329,8 @@ def test_worker_binds_one_host_store_to_the_qsa_layers(monkeypatch, planar):
 
     if os.environ.get("TRITON_INTERPRET") != "1":
         pytest.skip("The CPU host store needs TRITON_INTERPRET=1")
-    from vllm.models.qwen4_exp.nvidia.host_kv.engine import build_host_history_store
-    from vllm.models.qwen4_exp.nvidia.host_kv.history import HostHistoryStore
+    from vllm.v1.kv_offload.host.device.engine import build_host_history_store
+    from vllm.v1.kv_offload.host.device.history import HostHistoryStore
 
     # This production-size geometry fixture uses ordinary CPU backing. The
     # shared row layout and registration are tested with bounded real mmaps.
@@ -340,7 +340,7 @@ def test_worker_binds_one_host_store_to_the_qsa_layers(monkeypatch, planar):
         return HostHistoryStore(*args, **kwargs)
 
     monkeypatch.setattr(
-        "vllm.models.qwen4_exp.nvidia.host_kv.engine.HostHistoryStore", cpu_store
+        "vllm.v1.kv_offload.host.device.engine.HostHistoryStore", cpu_store
     )
     monkeypatch.setattr(
         "vllm.distributed.get_world_group", lambda: SimpleNamespace(rank_in_group=0)
@@ -368,7 +368,6 @@ def test_worker_binds_one_host_store_to_the_qsa_layers(monkeypatch, planar):
     plan = cfg.long_context_plan
     layers = {
         name: SimpleNamespace(
-            qsa_dcp_sharded=False,
             indexer=SimpleNamespace(output_width=2051),
             host_history=None,
         )
@@ -376,6 +375,9 @@ def test_worker_binds_one_host_store_to_the_qsa_layers(monkeypatch, planar):
     }
     vllm_config = production_config(max_model_len=4 * SPAN, max_num_seqs=1)
     vllm_config.instance_id = "cpu-binding-fixture"
+    monkeypatch.setattr(
+        "vllm.distributed.get_dcp_group", lambda: SimpleNamespace(rank_in_group=1)
+    )
     store = build_host_history_store(
         cfg,
         vllm_config,
@@ -385,6 +387,9 @@ def test_worker_binds_one_host_store_to_the_qsa_layers(monkeypatch, planar):
     )
     assert store is not None
     shape = store.shape
+    assert (shape.dcp_world_size, shape.dcp_rank) == (2, 1)
+    assert shape.group_tokens == plan.geometry.hot_group_tokens == 4
+    assert shape.selection_width == plan.geometry.selection_width == 2051
     assert shape.num_blocks == cfg.num_blocks == plan.gpu_history_blocks + 1 == 8
     assert (shape.kernel_block_tokens, shape.kernel_blocks_per_block) == (LOCAL, 1)
     assert (shape.num_layers, shape.kv_heads, shape.head_dim) == (12, 1, 256)

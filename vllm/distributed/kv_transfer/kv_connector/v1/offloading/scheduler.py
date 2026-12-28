@@ -72,7 +72,7 @@ def _log_replica_write_differences(
     *,
     job_id: int | None = None,
 ) -> None:
-    from vllm.models.qwen4_exp.common.qsa_cache import is_mtp_draft_prefix
+    from vllm.v1.kv_cache_interface import is_mtp_draft_prefix
 
     matched = mismatched = unpaired = 0
     for (window, rank), first in reports.items():

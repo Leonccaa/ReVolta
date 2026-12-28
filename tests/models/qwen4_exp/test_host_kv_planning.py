@@ -11,15 +11,15 @@ import torch
 from tests.v1.core.long_context_kv_utils import SPAN, mtp_config, mtp_specs
 from tests.v1.core.test_long_context_kv_capacity import geometry
 from vllm.config.kernel import LongContextKVConfig
-from vllm.models.qwen4_exp.nvidia.host_kv.planning import (
+from vllm.v1.core.kv_cache_utils import get_kv_cache_groups, get_long_context_geometry
+from vllm.v1.kv_cache_interface import FullAttentionSpec, KVQuantMode
+from vllm.v1.kv_offload.host.device.planning import (
     history_groups,
     max_local_tokens,
     pass_working_set,
     plan_passes,
     validate_graph_capacity,
 )
-from vllm.v1.core.kv_cache_utils import get_kv_cache_groups, get_long_context_geometry
-from vllm.v1.kv_cache_interface import FullAttentionSpec, KVQuantMode
 
 pytestmark = pytest.mark.cpu_test
 
@@ -165,7 +165,7 @@ def test_for_each_pass_consumes_planner_intervals_and_fixed_decode():
 
     import torch
 
-    from vllm.models.qwen4_exp.nvidia.host_kv.history import (
+    from vllm.v1.kv_offload.host.device.history import (
         HostHistoryShape,
         for_each_pass,
     )
@@ -221,7 +221,7 @@ def test_for_each_pass_consumes_planner_intervals_and_fixed_decode():
 def test_short_static_pool_has_a_proven_positive_pass_bound():
     import torch
 
-    from vllm.models.qwen4_exp.nvidia.host_kv.history import HostHistoryShape
+    from vllm.v1.kv_offload.host.device.history import HostHistoryShape
 
     shape = HostHistoryShape(
         num_blocks=2,

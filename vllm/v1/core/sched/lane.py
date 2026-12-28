@@ -555,7 +555,7 @@ class PrefillLaneScheduler:
         jobs sharing the region with less than their history thrash it, as
         each chunk reads the whole history. With no job holding IDs, what
         the region has; None when that cannot hold one row's working set."""
-        from vllm.models.qwen4_exp.nvidia.host_kv.planning import history_groups
+        from vllm.v1.kv_offload.host.device.planning import history_groups
 
         pool, geo = self.host_pool, self.host_geometry
         assert pool is not None and geo is not None and self.host_spare is not None

@@ -403,8 +403,8 @@ def test_profiling_reserves_the_main_attention_workspaces_for_its_step(
     # first use, are made before its forward, for the main path's step, for
     # the target and the main speculator's draft.
     from vllm.models.qwen4_exp.nvidia import qsa as qsa_layer
-    from vllm.models.qwen4_exp.nvidia.host_kv.budget import READ_ROWS
     from vllm.v1.attention.ops import dcp_alltoall
+    from vllm.v1.kv_offload.host.device.budget import READ_ROWS
     from vllm.v1.worker.gpu import model_runner
 
     seen: list[tuple] = []

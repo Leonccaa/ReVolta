@@ -6,8 +6,7 @@ The hot-pool budget covers fixed tensors, including shared scratch and write
 staging. Per-history-ID tensors are charged to the history segment instead.
 Counts exclude allocator rounding, transient tensors and attention workspaces
 outside the store.
-This module needs no CUDA context; it imports Torch only through
-``union_gather_memory_bytes`` (the page4 reader's own formula).
+Reader-specific workspace sizes stay with the attention kernels.
 """
 
 from __future__ import annotations
@@ -117,84 +116,6 @@ def history_fixed_memory_bytes(
             ) + align_up(rows * 4)
         parts["write_targets"] = 16 * max_write_rows
     return parts
-
-
-def union_gather_memory_bytes(
-    *,
-    table_rows: int,
-    table_tokens: int,
-    max_tokens: int,
-    max_requests: int,
-    output_heads: int,
-    head_dim: int,
-    dcp_world_size: int = 1,
-    output_itemsize: int = 2,
-) -> dict[str, int]:
-    """Peak device bytes the selection-union gather union path adds per worker (one
-    layer at a
-    time, shared by the layers; everything is reused across windows).
-
-    ``table_tokens`` is the block table's logical capacity in rank-local
-    tokens (``width * kernel_block_tokens``), ``table_rows`` its rows.
-    Multi-window steps hold a temporary copy of the attention outputs (DCP:
-    FP32 partial output and LSE of all gathered heads; otherwise the gated
-    output rows); windows merge by row slice, so no ``where`` result is
-    allocated. Grouped page4 calls with whole-batch shapes grow the
-    reader's cached buffers and per-call row copies
-    (``ops.qsa.page4_grouped_workspace_bytes``) and the DCP wrapper's FP16 slice
-    output; they are billed here because the remap passes never reached
-    them. Rows the page4 readers do not take run the split-K route, whose
-    FP32 partials (``ops.qsa.sparse_splitk_workspace_bytes``) are
-    billed beyond the grouped call's own transients. The ``passes`` arm
-    allocates none of this.
-    """
-    # The readers' own formulas, beside their allocations.
-    from vllm.models.qwen4_exp.nvidia.ops.qsa import (
-        page4_grouped_workspace_bytes,
-        sparse_splitk_workspace_bytes,
-    )
-
-    if min(table_rows, table_tokens, max_tokens, max_requests, output_heads) < 1:
-        raise ValueError("Invalid union-gather byte geometry")
-    dcp = dcp_world_size > 1
-    bill = {
-        "microblock_table": 4 * table_rows * (table_tokens // 4),
-        "union_scan": 4 * (max_tokens + 1),
-        "union_counters": 8 * 4,
-        "masked_requests": 4 * max_tokens,
-        "request_classes": 4 * max_requests,
-        "window_output": max_tokens
-        * output_heads
-        * head_dim
-        * (4 if dcp else output_itemsize),
-        "window_lse": 4 * max_tokens * output_heads if dcp else 0,
-        "grouped_slice_output": (
-            max_tokens * (output_heads // dcp_world_size) * head_dim * 2 if dcp else 0
-        ),
-        **page4_grouped_workspace_bytes(
-            max_tokens,
-            output_heads,
-            dcp=dcp,
-            head_dim=head_dim,
-            output_itemsize=output_itemsize,
-        ),
-    }
-    # Rows the page4 readers do not take (a call under their row floor, e.g.
-    # a short main step, or the rows past the grouped reader's whole groups)
-    # go to the split-K route, whose FP32 partials never coexist with the
-    # grouped call's own transients: bill what they take beyond those. With
-    # DCP the attention runs on the gathered heads.
-    grouped_call = (
-        bill["grouped_slice_output"]
-        + bill["grouped_row_copies"]
-        + bill["grouped_reorder"]
-    )
-    bill["splitk_partials"] = max(
-        0,
-        sparse_splitk_workspace_bytes(max_tokens, output_heads, head_dim=head_dim)
-        - grouped_call,
-    )
-    return bill
 
 
 def shared_history_memory_bytes(

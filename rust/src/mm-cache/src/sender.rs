@@ -28,7 +28,7 @@ use vllm_shm_object_storage::{
 };
 
 /// Configuration for the writer-side multimodal processor shm cache.
-#[derive(Debug)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MmCacheConfig {
     /// POSIX shm object name (no leading slash), matching the
     /// `--mm-shm-cache-buffer-name` argument given to the Python engine.

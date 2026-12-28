@@ -217,6 +217,18 @@ def test_image_service_passes_resolved_limits(image_service, monkeypatch):
     assert not args.mm_processor_kwargs
 
 
+def test_image_service_shares_processor_buffer_name(image_service, monkeypatch):
+    args, model = image_service
+    args.mm_processor_cache_type = "shm"
+    model.multimodal_config.mm_processor_cache_type = "shm"
+    monkeypatch.setenv("VLLM_OBJECT_STORAGE_SHM_BUFFER_NAME", "example_buffer")
+    frontend = selection.select_frontend(args)
+    assert frontend is not None
+    payload = json.loads(frontend.args_json)
+    assert payload["mm_processor_cache_type"] == "shm"
+    assert payload["mm_shm_cache_buffer_name"] == "example_buffer"
+
+
 def test_image_service_uses_model_count_and_operator_pixels(image_service, monkeypatch):
     from vllm.platforms import current_platform
 

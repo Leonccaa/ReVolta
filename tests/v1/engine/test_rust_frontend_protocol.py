@@ -496,7 +496,7 @@ def test_responses_forced_tool_admission(monkeypatch, marker, forced):
     assert req.sampling_params.extra_args == {"keep": 42}
 
 
-def test_rust_encoder_budget_checks_each_item_before_cache(monkeypatch):
+def test_rust_encoder_budget_checks_each_item_after_shm_read(monkeypatch):
     from types import SimpleNamespace
 
     from vllm.exceptions import VLLMValidationError
@@ -504,9 +504,15 @@ def test_rust_encoder_budget_checks_each_item_before_cache(monkeypatch):
     from vllm.v1.engine.core import EngineCore
 
     monkeypatch.setattr(envs, "VLLM_USE_RUST_FRONTEND", True)
+    consumed = []
+
+    def read_items(features):
+        consumed.extend(features)
+        return features
+
     core = SimpleNamespace(
         scheduler=SimpleNamespace(mm_encoder_budget=64),
-        mm_receiver_cache=None,
+        mm_receiver_cache=SimpleNamespace(get_and_update_features=read_items),
         request_block_hasher=None,
     )
     request = _request([1] * 160)
@@ -515,6 +521,8 @@ def test_rust_encoder_budget_checks_each_item_before_cache(monkeypatch):
     ]
     with pytest.raises(VLLMValidationError, match="72 .*budget 64"):
         EngineCore.preprocess_add_request(core, request)
+
+    assert consumed == request.mm_features
 
     # The sum may exceed the cache capacity when each item fits.
     request.mm_features = [

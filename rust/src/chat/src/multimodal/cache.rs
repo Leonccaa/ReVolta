@@ -39,16 +39,17 @@ impl MultimodalModelInfo {
     }
 
     /// Prepare one modality in request order, computing only cache misses.
-    pub(super) async fn prepare_media<Source>(
+    pub(super) async fn prepare_media<Source, Fut>(
         &self,
         modality: Modality,
         placeholder: &ResolvedPlaceholder,
         sources: Vec<(Source, String)>,
         mm_cache: Option<&MmCachePins>,
-        compute: impl AsyncFnOnce(
-            Vec<(Source, String)>,
-        ) -> Result<(Vec<PromptReplacement>, Vec<PreparedItem>)>,
-    ) -> Result<PreparedMedia> {
+        mut compute: impl FnMut(Vec<(Source, String)>) -> Fut,
+    ) -> Result<PreparedMedia>
+    where
+        Fut: Future<Output = Result<(Vec<PromptReplacement>, Vec<PreparedItem>)>>,
+    {
         let Some(cache) = self.mm_cache_for(modality, mm_cache) else {
             let (replacements, items) = compute(sources).await?;
             return Ok(PreparedMedia::from_preprocessed(
@@ -87,10 +88,19 @@ impl MultimodalModelInfo {
             positions.push((index, Vec::new()));
         }
 
-        if !pending.is_empty() {
-            let (replacements, items) = compute(pending).await?;
+        // Store each bounded image before building the next tensor. Keep
+        // batch preprocessing for models with cross-item dependencies.
+        let mut pending = pending.into_iter();
+        let mut positions = positions.into_iter();
+        while pending.len() > 0 {
+            let n = if self.image_limits.is_some() && modality == Modality::Image {
+                1
+            } else {
+                pending.len()
+            };
+            let (replacements, items) = compute(pending.by_ref().take(n).collect()).await?;
             for ((first, duplicates), replacement, mut item) in
-                izip!(positions, replacements, items)
+                izip!(positions.by_ref().take(n), replacements, items)
             {
                 let MmCacheItem { data, replacement } = cache.put_or_inline(
                     &item.mm_hash,
@@ -463,6 +473,67 @@ pub(super) mod tests {
         let pins = cache.map(|cache| cache.pins());
         info.prepare_multimodal(parts, &mut tokens, ModelDtype::Float32, None, pins.as_ref())
             .await
+    }
+
+    #[tokio::test]
+    async fn supervised_images_share_one_budget_and_plan_cold_uuids_together() {
+        let cache = test_shm_cache();
+        let mut info = qwen3_vl_info();
+        let mut limits = super::super::ImageLimits {
+            max_pixels: 0,
+            encoded_bytes: 0,
+            download_bytes: 0,
+            decoded_bytes: 64 * 64 * 4,
+            fetch_timeout_secs: 5,
+        };
+        let part = || {
+            img_url(
+                format!("data:image/png;base64,{TEST_PNG_BASE64}"),
+                Some("img"),
+            )
+        };
+        let tokens = [1, QWEN3_IMAGE_PAD_ID, 2, QWEN3_IMAGE_PAD_ID, 3];
+        info.image_limits = Some(limits);
+        let error = prepare_with(&info, vec![part(), part()], &tokens, Some(&cache))
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("VLLM_MAX_MEDIA_REQUEST_DECODE_BYTES"));
+        cache.clear();
+        limits.decoded_bytes *= 2;
+        info.image_limits = Some(limits);
+        let items = prepare_with(&info, vec![part(), part()], &tokens, Some(&cache)).await.unwrap();
+        assert!(is_address_item(items[0].data.as_ref().unwrap()));
+        assert!(!is_address_item(items[1].data.as_ref().unwrap()));
+    }
+
+    #[tokio::test]
+    async fn supervised_uuid_miss_after_reset_does_not_refetch() {
+        let cache = test_shm_cache();
+        let mut info = qwen3_vl_info();
+        info.image_limits = Some(super::super::ImageLimits {
+            max_pixels: 0,
+            encoded_bytes: 1,
+            download_bytes: 0,
+            decoded_bytes: 0,
+            fetch_timeout_secs: 5,
+        });
+        seed(&info, &cache, "uuid:img", Modality::Image);
+        let pins = cache.pins();
+        let part = img_url(
+            format!("data:image/png;base64,{TEST_PNG_BASE64}"),
+            Some("img"),
+        );
+        let raw = info.fetch_raw_media(vec![part], Some(&pins)).await.unwrap();
+        cache.clear();
+        let result = info
+            .prepare_fetched(
+                raw,
+                ModelDtype::Float16,
+                llm_multimodal::VisionPreprocessingContext { token_budget: None },
+                Some(&pins),
+            )
+            .await;
+        assert!(result.err().unwrap().to_string().contains("cache reset"));
     }
 
     #[tokio::test]

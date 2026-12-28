@@ -600,6 +600,11 @@ pub struct SharedRuntimeArgs {
     #[serde(default)]
     pub mm_processor_cache_type: Option<MmProcessorCacheType>,
 
+    /// The supervisor assigns one shared segment to the frontend and EngineCore.
+    #[arg(skip)]
+    #[serde(default)]
+    pub mm_shm_cache_buffer_name: Option<String>,
+
     /// The size (in GiB) of the multi-modal processor cache.
     ///
     /// With `--mm-processor-cache-type shm` this is the exact size of the
@@ -1039,6 +1044,7 @@ pub struct SharedRuntimeArgs {
 /// The server and engine-core settings of one Rust frontend.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FrontendConfig {
+    pub mm_cache: Option<MmCacheConfig>,
     pub server: ServerConfig,
     pub engine_core: EngineCoreConfig,
 }
@@ -1175,11 +1181,15 @@ impl SharedRuntimeArgs {
         if !colocated || self.mm_processor_cache_gb == 0.0 {
             return None;
         }
-        Some(MmCacheConfig {
-            shm_name: MmCacheConfig::unique_shm_name(),
+        Some(self.cache_config(MmCacheConfig::unique_shm_name()))
+    }
+
+    fn cache_config(&self, shm_name: String) -> MmCacheConfig {
+        MmCacheConfig {
+            shm_name,
             data_buffer_size: gib_to_bytes(self.mm_processor_cache_gb),
             max_object_size: (self.mm_shm_cache_max_object_size_mb as usize) << 20,
-        })
+        }
     }
 
     /// Return the multimodal processor kwargs as JSON for managed Python engine
@@ -1629,20 +1639,6 @@ pub struct FrontendArgs {
 }
 
 impl FrontendArgs {
-    /// Validate the multi-modal processor cache options: the Python-supervised
-    /// frontend has no shm cache, which only managed `vllm-rs serve` creates.
-    fn check_mm_shm_cache_support(runtime: &SharedRuntimeArgs) -> Result<(), String> {
-        runtime.validate_mm_processor_cache()?;
-        if runtime.mm_processor_cache_type.is_some() {
-            return Err(
-                "`--mm-processor-cache-type` is only supported by managed `vllm-rs serve` mode; \
-                 the Python-supervised frontend cannot create the shm object-storage buffer"
-                    .to_string(),
-            );
-        }
-        Ok(())
-    }
-
     /// Read `--args-json`.
     fn read_args_json(&self) -> Result<SharedRuntimeArgs, ArgsJsonError> {
         parse_runtime_args_json(&self.args_json)
@@ -1654,13 +1650,30 @@ impl FrontendArgs {
     /// inherits an already open HTTP listener from the supervisor process.
     pub fn into_config(self) -> Result<FrontendConfig, ArgsJsonError> {
         let runtime = &self.read_args_json()?;
-        Self::check_mm_shm_cache_support(runtime).map_err(ArgsJsonError::Rejected)?;
+        runtime.validate_mm_processor_cache().map_err(ArgsJsonError::Rejected)?;
         let data_parallel_size = self.data_parallel_size.unwrap_or(self.engine_count);
         // The placeholder is never used: clap requires these unless
         // `--dry-run`, which returns before any listener or transport is
         // adopted.
         let inherited = |fd: Option<i32>| fd.unwrap_or(-1);
+        let mm_cache = if runtime.mm_shm_cache_enabled() {
+            if self.engine_count != 1
+                || data_parallel_size != 1
+                || runtime.media.image_limits.is_none()
+            {
+                return Err(ArgsJsonError::Rejected(
+                    "supervised shm requires a single local image engine".into(),
+                ));
+            }
+            let name = runtime.mm_shm_cache_buffer_name.clone().ok_or_else(|| {
+                ArgsJsonError::Rejected("missing supervised shm buffer name".into())
+            })?;
+            Some(runtime.cache_config(name))
+        } else {
+            None
+        };
         Ok(FrontendConfig {
+            mm_cache,
             server: runtime.server_config(
                 HttpListenerMode::InheritedFd {
                     fd: inherited(self.listen_fd),

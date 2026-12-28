@@ -50,7 +50,15 @@ def rust_image_options(
     if type(pixels) is not int or pixels <= 0:
         raise ValueError("max_pixels must be a positive integer")
 
+    cache_options = {}
+    if mm.mm_processor_cache_type == "shm":
+        # Resolve the process-tree name before spawning EngineCore.
+        cache_options["mm_shm_cache_buffer_name"] = (
+            envs.VLLM_OBJECT_STORAGE_SHM_BUFFER_NAME
+        )
+
     return {
+        **cache_options,
         "media_url_allow_redirects": envs.VLLM_MEDIA_URL_ALLOW_REDIRECTS,
         "media_fetch_max_retries": envs.VLLM_MEDIA_FETCH_MAX_RETRIES,
         "media_connector": envs.VLLM_MEDIA_CONNECTOR,

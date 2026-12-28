@@ -21,7 +21,7 @@ pub(in crate::multimodal) enum Source {
     JpegSequence,
 }
 
-pub(in crate::multimodal) fn is_sequence(url: &str) -> bool {
+fn is_sequence(url: &str) -> bool {
     url.split_once(';')
         .is_some_and(|(mime, _)| mime.eq_ignore_ascii_case("data:video/jpeg"))
 }

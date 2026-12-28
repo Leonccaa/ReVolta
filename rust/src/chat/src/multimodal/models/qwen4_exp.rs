@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-//! Flash-Next video sampling and temporal padding.
+//! Flash-Next video sampling, temporal padding and encoder metadata.
 
 use llm_multimodal::{
     FrameSampling, PreProcessorConfig, VideoClip, VideoFetchConfig, media::sampled_frame_indices,
@@ -53,6 +53,115 @@ fn resample(clip: &mut VideoClip) {
         clip.frames.retain(|_| keep(&mut index));
     }
     sampling.frame_indices = indices;
+}
+
+/// Qwen-VL EPD carries one patch grid and, for a video, the actual
+/// timestamps of the merged groups. No frame sampling is needed here.
+pub(super) fn prepare_reference(
+    context: &super::super::MultimodalModelContext,
+    support: &super::super::VisionModalitySupport,
+    reference: &super::super::metadata::Reference<'_>,
+    remaining: usize,
+) -> crate::error::Result<(
+    llm_multimodal::PromptReplacement,
+    super::super::PreparedItem,
+)> {
+    use llm_multimodal::{Modality, PromptReplacement, TokenId};
+    use serde::Deserialize;
+    use vllm_engine_core_client::protocol::dtype::TensorDtype;
+    use vllm_engine_core_client::protocol::multimodal::MmKwargsItem;
+    use vllm_engine_core_client::protocol::tensor::WireTensor;
+
+    use super::super::metadata::batched;
+    use super::super::registry::ModelMetadataExt;
+    use super::super::{MmModality, PreparedItem};
+    use crate::error::{
+        Error, bail_invalid_preprocessed_multimodal, invalid_preprocessed_multimodal,
+    };
+
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Image {
+        image_grid_thw: [usize; 3],
+    }
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Video {
+        video_grid_thw: [usize; 3],
+        timestamps: Vec<f64>,
+    }
+
+    let invalid = |e| invalid_preprocessed_multimodal!("invalid encoder metadata: {e}");
+    let (grid, key, timestamps) = if reference.modality == MmModality::Image {
+        let image = Image::deserialize(reference.payload).map_err(invalid)?;
+        (image.image_grid_thw, "image_grid_thw", None)
+    } else {
+        let video = Video::deserialize(reference.payload).map_err(invalid)?;
+        (
+            video.video_grid_thw,
+            "video_grid_thw",
+            Some(video.timestamps),
+        )
+    };
+    let [t, h, w] = grid;
+    let metadata = context.metadata();
+    let merge = metadata.config_u32(&["vision_config", "spatial_merge_size"]).unwrap_or(2) as usize;
+    if merge == 0
+        || grid.contains(&0)
+        || h % merge != 0
+        || w % merge != 0
+        || timestamps.as_ref().map_or(1, Vec::len) != t
+    {
+        bail_invalid_preprocessed_multimodal!("invalid grid or timestamp count for {key}");
+    }
+    let count = (h / merge)
+        .checked_mul(w / merge)
+        .and_then(|n| n.checked_mul(t))
+        .filter(|n| *n <= remaining)
+        .ok_or_else(|| invalid_preprocessed_multimodal!("encoder grid exceeds max_model_len"))?;
+    let mut data = MmKwargsItem::new();
+    data.insert(
+        key.to_owned(),
+        batched(
+            WireTensor::from_i64(vec![3], grid.map(|n| n as i64).to_vec())
+                .map_err(Error::Multimodal)?,
+        ),
+    );
+    let placeholder = &support.placeholder;
+    let pad = placeholder.embed_token_id as TokenId;
+    let replacement = if let Some(times) = timestamps {
+        let Some([start, _, end]) = placeholder.wrapped_marker_token_ids.as_deref() else {
+            bail_invalid_preprocessed_multimodal!("video metadata requires vision markers");
+        };
+        let mut tokens = Vec::with_capacity(count);
+        for seconds in &times {
+            if *seconds < 0.0 {
+                bail_invalid_preprocessed_multimodal!("invalid video timestamp");
+            }
+            tokens.extend(metadata.encode_plain("qwen3_vl", &format!("<{seconds:.1} seconds>"))?);
+            tokens.push(*start as TokenId);
+            tokens.extend(std::iter::repeat_n(pad, count / t));
+            tokens.push(*end as TokenId);
+            if tokens.len() > remaining {
+                bail_invalid_preprocessed_multimodal!("video placeholders exceed max_model_len");
+            }
+        }
+        let bytes = times.into_iter().flat_map(f64::to_ne_bytes).collect();
+        data.insert(
+            "timestamps".to_owned(),
+            batched(WireTensor::from_raw(TensorDtype::F64, vec![t], bytes)),
+        );
+        PromptReplacement::sequence(Modality::Video, &placeholder.token, tokens)
+    } else {
+        PromptReplacement::sequence(Modality::Image, &placeholder.token, vec![pad; count])
+    };
+    Ok((
+        replacement,
+        PreparedItem {
+            data,
+            mm_hash: reference.key.to_owned(),
+        },
+    ))
 }
 
 #[cfg(test)]

@@ -18,7 +18,8 @@ import regex as re
 from vllm.entrypoints.cli.types import CLISubcommand
 
 logger = logging.getLogger(__name__)
-_STOP_TIMEOUT_S = 30
+# Allow large Host KV mappings to drain and unmap before a 120s container stop.
+_STOP_TIMEOUT_S = 105
 
 # Settings that determine media inputs, processing, or the model configuration.
 _MEDIA_OPTIONS = {
@@ -190,8 +191,11 @@ async def run(args: argparse.Namespace) -> int:
         try:
             for name, command in commands.items():
                 env = os.environ.copy()
-                if name == "encoder" and args.encoder_device:
-                    env["VLLM_TARGET_DEVICE"] = args.encoder_device
+                if name == "encoder":
+                    # Only the inference server supports the Rust frontend.
+                    env["VLLM_USE_RUST_FRONTEND"] = "0"
+                    if args.encoder_device:
+                        env["VLLM_TARGET_DEVICE"] = args.encoder_device
                 process = await asyncio.create_subprocess_exec(
                     *command, env=env, start_new_session=True
                 )

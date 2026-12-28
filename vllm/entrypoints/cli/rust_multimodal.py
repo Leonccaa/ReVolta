@@ -22,8 +22,14 @@ def rust_media_options(
     # The upstream connector's file reader cannot reserve bytes before I/O.
     if args.allowed_local_media_path:
         raise ValueError("Use Python for --allowed-local-media-path")
-    if args.ec_transfer_config is not None or mm.enable_mm_embeds:
-        raise ValueError("Use Python for external encoders or embedding inputs")
+    ec = args.ec_transfer_config
+    if ec is not None and not (
+        ec.ec_role == "ec_consumer"
+        and ec.ec_connector in ("ECExampleConnector", "ECCPUConnector")
+    ):
+        raise ValueError("Use Python for this external encoder configuration")
+    if mm.enable_mm_embeds:
+        raise ValueError("Use Python for embedding tensor inputs")
     if args.mm_max_new_images is not None or args.trust_request_mm_kwargs:
         raise ValueError(
             "Use Python for --mm-max-new-images or --trust-request-mm-kwargs"

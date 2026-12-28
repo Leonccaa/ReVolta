@@ -62,13 +62,13 @@ fn reject_unsupported_fields(request: &ChatCompletionRequest) -> Result<(), ApiE
             ),
         ],
     )?;
-    if request.media_io_kwargs.is_some() {
+    if request.media_io_kwargs.as_ref().is_some_and(|options| !options.is_empty()) {
         bail_invalid_request!(
             param = "media_io_kwargs",
             "media_io_kwargs is not supported."
         );
     }
-    if request.mm_processor_kwargs.is_some() {
+    if request.mm_processor_kwargs.as_ref().is_some_and(|options| !options.is_empty()) {
         bail_invalid_request!(
             param = "mm_processor_kwargs",
             "mm_processor_kwargs is not supported."
@@ -112,6 +112,19 @@ mod tests {
             stream: true,
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn empty_media_options_have_no_effect() {
+        let mut request = base_request();
+        request.mm_processor_kwargs = Some(HashMap::new());
+        request.media_io_kwargs = Some(HashMap::new());
+        validate_request(&request).unwrap();
+        request.media_io_kwargs = Some(HashMap::from([("video".into(), json!({"num_frames": 8}))]));
+        assert!(validate_request(&request).is_err());
+        request.media_io_kwargs = None;
+        request.mm_processor_kwargs = Some(HashMap::from([("max_pixels".into(), json!(1024))]));
+        assert!(validate_request(&request).is_err());
     }
 
     #[test]

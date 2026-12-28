@@ -743,6 +743,9 @@ def test_duplicate_item_keeps_the_address_an_encoder_still_holds(
         scheduler.shutdown()
     assert "peer_host" not in reports["http://e-evict"]["h"]
 
+    grid = {"image_grid_thw": [1, 2, 4]}
+    reports["http://e-hold"]["h"]["metadata"] = grid
+
     class Session:
         def post(self, url, data=None, headers=None):
             return _EncoderResponse(reports[url.removesuffix("/v1/chat/completions")])
@@ -756,3 +759,7 @@ def test_duplicate_item_keeps_the_address_an_encoder_still_holds(
     body = {"messages": [{"role": "user", "content": [image, image]}]}
     prepared, _, _ = asyncio.run(proxy.prepare_for_decode(body, "r", urls, "", None))
     assert prepared["ec_transfer_params"]["h"]["peer_host"] == "e-hold"
+    parts = prepared["messages"][0]["content"]
+    assert [item["image_embeds"] for item in parts] == [grid, grid]
+    transfers = prepared["ec_transfer_params"]["ec_items"]
+    assert len({item["transfer_id"] for item in transfers}) == 2

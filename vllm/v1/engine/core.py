@@ -2368,6 +2368,7 @@ class EngineCoreProc(EngineCore):
             parallel = self.vllm_config.parallel_config
             scheduler = self.vllm_config.scheduler_config
             lora = self.vllm_config.lora_config
+            mm_config = self.vllm_config.model_config.multimodal_config
             ready_response = EngineCoreReadyResponse(
                 block_size=self.vllm_config.cache_config.block_size,
                 world_size=parallel.world_size,
@@ -2388,6 +2389,9 @@ class EngineCoreProc(EngineCore):
                 vllm_version=VLLM_VERSION,
                 lookup_stats_registration=(
                     self.lookup_stats.registration if self.lookup_stats else None
+                ),
+                allow_missing_mm_embeddings=(
+                    mm_config is not None and mm_config.allow_missing_mm_embeddings
                 ),
             )
             ready_payload = msgspec.msgpack.encode(ready_response)

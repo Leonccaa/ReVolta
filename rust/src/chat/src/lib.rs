@@ -103,6 +103,7 @@ pub struct ChatRequestProcessor {
     /// `--mm-processor-cache-type shm`. Only requests submitted to that
     /// engine use it, since only its workers consume the shm handles.
     mm_processor_cache: Option<Arc<multimodal::MmProcessorCache>>,
+    allow_missing_mm_embeddings: bool,
     /// One permit per request preparing media, which holds the fetched media
     /// and processed tensors until its features are built.
     media_permits: Semaphore,
@@ -127,6 +128,7 @@ impl ChatRequestProcessor {
             reasoning_effort_map: HashMap::new(),
             exclude_tools_when_tool_choice_none: false,
             mm_processor_cache: None,
+            allow_missing_mm_embeddings: false,
             media_permits: Semaphore::new(Semaphore::MAX_PERMITS),
         }
     }
@@ -207,6 +209,7 @@ impl ChatRequestProcessor {
                     self.backend.multimodal_model_info(),
                     model_dtype,
                     self.max_model_len,
+                    self.allow_missing_mm_embeddings,
                     mm_cache,
                 )
                 .await
@@ -456,8 +459,9 @@ impl ChatLlm {
     /// backend.
     pub fn new(text: TextLlm, backend: DynChatBackend) -> Self {
         let info = text.llm().info();
-        let processor =
+        let mut processor =
             ChatRequestProcessor::new(backend, info.model_dtype, Some(info.max_model_len));
+        processor.allow_missing_mm_embeddings = info.allow_missing_mm_embeddings;
 
         Self { text, processor }
     }

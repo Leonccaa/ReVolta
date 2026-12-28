@@ -712,6 +712,8 @@ fn render_fake_content(content: &ChatContent, placeholder: &str) -> vllm_chat::R
                     ChatContentPart::Text { text }
                     | ChatContentPart::ToolReference { name: text } => out.push_str(text),
                     ChatContentPart::ImageUrl { .. }
+                    | ChatContentPart::ImageEmbeds { .. }
+                    | ChatContentPart::VideoEmbeds { .. }
                     | ChatContentPart::VideoUrl { .. }
                     | ChatContentPart::InputAudio { .. }
                     | ChatContentPart::AudioUrl { .. } => out.push_str(placeholder),

@@ -503,6 +503,40 @@ def _run_test_cache_eviction_shm(
     assert list(p0_cache._shm_cache.key_index.keys()) == expected_hashes
 
 
+@pytest.mark.parametrize("producer", [False, True])
+def test_shm_encoder_metadata_survives_cache_hit(monkeypatch, producer):
+    from unittest.mock import Mock
+
+    from vllm.distributed.ec_transfer.ec_connector.utils import (
+        PlaceholderMetadataResolver,
+    )
+
+    config = Mock(is_ec_producer_only=producer)
+    config.parallel_config.world_size = 1
+    config.model_config.get_multimodal_config.return_value = MultiModalConfig(
+        mm_processor_cache_type="shm",
+        mm_processor_cache_gb=4 * MiB_bytes / GiB_bytes,
+        mm_shm_cache_max_object_size_mb=1,
+    )
+    monkeypatch.setattr(
+        PlaceholderMetadataResolver, "fields_for", lambda self, modality: {"grid"}
+    )
+    sender = ShmObjectStoreSenderCache(config)
+    try:
+        item = _dummy_item({"grid": 3, "pixels": 1024})
+        update = PromptInsertion("image", "target", "insertion").resolve(0)
+        for entry in ((item, [update]), None):
+            handle, _ = sender.get_and_update_item(entry, "image")
+            assert handle is not None
+            expected = {"address", "monotonic_id"}
+            if producer:
+                expected.add("grid")
+                assert handle["grid"] is item["grid"]
+            assert set(handle) == expected
+    finally:
+        sender.close()
+
+
 def test_cache_eviction_shm_cache():
     vllm_config = VllmConfig(
         model_config=ModelConfig(

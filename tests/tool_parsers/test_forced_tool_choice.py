@@ -613,3 +613,49 @@ def test_rust_forced_xml_preserves_sibling_constraints_and_relaxes_one_tool():
         assert "$ref" not in schemas[0]["properties"]["x"]
         if fmt is not restricted:
             assert schemas[1] is True
+
+
+@pytest.mark.parametrize("choice", ["required", "f"])
+@pytest.mark.parametrize(
+    "target, local, valid, invalid",
+    [
+        (
+            {"anyOf": [{"type": "string", "enum": ["red"]}, {"type": "null"}]},
+            {"type": "string"},
+            "red",
+            ["blue", "green", None],
+        ),
+        ({"type": "integer", "minimum": 5}, {"minimum": 1}, 5, [1, 0]),
+        (
+            {"type": "string", "pattern": "^red$"},
+            {"pattern": "^[a-z]+$"},
+            "red",
+            ["blue", "green"],
+        ),
+        (
+            {
+                "type": "object",
+                "properties": {"color": {"type": "string", "enum": ["red"]}},
+                "required": ["color"],
+            },
+            {"properties": {"color": {"type": "string", "description": "Color"}}},
+            {"color": "red"},
+            [{"color": "blue"}],
+        ),
+    ],
+)
+def test_qwen_forced_reference_preserves_target(choice, target, local, valid, invalid):
+    schema = {
+        "type": "object",
+        "properties": {"city": {"$ref": "#/$defs/A", **local}},
+        "required": ["city"],
+        "$defs": {"A": target},
+    }
+    model = Model("qwen3_coder", make_request("chat", choice, {"f": schema}))
+
+    def accepts(value):
+        return model.accepts(model.format.render(("f", {"city": value})))
+
+    assert accepts(valid)
+    for value in invalid:
+        assert not accepts(value)

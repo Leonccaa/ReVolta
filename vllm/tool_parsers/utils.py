@@ -159,22 +159,67 @@ def _extract_tool_info(
 def _merge_schemas(target: dict[str, Any], local: dict[str, Any]) -> dict[str, Any]:
     """Combine a referenced schema with the keywords next to the reference.
 
-    Both apply, so a keyword that both have narrows the other one.
+    Intersect the constraints representable in the tool grammar. This is
+    not a general JSON Schema validator.
     """
-    if "type" in local:
-        # The local type already selects from a referenced union of types.
-        target = {k: v for k, v in target.items() if k not in ("anyOf", "oneOf")}
+    # Select a typed branch without throwing away its constraints. XGrammar
+    # does not enforce intersections expressed as a multi-element allOf.
+    if isinstance(local.get("type"), str):
+        for union in ("anyOf", "oneOf"):
+            branches = target.get(union)
+            if branches and all(
+                isinstance(branch, dict) and isinstance(branch.get("type"), str)
+                for branch in branches
+            ):
+                matches = [
+                    branch
+                    for branch in branches
+                    if branch["type"] == local["type"]
+                    or {local["type"], branch["type"]} == {"number", "integer"}
+                ]
+                if len(matches) == 1:
+                    rest = {k: v for k, v in target.items() if k != union}
+                    target = _merge_schemas(rest, matches[0])
+                elif matches:
+                    target = {**target, union: matches}
     merged = target | local
     for key in target.keys() & local.keys():
         ours, theirs = target[key], local[key]
         if key == "properties" and ours and theirs:
-            merged[key] = ours | theirs
+            properties = ours | theirs
+            for name in ours.keys() & theirs.keys():
+                a, b = ours[name], theirs[name]
+                if isinstance(a, dict) and isinstance(b, dict):
+                    properties[name] = _merge_schemas(a, b)
+                elif a is False or b is False:
+                    properties[name] = False
+                elif b is True:
+                    properties[name] = a
+            merged[key] = properties
+        elif key in ("minimum", "exclusiveMinimum", "minLength", "minItems"):
+            merged[key] = max(ours, theirs)
+        elif key in ("maximum", "exclusiveMaximum", "maxLength", "maxItems"):
+            merged[key] = min(ours, theirs)
+        elif key == "pattern":
+            # XGrammar accepts a single pattern. Preserve the reference's
+            # constraint, as direct compilation of the reference does.
+            merged[key] = ours
         elif key == "required" and ours and theirs:
             merged[key] = [*ours, *(name for name in theirs if name not in ours)]
         elif key in ("type", "enum"):
             ours = ours if isinstance(ours, list) else [ours]
             theirs = theirs if isinstance(theirs, list) else [theirs]
-            both = [value for value in ours if value in theirs] or ours
+            both = [value for value in ours if value in theirs]
+            if (
+                key == "type"
+                and (
+                    ("number" in ours and "integer" in theirs)
+                    or ("integer" in ours and "number" in theirs)
+                )
+                and "integer" not in both
+            ):
+                both.append("integer")
+            both = both or ours
             merged[key] = both[0] if key == "type" and len(both) == 1 else both
     return merged
 

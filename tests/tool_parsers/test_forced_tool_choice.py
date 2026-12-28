@@ -642,6 +642,39 @@ def test_rust_forced_xml_preserves_sibling_constraints_and_relaxes_one_tool():
             {"color": "red"},
             [{"color": "blue"}],
         ),
+        (
+            {"anyOf": [{"$ref": "#/$defs/Range"}, {"type": "null"}]},
+            {"type": "integer", "maximum": 7},
+            5,
+            [None, 4, 8],
+        ),
+        (
+            {
+                "anyOf": [
+                    {"type": "integer", "maximum": 0},
+                    {"type": "number", "minimum": 1},
+                ]
+            },
+            {"type": "integer"},
+            2,
+            [1.5],
+        ),
+        (
+            {"anyOf": [{"type": "integer", "enum": [1, 5, 7]}, {"type": "null"}]},
+            {"type": "integer", "minimum": 5},
+            5,
+            [1],
+        ),
+        (
+            {
+                "type": "object",
+                "properties": {"color": {"$ref": "#/$defs/Color"}},
+                "required": ["color"],
+            },
+            {"properties": {"color": {"enum": ["red"]}}},
+            {"color": "red"},
+            [{"color": "blue"}],
+        ),
     ],
 )
 def test_qwen_forced_reference_preserves_target(choice, target, local, valid, invalid):
@@ -649,7 +682,11 @@ def test_qwen_forced_reference_preserves_target(choice, target, local, valid, in
         "type": "object",
         "properties": {"city": {"$ref": "#/$defs/A", **local}},
         "required": ["city"],
-        "$defs": {"A": target},
+        "$defs": {
+            "A": target,
+            "Range": {"type": "integer", "minimum": 5},
+            "Color": {"type": "string", "enum": ["blue", "red"]},
+        },
     }
     model = Model("qwen3_coder", make_request("chat", choice, {"f": schema}))
 

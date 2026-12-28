@@ -156,32 +156,34 @@ def _extract_tool_info(
         raise TypeError(f"Unsupported tool type: {type(tool)}")
 
 
-def _merge_schemas(target: dict[str, Any], local: dict[str, Any]) -> dict[str, Any]:
+def _merge_schemas(
+    target: dict[str, Any], local: dict[str, Any], root: Any, hops: int
+) -> dict[str, Any]:
     """Combine a referenced schema with the keywords next to the reference.
 
     Intersect the constraints representable in the tool grammar. This is
     not a general JSON Schema validator.
     """
-    # Select a typed branch without throwing away its constraints. XGrammar
-    # does not enforce intersections expressed as a multi-element allOf.
+    # XGrammar prioritizes unions over sibling constraints. Apply the
+    # selected type and its bounds *inside* every surviving branch.
     if isinstance(local.get("type"), str):
         for union in ("anyOf", "oneOf"):
             branches = target.get(union)
-            if branches and all(
-                isinstance(branch, dict) and isinstance(branch.get("type"), str)
-                for branch in branches
+            if not branches or not all(
+                isinstance(b, dict) and isinstance(b.get("type"), str) for b in branches
             ):
-                matches = [
-                    branch
-                    for branch in branches
-                    if branch["type"] == local["type"]
-                    or {local["type"], branch["type"]} == {"number", "integer"}
-                ]
-                if len(matches) == 1:
-                    rest = {k: v for k, v in target.items() if k != union}
-                    target = _merge_schemas(rest, matches[0])
-                elif matches:
-                    target = {**target, union: matches}
+                continue
+            selected = [
+                _merge_schemas(branch, local, root, hops)
+                for branch in branches
+                if branch["type"] == local["type"]
+                or {local["type"], branch["type"]} == {"number", "integer"}
+            ]
+            if selected:
+                rest = {k: v for k, v in target.items() if k != union}
+                if len(selected) == 1:
+                    return _merge_schemas(rest, selected[0], root, hops)
+                return {**rest, union: selected}
     merged = target | local
     for key in target.keys() & local.keys():
         ours, theirs = target[key], local[key]
@@ -189,8 +191,11 @@ def _merge_schemas(target: dict[str, Any], local: dict[str, Any]) -> dict[str, A
             properties = ours | theirs
             for name in ours.keys() & theirs.keys():
                 a, b = ours[name], theirs[name]
+                if hops:
+                    a = resolve_refs(a, root, hops - 1)
+                    b = resolve_refs(b, root, hops - 1)
                 if isinstance(a, dict) and isinstance(b, dict):
-                    properties[name] = _merge_schemas(a, b)
+                    properties[name] = _merge_schemas(a, b, root, max(0, hops - 1))
                 elif a is False or b is False:
                     properties[name] = False
                 elif b is True:
@@ -210,17 +215,25 @@ def _merge_schemas(target: dict[str, Any], local: dict[str, Any]) -> dict[str, A
             ours = ours if isinstance(ours, list) else [ours]
             theirs = theirs if isinstance(theirs, list) else [theirs]
             both = [value for value in ours if value in theirs]
+            # Integer is the intersection of number and integer.
             if (
                 key == "type"
+                and "integer" not in both
                 and (
                     ("number" in ours and "integer" in theirs)
                     or ("integer" in ours and "number" in theirs)
                 )
-                and "integer" not in both
             ):
                 both.append("integer")
             both = both or ours
             merged[key] = both[0] if key == "type" and len(both) == 1 else both
+    # An enum takes priority over numeric bounds in XGrammar.
+    if "enum" in merged and ("minimum" in merged or "maximum" in merged):
+        lo = merged.get("minimum", -math.inf)
+        hi = merged.get("maximum", math.inf)
+        merged["enum"] = [
+            x for x in merged["enum"] if type(x) not in (int, float) or lo <= x <= hi
+        ]
     return merged
 
 
@@ -235,7 +248,11 @@ def resolve_refs(schema: Any, root: Any, hops: int = 8) -> Any:
             target = target.get(key) if isinstance(target, dict) else None
         if isinstance(target, dict):
             local = {k: v for k, v in schema.items() if k != "$ref"}
-            return resolve_refs(_merge_schemas(target, local), root, hops - 1)
+            # Match the local type only after resolving referenced alternatives.
+            target = resolve_refs(target, root, hops - 1)
+            if not local or not isinstance(target, dict):
+                return target
+            return _merge_schemas(target, local, root, hops - 1)
         if target is not None:
             return target
     resolved = {
@@ -248,7 +265,7 @@ def resolve_refs(schema: Any, root: Any, hops: int = 8) -> Any:
     match resolved.get("allOf"):
         case [dict(target)]:
             local = {k: v for k, v in resolved.items() if k != "allOf"}
-            return _merge_schemas(target, local)
+            return _merge_schemas(target, local, root, hops)
     return resolved
 
 

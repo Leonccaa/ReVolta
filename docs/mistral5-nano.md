@@ -53,7 +53,7 @@ Cancelling a long prefill can leave the lane working and KV memory occupied unti
 
 ## Build the optional extension from source
 
-Build both Docker stages from this source tree following [Building ReVolta](../BUILDING.md#build-the-wheel-and-the-image). Keep the same `version` variable and use a fresh output directory. The regular wheel has the Nano model code. The optional `_mistral5_sm70` module adds attention, GDP and MXFP4 expert kernels from [1CatRT](https://github.com/1CatAI/1CatRT/tree/008994d2ff25cc0134afeb4c6f8beeb722221082) through C++ bindings. It needs no Rust runtime. CMake checks the source revision and the tracked kernel files. The 1CatRT kernels use the [MITNC-1.0 license](../LICENSES/1catrt-mitnc.txt), which also applies to the built module. See the [third-party notices](../NOTICE).
+Build both Docker stages from this source tree following [Building ReVolta](../BUILDING.md#build-the-wheel-and-the-image). Keep the same `version` variable and use a fresh output directory. The regular wheel has the Nano model code. The optional `_mistral5_sm70` module adds attention, GDP and MXFP4 expert kernels from [1CatRT](https://github.com/1CatAI/1CatRT/tree/008994d2ff25cc0134afeb4c6f8beeb722221082) through C++ bindings. It needs no Rust runtime. CMake checks the source revision and the tracked kernel files. The same build makes `_onecat_sm70`, which speeds up [vision encoding](multimodal.md#faster-vision-encoding-on-v100) for several models. The 1CatRT kernels use the [MITNC-1.0 license](../LICENSES/1catrt-mitnc.txt), which also applies to the built modules. See the [third-party notices](../NOTICE).
 
 Run these commands from the ReVolta repository root. Use a standalone Git clone so its metadata is available inside the build container.
 
@@ -73,4 +73,4 @@ docker run --rm --network none --user "$(id -u):$(id -g)" \
   '
 ```
 
-For the local image, replace the published image name in the serve command with `"local/revolta:$version"` and add `-v "$nano/out/vllm/_mistral5_sm70.so:/usr/local/lib/python3.12/dist-packages/vllm/_mistral5_sm70.so:ro"` before the image name. For the wheel, install the extension in the same directory as `vllm/__init__.py`. Rebuild it when you update ReVolta or when the PyTorch or CUDA build changes.
+For the local image, replace the published image name in the serve command with `"local/revolta:$version"` and add `-v "$nano/out/vllm/_mistral5_sm70.so:/usr/local/lib/python3.12/dist-packages/vllm/_mistral5_sm70.so:ro"` before the image name. Mount `_onecat_sm70.so` the same way. For the wheel, install the extensions in the same directory as `vllm/__init__.py`. Rebuild them when you update ReVolta or when the PyTorch or CUDA build changes.

@@ -4,6 +4,7 @@
 import math
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, fields
+from itertools import accumulate
 from typing import Annotated, Literal
 
 import torch
@@ -67,6 +68,7 @@ from vllm.transformers_utils.processors.pixtral import (
 )
 from vllm.utils.collection_utils import is_list_of
 from vllm.utils.tensor_schema import TensorSchema, TensorShape
+from vllm.v1.attention.ops.vit_attn_wrappers import vit_torch_sdpa_wrapper
 
 from .interfaces import (
     MultiModalEmbeddings,
@@ -780,11 +782,7 @@ class Attention(nn.Module):
         if USE_XFORMERS_OPS:
             out = xops.memory_efficient_attention(q, k, v, attn_bias=mask)
         else:
-            q = q.transpose(1, 2)
-            k = k.transpose(1, 2)
-            v = v.transpose(1, 2)
-            out = nn.functional.scaled_dot_product_attention(q, k, v, attn_mask=mask)
-            out = out.transpose(1, 2)
+            out = vit_torch_sdpa_wrapper(q, k, v, cu_seqlens=mask)
 
         out = out.reshape(batch, patches, self.n_heads * self.head_dim)
         out, _ = self.o_proj(out)
@@ -965,18 +963,14 @@ class VisionTransformer(nn.Module):
         positions = position_meshgrid(patch_embeds_list).to(self.device)
         freqs_cis = self.freqs_cis[positions[:, 0], positions[:, 1]]
 
-        # pass through Transformer with a block diagonal mask delimiting images
+        # pass through Transformer; each image only attends to itself
         if USE_XFORMERS_OPS:
             mask = xops.fmha.attn_bias.BlockDiagonalMask.from_seqlens(
                 [p.shape[-2] * p.shape[-1] for p in patch_embeds_list],
             )
         else:
-            from transformers.models.pixtral.modeling_pixtral import (
-                generate_block_attention_mask,
-            )
-
-            mask = generate_block_attention_mask(
-                [p.shape[-2] * p.shape[-1] for p in patch_embeds_list], patch_embeds
+            mask = torch.tensor(
+                [0, *accumulate(embed_sizes)], dtype=torch.int32, device=self.device
             )
         out = self.transformer(patch_embeds, mask=mask, freqs_cis=freqs_cis)
 
@@ -1257,17 +1251,14 @@ class PixtralHFAttention(nn.Module):
         cos, sin = position_embeddings
         q, k = apply_rotary_pos_emb(q, k, cos, sin, unsqueeze_dim=0)
 
+        # Transpose q and k back for attention
+        q = q.transpose(1, 2)
+        k = k.transpose(1, 2)
         if USE_XFORMERS_OPS:
-            # Transpose q and k back for attention
-            q = q.transpose(1, 2).contiguous()
-            k = k.transpose(1, 2).contiguous()
+            q, k = q.contiguous(), k.contiguous()
             out = xops.memory_efficient_attention(q, k, v, attn_bias=attention_mask)
         else:
-            v = v.transpose(1, 2)
-            out = nn.functional.scaled_dot_product_attention(
-                q, k, v, attn_mask=attention_mask
-            )
-            out = out.transpose(1, 2)
+            out = vit_torch_sdpa_wrapper(q, k, v, cu_seqlens=attention_mask)
 
         out = out.reshape(batch, patches, self.n_heads * self.head_dim)
         attn_output, _ = self.o_proj(out)
@@ -1451,12 +1442,8 @@ class PixtralHFVisionModel(nn.Module):
                 [p.shape[-2] * p.shape[-1] for p in patch_embeds_list],
             )
         else:
-            from transformers.models.pixtral.modeling_pixtral import (
-                generate_block_attention_mask,
-            )
-
-            attention_mask = generate_block_attention_mask(
-                [p.shape[-2] * p.shape[-1] for p in patch_embeds_list], patch_embeds
+            attention_mask = torch.tensor(
+                [0, *accumulate(embed_sizes)], dtype=torch.int32, device=self.device
             )
 
         out = self.transformer(

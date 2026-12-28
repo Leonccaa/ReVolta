@@ -360,3 +360,75 @@ def test_tied_index_scores():
     full = Indexer.select_indices(padded, 2048)
     assert torch.equal(short, full)
     assert short.tolist()[0] == [2080, *range(2047)]
+
+
+@pytest.mark.parametrize("limit", [32, 2112])
+@torch.inference_mode()
+def test_nano_hot_decode(limit):
+    from vllm.model_executor.models.mistral5_paged import bind_hot_pool, paged_decode
+    from vllm.v1.worker.utils import clear_layer_kv_caches
+
+    torch.manual_seed(95)
+    cfg = NS(
+        hidden_size=64,
+        num_attention_heads=4,
+        head_dim=256,
+        dsa=dict(head_dim=128, n_heads=4, norm_eps=1e-6, topk=2048),
+    )
+    layer = SparseMQA(cfg, 1, "attn").half().to(device)
+    layer.packed = sm.combine(layer.wq, layer.wk, layer.wv, layer.indexer.wk)
+    length = min(limit, 2049)
+    m = meta([0, 2, 3, 3], [[6, 5, 4, 3, 2, 1], [7, 0, 0, 0, 0, 0], [0] * 6], 4)
+    m.max_seq_len = limit
+    m.seq_lens = torch.tensor([length, 6, 0], device=device)
+    pos = torch.tensor([length - 2, length - 1, 5], device=device)
+    slots = m.block_table_tensor[[0, 0, 1], pos // 352] * 352 + pos % 352
+    m.slot_mapping = torch.cat((slots, slots.new_full((1,), -1)))
+    x = torch.randn(4, 64, device=device).half()
+    cold = pack_int8(
+        torch.randn(8 * 352, 640, device=device).half().split((256, 256, 128), -1)
+    ).view(8, 352, 648)
+    cold[0].zero_()
+    layer.kv_cache = cold[..., 512:].contiguous()
+    layer.host_history = cold[..., :512].contiguous()
+    ref = paged_decode(layer, x, m)
+    history = layer.host_history
+    index = layer.kv_cache.clone()
+    layer.kv_cache.copy_(cold[..., 512:])
+    store = bind_hot_pool({"attn": layer}, 2, 2, 8192)
+    try:
+        store.begin_blocks(list(range(1, 8)))
+        layer.host_history.copy_(cold[..., :512])
+        store.ready.fill_(1)
+        for i in range(2):
+            out = paged_decode(layer, x, m)
+            torch.testing.assert_close(out, ref, atol=0, rtol=0)
+            assert torch.equal(layer.host_history, history)
+            assert torch.equal(layer.kv_cache, index)
+            if i:
+                assert store.miss_count.item() == 0
+        # Change a resident short-row token via the prefill writer.
+        m.num_actual_tokens = 3
+        layer._write_kv(-x[:3], m)
+        hot = layer.host_hot
+        slot = slots[2].long()
+        assert torch.equal(
+            hot.hot_rows[hot.group_to_slot[slot], 0], layer.host_history[7, 5]
+        )
+        store.begin_blocks([7])
+        assert hot.group_to_slot[slot] == -1
+    finally:
+        clear_layer_kv_caches([layer])
+        store.close()
+    assert layer.host_hot is None
+
+
+def test_nano_hot_rejects_strided_index_pages():
+    from vllm.model_executor.models.mistral5_paged import bind_hot_pool
+
+    packed = torch.zeros((2, 352, 648), dtype=torch.int8, device=device)
+    view = packed[..., 512:]
+    layers = {"first": NS(kv_cache=view.contiguous()), "second": NS(kv_cache=view)}
+    with pytest.raises(ValueError, match="contiguous"):
+        bind_hot_pool(layers, 1, 1, 2048)
+    assert not hasattr(layers["first"], "host_hot")

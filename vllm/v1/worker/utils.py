@@ -720,6 +720,8 @@ def clear_layer_kv_caches(layers: Iterable[Any]) -> None:
         layer.kv_cache = torch.tensor([]) if isinstance(kv_cache, torch.Tensor) else []
         if getattr(layer, "host_history", None) is not None:
             layer.host_history = None
+            if getattr(layer, "host_hot", None) is not None:
+                layer.host_hot = None
 
         impl = getattr(layer, "impl", None)
         if impl is not None:

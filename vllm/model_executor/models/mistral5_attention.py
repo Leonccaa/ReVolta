@@ -331,10 +331,12 @@ class SparseMQA(nn.Module, AttentionLayerBase):
         self.wo = linear(heads * w, d, tp, 1)
         self.indexer = Indexer(config)
         self.host_history = None
+        self.host_hot = None
 
     def bind_host_kv(self):
         from vllm.utils.torch_utils import get_accelerator_view_from_cpu_tensor
 
+        self.host_hot = None
         pages, block, _ = self.kv_cache.shape
         storage = torch.empty(
             (pages, block, 2 * self.width),
@@ -370,7 +372,10 @@ class SparseMQA(nn.Module, AttentionLayerBase):
         addr = (slots // cache.size(1), slots % cache.size(1))
         rows = rows[:n][valid]
         if self.host_history is not None:
-            self.host_history[addr] = rows[:, :512]
+            if self.host_hot is None:
+                self.host_history[addr] = rows[:, :512]
+            else:
+                self.host_hot.write_rows(rows[:, :512], slots)
             rows = rows[:, 512:]
         cache[addr] = rows
 

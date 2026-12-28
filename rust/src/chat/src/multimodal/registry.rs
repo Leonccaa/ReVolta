@@ -320,7 +320,10 @@ mod tests {
         let processor = serde_json::from_value(json!({"num_frames": 8})).unwrap();
         let policy = crate::multimodal::models::test_helpers::builtin()
             .video_policy(&metadata_of(&tokenizer, &config), &processor);
-        assert_eq!(policy.sampling, Some(llm_multimodal::FrameSampling::UpTo { max_frames: 8 }));
+        assert_eq!(
+            policy.sampling,
+            Some(llm_multimodal::FrameSampling::UpTo { max_frames: 8 })
+        );
         assert!(policy.resample.is_some());
     }
 

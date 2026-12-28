@@ -13,7 +13,7 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use itertools::{Either, izip};
 use llm_multimodal::registry::ModelRegistryError;
@@ -134,6 +134,8 @@ impl From<(MmKwargsItem, MmCacheLocal)> for MmCacheItem {
 /// Zero disables an individual size limit.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
 pub struct MediaLimits {
+    /// Unlike byte budgets, Some(0) admits only previously seen images.
+    pub max_new_images: Option<usize>,
     pub max_items: usize,
     pub video_fetch_timeout_secs: u32,
     pub max_pixels: u64,
@@ -200,6 +202,8 @@ pub struct MultimodalModelInfo {
     unserved_modalities: Vec<MmModality>,
     media_connector: Arc<MediaConnector>,
     media_limits: Option<MediaLimits>,
+    // Shared by renderer clones. Processor cache eviction must not erase history.
+    seen_images: Arc<Mutex<HashSet<String>>>,
     /// Maximum number of input items allowed per prompt for each modality:
     /// the `--limit-mm-per-prompt` count, else the model's default, else 999.
     item_limits: HashMap<MmModality, usize>,
@@ -869,6 +873,7 @@ impl MultimodalModelInfo {
             unserved_modalities,
             media_connector,
             media_limits: media_access.media_limits,
+            seen_images: Arc::default(),
             item_limits,
         }))
     }
@@ -1678,6 +1683,7 @@ impl MultimodalModelInfo {
         let mut prepared = Vec::new();
         // Plan the exact image misses once. Charge their source dimensions
         // before the video decoder runs, and admit both before caching either.
+        let new_images = self.check_new_images(&fetched.images)?;
         let images = self.plan_media(Modality::Image, fetched.images, mm_cache);
         let mut decoded = 0;
         if let Some(limits) = self.media_limits {
@@ -1694,6 +1700,9 @@ impl MultimodalModelInfo {
         prepared.extend(video);
         if !fetched.audios.is_empty() {
             prepared.push(self.prepare_audios(fetched.audios, mm_cache).await?);
+        }
+        if !new_images.is_empty() {
+            self.seen_images.lock().unwrap().extend(new_images);
         }
         Ok(prepared)
     }
@@ -2627,6 +2636,44 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn new_image_limit_counts_content_and_remembers_only_successful_batches() {
+        let mut info = qwen3_vl_info();
+        info.media_limits = Some(MediaLimits {
+            max_new_images: Some(1),
+            max_items: 0,
+            max_pixels: 0,
+            decoded_bytes: 0,
+            encoded_bytes: 0,
+            download_bytes: 0,
+            fetch_timeout_secs: 5,
+            video_fetch_timeout_secs: 30,
+        });
+        let small = |uuid: &str| MediaContentPart::ImageUrl {
+            url: format!("data:image/png;base64,{}", cache::TEST_PNG_BASE64).into(),
+            uuid: Some(uuid.to_owned()),
+            detail: None,
+            max_long_side_pixel: None,
+        };
+        async fn prepare(info: &MultimodalModelInfo, parts: Vec<MediaContentPart>) -> Result<()> {
+            let mut tokens = vec![QWEN3_IMAGE_PAD_ID; parts.len()];
+            info.prepare_multimodal(parts, &mut tokens, ModelDtype::Float16, None, None)
+                .await?;
+            Ok(())
+        }
+
+        for _ in 0..2 {
+            let error = prepare(&info, vec![small("a"), png_640x480()]).await.unwrap_err();
+            assert!(error.to_string().contains("At most 1 new images"));
+        }
+        prepare(&info, vec![small("a"), small("b")]).await.unwrap();
+        info.media_limits.as_mut().unwrap().max_new_images = Some(0);
+        prepare(&info.clone(), vec![small("c")]).await.unwrap();
+        assert!(prepare(&info, vec![png_640x480()]).await.is_err());
+        info.media_limits.as_mut().unwrap().max_new_images = Some(1);
+        prepare(&info, vec![small("a"), png_640x480()]).await.unwrap();
+    }
+
+    #[tokio::test]
     async fn supervised_media_limits_apply_before_resize_and_reset_per_request() {
         let mut info = qwen3_vl_info();
         let mut limits = MediaLimits {
@@ -2635,6 +2682,7 @@ mod tests {
             encoded_bytes: 0,
             download_bytes: 0,
             fetch_timeout_secs: 5,
+            max_new_images: None,
             max_items: 0,
             video_fetch_timeout_secs: 30,
         };

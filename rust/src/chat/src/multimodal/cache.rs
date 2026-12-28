@@ -532,6 +532,7 @@ pub(super) mod tests {
             download_bytes: 0,
             decoded_bytes: 64 * 64 * 4,
             fetch_timeout_secs: 5,
+            max_new_images: None,
             max_items: 0,
             video_fetch_timeout_secs: 30,
         };
@@ -567,6 +568,7 @@ pub(super) mod tests {
             download_bytes: 0,
             decoded_bytes: 0,
             fetch_timeout_secs: 5,
+            max_new_images: None,
             max_items: 0,
             video_fetch_timeout_secs: 30,
         });

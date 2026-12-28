@@ -127,6 +127,8 @@ def _router_command(args: argparse.Namespace, rust: bool) -> list[str]:
             "127.0.0.1",
             "--prometheus-port",
             str(args.router_metrics_port),
+            "--worker-startup-timeout-secs",
+            str(envs.VLLM_ENGINE_READY_TIMEOUT_S),
             "--worker-startup-check-interval",
             "1",
         ]
@@ -143,7 +145,7 @@ def _router_command(args: argparse.Namespace, rust: bool) -> list[str]:
     ]
 
 
-async def _encoder_ready(port: int, waiters: list[asyncio.Future]) -> bool:
+async def _wait_for_encoder(port: int, waiters: list[asyncio.Future]) -> None:
     # The HTTP router checks its inference workers but not the EPD encoder.
     import httpx
 
@@ -152,11 +154,10 @@ async def _encoder_ready(port: int, waiters: list[asyncio.Future]) -> bool:
             with suppress(httpx.TransportError):
                 response = await client.get(f"http://127.0.0.1:{port}/health")
                 if response.status_code == 200:
-                    return True
+                    return
             await asyncio.wait(
                 waiters, timeout=0.5, return_when=asyncio.FIRST_COMPLETED
             )
-    return False
 
 
 async def run(args: argparse.Namespace) -> int:
@@ -236,15 +237,15 @@ async def run(args: argparse.Namespace) -> int:
             for name, command in commands.items():
                 if rust and name == "proxy":
                     try:
-                        ready = await asyncio.wait_for(
-                            _encoder_ready(args.encoder_port, waiters),
+                        await asyncio.wait_for(
+                            _wait_for_encoder(args.encoder_port, waiters),
                             envs.VLLM_ENGINE_READY_TIMEOUT_S,
                         )
                     except TimeoutError:
                         logger.error("Timed out waiting for the EPD encoder")
                         return 1
-                    if not ready:
-                        return 0 if stopped.done() else 1
+                    if any(task.done() for task in waiters):
+                        break
                 env = os.environ.copy()
                 if name == "encoder":
                     if not rust:

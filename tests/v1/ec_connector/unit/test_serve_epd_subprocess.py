@@ -145,6 +145,7 @@ async def test_real_processes_stop_together(tmp_path, cause):
         env={
             **os.environ,
             "VLLM_USE_RUST_FRONTEND": str(int(rust)),
+            "VLLM_ENGINE_READY_TIMEOUT_S": "1800",
             "PATH": str(tmp_path) + os.pathsep + os.environ["PATH"],
         },
         stdout=asyncio.subprocess.DEVNULL,
@@ -211,6 +212,7 @@ async def test_real_processes_stop_together(tmp_path, cause):
         proxy = children["proxy"]["argv"]
         if rust:
             assert proxy[0] == str(tmp_path / "vllm-router")
+            assert _option(proxy, "--worker-startup-timeout-secs") == "1800"
             assert json.loads(_option(proxy, "--epd-config")) == {
                 "encoder_urls": [f"http://127.0.0.1:{ports[0]}"]
             }

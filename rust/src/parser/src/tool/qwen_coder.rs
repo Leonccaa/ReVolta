@@ -560,6 +560,7 @@ mod tests {
                         tool_strict_level: level,
                         parallel_tool_calls: false,
                         answer: None,
+                        commentary: None,
                     })
                     .unwrap()
                     .unwrap()

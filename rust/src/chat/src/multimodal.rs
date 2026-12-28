@@ -1137,7 +1137,7 @@ pub(crate) async fn finalize_rendered_prompt(
                 "metadata-only inputs require a consumer and cannot be mixed with raw media"
             );
         }
-        metadata::bind_encoder_keys(request, &mut references)?;
+        metadata::bind_encoder_keys(request, &mut references, rendered.media_order.as_deref())?;
         let features = info.prepare_references(references, &mut prompt_token_ids, max_model_len)?;
         return Ok((Prompt::TokenIds(prompt_token_ids), Some(features)));
     }

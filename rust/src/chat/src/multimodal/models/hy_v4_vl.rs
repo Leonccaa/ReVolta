@@ -43,7 +43,7 @@
 //! layouts name for that purpose; they ride the wire as keep-on-CPU kwargs
 //! the model's `embed_multimodal` ignores (it only parses `pixel_values` /
 //! `pixel_values_videos` and their grids, skipping every other key).
-//! `video_timestamps` ships as a declared flat field — a per-clip 1-D f32
+//! `video_timestamps` ships as a declared flat field — a per-clip 1-D
 //! tensor, matching the reference's
 //! `flat_from_sizes("video", ceil(t / tau), keep_on_cpu=True)` field config:
 //! engine-side batching concatenates flat fields across items without
@@ -52,7 +52,7 @@
 //! (`vllm/multimodal/utils.py`) split encoder groups on every multi-video
 //! request. Nothing model-side reads the value — prompt expansion is
 //! frontend-side and `get_mrope_input_positions` gathers only the grids —
-//! so it is carried for field-contract parity.
+//! but render responses expose it in both tensor and metadata payloads.
 
 use std::collections::HashMap;
 
@@ -69,7 +69,8 @@ use self::processor::{HyV4VLImageProcessor, HyV4VLVideoProcessor, HyV4VisionPara
 use crate::multimodal::registry::ModelMetadataExt;
 
 mod processor;
-mod sampling;
+pub(super) mod reference;
+pub(super) mod sampling;
 
 /// Python's `round`: a value within 1e-9 of a half goes to the even neighbour.
 fn round_half_to_even(x: f64) -> f64 {
@@ -215,13 +216,7 @@ impl Hy4VLSpec {
         Ok(preprocessed
             .feature_token_counts
             .iter()
-            .map(|&count| {
-                let mut sequence = Vec::with_capacity(count + 2);
-                sequence.push(tokens.image_start);
-                sequence.extend(std::iter::repeat_n(tokens.image, count));
-                sequence.push(tokens.image_end);
-                PromptReplacement::sequence(Modality::Image, &placeholder, sequence)
-            })
+            .map(|&count| tokens.image_replacement(&placeholder, count))
             .collect())
     }
 
@@ -314,26 +309,12 @@ impl Hy4VLSpec {
                 timestamp_offset += frames;
                 let sampled = sampled_seconds.get(item).and_then(Option::as_deref);
 
-                let mut sequence = vec![tokens.video_start];
-                for (group, &fallback) in stamps.iter().enumerate() {
-                    let ts = sampled
+                let times = stamps.iter().enumerate().map(|(group, &fallback)| {
+                    sampled
                         .and_then(|seconds| seconds.get(group).copied())
-                        .unwrap_or(f64::from(fallback));
-                    // `f"<{float(timestamp):.1f} seconds>"`: Rust's `{:.1}`
-                    // rounds the exact binary value with ties to even, as
-                    // Python's `:.1f` does.
-                    sequence
-                        .extend(metadata.encode_plain(self.name(), &format!("<{ts:.1} seconds>"))?);
-                    sequence.push(tokens.image_start);
-                    sequence.extend(std::iter::repeat_n(tokens.video, per_frame));
-                    sequence.push(tokens.image_end);
-                }
-                sequence.push(tokens.video_end);
-                Ok(PromptReplacement::sequence(
-                    Modality::Video,
-                    &placeholder,
-                    sequence,
-                ))
+                        .unwrap_or(f64::from(fallback))
+                });
+                tokens.video_replacement(metadata, &placeholder, per_frame, times)
             })
             .collect()
     }
@@ -407,6 +388,40 @@ struct StructuralTokens {
     video_start: TokenId,
     video_end: TokenId,
     video: TokenId,
+}
+
+impl StructuralTokens {
+    fn image_replacement(&self, placeholder: &str, count: usize) -> PromptReplacement {
+        let mut sequence = Vec::with_capacity(count + 2);
+        sequence.push(self.image_start);
+        sequence.extend(std::iter::repeat_n(self.image, count));
+        sequence.push(self.image_end);
+        PromptReplacement::sequence(Modality::Image, placeholder, sequence)
+    }
+
+    fn video_replacement(
+        &self,
+        metadata: &ModelMetadata,
+        placeholder: &str,
+        per_frame: usize,
+        timestamps: impl Iterator<Item = f64>,
+    ) -> RegistryResult<PromptReplacement> {
+        let mut sequence = vec![self.video_start];
+        for ts in timestamps {
+            // Both Rust and Python round the binary value to even at ties.
+            sequence
+                .extend(metadata.encode_plain(Hy4VLSpec.name(), &format!("<{ts:.1} seconds>"))?);
+            sequence.push(self.image_start);
+            sequence.extend(std::iter::repeat_n(self.video, per_frame));
+            sequence.push(self.image_end);
+        }
+        sequence.push(self.video_end);
+        Ok(PromptReplacement::sequence(
+            Modality::Video,
+            placeholder,
+            sequence,
+        ))
+    }
 }
 
 impl ModelProcessorSpec for Hy4VLSpec {
@@ -521,31 +536,8 @@ impl ModelProcessorSpec for Hy4VLSpec {
         )
     }
 
-    /// Closest available rule to the reference's `sample_frames`
-    /// (`HYV4VLVideoProcessor`): `floor(duration x fps)` frames clamped to
-    /// `[min_frames, max_frames]` and the clip length. `EvenRounded`
-    /// reproduces that count rule exactly but places picks at the rounded
-    /// `linspace(0, n - 1, count)` positions, while the reference takes each
-    /// segment's midpoint (`(round(segment * i) + round(segment * (i + 1)))
-    /// // 2`), so the selected frames differ for most clips.
-    // TODO(video-sampling parity): exact frame picks await the crate's
-    // upcoming `fetch_video_frames(source, cfg, indices)` integration;
-    // `sampling.rs` already ports the reference's index rule
-    // (`sample_frame_indices`), so the integration only needs to drive the
-    // connector with those indices. The accepted deviations until then:
-    // (a) `EvenRounded` places picks at the rounded `linspace(0, n - 1,
-    // count)` endpoints while the reference takes segment midpoints —
-    // different frames on essentially every clip;
-    // (b) the connector clamps to its `VideoFetchConfig` bounds [4, 768]
-    // while the reference clamps to [min_frames=4, max_frames=100] from the
-    // video preprocessor config, and clips where `floor(duration * fps)` >
-    // 100 are REJECTED by the processor (`preprocess_clip`'s max_frames
-    // check, fail-closed) where Python serves 100 frames.
-    // The timestamps are already exact for the frames actually served:
-    // `prompt_replacements_with_media` stamps each merged group from the
-    // decoder-reported sampled frame indices when available
-    // (`sampled_frame_seconds`), falling back to the processor-synthesized
-    // uniform-grid stamps otherwise.
+    /// Fallback for standalone serving without a loader frame limit.
+    /// Managed serving uses the loader and midpoint policy in `sampling`.
     fn video_frame_sampling(&self) -> FrameSampling {
         FrameSampling::EvenRounded
     }
@@ -619,7 +611,7 @@ impl ModelProcessorSpec for Hy4VLSpec {
     /// ships flat fields full-range, so its sizes keys are declarative only;
     /// the processor still emits them, keeping every declared sizes key
     /// resolvable. `video_timestamps` is declared flat like the reference's
-    /// `flat_from_sizes` config: the processor emits a per-clip 1-D f32
+    /// `flat_from_sizes` config: the processor emits a per-clip 1-D
     /// tensor, so each item carries exactly its own clip's stamps and
     /// engine-side batching concatenates them across items.
     fn encoder_field_layouts_for(&self, modality: Modality) -> EncoderFieldLayouts {
@@ -1255,7 +1247,7 @@ mod tests {
             Some(&FieldLayout::Batched)
         );
         // `video_timestamps` is a declared flat field like the reference's
-        // `flat_from_sizes` config: the processor emits a per-clip 1-D f32
+        // `flat_from_sizes` config: the processor emits a per-clip 1-D
         // tensor, so engine-side batching concatenates stamps across clips.
         assert_eq!(
             video.model_specific.get("video_timestamps"),
@@ -1487,13 +1479,7 @@ mod tests {
         );
     }
 
-    /// Multi-video wire shape: each clip's item carries its own flat
-    /// `video_timestamps` tensor (one f32 per merged frame) and the
-    /// declarative count tensors, so engine-side batching concatenates flat
-    /// fields across clips instead of splitting encoder groups on unequal
-    /// shared values (`_can_batch_mm_items`).
-    #[tokio::test]
-    async fn video_items_ship_per_clip_flat_timestamps_and_counts() {
+    fn wire_model() -> MultimodalModelInfo {
         let context = MultimodalModelContext {
             model_id: "hy4-vl-test".to_string(),
             model_type: Some("hy_v4_vl".to_string()),
@@ -1503,7 +1489,7 @@ mod tests {
         let registry = crate::multimodal::models::test_helpers::builtin();
         let model_spec =
             context.resolve_model_spec(&registry).expect("hy_v4_vl spec should resolve");
-        let info = MultimodalModelInfo::from_loaded(
+        MultimodalModelInfo::from_loaded(
             context,
             model_spec,
             PreProcessorConfig::default(),
@@ -1514,8 +1500,110 @@ mod tests {
             &registry,
         )
         .unwrap()
-        .expect("hy_v4_vl multimodal support should resolve");
+        .expect("hy_v4_vl multimodal support should resolve")
+    }
 
+    #[test]
+    fn encoder_references_use_local_geometry_and_source_times() {
+        use crate::multimodal::MmModality;
+        use crate::multimodal::metadata::Reference;
+
+        let info = wire_model();
+        let prepare = |modality, payload: Value| {
+            let support = if modality == MmModality::Image {
+                &info.image
+            } else {
+                &info.video
+            };
+            reference::prepare_reference(
+                &info.context,
+                support.as_ref().unwrap(),
+                &Reference::new(modality, &payload, Some("album/1")).unwrap(),
+                512,
+            )
+        };
+        let (image, item) =
+            prepare(MmModality::Image, json!({"image_grid_thw": [1, 32, 32]})).unwrap();
+        assert_eq!(item.mm_hash, "album/1");
+        assert_eq!(image.tokens.len(), 16 * 17 + 2);
+        assert_eq!(item.data.len(), 1);
+
+        let (video, item) = prepare(
+            MmModality::Video,
+            json!({
+                "video_grid_thw": [2, 6, 8], "video_timestamps": [0.25, 0.625]
+            }),
+        )
+        .unwrap();
+        assert_eq!(
+            video.tokens.iter().filter(|&&id| id == Hy4VLSpec::VIDEO_TOKEN_ID).count(),
+            2 * 3 * 5
+        );
+        assert_eq!(item.data.len(), 2);
+        let stamps = &item.data["video_timestamps"];
+        assert_eq!(stamps.field, flat_full_range(2, true));
+        let Some(MmKwargValue::Tensor(tensor)) = &stamps.data else {
+            panic!()
+        };
+        assert_eq!(
+            tensor.data.as_raw_view().unwrap().as_ref(),
+            [0.25_f64, 0.625].into_iter().flat_map(f64::to_ne_bytes).collect::<Vec<_>>()
+        );
+
+        for grid in [[2, 4, 4], [1, 3, 4], [1, 0, 4], [1, 64, 64]] {
+            assert!(prepare(MmModality::Image, json!({"image_grid_thw":grid})).is_err());
+        }
+        for times in [json!([0.25]), json!([0.25, -1.0])] {
+            assert!(
+                prepare(
+                    MmModality::Video,
+                    json!({"video_grid_thw":[2,6,8],"video_timestamps":times})
+                )
+                .is_err()
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn render_exposes_source_timestamps_even_with_half_precision_pixels() {
+        let info = wire_model();
+        let mut support = info.video.clone().unwrap();
+        support.config = PreProcessorConfig::from_value(json!({"num_frames": 2})).unwrap();
+        support.spec.video_policy = sampling::video_policy(&support.config);
+        let mut clip = VideoClip::new_with_sample_fps(
+            vec![solid_rgb(128, 128); 2],
+            bytes::Bytes::new(),
+            VideoSource::InlineBytes,
+            "sampled".into(),
+            2.0,
+        );
+        clip.sampling = Some(VideoSamplingInfo {
+            source_fps: 8.0,
+            frame_indices: vec![0, 31],
+        });
+        let (_, item) = info
+            .preprocess_video_item(
+                &support,
+                Arc::new(clip),
+                "sampled".into(),
+                ModelDtype::Float16,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            item.data["video_timestamps"],
+            sampling::timestamps(vec![0.0, 3.875])
+        );
+    }
+
+    /// Multi-video wire shape: each clip's item carries its own flat
+    /// `video_timestamps` tensor (one f32 per merged frame) and the
+    /// declarative count tensors, so engine-side batching concatenates flat
+    /// fields across clips instead of splitting encoder groups on unequal
+    /// shared values (`_can_batch_mm_items`).
+    #[tokio::test]
+    async fn video_items_ship_per_clip_flat_timestamps_and_counts() {
+        let info = wire_model();
         let clip = |frames: usize, hash: &str| {
             let frames = vec![solid_rgb(512, 512); frames];
             Arc::new(VideoClip::new_with_sample_fps(

@@ -158,7 +158,7 @@ impl MultimodalModelInfo {
     ) -> Result<(PromptReplacement, PreparedItem)> {
         let mut clip = clip;
         if let Some(resample) = support.spec.video_policy.resample {
-            resample(Arc::make_mut(&mut clip));
+            resample(Arc::make_mut(&mut clip), &support.config);
         }
         let preprocessed = self.preprocess_video_clip(support, Arc::clone(&clip)).await?;
         // Hand the replacement hook the clip's decoder-side sampling so
@@ -186,7 +186,12 @@ impl MultimodalModelInfo {
                 clip_replacements.len()
             );
         }
-        let item = build_video_item(support, preprocessed, mm_hash, model_dtype)?;
+        let mut item = build_video_item(support, preprocessed, mm_hash, model_dtype)?;
+        if let (Some(write), Some(sampling)) =
+            (support.spec.video_policy.write_sampling, &clip.sampling)
+        {
+            write(sampling, &support.config, &mut item.data);
+        }
         Ok((clip_replacements.pop().unwrap(), item))
     }
 

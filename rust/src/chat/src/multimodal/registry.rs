@@ -16,7 +16,10 @@ use super::{MmModality, PreProcessorConfig};
 #[derive(Clone, Copy, Default)]
 pub(super) struct VideoPolicy {
     pub sampling: Option<llm_multimodal::FrameSampling>,
-    pub resample: Option<fn(&mut llm_multimodal::VideoClip)>,
+    pub resample: Option<fn(&mut llm_multimodal::VideoClip, &PreProcessorConfig)>,
+    pub write_sampling: Option<
+        fn(&llm_multimodal::VideoSamplingInfo, &PreProcessorConfig, &mut super::MmKwargsItem),
+    >,
     pub pad_before_resize: bool,
 }
 

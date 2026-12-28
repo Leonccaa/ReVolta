@@ -78,9 +78,11 @@ A value you export takes precedence. The startup log line `ReVolta profile {"ena
 
 The recommended command enables image and video input with the [out-of-the-box defaults](multimodal.md#defaults-and-overrides): up to 16 images and one video per request, 1,048,576 pixels per image as on Qwen3.8 Flash-Next, 16 sampled video frames, and a video pixel budget of 12,582,912 pixels (about 12,288 visual tokens; one visual token covers about 1,024 pixels). The startup memory profile uses the same limits. Image and video tokens get 3D MRoPE positions in the language model, and DFly2 drafts with the same positions.
 
+To try the [Rust frontend](configuration.md) with the same model, install a matching `vllm-rs`, put `ffmpeg` and `ffprobe` on `PATH`, and start the server with `VLLM_USE_RUST_FRONTEND=1`. For images only, set `--limit-mm-per-prompt.video=0`. Use `--chat-template-content-format openai` on both frontends to preserve the order of interleaved text, images and video. With automatic format detection, Python can group media before the text. To switch back, restart with `VLLM_USE_RUST_FRONTEND=0`.
+
 The image default was previously the checkpoint's 4,194,304 pixels. Small text in large images can now be blurrier; crop the relevant region, or restore the previous budget with `--mm-processor-kwargs '{"images_kwargs": {"max_pixels": 4194304}}'`. Earlier versions needed `--limit-mm-per-prompt '{"image":16,"video":1}'`, `--media-io-kwargs` and `--mm-processor-kwargs` for these limits; they are now the defaults, and existing settings keep working.
 
-Per-request `mm_processor_kwargs` are rejected unless the server is started with `--trust-request-mm-kwargs`, so clients cannot raise these limits. See [Multimodal input limits](multimodal.md).
+On Python, per-request `mm_processor_kwargs` are rejected unless the server is started with `--trust-request-mm-kwargs`, so clients cannot raise these limits. See [Multimodal input limits](multimodal.md).
 
 For text-only serving, add `--limit-mm-per-prompt '{"image":0,"video":0}'`. This added about 0.3 GiB of GPU KV budget per GPU (0.97 to 1.28 GiB on AWQ, measured with the previous 4,194,304-pixel image default), and short-request decode with the AWQ checkpoint was about 5% faster.
 

@@ -615,6 +615,7 @@ mod tests {
             max_pixels: 0,
             decoded_bytes: 0,
             fetch_timeout_secs: 5,
+            max_new_images: None,
             max_items: 0,
             video_fetch_timeout_secs: 30,
         };

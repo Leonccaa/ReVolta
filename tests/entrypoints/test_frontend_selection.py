@@ -228,6 +228,15 @@ def test_image_service_passes_resolved_limits(image_service, monkeypatch):
     assert not args.mm_processor_kwargs
 
 
+@pytest.mark.parametrize("limit", [None, 0, 2])
+def test_image_service_passes_new_image_limit(image_service, limit):
+    args, _ = image_service
+    args.mm_max_new_images = limit
+    frontend = selection.select_frontend(args)
+    assert frontend is not None
+    assert json.loads(frontend.args_json)["media_limits"]["max_new_images"] == limit
+
+
 def test_image_service_shares_processor_buffer_name(image_service, monkeypatch):
     args, model = image_service
     args.mm_processor_cache_type = "shm"
@@ -259,7 +268,7 @@ def test_image_service_uses_model_count_and_operator_pixels(image_service, monke
 
 
 @pytest.mark.parametrize(
-    "case", ["model", "epd", "embeds", "new", "resize", "trusted", "local"]
+    "case", ["model", "epd", "embeds", "resize", "trusted", "local"]
 )
 def test_image_service_keeps_unhandled_configurations_on_python(
     image_service, monkeypatch, case
@@ -275,8 +284,6 @@ def test_image_service_keeps_unhandled_configurations_on_python(
         )
     elif case == "embeds":
         model.multimodal_config.enable_mm_embeds = True
-    elif case == "new":
-        args.mm_max_new_images = 0
     elif case == "resize":
         args.mm_processor_kwargs = {"do_resize": False}
     elif case == "local":

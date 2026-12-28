@@ -29,6 +29,8 @@ from vllm.entrypoints.cli.serve_epd import _backend_args, _serve_parser
             "mm_processor_kwargs",
             "--mm-processor-kw.max_pixels=65536 --mm-processor-kwargs.min_pixels=32768",
         ),
+        ("mm_max_new_images", "--mm-max-new-images 0"),
+        ("mm_max_new_images", "--mm-max-new-images 2"),
         ("model_impl", "--model-impl vllm"),
         ("revision", "--revision=revision"),
         ("served_model_name", "--served-model vision -1"),
@@ -43,7 +45,8 @@ from vllm.entrypoints.cli.serve_epd import _backend_args, _serve_parser
         ("video_pruning_rate", "--video-pruning-rate 0.1"),
     ],
 )
-def test_media_round_trip(dest, args):
+def test_media_round_trip(dest, args, monkeypatch):
+    monkeypatch.delenv("ENCODER_MAX_BATCH_SIZE", raising=False)
     encoder, engine = _backend_args("", args)
     parser = _serve_parser()
     assert engine == shlex.split(args)
@@ -109,3 +112,15 @@ def test_config_file_model_is_allowed(tmp_path):
     encoder, engine = _backend_args("", f"--config {config}")
     assert engine == ["--config", str(config)]
     assert encoder == []
+
+
+def test_new_image_limit_at_encoder(monkeypatch):
+    monkeypatch.delenv("ENCODER_MAX_BATCH_SIZE", raising=False)
+    limit = "--mm-max-new-images=1"
+    assert _backend_args(limit, "") == ([limit], [])
+    assert _backend_args(limit, limit) == ([limit], [limit])
+    with pytest.raises(ValueError, match="Conflicting"):
+        _backend_args(limit, "--mm-max-new-images=2")
+    monkeypatch.setenv("ENCODER_MAX_BATCH_SIZE", "1")
+    with pytest.raises(ValueError, match="ENCODER_MAX_BATCH_SIZE"):
+        _backend_args("", limit)

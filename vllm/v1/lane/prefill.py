@@ -39,7 +39,7 @@ import time
 from collections.abc import Generator, Iterable, Sequence
 from concurrent.futures import Future
 from contextlib import nullcontext
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any, cast
 
 import torch
@@ -1372,6 +1372,14 @@ def lane_peak_with_encoder(
     return max(forward_peak, encoder_peak - encoder_outputs)
 
 
+@dataclass
+class _PipelineStop:
+    """First forward neither seat should start, and whether to retire the job."""
+
+    index: int
+    aborted: bool = False
+
+
 class PrefillLane:
     """The prefill lane of one worker: its thread, scope and runner."""
 
@@ -2219,11 +2227,16 @@ class PrefillLane:
                             f"{self.tiers[tier].sms}-SM tier"
                         )
                         start = time.perf_counter()
-                        done = self._pipelined(job, chunks, segment, tier)
+                        stop = self._pipelined(job, chunks, segment, tier)
+                        done = stop.index
                         used[tier][1] += time.perf_counter() - start
                         used[tier][0] += done
                         piped += done
                         piped_stops += done < len(segment) - 1
+                        if stop.aborted:
+                            # Both seats have joined. Report now instead of
+                            # queueing another turn behind unrelated jobs.
+                            break
                         i = piped_end = segment[done]
                         if i < len(chunks):
                             where = f"after chunk {i} of {len(chunks)}"
@@ -2400,12 +2413,12 @@ class PrefillLane:
 
     def _pipelined(
         self, job: LaneJob, chunks: list[tuple[int, int]], ends: list[int], tier: int
-    ) -> int:
+    ) -> _PipelineStop:
         """prefill_lane_config.twin_pipeline: run the forwards of chunks
         [ends[k], ends[k + 1]) on ``tier``, the lane runner's and the twin's
         overlapping (vllm.v1.lane.pipeline). Before each later forward the
-        ranks agree on the main path's load: when it gives another tier, the
-        segment stops there. Returns the number of forwards run."""
+        ranks agree on the next tier. A change of tier ends the segment,
+        and cancellation also ends the job."""
         from vllm.distributed.parallel_state import get_tp_group, set_tp_lane_concurrent
 
         runner, twin, streams = self.runner, self.twin_runner, self.pipeline_streams
@@ -2427,7 +2440,7 @@ class PrefillLane:
                 twin.host_history.follow(runner.host_history)  # type: ignore[attr-defined]
             baton = Baton(get_tp_group().device_communicator, stream, streams[tier])
             # The first forward the segment leaves to the caller.
-            stop = [len(spans)]
+            stop = _PipelineStop(len(spans))
             args = (baton, job, spans, stream, stop, tier)
             if self._comm_timer is not None:
                 self._comm_timer.paused = True
@@ -2476,7 +2489,7 @@ class PrefillLane:
                         sync_error,
                     )
             raise
-        done = stop[0]
+        done = stop.index
         # For the watchdog, as a forward.
         self._chunk_in_flight = (
             time.monotonic(),
@@ -2490,7 +2503,7 @@ class PrefillLane:
             stream.synchronize()
         finally:
             self._chunk_in_flight = None
-        return done
+        return stop
 
     def _pipeline_seat(
         self,
@@ -2500,11 +2513,11 @@ class PrefillLane:
         job: LaneJob,
         spans: list[tuple[int, int]],
         stream: torch.cuda.Stream,
-        stop: list[int],
+        stop: _PipelineStop,
         tier: int,
     ) -> None:
         """On either lane thread: its forwards of a pipelined segment (seat
-        0's the even ones) on ``stream``, each with the baton, up to ``stop[0]``.
+        0's the even ones) on ``stream``, each with the baton, up to ``stop.index``.
         Before each later forward, as the seat starts queuing it, the main
         path's load agreed with the other ranks (a ticketed round): when it
         gives a tier other than ``tier``, that forward becomes the stop of
@@ -2522,7 +2535,7 @@ class PrefillLane:
                     lo, hi = spans[n]
                     baton.acquire(n)
                     # The seat that stopped left: the baton came here.
-                    if n >= stop[0]:
+                    if n >= stop.index:
                         break
                     # The round's collectives count as the forward's.
                     setattr(
@@ -2535,7 +2548,8 @@ class PrefillLane:
                             with baton.round():
                                 next_tier = self._agree_tier(job.job_id)
                             if next_tier != tier:
-                                stop[0] = n
+                                stop.index = n
+                                stop.aborted = next_tier is None
                                 break
                         # The other runner may have run the forward before.
                         fresh = lo > job.new_req.num_computed_tokens

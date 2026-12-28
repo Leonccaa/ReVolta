@@ -28,6 +28,7 @@ from vllm.v1.lane.pipeline import PipelineAborted
 from vllm.v1.lane.prefill import (
     PrefillLane,
     PrefillLaneRunner,
+    _PipelineStop,
     lane_peak_with_encoder,
 )
 from vllm.v1.lane.runtime import LaneRuntime
@@ -482,7 +483,7 @@ def _tier_lane(
             k = sum(1 for e in twin_log if e[0] == "pipelined")
             twin_log.append(("pipelined", ends, tier))
             lane.main_load = twin_loads[k]
-            return twin_runs[k]
+            return _PipelineStop(twin_runs[k])
 
         lane._pipelined = pipelined
 
@@ -2007,7 +2008,7 @@ def test_lane_watchdog_times_each_pipelined_forward_from_its_start(monkeypatch):
     runner = SimpleNamespace(model_state=SimpleNamespace(), run_chunk=run_chunk)
     job = SimpleNamespace(job_id=3, new_req=SimpleNamespace(num_computed_tokens=0))
     spans = [(0, 4896), (4896, 9792), (9792, 14688)]
-    lane._pipeline_seat(runner, 0, baton, job, spans, None, [3], 0)
+    lane._pipeline_seat(runner, 0, baton, job, spans, None, _PipelineStop(3), 0)
     assert exits == []
     assert lane._chunk_in_flight is None
 

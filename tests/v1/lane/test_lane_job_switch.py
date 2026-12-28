@@ -248,6 +248,7 @@ def test_cancel_stops_twin_before_starting_the_next_forward(lane_calls):
         lane.aborted_job_ids = (1,)
 
     calls.forward.side_effect = cancel
-    assert list(lane._run_job(_job(1, 12, [3, 4]))) == [None]
+    # No yield back to the queue: an unrelated job may run for seconds.
+    assert list(lane._run_job(_job(1, 12, [3, 4]))) == []
     calls.forward.assert_called_once_with(0, "1", 0, ROWS, fresh=False)
     assert lane.runner._host_job is None

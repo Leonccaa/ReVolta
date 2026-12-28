@@ -440,7 +440,7 @@ def _seat_job(
     ``per_layer``, forward n takes ``per_layer[n][layer]`` collectives at
     each layer instead."""
     from vllm.distributed.device_communicators.peer_copy import PeerCopyCommunicator
-    from vllm.v1.lane.prefill import PrefillLane
+    from vllm.v1.lane.prefill import PrefillLane, _PipelineStop
 
     comm = NS()
     baton = _baton(comm)
@@ -482,7 +482,7 @@ def _seat_job(
         log.append(("end", n))
 
     job = NS(job_id=0, new_req=NS(num_computed_tokens=0))
-    stop = [spans]
+    stop = _PipelineStop(spans)
     errors = {}
 
     def seat(s):
@@ -507,7 +507,7 @@ def _seat_job(
     assert baton._next_ticket == baton._serving
     # Every load round first waited for the collectives before it.
     assert baton.comm_stream.syncs == len(rounds)
-    return sorted(ran), stop[0], len(rounds)
+    return sorted(ran), stop.index, len(rounds)
 
 
 def test_the_pipeline_stops_when_the_main_path_gets_load(fake_cuda):
@@ -544,7 +544,7 @@ def _ranks_job(
     value of the k-th calls. Returns each rank's forwards run, stop and
     agreed values."""
     from vllm.distributed.device_communicators.peer_copy import PeerCopyCommunicator
-    from vllm.v1.lane.prefill import PrefillLane
+    from vllm.v1.lane.prefill import PrefillLane, _PipelineStop
 
     ranks = len(load_at)
     cond = threading.Condition()
@@ -588,7 +588,7 @@ def _ranks_job(
                     time.sleep(random.random() * 1e-3)
 
         job = NS(job_id=0, new_req=NS(num_computed_tokens=0))
-        stop = [spans]
+        stop = _PipelineStop(spans)
 
         def seat(s):
             ls._local.scope = ls.RunnerScope(name=f"rank {rank} seat {s}")
@@ -616,7 +616,7 @@ def _ranks_job(
         t.join(timeout=60)
         assert not t.is_alive(), "pipelined job hung"
     assert errors == {}, errors
-    return [(sorted(ran), stop[0], agreed) for ran, stop, agreed in out]
+    return [(sorted(ran), stop.index, agreed) for ran, stop, agreed in out]
 
 
 @pytest.mark.parametrize(

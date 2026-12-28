@@ -35,10 +35,10 @@ fn resample(clip: &mut VideoClip, config: &PreProcessorConfig) {
     let Some(sampling) = &mut clip.sampling else {
         return;
     };
-    if !crate::multimodal::video::loaded_all_frames(sampling, clip.source_frame_count) {
+    let count = sampling.frame_indices.len();
+    if clip.source_frame_count != Some(count) {
         return;
     }
-    let count = sampling.frame_indices.len();
     let Some(picks) = sample_frame_indices(
         count,
         sampling.source_fps,

@@ -239,7 +239,11 @@ impl ManagedEngineHandle {
         );
         match tokio::time::timeout(shutdown_timeout, self.wait_for_exit()).await {
             Ok(status) => {
-                status?;
+                let status = status?;
+                anyhow::ensure!(
+                    status.success(),
+                    "managed engine failed during shutdown: {status}"
+                );
             }
             Err(_) => {
                 info!(
@@ -249,6 +253,9 @@ impl ManagedEngineHandle {
                 let mut child = self.child.lock().await;
                 child.cleanup_group()?;
                 child.process.wait().await.context("reaping managed engine after SIGKILL")?;
+                anyhow::bail!(
+                    "managed engine exceeded {shutdown_timeout:?} shutdown timeout, forced SIGKILL"
+                );
             }
         }
         Ok(())
@@ -599,6 +606,20 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn shutdown_reports_launcher_failure_after_sigterm() {
+        let dir = tempfile::tempdir().unwrap();
+        let handle = spawn_script(
+            dir.path(),
+            "#!/bin/sh\ntrap 'exit 7' TERM\ntouch \"$1/child-ready\"\nsleep 600 & wait\n",
+        )
+        .await;
+        wait_for_file(&dir.path().join("child-ready")).await;
+
+        let error = handle.shutdown(Duration::from_secs(10)).await.unwrap_err();
+        assert!(error.to_string().contains("exit status: 7"), "{error}");
+    }
+
+    #[tokio::test]
     async fn shutdown_kills_group_when_launcher_ignores_sigterm() {
         let dir = tempfile::tempdir().unwrap();
         let handle = spawn_script(
@@ -609,7 +630,8 @@ mod tests {
         wait_for_file(&dir.path().join("child-ready")).await;
 
         let started = Instant::now();
-        handle.shutdown(Duration::from_secs(1)).await.unwrap();
+        let error = handle.shutdown(Duration::from_secs(1)).await.unwrap_err();
+        assert!(error.to_string().contains("SIGKILL"), "{error}");
         let elapsed = started.elapsed();
 
         assert!(elapsed >= MIN_SHUTDOWN_TIMEOUT);

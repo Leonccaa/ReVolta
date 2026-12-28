@@ -335,11 +335,13 @@ async fn async_main(cli: Cli) -> Result<()> {
             };
             let remaining = shutdown_deadline.saturating_duration_since(Instant::now());
             engine.shutdown(remaining).await?;
-            info!("managed engine shut down gracefully");
             serve_result?;
 
             match shutdown_reason {
-                ShutdownReason::Signal => Ok(()),
+                ShutdownReason::Signal => {
+                    info!("managed engine shut down gracefully");
+                    Ok(())
+                }
                 ShutdownReason::Server(error) => {
                     Err(error.context("OpenAI server shut down unexpectedly"))
                 }

@@ -143,6 +143,22 @@ def _router_command(args: argparse.Namespace, rust: bool) -> list[str]:
     ]
 
 
+async def _encoder_ready(port: int, waiters: list[asyncio.Future]) -> bool:
+    # The HTTP router checks its inference workers but not the EPD encoder.
+    import httpx
+
+    async with httpx.AsyncClient(timeout=1, trust_env=False) as client:
+        while not any(task.done() for task in waiters):
+            with suppress(httpx.TransportError):
+                response = await client.get(f"http://127.0.0.1:{port}/health")
+                if response.status_code == 200:
+                    return True
+            await asyncio.wait(
+                waiters, timeout=0.5, return_when=asyncio.FIRST_COMPLETED
+            )
+    return False
+
+
 async def run(args: argparse.Namespace) -> int:
     encoder_args, engine_args = _backend_args(args.encoder_args, args.engine_args)
     rust = envs.VLLM_USE_RUST_FRONTEND is True
@@ -207,6 +223,7 @@ async def run(args: argparse.Namespace) -> int:
         processes = []
         loop = asyncio.get_running_loop()
         stopped = loop.create_future()
+        waiters: list[asyncio.Future] = [stopped]
 
         def stop():
             if not stopped.done():
@@ -217,6 +234,17 @@ async def run(args: argparse.Namespace) -> int:
 
         try:
             for name, command in commands.items():
+                if rust and name == "proxy":
+                    try:
+                        ready = await asyncio.wait_for(
+                            _encoder_ready(args.encoder_port, waiters),
+                            envs.VLLM_ENGINE_READY_TIMEOUT_S,
+                        )
+                    except TimeoutError:
+                        logger.error("Timed out waiting for the EPD encoder")
+                        return 1
+                    if not ready:
+                        return 0 if stopped.done() else 1
                 env = os.environ.copy()
                 if name == "encoder":
                     if not rust:
@@ -227,8 +255,8 @@ async def run(args: argparse.Namespace) -> int:
                     *command, env=env, start_new_session=True
                 )
                 processes.append(process)
-            waiters = [asyncio.create_task(process.wait()) for process in processes]
-            await asyncio.wait([*waiters, stopped], return_when=asyncio.FIRST_COMPLETED)
+                waiters.append(asyncio.create_task(process.wait()))
+            await asyncio.wait(waiters, return_when=asyncio.FIRST_COMPLETED)
         finally:
             for process in processes:
                 with suppress(ProcessLookupError):

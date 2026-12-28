@@ -49,6 +49,12 @@ if (root / (role + '.ignore-term')).exists():
                 'inherited': json.loads(arguments)['inherited'],
                 'frontend': os.environ.get('VLLM_USE_RUST_FRONTEND'),
                 'device': os.environ.get('VLLM_TARGET_DEVICE')}))
+while role == "encoder":
+    with sock.accept()[0] as conn:
+        if conn.recv(1024).startswith(b"GET /health "):
+            status = b"503 Unavailable" if (root / "hold").exists() else b"200 OK"
+            conn.sendall(b"HTTP/1.0 " + status + b"\r\nContent-Length: 0\r\n\r\n")
+            (root / "checked").touch()
 while True:
     signal.pause()
 """
@@ -108,7 +114,8 @@ def free_ports():
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "cause", ["encoder", "engine", "proxy", "SIGTERM", "SIGINT", "stuck-engine"]
+    "cause",
+    ["encoder", "engine", "proxy", "SIGTERM", "SIGINT", "stuck-engine", "stop-loading"],
 )
 async def test_real_processes_stop_together(tmp_path, cause):
     # stuck-engine: the encoder exits and the engine ignores SIGTERM.
@@ -120,6 +127,9 @@ async def test_real_processes_stop_together(tmp_path, cause):
         ports = free_ports()
     except PermissionError:
         pytest.skip("sandbox does not permit loopback bind")
+    hold = cause in ("SIGTERM", "stop-loading")
+    if hold:
+        (tmp_path / "hold").touch()
     rust = cause != "SIGINT"
     if rust:
         (tmp_path / "vllm-router").symlink_to(sys.executable)
@@ -144,13 +154,26 @@ async def test_real_processes_stop_together(tmp_path, cause):
     roles = ("encoder", "engine", "proxy")
     try:
 
-        async def wait_for_ready():
-            while not all((tmp_path / f"{role}.json").exists() for role in roles):
+        async def wait_for_files(*names):
+            while not all((tmp_path / name).exists() for name in names):
                 if parent.returncode is not None:
                     raise AssertionError("launcher exited before children were ready")
                 await asyncio.sleep(0.02)
 
-        await asyncio.wait_for(wait_for_ready(), 20)
+        if hold:
+            await asyncio.wait_for(wait_for_files("checked", "engine.json"), 20)
+            assert not (tmp_path / "proxy.json").exists()
+            if cause == "stop-loading":
+                parent.terminate()
+                await asyncio.wait_for(parent.wait(), 10)
+                assert parent.returncode == 0
+                assert not (tmp_path / "proxy.json").exists()
+                assert (tmp_path / "encoder.stopped").exists()
+                assert (tmp_path / "engine.stopped").exists()
+                return
+            (tmp_path / "hold").unlink()
+
+        await asyncio.wait_for(wait_for_files(*(f"{r}.json" for r in roles)), 20)
         children = {
             role: json.loads((tmp_path / f"{role}.json").read_text()) for role in roles
         }

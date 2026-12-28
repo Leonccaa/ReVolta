@@ -266,7 +266,7 @@ def test_image_service_keeps_unhandled_configurations_on_python(
 ):
     args, model = image_service
     if case == "model":
-        model.architectures = ["Qwen4MoeForConditionalGeneration"]
+        model.architectures = ["MuseGlimmerForConditionalGeneration"]
     elif case == "video":
         model.multimodal_config.limit_per_prompt["video"].count = 2
     elif case == "epd":
@@ -292,9 +292,16 @@ def test_image_service_keeps_unhandled_configurations_on_python(
     assert envs.VLLM_USE_RUST_FRONTEND is False
 
 
+@pytest.mark.parametrize(
+    "architecture",
+    ["Qwen4ExpForConditionalGeneration", "Qwen4MoeForConditionalGeneration"],
+)
 @pytest.mark.parametrize("frames", [None, 16])
-def test_video_service_resolves_media_options(image_service, monkeypatch, frames):
+def test_video_service_resolves_media_options(
+    image_service, monkeypatch, frames, architecture
+):
     args, model = image_service
+    model.architectures = [architecture]
     monkeypatch.setattr("shutil.which", lambda name: name)
     monkeypatch.setenv("VLLM_VIDEO_FETCH_TIMEOUT", "17")
     monkeypatch.setenv("VLLM_VIDEO_LOADER_BACKEND", "opencv_dynamic")

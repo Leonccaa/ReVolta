@@ -59,6 +59,7 @@ pub(crate) fn register_builtin(registry: &mut MultimodalRegistry) {
         .alias_model_type("qwen2_5_vl", "qwen2_vl");
 
     registry.register_video_policy("qwen4_exp", qwen4_exp::video_policy);
+    registry.register_video_policy("qwen4_moe", qwen4_exp::video_policy);
     registry.register_video_policy("hy_v4_flash", hy_v4_vl::sampling::video_policy);
 
     // The video limit of Python's `Qwen3VLProcessingInfo`, for the model types

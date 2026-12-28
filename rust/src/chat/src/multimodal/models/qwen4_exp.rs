@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-//! Flash-Next video sampling, temporal padding and encoder metadata.
+//! Qwen4 and Flash-Next video sampling, temporal padding and encoder metadata.
 
 use llm_multimodal::{
     FrameSampling, PreProcessorConfig, VideoClip, VideoFetchConfig, media::sampled_frame_indices,

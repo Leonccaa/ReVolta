@@ -314,6 +314,17 @@ mod tests {
     }
 
     #[test]
+    fn qwen4_moe_uses_the_fixed_video_budget() {
+        let tokenizer = TestTokenizer::new(&[]);
+        let config = json!({"model_type": "qwen4_moe"});
+        let processor = serde_json::from_value(json!({"num_frames": 8})).unwrap();
+        let policy = crate::multimodal::models::test_helpers::builtin()
+            .video_policy(&metadata_of(&tokenizer, &config), &processor);
+        assert_eq!(policy.sampling, Some(llm_multimodal::FrameSampling::UpTo { max_frames: 8 }));
+        assert!(policy.resample.is_some());
+    }
+
+    #[test]
     fn lookup_prefers_first_registered_spec_then_llm_multimodal() {
         let mut registry = MultimodalRegistry::default();
         registry.alias_model_type("test_alias", "qwen3_vl");

@@ -324,6 +324,64 @@ class TestValidateGeneratorInput:
 
         return instance
 
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("finish", ["length", "stop", "error", "bad-grammar"])
+    async def test_stream_terminal(self, serving_responses_instance, finish):
+        from openai.types.responses import ResponseStreamEvent
+        from pydantic import TypeAdapter
+
+        serving = serving_responses_instance
+        serving.parser = None
+        context = SimpleContext()
+
+        async def results():
+            if finish == "bad-grammar":
+                raise ValueError("invalid grammar")
+            output = CompletionOutput(
+                index=0,
+                text="ok",
+                token_ids=[1],
+                cumulative_logprob=None,
+                logprobs=None,
+                finish_reason=finish,
+            )
+            context.append_output(
+                RequestOutput(
+                    request_id="req",
+                    prompt="hi",
+                    prompt_token_ids=[2],
+                    prompt_logprobs=None,
+                    outputs=[output],
+                    finished=True,
+                )
+            )
+            yield context
+
+        stream = serving.responses_stream_generator(
+            request=ResponsesRequest(input="hi", store=False, stream=True),
+            sampling_params=SamplingParams(max_tokens=1),
+            result_generator=results(),
+            context=context,
+            model_name="model",
+            tokenizer=MagicMock(),
+            request_metadata=RequestResponseMetadata(request_id="req"),
+        )
+        events = [event async for event in stream]
+        assert [event.sequence_number for event in events] == list(range(len(events)))
+        last = events[-1]
+        if finish in ("error", "bad-grammar"):
+            assert last.type == "error"
+            assert last.code == ("500" if finish == "error" else "400")
+        else:
+            status = "incomplete" if finish == "length" else "completed"
+            assert last.type == "response." + status
+            assert last.response.status == status
+            assert events[-2].item == last.response.output[0]
+            assert events[-2].item.status == status
+        adapter = TypeAdapter(ResponseStreamEvent)
+        for event in events:
+            adapter.validate_json(event.model_dump_json(by_alias=True))
+
     def test_validate_generator_input(self, serving_responses_instance):
         """Test _validate_generator_input with valid prompt length"""
         # Create an engine prompt with valid length (less than max_model_len)
@@ -359,6 +417,10 @@ async def test_reasoning_tokens_counted_for_text_reasoning_model(monkeypatch):
         def get_vocab(self):
             return self._vocab
 
+        def decode(self, ids, **kwargs):
+            tokens = {v: k for k, v in self._vocab.items()}
+            return "".join(tokens[i] for i in ids)
+
     # Force non-harmony, SimpleContext path
     monkeypatch.setattr(envs, "VLLM_USE_EXPERIMENTAL_PARSER_CONTEXT", False)
 
@@ -388,7 +450,7 @@ async def test_reasoning_tokens_counted_for_text_reasoning_model(monkeypatch):
 
     # Build a SimpleContext with thinking tokens in the output.
     context = SimpleContext()
-    token_ids = [1, 10, 2, 20]  # <think> 10 </think> 20 -> reasoning token count = 1
+    token_ids = [1, 3, 2, 4]  # <think> reason </think> final
     completion = CompletionOutput(
         index=0,
         text="<think>reason</think>final",

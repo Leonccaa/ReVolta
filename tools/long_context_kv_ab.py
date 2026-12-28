@@ -1953,11 +1953,45 @@ def resolve_placement(arm: str) -> str:
     return placement
 
 
-def _load_geometry(path: str | None) -> dict[str, Any] | None:
+def _load_geometry(path: str | None, *, tight_host: bool) -> dict[str, Any] | None:
     if not path:
         return None
     with open(path) as f:
-        return json.load(f)["structure"]["plan"]["geometry"]
+        structure = json.load(f)["structure"]
+    plan = structure["plan"]
+    geometry = plan["geometry"]
+    if not tight_host or not plan.get("main_kv_on_gpu"):
+        return geometry
+
+    # GPU receipts store unpadded QSA index pages. Account for the same
+    # physical alignment as the host binder without padding draft-only pages.
+    from vllm.v1.attention.kv_cache_view import padded_page_stride
+    from vllm.v1.core.long_context_kv import LongContextGeometry
+    from vllm.v1.kv_cache_interface import is_mtp_draft_prefix
+
+    geo = _capacity_geometry(geometry)
+    pages = [
+        t["size"] // t["num_blocks"]
+        for t in structure.get("kv_cache_tensors", ())
+        if any(
+            name.endswith((".compressed_key_cache", ".compressed"))
+            and not is_mtp_draft_prefix(name)
+            for name in t.get("layers", ())
+        )
+    ]
+    if len(pages) != geo.hot_layers:
+        raise ValueError(
+            "Incomplete QSA index layout. Use --geometry-from on-host.json"
+        )
+    slot = geo.hot_slot_bytes // geo.hot_layers
+    strides = [padded_page_stride(page, slot, element_bytes=2) for page in pages]
+    return dict(
+        geometry,
+        hot_read_rows=LongContextGeometry.hot_read_rows,
+        index_page_strides=strides,
+        index_bytes_per_block=geo.index_bytes_per_block + sum(strides) - sum(pages),
+        logical_index_bytes_per_block=geo.index_bytes_per_block,
+    )
 
 
 def _rows_from(path: str) -> int:
@@ -2050,7 +2084,9 @@ def resolve_engine_args(
         raise ValueError("pass one of --host-pool-gib and --host-pool-tokens")
     if args.hot_pool_gib is not None and args.hot_pool_rows is not None:
         raise ValueError("pass one of --hot-pool-gib and --hot-pool-rows")
-    geometry = _load_geometry(args.geometry_from)
+    geometry = _load_geometry(
+        args.geometry_from, tight_host=args.config == "tight" and placement == "host"
+    )
     derived: dict[str, Any] = {"placement": placement}
     kernel_config: dict[str, Any] = json.loads(args.kernel_config_extra)
     if placement == "off":

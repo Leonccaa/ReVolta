@@ -707,7 +707,10 @@ def test_engine_args_by_arm(tmp_path):
 @pytest.mark.parametrize(
     "gather,hot_gib", [("union", 1), ("passes", 1), ("union", 0.25)]
 )
-def test_tight_shared_pool_covers_active_ids_and_floor(tmp_path, gather, hot_gib):
+@pytest.mark.parametrize("gpu_source", [False, True])
+def test_tight_shared_pool_covers_active_ids_and_floor(
+    tmp_path, gather, hot_gib, gpu_source
+):
     from vllm.config.kernel import LongContextKVConfig
     from vllm.v1.core.long_context_kv import plan_long_context_capacity
 
@@ -719,7 +722,21 @@ def test_tight_shared_pool_covers_active_ids_and_floor(tmp_path, gather, hot_gib
         hot_read_rows=256,
     )
     receipt = tmp_path / "shared.json"
-    receipt.write_text(json.dumps({"structure": {"plan": {"geometry": geometry}}}))
+    source = dict(GEOMETRY, hot_read_rows=None, index_page_strides=[])
+    structure = {
+        "plan": {
+            "main_kv_on_gpu": gpu_source,
+            "geometry": source if gpu_source else geometry,
+        },
+        "kv_cache_tensors": [
+            {
+                "size": 100352 * 10,
+                "num_blocks": 10,
+                "layers": ["model.layers.3.self_attn.indexer.compressed_key_cache"],
+            }
+        ],
+    }
+    receipt.write_text(json.dumps({"structure": structure}))
     args = _args(
         "--arm", "on-host", "--config", "tight", "--geometry-from", str(receipt),
         "--prefill-gather", gather, "--hot-pool-gib", str(hot_gib),
@@ -730,10 +747,13 @@ def test_tight_shared_pool_covers_active_ids_and_floor(tmp_path, gather, hot_gib
     plan = plan_long_context_capacity(settings, _geometry_object(geometry), budget, 4)
     assert plan.hot_slots_per_block == 13
     assert not plan.startup_problems()
-    assert (
-        plan.gpu_history_blocks - math.ceil(plan.hot_pool_min_groups / 13)
-        >= (derived["history_blocks"])
-    )
+    active_ids = plan.gpu_history_blocks - math.ceil(plan.hot_pool_min_groups / 13)
+    assert active_ids >= derived["history_blocks"]
+    if gpu_source:
+        expected = ab.tight_settings(
+            geometry, 8192, "host", hot_gib, prefill_gather=gather
+        )
+        assert kw["num_gpu_blocks_override"] == expected["num_gpu_blocks_override"]
 
 
 def test_engine_args_size_pools_from_a_geometry(tmp_path):

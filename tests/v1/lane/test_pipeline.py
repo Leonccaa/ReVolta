@@ -453,13 +453,10 @@ def _seat_job(
         rounds.append(value)
         return value
 
-    lane = NS(
-        main_load=tier,
-        _chunk_in_flight=None,
-        _twin_in_flight=None,
-        _agree_max=agree_max,
-        _tier=lambda load: min(load, 1),
-    )
+    lane = object.__new__(PrefillLane)
+    lane.main_load = tier
+    lane.tiers = [NS(), NS()]
+    lane._agree_max = agree_max
     sizes = sizes or [2] * spans
     bounds = [0]
     for size in sizes:
@@ -575,13 +572,10 @@ def _ranks_job(
                 agreed.append(max(values[k].values()))
                 return agreed[-1]
 
-        lane = NS(
-            main_load=tier,
-            _chunk_in_flight=None,
-            _twin_in_flight=None,
-            _agree_max=agree_max,
-            _tier=lambda load: min(load, 1),
-        )
+        lane = object.__new__(PrefillLane)
+        lane.main_load = tier
+        lane.tiers = [NS(), NS()]
+        lane._agree_max = agree_max
         spans_ = [(2 * n, 2 * n + 2) for n in range(spans)]
 
         def run_chunk(new_req, lo, hi, fresh=False):

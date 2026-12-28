@@ -131,5 +131,5 @@ Not measured on 16 GB cards; the 16 GB configurations were checked on 32 GB card
 
 ## Known limitations
 
-- A cancelled prefill stops at the next lane turn, after the current forward or twin segment. Jobs with encoder transfer plans run to completion to release reserved cache entries. The scheduler holds the blocks until all ranks report completion.
+- When any rank sees a cancellation, the lane stops starting new forwards for that job at the next tier agreement. Both seats finish any work already in flight. Jobs with encoder transfer plans run to completion to release reserved cache entries. The scheduler holds the blocks until all ranks report completion.
 - `"comm_backend": "nccl"` is for comparison only: if one rank fails in the middle of a job, the other ranks may wait for it until the engine stops them.

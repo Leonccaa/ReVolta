@@ -808,7 +808,7 @@ class PrefillLaneScheduler:
             # The ranks finished using the job's blocks, but may have
             # written only part of the span. Do not credit all its tokens.
             logger.info(
-                "Prefill lane job %d: abort settled on all ranks after %.2f s.",
+                "Prefill lane job %d: aborted, all ranks reported %.2f s after issue.",
                 state.job.job_id,
                 duration,
             )

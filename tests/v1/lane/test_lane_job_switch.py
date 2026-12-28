@@ -239,3 +239,15 @@ def test_cancel_between_turns_stops_only_the_aborted_job(lane_calls, twin, remot
     lane._agree_max = lambda value: value
     assert list(lane._run_job(_job(2, 1, [5]))) == []
     calls.forward.assert_called_once_with(0, "2", 0, ROWS, fresh=False)
+
+
+def test_cancel_stops_twin_before_starting_the_next_forward(lane_calls):
+    lane, calls = lane_calls
+
+    def cancel(*args, **kwargs):
+        lane.aborted_job_ids = (1,)
+
+    calls.forward.side_effect = cancel
+    assert list(lane._run_job(_job(1, 12, [3, 4]))) == [None]
+    calls.forward.assert_called_once_with(0, "1", 0, ROWS, fresh=False)
+    assert lane.runner._host_job is None

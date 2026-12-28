@@ -583,7 +583,8 @@ def test_twin_pipeline_segments_follow_the_tier_of_the_main_paths_load(monkeypat
     ]
     assert forwards == [(16384, 20000, 80)]
     assert lines[-1].endswith(
-        ", 5 forwards pipelined with the twin runner (1 stopped by a change of tier)."
+        ", 5 forwards pipelined with the twin runner "
+        "(1 stopped by a tier change or cancellation)."
     )
 
 

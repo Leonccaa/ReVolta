@@ -2206,19 +2206,8 @@ class PrefillLane:
         try:
             runner.hold_encoder_outputs(job)
             while i < len(chunks):
-                # Tier 0 is the full tier, then the restricted tiers from the
-                # largest down: n requests on the main path take the n-th.
-                # Vote at a synchronized turn boundary, after the previous
-                # forward or twin segment. A cancellation on any rank wins
-                # over every tier without adding another collective.
-                stop = len(self.tiers)
-                vote = (
-                    stop
-                    if job.job_id in self.aborted_job_ids
-                    else self._tier(self.main_load)
-                )
-                tier = self._agree_max(vote)
-                if tier == stop:
+                tier = self._agree_tier(job.job_id)
+                if tier is None:
                     break
                 limit = self.full_chunk_limit if tier == 0 else self.chunk_limit
                 if twin is not None:
@@ -2373,7 +2362,7 @@ class PrefillLane:
             (
                 f", {piped} forwards pipelined with the twin runner"
                 + (
-                    f" ({piped_stops} stopped by a change of tier)"
+                    f" ({piped_stops} stopped by a tier change or cancellation)"
                     if piped_stops
                     else ""
                 )
@@ -2383,11 +2372,17 @@ class PrefillLane:
             self._comm_timer.take(piped) if self._comm_timer is not None else "",
         )
 
-    def _tier(self, load: int) -> int:
-        """The tier for the main path's load (agreed by the ranks): the full
-        tier without requests on the main path, then with n requests the
-        n-th restricted tier, or the smallest."""
-        return min(load, len(self.tiers) - 1)
+    def _agree_tier(self, job_id: int) -> int | None:
+        """Pick the next forward's tier, or stop if any rank saw an abort.
+
+        Tier zero is the full GPU, then n main requests use the nth
+        restricted tier, capped at the smallest. Vote one above that cap
+        for cancellation so it wins the existing MAX on every rank.
+        """
+        stop = len(self.tiers)
+        vote = stop if job_id in self.aborted_job_ids else min(self.main_load, stop - 1)
+        tier = self._agree_max(vote)
+        return None if tier == stop else tier
 
     def _pipeline_segment(
         self, chunks: list[tuple[int, int]], i: int, limit: int
@@ -2538,8 +2533,8 @@ class PrefillLane:
                     try:
                         if n > 0:
                             with baton.round():
-                                load = self._agree_max(self.main_load)
-                            if self._tier(load) != tier:
+                                next_tier = self._agree_tier(job.job_id)
+                            if next_tier != tier:
                                 stop[0] = n
                                 break
                         # The other runner may have run the forward before.

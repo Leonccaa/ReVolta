@@ -660,9 +660,9 @@ pub(super) mod tests {
         let mut info = qwen3_vl_info();
         info.media_limits = Some(super::super::MediaLimits {
             max_pixels: 0,
-            encoded_bytes: 1,
+            encoded_bytes: 0,
             download_bytes: 0,
-            decoded_bytes: 0,
+            decoded_bytes: 1,
             fetch_timeout_secs: 5,
             max_new_images: None,
             max_items: 0,

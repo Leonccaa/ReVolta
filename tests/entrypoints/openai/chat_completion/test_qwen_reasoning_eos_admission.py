@@ -175,3 +175,54 @@ def test_mrv2_thinking_budget_validation_is_unchanged(monkeypatch, config):
     params = SamplingParams(thinking_token_budget=10, _qwen_reasoning_eos=config)
     with pytest.raises(ValueError, match="not yet supported by the V2 model runner"):
         InputProcessor._validate_params(processor, params, ("generate",))
+
+
+@pytest.mark.parametrize(
+    "marker, rust, chat, enabled",
+    [
+        (True, True, True, True),
+        (1, True, True, False),
+        (True, False, True, False),
+        (True, True, False, False),
+        (None, True, True, False),
+    ],
+)
+def test_rust_chat_reasoning_marker(monkeypatch, marker, rust, chat, enabled):
+    from tests.v1.engine.test_rust_frontend_protocol import _request as core_request
+    from vllm.v1.engine.core import EngineCore
+    from vllm.v1.structured_output import StructuredOutputManager
+
+    monkeypatch.setattr(envs, "VLLM_USE_RUST_FRONTEND", rust)
+    monkeypatch.setattr(envs, "VLLM_QWEN_REASONING_EOS_MASK", True)
+    tokenizer = _byte_tokenizer()
+    tokenizer.add_special_tokens({"additional_special_tokens": list(EOS_TAGS)})
+    primary, extra = (tokenizer.get_vocab()[tag] for tag in EOS_TAGS)
+    manager = object.__new__(StructuredOutputManager)
+    manager.reasoner_cls = Qwen3ReasoningParser
+    manager.tokenizer = tokenizer
+    manager.vllm_config = SimpleNamespace(
+        use_v2_model_runner=True,
+        model_config=SimpleNamespace(try_get_generation_config=lambda: {}),
+    )
+    core = SimpleNamespace(
+        mm_receiver_cache=None,
+        request_block_hasher=None,
+        structured_output_manager=manager,
+    )
+    request = core_request(_encode(tokenizer, "question<think>"))
+    if chat:
+        request.request_id = "chatcmpl-test"
+    request.sampling_params = SamplingParams(
+        stop_token_ids=[extra],
+        extra_args={"other": 1, "_revolta_chat_reasoning": marker},
+    )
+    request.sampling_params.update_from_generation_config({}, primary)
+    req, _ = EngineCore.preprocess_add_request(core, request)
+    params = req.sampling_params
+    if enabled:
+        assert params._qwen_reasoning_eos[0] == (primary,)
+    else:
+        assert params._qwen_reasoning_eos is None
+    assert params.stop_token_ids == [extra]
+    assert params.extra_args["other"] == 1
+    assert ("_revolta_chat_reasoning" in params.extra_args) == (not rust)

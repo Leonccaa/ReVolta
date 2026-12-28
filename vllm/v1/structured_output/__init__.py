@@ -4,8 +4,10 @@ import itertools
 import multiprocessing
 from collections.abc import Iterable, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor
+from functools import cached_property
 from typing import TYPE_CHECKING
 
+from vllm import envs
 from vllm.config import VllmConfig
 from vllm.logger import init_logger
 from vllm.reasoning import ReasoningParserManager
@@ -110,6 +112,33 @@ class StructuredOutputManager:
                 **parser_kwargs,
             )
         return structured_req.reasoner
+
+    @cached_property
+    def _model_eos(self) -> set[int]:
+        config = self.vllm_config.model_config.try_get_generation_config()
+        ids = config.get("eos_token_id")
+        return {ids} if isinstance(ids, int) else set(ids or ())
+
+    def apply_chat_reasoning_mask(self, req: "Request", kwargs: dict | None) -> None:
+        """Rust Chat bypasses Python serving and InputProcessor admission."""
+        params = req.sampling_params
+        if not (
+            envs.VLLM_QWEN_REASONING_EOS_MASK
+            and self.vllm_config.use_v2_model_runner
+            and self.reasoner_cls
+            and params is not None
+            and not params.ignore_eos
+            and not params.allowed_token_ids
+            and req.prompt_token_ids
+        ):
+            return
+
+        from vllm.reasoning.qwen3_reasoning_parser import Qwen3ReasoningParser
+
+        if issubclass(self.reasoner_cls, Qwen3ReasoningParser):
+            parser = self.reasoner_cls(self.tokenizer, **(kwargs or {}))
+            params._qwen_reasoning_eos = parser.reasoning_eos_mask(req.prompt_token_ids)
+            params.filter_reasoning_eos(self._model_eos, params.eos_token_id)
 
     def grammar_init(self, request: "Request") -> None:
         if request.structured_output_request is None:

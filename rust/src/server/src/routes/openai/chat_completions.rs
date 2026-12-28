@@ -92,7 +92,7 @@ pub async fn chat_completions(
         .resolve_model_with_default_mm_loras(requested_model, body.media_modalities())
         .await;
 
-    let prepared = prepare_chat_request(body, &lora_resolution, request_context)?;
+    let mut prepared = prepare_chat_request(body, &lora_resolution, request_context)?;
     validate_n_limit(prepared.n.get(), state.api_server_options.max_n_sequences)?;
     validate_max_output_tokens(
         "max_completion_tokens",
@@ -110,6 +110,20 @@ pub async fn chat_completions(
     // Like Python, report reasoning-token details only when a reasoning parser
     // is configured to count them.
     let count_reasoning_tokens = state.chat.reasoning_parser_name().is_some();
+    // Only Chat knows whether reasoning is visible. The engine derives
+    // the mask from its own tokenizer and the rendered prompt. Client
+    // vllm_xargs booleans are normalized to numbers, never this typed bool.
+    let sampling = &mut prepared.chat_request.sampling_params;
+    if prepared.beam_search.is_none()
+        && count_reasoning_tokens
+        && prepared.options.include_reasoning
+        && !sampling.ignore_eos
+    {
+        sampling
+            .vllm_xargs
+            .get_or_insert_with(Default::default)
+            .insert("_revolta_chat_reasoning".into(), Value::Bool(true));
+    }
     let chat_streams = match prepared.beam_search {
         // The search finishes before the response starts, so a stream sends
         // each beam whole, as Python's does.

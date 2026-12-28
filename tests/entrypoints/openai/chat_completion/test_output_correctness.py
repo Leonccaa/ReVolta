@@ -580,7 +580,9 @@ def test_split_character_logprobs_are_preserved(
     choices = _assert_empty_steps_keep_logprobs(
         chunks, outputs, sampled, ["length"], return_token_ids
     )
-    assert _text(choices[0], "reasoning") == ("想🙂" if thinking else "")
+    assert _text(choices[0], "reasoning") == (
+        "想🙂" if thinking and include_reasoning else ""
+    )
     assert _text(choices[0], "content") == ("\n\n好😀" if thinking else "好😀")
 
 
@@ -639,7 +641,9 @@ def test_stop_string_lookback_logprobs_are_preserved(
     held_back = len(_STOP) - 1
     assert [step.outputs[0].text for step in outputs[:held_back]] == [""] * held_back
     assert _text(choices[0], "content") == ("\n\n" if thinking else "") + "answer "
-    assert _text(choices[0], "reasoning") == ("planning" if thinking else "")
+    assert _text(choices[0], "reasoning") == (
+        "planning" if thinking and include_reasoning else ""
+    )
 
 
 @pytest.mark.parametrize("stop", [None, [_STOP]])

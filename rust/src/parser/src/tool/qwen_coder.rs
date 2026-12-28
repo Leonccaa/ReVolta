@@ -6,8 +6,9 @@ use winnow::ascii::multispace0 as ws0;
 use winnow::combinator::{alt, delimited, eof, repeat, seq, terminated};
 use winnow::prelude::*;
 use winnow::token::{literal, take_until};
-use xgrammar_structural_tag::Model;
 use xgrammar_structural_tag::format::Format;
+use xgrammar_structural_tag::tool::ToolChoiceValue;
+use xgrammar_structural_tag::{Model, ToolChoice};
 
 use super::parameters::ToolSchemas;
 use super::utils::{
@@ -18,7 +19,7 @@ use super::{
     JsonStyle, Result, ToolCallDelta, ToolParser, ToolParserContext, ToolParserError,
     ToolParserOutput,
 };
-use crate::output_grammar::{self, OutputGrammarContext};
+use crate::output_grammar::{self, OutputGrammarContext, ToolStrictLevel};
 use crate::tool::{StructuralTagBuilder, Tool};
 
 const TOOL_CALL_START: &str = "<tool_call>";
@@ -243,11 +244,39 @@ impl ToolParser for Qwen3CoderToolParser {
         &self,
         ctx: &OutputGrammarContext<'_>,
     ) -> output_grammar::Result<Option<Format>> {
-        output_grammar::visible_format_from_builder(
+        // Python enforces argument schemas for forced calls, even when
+        // strict is omitted. Keep auto selection and the rendered tools intact.
+        let forced = matches!(
+            ctx.tool_choice,
+            ToolChoice::Value(ToolChoiceValue::Required) | ToolChoice::NamedFunction(_)
+        );
+        let ctx = &OutputGrammarContext {
+            tool_strict_level: if forced && ctx.tool_strict_level == ToolStrictLevel::Auto {
+                ToolStrictLevel::Parameter
+            } else {
+                ctx.tool_strict_level
+            },
+            ..*ctx
+        };
+        let format = output_grammar::visible_format_from_builder(
             self.structural_tag_builder(),
             ctx,
             self.token_marker_grammar,
-        )
+        )?;
+        // Triggered tags allow arbitrary text after a required call. The
+        // forced XML grammar accepts only calls separated by the template.
+        if ctx.tool_strict_level == ToolStrictLevel::Parameter
+            && *ctx.tool_choice == ToolChoice::required()
+            && let Some(Format::TokenTriggeredTags(calls)) = format
+        {
+            return Ok(Some(Format::tags_with_separator(
+                calls.tags,
+                self.config.next_tool_call_framing,
+                true,
+                !ctx.parallel_tool_calls,
+            )));
+        }
+        Ok(format)
     }
 
     fn parse_into(&mut self, chunk: DecodedText, output: &mut ToolParserOutput) -> Result<()> {
@@ -505,6 +534,47 @@ mod tests {
         let parser = parser();
 
         assert!(parser.structural_tag_builder().is_some());
+    }
+
+    #[test]
+    fn forced_calls_enforce_parameters_and_call_count() {
+        use crate::output_grammar::{OutputGrammarContext, ToolStrictLevel};
+        use std::sync::Arc;
+        use xgrammar_structural_tag::ToolChoice;
+
+        let tools = test_tools();
+        let parser = Qwen3CoderToolParser::create(ToolParserContext {
+            tools: &tools,
+            tokenizer: Arc::new(
+                tokenizer()
+                    .with_regular_token("<think>", 258)
+                    .with_regular_token("</think>", 259),
+            ),
+        })
+        .unwrap();
+        for choice in [ToolChoice::required(), ToolChoice::function(&tools[0].name)] {
+            let build = |level| {
+                parser
+                    .build_call_format(&OutputGrammarContext {
+                        tools: &tools[..1],
+                        tool_choice: &choice,
+                        tool_strict_level: level,
+                        parallel_tool_calls: false,
+                        answer: None,
+                    })
+                    .unwrap()
+                    .unwrap()
+            };
+            let format = build(ToolStrictLevel::Auto);
+            assert_eq!(format, build(ToolStrictLevel::Parameter));
+            assert_ne!(format, build(ToolStrictLevel::Function));
+            if choice == ToolChoice::required() {
+                let value = serde_json::to_value(format).unwrap();
+                assert_eq!(value["type"], "tags_with_separator");
+                assert_eq!(value["at_least_one"], true);
+                assert_eq!(value["stop_after_first"], true);
+            }
+        }
     }
 
     #[test]

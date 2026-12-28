@@ -1438,6 +1438,13 @@ class EngineCore:
             )
 
         req = Request.from_engine_core_request(request, self.request_block_hasher)
+        params = req.sampling_params
+        if envs.VLLM_USE_RUST_FRONTEND and params and params.extra_args:
+            visible = params.extra_args.pop("_revolta_chat_reasoning", None)
+            if visible is True and req.request_id.startswith("chatcmpl-"):
+                self.structured_output_manager.apply_chat_reasoning_mask(
+                    req, request.reasoning_parser_kwargs
+                )
         if req.use_structured_output:
             # Note on thread safety: no race condition.
             # `grammar_init` is only invoked in input processing thread. For

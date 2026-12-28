@@ -601,14 +601,10 @@ class SamplingParams(
         if self.n > 1:
             raise ValueError(f"n must be 1 when using greedy sampling, got {self.n}.")
 
-    def update_from_generation_config(
-        self,
-        generation_config: dict[str, Any],
-        eos_token_id: int | None = None,
+    def filter_reasoning_eos(
+        self, model_eos: set[int], eos_token_id: int | None
     ) -> None:
-        """Update if there are non-default values from generation_config"""
-        eos_ids = generation_config.get("eos_token_id")
-        model_eos = {eos_ids} if isinstance(eos_ids, int) else set(eos_ids or ())
+        """Only suppress model EOS tokens, never user-supplied stop IDs."""
         if self._qwen_reasoning_eos is not None:
             candidates, end, tool = self._qwen_reasoning_eos
             eos = tuple(
@@ -619,6 +615,16 @@ class SamplingParams(
             self._qwen_reasoning_eos = (
                 (eos, end, tool) if eos and not self.ignore_eos else None
             )
+
+    def update_from_generation_config(
+        self,
+        generation_config: dict[str, Any],
+        eos_token_id: int | None = None,
+    ) -> None:
+        """Update if there are non-default values from generation_config"""
+        eos_ids = generation_config.get("eos_token_id")
+        model_eos = {eos_ids} if isinstance(eos_ids, int) else set(eos_ids or ())
+        self.filter_reasoning_eos(model_eos, eos_token_id)
         if not self.ignore_eos:
             self._eos_token_id = eos_token_id
 

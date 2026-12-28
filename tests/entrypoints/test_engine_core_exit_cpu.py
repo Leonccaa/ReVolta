@@ -62,6 +62,26 @@ def _local_cores(*names):
             proc.close()
 
 
+@pytest.mark.parametrize("code", [0, 7, -signal.SIGKILL])
+def test_rust_supervisor_checks_shutdown_status(code):
+    from vllm.entrypoints.cli.serve import _check_shutdown_status
+
+    with _local_cores("core") as (manager, writers):
+        proc = manager.processes[0]
+        if code < 0:
+            proc.kill()
+        else:
+            writers[0].send(code)
+        proc.join(5)
+        assert proc.exitcode == code
+
+        if code == 0:
+            _check_shutdown_status(manager)
+        else:
+            with pytest.raises(RuntimeError, match=f"core .*exit code {code}"):
+                _check_shutdown_status(manager)
+
+
 def test_multi_api_reports_only_observed_core_exit_codes():
     with _local_cores("exit", "signal", "clean", "peer") as (manager, writers):
         exited, killed, clean, peer = manager.processes

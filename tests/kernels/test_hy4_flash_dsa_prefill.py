@@ -10,8 +10,8 @@ from tests.kernels.test_hy4_flash_host_kv_cuda import FORMATS, host_store
 from vllm.models.hy_v4_flash.sm70.attention import HYV4FlashAttention
 from vllm.models.hy_v4_flash.sm70.cache import QuerySpan
 from vllm.models.hy_v4_flash.sm70.kernels import cache_ds_mla, paged_attention
-from vllm.models.qwen4_exp.nvidia.host_kv.history import for_each_slot_pass
 from vllm.platforms import current_platform
+from vllm.v1.kv_offload.host.device.history import for_each_slot_pass
 
 SCALE = 1 / 16
 VOLTA = pytest.mark.skipif(

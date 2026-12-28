@@ -118,7 +118,7 @@ def host_region_layout(config: KVCacheConfig, instance_id: str) -> HostRegionLay
     private_index_members: tuple[int, ...] = ()
     main_bytes = config.host_kv_page_size_bytes
     if replicas > 1:
-        from vllm.models.qwen4_exp.common.qsa_cache import is_mtp_draft_prefix
+        from vllm.v1.kv_cache_interface import is_mtp_draft_prefix
 
         private_main_layers = tuple(
             i

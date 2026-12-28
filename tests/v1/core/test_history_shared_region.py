@@ -8,16 +8,16 @@ from types import SimpleNamespace
 
 import pytest
 
-from vllm.models.qwen4_exp.nvidia.host_kv.planning import (
-    plan_passes,
-    plan_step_passes,
-)
 from vllm.v1.core.history_block_pool import HistoryBlockPool
 from vllm.v1.core.long_context_kv import (
     GPU_HISTORY,
     HOST,
     HOT,
     LongContextAdmissionLedger,
+)
+from vllm.v1.kv_offload.host.device.planning import (
+    plan_passes,
+    plan_step_passes,
 )
 
 K = 4
@@ -444,11 +444,11 @@ def test_static_auto_workers_share_pass_plan(monkeypatch):
 
     from tests.v1.core.long_context_kv_utils import production_config, production_specs
     from vllm.config.kernel import LongContextKVConfig
-    from vllm.models.qwen4_exp.nvidia.host_kv.history import (
+    from vllm.v1.core.kv_cache_utils import get_kv_cache_configs
+    from vllm.v1.kv_offload.host.device.history import (
         HostHistoryShape,
         for_each_pass,
     )
-    from vllm.v1.core.kv_cache_utils import get_kv_cache_configs
 
     monkeypatch.setenv("VLLM_SM70_HOST_KV_STATIC_HOT_POOL", "1")
     config = production_config(

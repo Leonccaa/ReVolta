@@ -54,7 +54,7 @@ from .swa import window_indices
 from .window_prefill import prefill_requests, window_prefill
 
 if TYPE_CHECKING:
-    from vllm.models.qwen4_exp.nvidia.host_kv.history import HostHistoryLayer
+    from vllm.v1.kv_offload.host.device.history import HostHistoryLayer
 
 
 class HYV4FlashAttention(nn.Module):
@@ -385,7 +385,7 @@ class HYV4FlashAttention(nn.Module):
         lse: torch.Tensor | None,
         main: FlashMetadata,
     ) -> torch.Tensor:
-        from vllm.models.qwen4_exp.nvidia.host_kv.history import for_each_slot_pass
+        from vllm.v1.kv_offload.host.device.history import for_each_slot_pass
 
         tokens = slots.shape[0]
         dtype = self.attn.spec.dtype

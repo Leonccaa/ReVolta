@@ -20,8 +20,12 @@ from vllm.models.qwen4_exp.nvidia.ops.qsa import (
     _use_sm70_qsa_two_warp_partial,
 )
 from vllm.triton_utils import triton
+from vllm.v1.kv_offload.host.device.validation import (
+    HostKVResourceError,
+    _check_product,
+)
 
-from .pool import HostKVResourceError, LayerScales, _check_product, _check_storage
+from .pool import LayerScales, _check_storage
 
 
 class SparseAttentionPlan:

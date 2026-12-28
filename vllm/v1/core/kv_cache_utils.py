@@ -18,7 +18,6 @@ from typing import TYPE_CHECKING, Any, NamedTuple, NewType, TypeAlias, cast, ove
 from vllm import envs
 from vllm.config import KVTransferConfig, VllmConfig
 from vllm.logger import init_logger
-from vllm.models.qwen4_exp.common.qsa_cache import is_mtp_draft_prefix
 from vllm.utils.hashing import sha256, sha256_cbor, xxhash_cbor
 from vllm.utils.math_utils import cdiv, round_up
 from vllm.utils.mem_utils import format_gib
@@ -55,6 +54,7 @@ from vllm.v1.kv_cache_interface import (
     SlidingWindowMLASpec,
     SlidingWindowSpec,
     UniformTypeKVCacheSpecs,
+    is_mtp_draft_prefix,
 )
 from vllm.v1.request import Request
 from vllm.v1.utils import tensor_data
@@ -3717,32 +3717,18 @@ def get_long_context_geometry(
     if compress_ratio <= 1:
         raise ValueError("long-context mode needs a compressed indexer cache.")
 
-    text_config = getattr(vllm_config.model_config, "hf_text_config", None)
+    from vllm.v1.kv_offload.host.device.layout import HotSlotLayout
+
     if is_mla:
-        # Hy4 selects group_topk compressed groups per row (the group holding
-        # the newest tokens included). A hot slot holds one rank's share of a
-        # group; a row's selection spans group_topk * ratio / dcp columns.
-        if compress_ratio % main_kv_dcp:
-            raise ValueError(
-                f"Hy4 long-context KV needs the compress ratio {compress_ratio} "
-                f"to be a multiple of the DCP size {main_kv_dcp}."
-            )
-        hy4_config = vllm_config.model_config.hf_text_config
-        group_topk = hy4_config.compressed_indexer_group_topk
-        hot_group_tokens = compress_ratio // main_kv_dcp
-        hot_row_groups = group_topk
-        hot_selection_width = group_topk * compress_ratio // main_kv_dcp
+        hot_layout = HotSlotLayout.mla(
+            compress_ratio,
+            vllm_config.model_config.hf_text_config.compressed_indexer_group_topk,
+            main_kv_dcp,
+        )
     else:
+        text_config = getattr(vllm_config.model_config, "hf_text_config", None)
         budget = int(getattr(text_config, "indexer_budget", None) or 2048)
-        if compress_ratio != 4 or budget % 4 or not 4 <= budget <= 2048:
-            raise ValueError(
-                "long-context hot slots require four-token QSA groups and "
-                "1..512 selections"
-            )
-        hot_group_tokens = compress_ratio
-        # Top-k compressed groups plus the group holding the uncompressed tail.
-        hot_row_groups = budget // compress_ratio + 1
-        hot_selection_width = None
+        hot_layout = HotSlotLayout.qsa(compress_ratio, budget)
     owned = {i for owner in layout.main_kv_owners for i in owner}
     owner_bytes = sum(
         layout.owner_page_size(i) for i in range(len(layout.main_kv_owners))
@@ -3804,9 +3790,7 @@ def get_long_context_geometry(
         state_sliding_groups=state_sliding_groups,
         ring_blocks_per_request=ring_blocks,
         max_model_len=vllm_config.model_config.max_model_len,
-        hot_group_tokens=hot_group_tokens,
-        hot_row_groups=hot_row_groups,
-        hot_selection_width=hot_selection_width,
+        hot_layout=hot_layout,
         decode_rows_per_request=1 + num_spec,
         group_domains=tuple(group_domains),
         dcp_world_size=main_kv_dcp,

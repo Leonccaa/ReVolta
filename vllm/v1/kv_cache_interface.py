@@ -26,6 +26,11 @@ if TYPE_CHECKING:
 
 logger = init_logger(__name__)
 
+
+def is_mtp_draft_prefix(prefix: str) -> bool:
+    return "mtp" in prefix.split(".")
+
+
 # 512 E4M3 bytes, four FP32 scales, and 64 two-byte RoPE values.
 FP8_DS_MLA_BYTES = 656
 

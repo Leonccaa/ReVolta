@@ -43,6 +43,7 @@ from vllm.v1.kv_cache_interface import (
     CircularBufferSpec,
     KVCacheSpec,
     MLAAttentionSpec,
+    is_mtp_draft_prefix,
 )
 from vllm.v1.lane.scope import in_lane
 
@@ -955,10 +956,6 @@ class QSAStateBackend(AttentionBackend):
         if include_num_layers_dimension:
             return (0, 1, 2, 3, 4)
         return (0, 1, 2, 3)
-
-
-def is_mtp_draft_prefix(prefix: str) -> bool:
-    return "mtp" in prefix.split(".")
 
 
 def qsa_draft_dcp_sharded(vllm_config: VllmConfig) -> bool:

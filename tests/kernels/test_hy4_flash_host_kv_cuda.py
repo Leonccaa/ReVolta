@@ -27,8 +27,8 @@ from vllm.config import DeviceConfig, VllmConfig
 from vllm.forward_context import set_forward_context
 from vllm.models.hy_v4_flash.nvidia.dfly2 import DraftContext, gather_context
 from vllm.models.hy_v4_flash.sm70.kernels import pack_ds_mla_torch, paged_attention
-from vllm.models.qwen4_exp.nvidia.host_kv import history
 from vllm.v1.attention.backend import CommonAttentionMetadata
+from vllm.v1.kv_offload.host.device import history
 
 CUDA = pytest.mark.skipif(
     os.environ.get("TRITON_INTERPRET") == "1" or not torch.cuda.is_available(),

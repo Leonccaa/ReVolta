@@ -523,9 +523,9 @@ def test_real_engine_queue_feedback_deadline(depth, drop_last):
     from vllm.distributed.kv_transfer.kv_connector.v1.offloading.common import (
         OffloadingWorkerMetadata,
     )
-    from vllm.models.qwen4_exp.nvidia.host_kv.shadow import HotShadowTable
     from vllm.v1.core.sched.scheduler import Scheduler
     from vllm.v1.engine.core import EngineCore
+    from vllm.v1.kv_offload.host.device.shadow import HotShadowTable
     from vllm.v1.kv_offload.host.page_table import HostPageTable
     from vllm.v1.outputs import KVConnectorOutput
 

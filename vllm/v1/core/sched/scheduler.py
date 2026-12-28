@@ -76,6 +76,8 @@ from vllm.v1.kv_cache_interface import (
     KVCacheConfig,
     MambaSpec,
 )
+from vllm.v1.kv_offload.host import policy as host_policy
+from vllm.v1.kv_offload.host import step as host_step
 from vllm.v1.lane import lane_encodes_for_main
 from vllm.v1.lane.jobs import LaneReport
 from vllm.v1.metrics.perf import ModelMetrics, PerfStats
@@ -2075,50 +2077,13 @@ class Scheduler(SchedulerInterface):
             scheduler_output.kv_connector_metadata = meta
 
         if host_pool is not None:
-            from vllm.distributed.kv_transfer.kv_connector.v1.offloading.common import (
-                OffloadingConnectorMetadata,
-            )
-            from vllm.v1.kv_offload.base import GPULoadStoreSpec
-            from vllm.v1.kv_offload.host.page_table import HostKVStep
-            from vllm.v1.kv_offload.host.receive import HostReceiveSpec
-
-            tickets = host_pool.finish_schedule(num_scheduled_tokens)
-            metadata = scheduler_output.kv_connector_metadata
-            if isinstance(metadata, OffloadingConnectorMetadata):
-                for job_id, job in (metadata.load_jobs | metadata.store_jobs).items():
-                    source, target = job.transfer_spec
-                    if isinstance(source, HostReceiveSpec):
-                        # ReceiveTxn owns physical handles and rank retirement.
-                        continue
-                    gpu = source if isinstance(source, GPULoadStoreSpec) else target
-                    assert isinstance(gpu, GPULoadStoreSpec)
-                    group_id = host_pool.host_group_id
-                    start = sum(gpu.group_sizes[:group_id])
-                    end = start + gpu.group_sizes[group_id]
-                    if end > start:
-                        host_pool.track_job(job_id, gpu.block_ids[start:end].tolist())
-            arbiter_epoch = self._value_arbiter_step()
-            # Roles after job tracking: an ID with an in-flight transfer is
-            # held, never donated to the hot region this step.
-            roles = host_pool.finish_roles()
-            scheduler_output.host_kv = HostKVStep(
+            host_step.publish(
+                host_pool,
                 self.current_step,
-                list(host_pool.binding_updates.items()),
-                tickets,
-                donate=roles.donate,
-                claim=roles.claim,
-                lend=roles.lend,
-                unlend=roles.unlend,
-                hot_slots=roles.hot_slots,
-                floor_slots=roles.floor_slots,
-                requests=self._host_kv_batch(num_scheduled_tokens)
-                if host_pool.elastic
-                else {},
-                arbiter_epoch=arbiter_epoch,
-            )
-            host_pool.binding_updates.clear()
-            scheduler_output.new_block_ids_to_zero = host_pool.filter_zero_ids(
-                scheduler_output.new_block_ids_to_zero
+                scheduler_output,
+                self._value_arbiter_step,
+                self.kv_cache_manager.admission_ledger,
+                self.requests,
             )
 
         self._pending_preempted_req_ids = set()
@@ -2213,28 +2178,11 @@ class Scheduler(SchedulerInterface):
             or not ledger.plan.value_shadow
         ):
             return
-        from vllm.v1.core.value_arbiter import ArbiterConfig, ValueArbiter
-
-        settings = self.vllm_config.kernel_config.long_context_kv
-        config = ArbiterConfig.from_settings(
-            settings.value_arbitration, settings.value_arbiter_settings
+        self.value_arbiter = host_policy.bind_arbiter(
+            pool, ledger.plan.geometry, self.vllm_config.kernel_config.long_context_kv
         )
-        if not config.enabled:
+        if self.value_arbiter is None:
             return
-        geo = ledger.plan.geometry
-        layers = max(geo.hot_layers, 1)
-        arbiter = ValueArbiter(
-            config,
-            pool,
-            default_target=pool.index_cache_target,
-            slot_bytes=geo.hot_slot_bytes // layers,
-            index_block_bytes=geo.index_bytes_per_block,
-            num_ranks=pool.host_pages.num_workers,
-            hot_layers=layers,
-            forced_counts=lambda: pool.stats,
-        )
-        self.value_arbiter = arbiter
-        pool.value_observer = arbiter.on_index_evicted
         scheduler = getattr(self.connector, "connector_scheduler", None)
         if scheduler is not None:
             scheduler.value_restore_hook = self._value_restore
@@ -2247,16 +2195,7 @@ class Scheduler(SchedulerInterface):
         arbiter = getattr(self, "value_arbiter", None)
         if txn.cancelled or pool is None or arbiter is None:
             return
-        hashes = []
-        for entry in txn.new_loads:
-            try:
-                page = pool.host_pages.get(entry.handle)
-            except ValueError:
-                continue
-            if page.key is not None:
-                hashes.append(page.key)
-        if hashes:
-            arbiter.on_index_restored(hashes)
+        host_step.restore(pool, arbiter, txn)
 
     def _value_arbiter_step(self) -> int | None:
         """Per host-KV step, before the roles are finished: register the
@@ -2280,27 +2219,6 @@ class Scheduler(SchedulerInterface):
             completed_step=self.host_history_pool.host_pages.watermark,
         )
         return epoch
-
-    def _host_kv_batch(
-        self, num_scheduled_tokens: dict[str, int]
-    ) -> dict[str, tuple[int, int, int]]:
-        """shared hot region planner inputs: rows, G_q at the length after this step and
-        the
-        decode/prefill class. Runs before the computed-token update."""
-        from vllm.models.qwen4_exp.nvidia.host_kv.planning import history_groups
-
-        ledger = self.kv_cache_manager.admission_ledger
-        assert ledger is not None
-        geo = ledger.plan.geometry
-        dcp, interleave = geo.dcp_world_size, geo.dcp_interleave
-        out = {}
-        for req_id, rows in num_scheduled_tokens.items():
-            request = self.requests[req_id]
-            length = min(request.num_computed_tokens + rows, geo.max_model_len)
-            groups = history_groups(length, dcp, interleave, geo.hot_group_tokens)
-            kind = 0 if rows <= geo.decode_rows_per_request else 1
-            out[req_id] = (rows, groups, kind)
-        return out
 
     def _build_kv_connector_meta(
         self, connector: KVConnectorBase_V1, scheduler_output: SchedulerOutput
@@ -2359,19 +2277,8 @@ class Scheduler(SchedulerInterface):
             r is not beside for r in self.running
         ):
             return False
-        for peer in reversed(list(self.requests.values())):
-            if (
-                peer is request
-                or peer.status
-                not in (
-                    RequestStatus.WAITING,
-                    RequestStatus.PREEMPTED,
-                    RequestStatus.WAITING_FOR_STREAMING_REQ,
-                )
-                or peer.num_computed_tokens == 0
-                or peer.num_in_flight_tokens != 0
-                or (peer in self._inflight_prefills and not holders)
-            ):
+        for peer in host_policy.idle_victims(request, self.requests):
+            if peer in self._inflight_prefills and not holders:
                 continue
             self._preempt_request(peer, timestamp, enqueue=False)
             logger.debug(
@@ -2395,19 +2302,7 @@ class Scheduler(SchedulerInterface):
         if ledger.blocking_domain(request, empty_demand) != HOT:
             return False
         reclaimed = 0
-        for peer in reversed(list(self.requests.values())):
-            if (
-                peer is request
-                or peer.status
-                not in (
-                    RequestStatus.WAITING,
-                    RequestStatus.PREEMPTED,
-                    RequestStatus.WAITING_FOR_STREAMING_REQ,
-                )
-                or peer.num_computed_tokens == 0
-                or peer.num_in_flight_tokens != 0
-            ):
-                continue
+        for peer in host_policy.idle_victims(request, self.requests):
             self._preempt_request(peer, timestamp, enqueue=False)
             reclaimed += 1
             if ledger.blocking_domain(request, empty_demand) != HOT:
@@ -4236,47 +4131,14 @@ class Scheduler(SchedulerInterface):
         return spec_decoding_stats
 
     def update_host_kv_output(self, output: KVConnectorOutput | None) -> None:
-        from vllm.distributed.kv_transfer.kv_connector.v1.offloading.common import (
-            OffloadingWorkerMetadata,
-        )
-
         pool = self.host_history_pool
         assert pool is not None
-        meta = output.kv_connector_worker_meta if output is not None else None
-        if not isinstance(meta, OffloadingWorkerMetadata):
-            raise RuntimeError("Host KV step is missing its worker receipts")
-        for ticket, (completed, failed, compute_failed) in meta.seal_results.items():
-            try:
-                page = pool.host_pages.get(ticket.handle)
-            except ValueError:
-                continue
-            if page.ticket != ticket:
-                continue
-            if ticket in meta.seal_bytes:
-                pool.host_pages.seal_result(
-                    ticket,
-                    completed,
-                    failed,
-                    compute_failed,
-                    dma_bytes=meta.seal_bytes[ticket],
-                )
-            else:
-                pool.host_pages.seal_result(ticket, completed, failed, compute_failed)
-            if compute_failed and pool.hgen[ticket.hid] == ticket.hgen:
-                pool.evict_blocks({ticket.hid})
-                if pool.blocks[ticket.hid].ref_cnt == 0:
-                    pool.unbind(ticket.hid)
-        pool.complete_jobs(meta.completed_jobs)
-        metrics = getattr(self, "store_metrics", None)
-        if metrics is not None:
-            metrics.worker_hot(meta.hot_metrics)
-        for step, ranks in meta.completed_steps.items():
-            pool.host_pages.complete_step(step, ranks)
-        arbiter = getattr(self, "value_arbiter", None)
-        if arbiter is not None:
-            all_ranks = pool.host_pages.all_ranks
-            for step, (ranks, values) in meta.value_counters.items():
-                arbiter.add_rank_counters(step, ranks, values, all_ranks)
+        host_step.retire(
+            pool,
+            output,
+            getattr(self, "store_metrics", None),
+            getattr(self, "value_arbiter", None),
+        )
 
     def shutdown(self, deadline: float | None = None) -> None:
         ssd = getattr(self, "host_kv_ssd", None)
@@ -4425,56 +4287,24 @@ class Scheduler(SchedulerInterface):
         )
 
     def _lane_hot_start_up_need(self) -> tuple[int, int]:
-        """The history IDs a max_model_len request allocates (its history and
-        ring blocks, as the capacity plan counts them) and the hot floor in
-        IDs once it has committed, for the lane's start-up check."""
         pool = self.host_history_pool
         ledger = self.kv_cache_manager.admission_ledger
         assert pool is not None and ledger is not None
-        plan = ledger.plan
-        geo = plan.geometry
-        max_len = geo.max_model_len
-        own = geo.history_blocks(max_len) + geo.ring_blocks_per_request
-        floor = pool.floor_blocks(
-            plan.hot_floor_groups(geo.hot_reserve_groups(max_len))
-        )
-        return own, floor
+        return host_policy.lane_startup_need(pool, ledger)
 
     def _lane_hot_spare(self, request: Request) -> int:
-        """DONATED history IDs above the floor that a lane job for
-        ``request`` may borrow and still leave the history pool room for the
-        request's blocks, the admitted prefills' and the floor after the
-        request's commit (``LongContextAdmissionLedger.blocking_domain``)."""
         pool = self.host_history_pool
         ledger = self.kv_cache_manager.admission_ledger
         assert pool is not None and ledger is not None
-        need = sum(
-            self._lane_hot_need(r)
-            for r in self._inflight_prefills | {request}
-            if not r.is_finished()
-        )
-        floor = max(
-            pool.floor_blocks(),
-            pool.floor_blocks(
-                ledger.plan.hot_floor_groups(ledger.hot_used_after(request))
-            ),
-        )
-        return min(
-            pool.num_donated() - pool.floor_blocks(),
-            pool.raw_free_blocks() - floor - need,
+        return host_policy.lane_spare(
+            pool, ledger, request, self._inflight_prefills, self._lane_hot_need
         )
 
     def _host_committed_reserve(self) -> int:
-        """R_host: fresh private pages the admitted in-flight prefills and
-        parked loads still need for their host-group blocks (ring IDs own no
-        page). Background SSD writes must leave them free."""
         pool = self.host_history_pool
         assert pool is not None
-        group_id = pool.host_group_id
-        return sum(
-            self._request_remaining_blocks_per_group(request)[group_id]
-            for request in self._inflight_prefills
-            if not request.is_finished()
+        return host_policy.committed_reserve(
+            pool, self._inflight_prefills, self._request_remaining_blocks_per_group
         )
 
     def _inflight_prefill_reserved_blocks(self) -> int:

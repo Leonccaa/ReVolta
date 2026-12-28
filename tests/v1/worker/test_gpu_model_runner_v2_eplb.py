@@ -60,6 +60,7 @@ def _make_runner(**overrides: Any) -> Any:
     runner.load_config = SimpleNamespace(load_format="hf")
     runner.parallel_config = SimpleNamespace(
         enable_eplb=True,
+        enable_hc_sp=False,
         enable_elastic_ep=False,
         eplb_config=SimpleNamespace(log_balancedness=True),
     )
@@ -78,6 +79,7 @@ def _make_runner(**overrides: Any) -> Any:
     runner.is_first_pp_rank = True
     runner.max_num_reqs = 8
     runner.max_num_tokens = 16
+    runner.main_step_tokens = runner.max_num_tokens
     runner.decode_query_len = 1
     runner.kv_connector = SimpleNamespace(
         set_disabled=lambda *_: None,
@@ -213,6 +215,7 @@ def test_v2_sample_tokens_runs_eplb_on_non_last_pp_rank(monkeypatch):
         hidden_states=None,
         aux_hidden_states=None,
         finished_req_ids=set(),
+        ec_connector_output=None,
         num_tokens_across_dp=None,
     )
     runner.req_states = SimpleNamespace()

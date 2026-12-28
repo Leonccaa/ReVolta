@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Main QSA K/V in physical host pages, addressed through ``page_of[hid]``.
+"""Main K/V and packed MLA rows in host pages, addressed by ``page_of[hid]``.
 
 The scheduler's HostPageTable owns allocation and retirement. A worker maps
 one shared region whose rows contain every rank's main KV and logical index
@@ -13,11 +13,11 @@ Its strides retain
 other ranks and index payload between rows. Layer views alias the registered
 backing, including when subpages cannot be flattened into a uniform stride.
 
-Reads go through a per-layer GPU hot pool of four-token groups, keyed by
+Reads go through a per-layer GPU hot pool of rank-local groups, keyed by
 ``(kernel block, group)``: select -> mark wanted groups -> evict (clock
 buckets, host KV pool) -> gather missing groups over UVA -> remap the selection to hot
-token IDs -> the unchanged QSA attention kernels with an identity page table.
-A step's query rows are processed in passes whose QSA union bound fits the
+token IDs -> the model's attention kernel.
+A step's query rows are processed in passes whose working set fits the
 hot pool, so no selection can exceed it.
 
 Writes encode with the cache's own writer into a staging row, then copy the
@@ -64,14 +64,13 @@ from . import kernels
 from .active import ActiveDirectory
 from .budget import (
     HISTORY_METADATA,
-    QSA_ROW_GROUPS,
     READ_ROWS,
     SHARED_PER_SLOT,
-    TAIL_GROUPS,
     history_fixed_memory_bytes,
 )
-from .pool import HostKVResourceError, UnsupportedHostKVConfig, _check_product
+from .layout import DEFAULT_QSA
 from .staged_write import WritePlan
+from .validation import HostKVResourceError, UnsupportedHostKVConfig, _check_product
 
 if TYPE_CHECKING:
     from .replica_debug import ReplicaWriteDebug
@@ -149,8 +148,8 @@ class HostHistoryShape:
     """Tokens written per layer per forward: the main path's largest step
     (``VllmConfig.main_step_max_tokens``), or the lane's largest chunk
     for its view."""
-    row_groups: int = QSA_ROW_GROUPS
-    tail_groups: int = TAIL_GROUPS
+    row_groups: int = DEFAULT_QSA.row_groups
+    tail_groups: int = DEFAULT_QSA.tail_groups
     dcp_world_size: int = 1
     dcp_rank: int = 0
     interleave: int = 1
@@ -179,9 +178,9 @@ class HostHistoryShape:
     0 keeps the static, separately allocated hot pool."""
     layout_cache_dtype: str = "auto"
     """The owning attention spec's format, independent of payload dtype."""
-    group_tokens: int = 4
+    group_tokens: int = DEFAULT_QSA.group_tokens
     """Rank-local tokens per hot slot."""
-    planes: int = 2
+    planes: int = DEFAULT_QSA.planes
     """Two K/V planes for QSA, one packed byte row for MLA."""
     hot_mode: str = "lend"
     """Prefill lane hot slots (shared region only): ``lend`` gives the lane
@@ -2655,7 +2654,9 @@ def run_union_windows(
         capacity = min(getattr(store, "available_slots", s.hot_slots), s.hot_slots)
         bound = s.row_groups * rows + s.tail_groups * requests
         if s.max_context_tokens is not None:
-            g_max = history_groups(s.max_context_tokens, s.dcp_world_size, s.interleave)
+            g_max = history_groups(
+                s.max_context_tokens, s.dcp_world_size, s.interleave, s.group_tokens
+            )
             bound = min(bound, requests * g_max)
         fast = bound <= capacity
     if req_class is None and s.prefill_insert_age == "old":

@@ -1,8 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Layer-0 hot shadow records and arbitration counters .
+"""Layer-0 hot shadow records and arbitration counters.
 
-One byte per history group, as billed in ``budget.shared_history_memory_bytes``:
+One byte per history group, included in the capacity plan.
 -1 is invalid, otherwise the window epoch modulo ``EPOCH_MOD`` of a forced
 eviction of a recently used slot. Only the current and the previous window
 are ever valid: advancing by one window clears the older epoch, advancing by

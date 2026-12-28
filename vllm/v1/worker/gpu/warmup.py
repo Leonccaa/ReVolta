@@ -31,7 +31,7 @@ from vllm.v1.worker.gpu.model_runner import GPUModelRunner
 from vllm.v1.worker.mamba_utils import get_mamba_groups
 
 if TYPE_CHECKING:
-    from vllm.models.qwen4_exp.nvidia.host_kv.history import HostHistoryStore
+    from vllm.v1.kv_offload.host.device.history import HostHistoryStore
     from vllm.v1.kv_offload.host.page_table import HostKVStep
 
 logger = init_logger(__name__)
@@ -195,10 +195,10 @@ def _host_kv_warmup_step(
     (rows, G_q, class) planner input at the length after this step, plus
     this step's shared hot region roles and page bindings.
 
-    Mirrors the scheduler's ``_host_kv_batch`` step metadata for the
+    Mirrors the scheduler's Host KV step metadata for the
     hand-built warmup batches; block IDs stand in for their own host pages.
     """
-    from vllm.models.qwen4_exp.nvidia.host_kv.planning import history_groups
+    from vllm.v1.kv_offload.host.device.planning import history_groups
     from vllm.v1.kv_offload.host.page_table import HostKVStep
 
     s = store.shape

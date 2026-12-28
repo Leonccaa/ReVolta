@@ -15,8 +15,6 @@ import torch
 from tests.utils import set_lazy_env
 from vllm.config.speculative import SpeculativeConfig
 from vllm.config.vllm import VllmConfig
-from vllm.models.qwen4_exp.nvidia.host_kv.history import HostHistoryShape
-from vllm.models.qwen4_exp.nvidia.host_kv.planning import history_groups
 from vllm.triton_utils import HAS_TRITON
 from vllm.utils.math_utils import cdiv, next_power_of_2
 from vllm.v1.kv_cache_interface import (
@@ -26,6 +24,8 @@ from vllm.v1.kv_cache_interface import (
     MLAAttentionSpec,
     UniformTypeKVCacheSpecs,
 )
+from vllm.v1.kv_offload.host.device.history import HostHistoryShape
+from vllm.v1.kv_offload.host.device.planning import history_groups
 from vllm.v1.worker.gpu.spec_decode.dflash.speculator import (
     PREPARE_DFLASH_INPUTS_TILE_CAP,
     DFlashSpeculator,
@@ -393,6 +393,39 @@ def _host_kv_shape(slots_per_block: int) -> HostHistoryShape:
     )
 
 
+@pytest.mark.parametrize("gather", ["passes", "union"])
+def test_host_kv_lane_chunk_matches_main_plan(gather: str) -> None:
+    from vllm.v1.kv_offload.host.device.history import UnionStepInfo
+    from vllm.v1.kv_offload.host.page_table import HostKVStep
+    from vllm.v1.lane.prefill import PrefillLaneRunner
+    from vllm.v1.worker.gpu.model_runner import GPUModelRunner
+
+    # Rank-local length 81, hence 21 groups. The lane has only 32 slots.
+    shape = replace(_host_kv_shape(8), prefill_gather=gather, read_rows=8)
+    store = SimpleNamespace(shape=shape, available_slots=32, set_step_plan=Mock())
+    runner = SimpleNamespace(host_history=store)
+    batch = SimpleNamespace(
+        req_ids=["r"],
+        num_tokens=17,
+        num_scheduled_tokens=np.array([17]),
+        num_computed_tokens_np=np.array([145]),
+    )
+    step = HostKVStep(1, [], [], hot_slots=32, requests={"r": (17, 21, 1)})
+    output = SimpleNamespace(host_kv=step)
+    GPUModelRunner._set_host_kv_plan(runner, output, batch)  # type: ignore[arg-type]
+    if gather == "union":
+        store.set_step_plan.assert_called_once_with(
+            32, None, UnionStepInfo(32, (17,), (21,), (False,))
+        )
+    else:
+        store.set_step_plan.assert_called_once_with(32, [(0, 8), (8, 16), (16, 17)])
+    expected = store.set_step_plan.call_args
+    store.set_step_plan.reset_mock()
+    PrefillLaneRunner._set_host_kv_plan(runner, output, batch)  # type: ignore[arg-type]
+    assert store.set_step_plan.call_args == expected
+    assert output.host_kv is step
+
+
 def _host_kv_runner(
     slots_per_block: int = 8, max_captured_tokens: int = 64
 ) -> tuple[Any, list[Any]]:
@@ -486,7 +519,9 @@ def test_host_kv_warmup_runs_host_steps(monkeypatch: pytest.MonkeyPatch) -> None
     assert len(req_ids) == 1
     rows, groups, kind = step.requests[req_ids[0]]
     assert (rows, kind) == (65, 1)
-    assert groups == history_groups(65, shape.dcp_world_size, shape.interleave)
+    assert groups == history_groups(
+        65, shape.dcp_world_size, shape.interleave, shape.group_tokens
+    )
     claim = list(prefill.scheduled_new_reqs[0].block_ids[0])
     assert step.claim == claim
     assert step.bindings == [(hid, hid) for hid in claim]
@@ -497,7 +532,9 @@ def test_host_kv_warmup_runs_host_steps(monkeypatch: pytest.MonkeyPatch) -> None
     for req_id in decode.num_scheduled_tokens:
         rows, groups, kind = decode_step.requests[req_id]
         assert (rows, kind) == (5, 0)
-        assert groups == history_groups(70, shape.dcp_world_size, shape.interleave)
+        assert groups == history_groups(
+            70, shape.dcp_world_size, shape.interleave, shape.group_tokens
+        )
 
     cleanup = executions[8]
     assert sorted(cleanup.host_kv.donate) == sorted(claim)
@@ -542,9 +579,9 @@ def test_mtp_int8_host_kv_warmup_adds_divisible_prefill(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     from vllm.config.compilation import CUDAGraphMode
-    from vllm.models.qwen4_exp.nvidia.host_kv import history_kernels
-    from vllm.models.qwen4_exp.nvidia.host_kv.history import HostHistoryStore
-    from vllm.models.qwen4_exp.nvidia.host_kv.staged_write import prefill_slots
+    from vllm.v1.kv_offload.host.device import history_kernels
+    from vllm.v1.kv_offload.host.device.history import HostHistoryStore
+    from vllm.v1.kv_offload.host.device.staged_write import prefill_slots
     from vllm.v1.worker.gpu.model_runner import GPUModelRunner
 
     # The store runs real Triton kernels: on CPU only under the interpreter,

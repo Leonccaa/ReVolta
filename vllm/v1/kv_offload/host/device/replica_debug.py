@@ -10,8 +10,8 @@ from typing import TYPE_CHECKING
 
 import torch
 
-from vllm.models.qwen4_exp.common.qsa_cache import is_mtp_draft_prefix
 from vllm.triton_utils import tl, triton
+from vllm.v1.kv_cache_interface import is_mtp_draft_prefix
 
 if TYPE_CHECKING:
     from .history import HostHistoryShape

@@ -25,10 +25,6 @@ from vllm.distributed.kv_transfer.kv_connector.v1.offloading.common import (
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading.worker import (
     OffloadingConnectorWorker,
 )
-from vllm.models.qwen4_exp.nvidia.host_kv.history import (
-    HostHistoryShape,
-    HostHistoryStore,
-)
 from vllm.v1.core.kv_cache_utils import get_kv_cache_configs
 from vllm.v1.kv_cache_interface import MambaSpec
 from vllm.v1.kv_offload.base import (
@@ -39,6 +35,10 @@ from vllm.v1.kv_offload.base import (
 from vllm.v1.kv_offload.cpu import gpu_worker
 from vllm.v1.kv_offload.cpu.common import CPULoadStoreSpec
 from vllm.v1.kv_offload.cpu.spec import CPUOffloadingSpec
+from vllm.v1.kv_offload.host.device.history import (
+    HostHistoryShape,
+    HostHistoryStore,
+)
 from vllm.v1.kv_offload.tiering.spec import TieringOffloadingSpec
 
 pytestmark = pytest.mark.cpu_test

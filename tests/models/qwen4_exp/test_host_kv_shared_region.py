@@ -15,7 +15,7 @@ import os
 import pytest
 import torch
 
-from vllm.models.qwen4_exp.nvidia.host_kv.history import (
+from vllm.v1.kv_offload.host.device.history import (
     HostHistoryStore,
     hot_alias_view,
 )
@@ -329,7 +329,7 @@ def test_widths_constant_is_the_selection_width():
 
 def _production_layer_store():
     """FP8 per-layer production page geometry, k=26, DCP2, eight requests."""
-    from vllm.models.qwen4_exp.nvidia.host_kv.history import HostHistoryShape
+    from vllm.v1.kv_offload.host.device.history import HostHistoryShape
 
     shape = HostHistoryShape(
         num_blocks=25,
@@ -385,8 +385,8 @@ def test_insufficient_victims_keep_reserved_index_pages():
 
 
 def test_insufficient_victims_clear_count_even_without_device_asserts():
-    from vllm.models.qwen4_exp.nvidia.host_kv import kernels
     from vllm.triton_utils import triton
+    from vllm.v1.kv_offload.host.device import kernels
 
     store, _ = _production_layer_store()
     layer = store.layer("l0")
@@ -481,6 +481,7 @@ def test_dummy_wrapper_restores_connector_after_rejection():
 
     runner = SimpleNamespace(
         max_num_reqs=8,
+        is_encoder_only=False,
         is_first_pp_rank=True,
         execute_model=reject_dummy,
         kv_connector=SimpleNamespace(set_disabled=disabled.append),

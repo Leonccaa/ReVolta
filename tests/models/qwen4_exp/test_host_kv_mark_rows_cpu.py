@@ -16,8 +16,8 @@ import os
 import pytest
 import torch
 
-from vllm.models.qwen4_exp.nvidia.host_kv import history_kernels as hk
 from vllm.triton_utils import triton
+from vllm.v1.kv_offload.host.device import history_kernels as hk
 
 pytestmark = pytest.mark.skip_global_cleanup
 

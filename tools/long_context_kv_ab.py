@@ -92,9 +92,6 @@ ARM_PLACEMENT: dict[str, str | None] = {
     "on-host": "host",
 }
 ARMS = tuple(ARM_PLACEMENT)
-# Host store geometry (``host_kv.history``): newest-token groups every request
-# keeps resident in the hot pool.
-HOT_TAIL_GROUPS = 9
 
 
 # --------------------------------------------------------------------------
@@ -376,13 +373,26 @@ def _local_block_tokens(geometry: dict[str, Any]) -> int:
     return int(geometry["block_tokens"]) // int(geometry.get("dcp_world_size") or 1)
 
 
+def _host_layout(geometry: dict[str, Any]):
+    from vllm.v1.kv_offload.host.device.layout import HotSlotLayout
+
+    if "hot_layout" in geometry:
+        return HotSlotLayout(**geometry["hot_layout"])
+    # Flat receipts before the layout contract had an explicit width only for MLA.
+    return HotSlotLayout(
+        "mla" if geometry.get("hot_selection_width") is not None else "qsa",
+        int(geometry["hot_group_tokens"]),
+        int(geometry["hot_row_groups"]),
+    )
+
+
 def _capacity_geometry(geometry: dict[str, Any]):
     # Engine-only sizing is imported lazily so compare/summary remain usable
     # without importing vLLM or loading a model. Older receipts name layers
     # main_kv_layers, before the full device-memory accounting was added.
     from vllm.v1.core.long_context_kv import LongContextGeometry
 
-    fields = dict(geometry)
+    fields = dict(geometry, hot_layout=_host_layout(geometry))
     legacy_layers = fields.pop("main_kv_layers", None)
     fields.setdefault("hot_layers", legacy_layers or 1)
     fields.setdefault("hot_read_rows", None)  # Older receipts used slot-sized scratch.
@@ -410,18 +420,18 @@ def hot_bytes_for_groups(
 
 def rows_per_pass(geometry: dict[str, Any], hot_groups: int, max_num_seqs: int) -> int:
     """Query rows of one host gather pass (``HostHistoryShape.rows_per_pass``)."""
-    bound = (hot_groups - max_num_seqs * HOT_TAIL_GROUPS) // int(
-        geometry["hot_row_groups"]
-    )
+    from vllm.v1.kv_offload.host.device.planning import history_groups
+
+    hot = _host_layout(geometry)
+    bound = (hot_groups - max_num_seqs * hot.tail_groups) // hot.row_groups
     cap = geometry.get("hot_read_rows")
     if cap is not None:
         length = int(geometry["max_model_len"])
         dcp = int(geometry.get("dcp_world_size", 1))
         il = int(geometry.get("dcp_interleave", 1))
-        local = length // (dcp * il) * il + min(length % (dcp * il), il)
-        groups = (local + 3) // 4
-        if groups <= int(geometry["hot_row_groups"]) + HOT_TAIL_GROUPS:
-            tail = min(groups, HOT_TAIL_GROUPS)
+        groups = history_groups(length, dcp, il, hot.group_tokens)
+        if groups <= hot.row_groups + hot.tail_groups:
+            tail = min(groups, hot.tail_groups)
             if hot_groups >= groups * max_num_seqs:
                 return int(cap)
             bound = (hot_groups - max_num_seqs * tail) // max(groups - tail, 1)
@@ -449,7 +459,8 @@ def hot_pool_gib_for_rows(
     cap = geometry.get("hot_read_rows")
     if cap is not None and rows > cap:
         raise ValueError(f"Requested {rows} rows exceed host-history R_cap={cap}")
-    need = rows * int(geometry["hot_row_groups"]) + max_num_seqs * HOT_TAIL_GROUPS
+    layout = _host_layout(geometry)
+    need = rows * layout.row_groups + max_num_seqs * layout.tail_groups
     gib = (
         math.ceil(hot_bytes_for_groups(geometry, need, max_num_seqs) * 1024 / GIB)
         / 1024
@@ -466,14 +477,16 @@ def tight_settings(
     max_model_len: int,
     placement: str,
     hot_pool_gib: float | Literal["auto"] = 1.0,
+    *,
+    prefill_gather: str | None = None,
 ) -> dict[str, int]:
     """Pool sizes that make the tight config reuse blocks and preempt.
 
     The long-context arms keep one max_model_len request's worth of state
     blocks plus half again, and history IDs for one such request plus three
     blocks; ``num_gpu_blocks_override`` fixes the budget the plan splits.
-    With manual sizing both placements get the same state and history ID
-    counts. The GPU arm's count follows from the rounded-up budget. The host
+    Manual sizing targets the same state and active history capacity for
+    both placements. Shared hot slots require extra history IDs. The host
     arm's host pool backs exactly that many IDs (plus the null page). Its
     budget also carries the hot pool and the per-block store metadata. The reference arm
     gets a unified pool of about the same per-request slack. Every value
@@ -501,14 +514,23 @@ def tight_settings(
     state_blocks = s_req + max(1, s_req // 2)
     target = history + ring + 3
     state_bytes = (state_blocks + 1) * int(geometry["state_bytes_per_block"])
+    gather = prefill_gather or LongContextKVConfig().prefill_gather
     gpu_block = index + int(geometry["main_kv_bytes_per_block"])
     if hot_pool_gib == "auto":
+        from vllm.v1.core.long_context_kv import union_gather_bytes
+
+        staging = 0
+        if placement == "host" and gather == "union":
+            staging = union_gather_bytes(
+                _capacity_geometry(geometry), 4, grouped_plan=False
+            )
         # Leave room for four full verify working sets. State remains tight
         # enough to exercise preemption; host history is demand-sized by auto.
         target = 4 * (history + ring)
+        layout = _host_layout(geometry)
         groups = 4 * (
-            int(geometry["decode_rows_per_request"]) * int(geometry["hot_row_groups"])
-            + 9
+            int(geometry["decode_rows_per_request"]) * layout.row_groups
+            + layout.tail_groups
         )
         hot = hot_bytes_for_groups(geometry, groups, 4)
         block = (
@@ -516,7 +538,7 @@ def tight_settings(
             if placement == "gpu"
             else index + host_metadata_bytes_per_block(geometry)
         )
-        override = -(-(state_bytes + hot + (target + 1) * block) // unified)
+        override = -(-(state_bytes + staging + hot + (target + 1) * block) // unified)
         return {
             "state_blocks": state_blocks,
             "num_gpu_blocks_override": override,
@@ -532,13 +554,32 @@ def tight_settings(
     history_blocks = (gpu_override * unified - state_bytes) // gpu_block - 1
     override = gpu_override
     if placement == "host":
-        hot = hot_bytes_for_groups(
-            geometry, hot_groups_for_bytes(geometry, int(hot_pool_gib * GIB), 4), 4
+        from vllm.v1.core.long_context_kv import plan_long_context_capacity
+
+        # Use the engine's actual layout and charges. In a shared pool the
+        # hot floor occupies donated index pages in addition to active IDs.
+        settings = LongContextKVConfig(
+            enabled=True,
+            main_kv_placement="host",
+            host_pool_tokens=(history_blocks + 1) * block_tokens,
+            hot_pool_gib=hot_pool_gib,
+            state_blocks=state_blocks,
+            prefill_gather=gather,
+            staged_writethrough=geometry["hot_staged_writethrough"],
         )
-        host_block = index + host_metadata_bytes_per_block(geometry)
-        override = -(
-            -(state_bytes + hot + (history_blocks + 1) * host_block) // unified
+        geo = _capacity_geometry(geometry)
+        plan = plan_long_context_capacity(settings, geo, gpu_override * unified, 4)
+        ids = history_blocks + 1
+        if plan.hot_slots_per_block:
+            floor = plan.hot_floor_groups(geo.hot_reserve_groups(max_model_len))
+            ids += math.ceil(floor / plan.hot_slots_per_block)
+        budget = (
+            plan.gpu_state_bytes
+            + plan.staging_bytes
+            + plan.gpu_hot_pool_bytes
+            + ids * plan.history_bytes_per_block
         )
+        override = -(-budget // unified)
     return {
         "state_blocks": state_blocks,
         "num_gpu_blocks_override": override,
@@ -1049,24 +1090,29 @@ def _host_store_checks(
             },
         )
     )
-    expected_rows = rows_per_pass(
-        geometry, int(plan["hot_pool_groups"]), int(plan["max_num_seqs"])
-    )
+    # The shape includes the null page; admission and live steps exclude it.
+    k = int(store.get("slots_per_block", 0)) if aliased else 0
+    physical_slots = int(plan["hot_pool_groups"]) + k
+    expected_rows = rows_per_pass(geometry, physical_slots, int(plan["max_num_seqs"]))
     hot_plan = plan.get("gpu_hot_pool_bytes", plan["hot_pool_bytes"])
-    # Shared region: the null ID page aliases k reserved slots the plan's
-    # U = (A - 1) k leaves out.
-    null_slots = int(store.get("slots_per_block", 0)) if aliased else 0
+    expected_bytes = hot_plan
+    if aliased:
+        from vllm.v1.kv_offload.host.device.budget import victim_count_bytes
+
+        expected_bytes -= victim_count_bytes() - victim_count_bytes(physical_slots)
     checks.append(
         check(
             "hot pool matches the plan",
-            store["hot_slots"] == plan["hot_pool_groups"] + null_slots
-            and store["hot_bytes"] + store.get("scratch_gpu_bytes", 0) == hot_plan
+            k == plan.get("hot_slots_per_block", k)
+            and store["hot_slots"] == physical_slots
+            and store["hot_bytes"] + store.get("scratch_gpu_bytes", 0) == expected_bytes
             and store["rows_per_pass"] == expected_rows,
             {
                 "hot_slots": store["hot_slots"],
                 "plan_groups": plan["hot_pool_groups"],
                 "hot_bytes": store["hot_bytes"],
                 "plan_bytes": hot_plan,
+                "expected_bytes": expected_bytes,
                 "rows_per_pass": store["rows_per_pass"],
                 "expected_rows_per_pass": expected_rows,
             },
@@ -1325,6 +1371,14 @@ def _plan_dict(plan: Any) -> dict[str, Any] | None:
         if hasattr(plan, name):
             data[name] = getattr(plan, name)
     geometry = plan.geometry
+    # Preserve the flat receipt format for existing A/B consumers.
+    hot = geometry.hot_layout
+    data["geometry"].pop("hot_layout")
+    data["geometry"].update(
+        hot_group_tokens=hot.group_tokens,
+        hot_row_groups=hot.row_groups,
+        hot_selection_width=hot.selection_width if hot.kind == "mla" else None,
+    )
     for name in ("host_metadata_bytes_per_block", "host_bytes_per_block"):
         if hasattr(geometry, name):
             data["geometry"][name] = getattr(geometry, name)
@@ -1366,7 +1420,7 @@ def _host_store_dict(
     }
     per_slot: dict[str, int] = {}
     if aliased:
-        from vllm.models.qwen4_exp.nvidia.host_kv.budget import SHARED_PER_SLOT
+        from vllm.v1.kv_offload.host.device.budget import SHARED_PER_SLOT
 
         # Billed per history ID in the history segment, not as hot scratch.
         per_slot = {n: other.pop(n) for n in sorted(SHARED_PER_SLOT) if n in other}
@@ -1903,8 +1957,8 @@ class QSARouteProbe:
     def install(self) -> None:
         # Both callers import these names inside the function at call time,
         # so replacing the module attributes reaches them.
-        from vllm.models.qwen4_exp.nvidia.host_kv import history
         from vllm.models.qwen4_exp.nvidia.ops import qsa as qsa_ops
+        from vllm.v1.kv_offload.host.device import history
 
         qsa_ops.qsa_sparse_paged_attention = self.attention(
             qsa_ops.qsa_sparse_paged_attention
@@ -1924,11 +1978,45 @@ def resolve_placement(arm: str) -> str:
     return placement
 
 
-def _load_geometry(path: str | None) -> dict[str, Any] | None:
+def _load_geometry(path: str | None, *, tight_host: bool) -> dict[str, Any] | None:
     if not path:
         return None
     with open(path) as f:
-        return json.load(f)["structure"]["plan"]["geometry"]
+        structure = json.load(f)["structure"]
+    plan = structure["plan"]
+    geometry = plan["geometry"]
+    if not tight_host or not plan.get("main_kv_on_gpu"):
+        return geometry
+
+    # GPU receipts store unpadded QSA index pages. Account for the same
+    # physical alignment as the host binder without padding draft-only pages.
+    from vllm.v1.attention.kv_cache_view import padded_page_stride
+    from vllm.v1.core.long_context_kv import LongContextGeometry
+    from vllm.v1.kv_cache_interface import is_mtp_draft_prefix
+
+    geo = _capacity_geometry(geometry)
+    pages = [
+        t["size"] // t["num_blocks"]
+        for t in structure.get("kv_cache_tensors", ())
+        if any(
+            name.endswith((".compressed_key_cache", ".compressed"))
+            and not is_mtp_draft_prefix(name)
+            for name in t.get("layers", ())
+        )
+    ]
+    if len(pages) != geo.hot_layers:
+        raise ValueError(
+            "Incomplete QSA index layout. Use --geometry-from on-host.json"
+        )
+    slot = geo.hot_slot_bytes // geo.hot_layers
+    strides = [padded_page_stride(page, slot, element_bytes=2) for page in pages]
+    return dict(
+        geometry,
+        hot_read_rows=LongContextGeometry.hot_read_rows,
+        index_page_strides=strides,
+        index_bytes_per_block=geo.index_bytes_per_block + sum(strides) - sum(pages),
+        logical_index_bytes_per_block=geo.index_bytes_per_block,
+    )
 
 
 def _rows_from(path: str) -> int:
@@ -1982,7 +2070,13 @@ def resolve_long_context(
     host_tokens: int | None = config.host_pool_tokens
     if args.config == "tight" and geometry is not None:
         derived.update(
-            tight_settings(geometry, config.max_model_len, placement, hot_gib)
+            tight_settings(
+                geometry,
+                config.max_model_len,
+                placement,
+                hot_gib,
+                prefill_gather=args.prefill_gather,
+            )
         )
         host_tokens = derived["host_pool_tokens"]
         if args.state_blocks is None:
@@ -1995,7 +2089,7 @@ def resolve_long_context(
         settings["host_pool_tokens"] = args.host_pool_tokens or host_tokens
     if args.state_blocks is not None:
         settings["state_blocks"] = args.state_blocks
-    if getattr(args, "prefill_gather", None) is not None:
+    if args.prefill_gather is not None:
         settings["prefill_gather"] = args.prefill_gather
     return settings, derived
 
@@ -2015,7 +2109,9 @@ def resolve_engine_args(
         raise ValueError("pass one of --host-pool-gib and --host-pool-tokens")
     if args.hot_pool_gib is not None and args.hot_pool_rows is not None:
         raise ValueError("pass one of --hot-pool-gib and --hot-pool-rows")
-    geometry = _load_geometry(args.geometry_from)
+    geometry = _load_geometry(
+        args.geometry_from, tight_host=args.config == "tight" and placement == "host"
+    )
     derived: dict[str, Any] = {"placement": placement}
     kernel_config: dict[str, Any] = json.loads(args.kernel_config_extra)
     if placement == "off":

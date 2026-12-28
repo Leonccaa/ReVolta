@@ -127,7 +127,7 @@ def test_worker_checks_resolved_graph_collection_before_allocation(
     from types import SimpleNamespace
 
     from vllm.config.compilation import CUDAGraphMode
-    from vllm.models.qwen4_exp.nvidia.host_kv.engine import build_host_history_store
+    from vllm.v1.kv_offload.host.device.engine import build_host_history_store
 
     settings = LongContextKVConfig(
         enabled=True, host_pool_tokens=8 * 1664, hot_pool_gib=0.2
@@ -138,9 +138,7 @@ def test_worker_checks_resolved_graph_collection_before_allocation(
     config.model_config.original_max_model_len = 4 * 1664
     (cfg,) = get_kv_cache_configs(config, [production_specs()], [GPU_BUDGET])
     layers = {
-        name: SimpleNamespace(
-            qsa_dcp_sharded=False, indexer=SimpleNamespace(output_width=2051)
-        )
+        name: SimpleNamespace(indexer=SimpleNamespace(output_width=2051))
         for name in cfg.host_kv_layers
     }
     config.compilation_config = SimpleNamespace(
@@ -151,7 +149,7 @@ def test_worker_checks_resolved_graph_collection_before_allocation(
         pytest.fail("Unsafe graph configuration reached the allocator")
 
     monkeypatch.setattr(
-        "vllm.models.qwen4_exp.nvidia.host_kv.engine.HostHistoryStore", no_allocation
+        "vllm.v1.kv_offload.host.device.engine.HostHistoryStore", no_allocation
     )
     with pytest.raises(ValueError, match="R_cap|mixed_mode"):
         build_host_history_store(

@@ -109,8 +109,12 @@ def test_hot_pool_arithmetic_matches_the_probe():
 
 def _geometry_object(geometry):
     from vllm.v1.core.long_context_kv import LongContextGeometry
+    from vllm.v1.kv_offload.host.device.layout import HotSlotLayout
 
     fields = dict(geometry)
+    fields["hot_layout"] = HotSlotLayout(
+        "qsa", fields.pop("hot_group_tokens"), fields.pop("hot_row_groups")
+    )
     fields.setdefault("hot_read_rows", None)
     fields["group_domains"] = tuple(tuple(d) for d in fields["group_domains"])
     return LongContextGeometry(**fields)
@@ -157,7 +161,8 @@ def test_sizing_reads_serialized_plan_geometry_with_derived_fields(legacy):
 
 
 @pytest.mark.parametrize("hot_gib", [1.0, 0.25])
-def test_tight_settings_give_both_placements_the_same_pools(hot_gib):
+@pytest.mark.parametrize("gather", ["passes", "union"])
+def test_tight_settings_give_both_placements_the_same_pools(hot_gib, gather):
     from vllm.config.kernel import LongContextKVConfig
     from vllm.v1.core.long_context_kv import plan_long_context_capacity
 
@@ -165,7 +170,9 @@ def test_tight_settings_give_both_placements_the_same_pools(hot_gib):
     history = math.ceil(8192 / 1568)
     plans = {}
     for placement in ("gpu", "host"):
-        derived = ab.tight_settings(GEOMETRY, 8192, placement, hot_gib)
+        derived = ab.tight_settings(
+            GEOMETRY, 8192, placement, hot_gib, prefill_gather=gather
+        )
         assert derived["state_blocks"] == 12
         assert derived["target_history_blocks"] == history + 4
         assert derived["history_blocks"] >= derived["target_history_blocks"]
@@ -173,6 +180,7 @@ def test_tight_settings_give_both_placements_the_same_pools(hot_gib):
             enabled=True,
             host_pool_tokens=derived["host_pool_tokens"],
             hot_pool_gib=hot_gib,
+            prefill_gather=gather,
             state_blocks=derived["state_blocks"],
             main_kv_placement=placement,
         )
@@ -652,32 +660,10 @@ def test_host_pass_counter():
     assert stats["host_max_passes"] == 5 and stats["host_rows_per_pass"] == 255
 
 
-def test_route_hooks_reach_both_qsa_paths(monkeypatch):
-    """The callers import the hooked names inside the function, at call
-    time; a refactor to a module-level import would bypass the hooks."""
-    import inspect
-
-    from vllm.models.qwen4_exp.nvidia import qsa
-    from vllm.models.qwen4_exp.nvidia.host_kv import history
+def test_route_probe_splits_qsa_rows_and_counts_host_passes(monkeypatch):
     from vllm.models.qwen4_exp.nvidia.ops import qsa as qsa_ops
+    from vllm.v1.kv_offload.host.device import history
 
-    impl = qsa.Qwen4ExpQSAFlashAttentionImpl
-    assert "from .ops.qsa import qsa_sparse_paged_attention" in inspect.getsource(
-        impl.forward_qsa
-    )
-    host_source = inspect.getsource(impl.forward_qsa_host)
-    assert "from .host_kv.history import for_each_pass" in host_source
-    assert "from .ops.qsa import qsa_sparse_paged_attention" in host_source
-    # The remap passes pass neither positions nor sequence lengths; the
-    # union path (selection-union gather) makes the GPU arm's call, positions and
-    # lengths
-    # included, behind its own hook.
-    attend = host_source[host_source.index("def attend(") :]
-    attend = attend[: attend.index("if union:")]
-    assert "query_positions" not in attend and "sequence_lengths" not in attend
-    assert "from .host_kv.history import for_each_pass, run_union_windows" in (
-        host_source
-    )
     calls: list[dict[str, Any]] = []
     monkeypatch.setattr(qsa_ops, "qsa_sparse_paged_attention", _fake_attention(calls))
     monkeypatch.setattr(history, "for_each_pass", lambda *a, **k: None)
@@ -720,6 +706,58 @@ def test_engine_args_by_arm(tmp_path):
     from vllm.config.kernel import LongContextKVConfig
 
     assert derived["placement"] == LongContextKVConfig().main_kv_placement
+
+
+@pytest.mark.parametrize(
+    "gather,hot_gib", [("union", 1), ("passes", 1), ("union", 0.25)]
+)
+@pytest.mark.parametrize("gpu_source", [False, True])
+def test_tight_shared_pool_covers_active_ids_and_floor(
+    tmp_path, gather, hot_gib, gpu_source
+):
+    from vllm.config.kernel import LongContextKVConfig
+    from vllm.v1.core.long_context_kv import plan_long_context_capacity
+
+    # The stand-in's padded index page also backs 13 shared hot slots.
+    geometry = dict(
+        GEOMETRY,
+        index_bytes_per_block=106496,
+        index_page_strides=[106496],
+        hot_read_rows=256,
+    )
+    receipt = tmp_path / "shared.json"
+    source = dict(GEOMETRY, hot_read_rows=None, index_page_strides=[])
+    structure = {
+        "plan": {
+            "main_kv_on_gpu": gpu_source,
+            "geometry": source if gpu_source else geometry,
+        },
+        "kv_cache_tensors": [
+            {
+                "size": 100352 * 10,
+                "num_blocks": 10,
+                "layers": ["model.layers.3.self_attn.indexer.compressed_key_cache"],
+            }
+        ],
+    }
+    receipt.write_text(json.dumps({"structure": structure}))
+    args = _args(
+        "--arm", "on-host", "--config", "tight", "--geometry-from", str(receipt),
+        "--prefill-gather", gather, "--hot-pool-gib", str(hot_gib),
+    )  # fmt: skip
+    kw, derived = ab.resolve_engine_args(args, ab.CONFIGS["tight"])
+    settings = LongContextKVConfig(**kw["kernel_config"]["long_context_kv"])
+    budget = kw["num_gpu_blocks_override"] * geometry["unified_bytes_per_block"]
+    plan = plan_long_context_capacity(settings, _geometry_object(geometry), budget, 4)
+    assert plan.hot_slots_per_block == 13
+    assert not plan.startup_problems()
+    active_ids = plan.gpu_history_blocks - math.ceil(plan.hot_pool_min_groups / 13)
+    assert active_ids >= derived["history_blocks"]
+    if gpu_source:
+        expected = ab.tight_settings(
+            geometry, 8192, "host", hot_gib, prefill_gather=gather
+        )
+        assert kw["num_gpu_blocks_override"] == expected["num_gpu_blocks_override"]
 
 
 def test_engine_args_size_pools_from_a_geometry(tmp_path):
@@ -933,3 +971,51 @@ def test_route_probe_counts_actual_planner_callbacks():
     assert probe.stats["host_max_passes"] == 1
     assert probe.stats["host_rows_per_pass"] == 32
     assert probe.stats["host_multi_pass_steps"] == 0
+
+
+@pytest.mark.parametrize("world", [1, 2, 4])
+def test_mla_receipt_uses_rank_local_tail(world):
+    group = 4 // world
+    geometry = dict(
+        GEOMETRY,
+        hot_group_tokens=group,
+        hot_row_groups=512,
+        hot_selection_width=512 * group,
+        dcp_world_size=world,
+        hot_read_rows=256,
+        max_model_len=131072,
+    )
+    slots = 512 + (32 // group + 1) * 4
+    assert ab.rows_per_pass(geometry, slots, 4) == 1
+    assert ab.rows_per_pass(geometry, slots - 1, 4) == 0
+    assert ab._capacity_geometry(geometry).selection_width == 512 * group
+
+
+def test_shared_pool_checks_use_physical_slots_and_exact_scratch():
+    structure = _structure("host")
+    plan, store = structure["plan"], structure["host_store"]
+    # Ten usable blocks and the null block at four slots each. Including
+    # the null slots raises the diagnostic row count from seven to eight.
+    plan["hot_slots_per_block"] = 4
+    # The worker allocates just one of the 256 reserved counter tiles.
+    scratch = plan["gpu_hot_pool_bytes"] - (256 - 1) * 3 * 4
+    store.update(
+        hot_aliases_index=True,
+        slots_per_block=4,
+        hot_slots=44,
+        hot_bytes=0,
+        scratch_gpu_bytes=scratch,
+        rows_per_pass=8,
+    )
+    assert not _failed(ab.segment_tensor_checks(structure, "on-host"))
+    for field, invalid in (
+        ("rows_per_pass", 7),
+        ("scratch_gpu_bytes", scratch - 1),
+        ("scratch_gpu_bytes", scratch + 1),
+        ("hot_slots", 40),
+    ):
+        bad = copy.deepcopy(structure)
+        bad["host_store"][field] = invalid
+        assert "hot pool matches the plan" in _failed(
+            ab.segment_tensor_checks(bad, "on-host")
+        )

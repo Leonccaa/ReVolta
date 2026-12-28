@@ -8,7 +8,7 @@ from types import SimpleNamespace
 import pytest
 import torch
 
-from vllm.models.qwen4_exp.nvidia.host_kv.shadow import HotCacheMetrics
+from vllm.v1.kv_offload.host.device.shadow import HotCacheMetrics
 from vllm.v1.metrics.store import StoreMetrics
 
 from .test_host_kv_history import Engine, _interpreter_boolean_comparison, _shape

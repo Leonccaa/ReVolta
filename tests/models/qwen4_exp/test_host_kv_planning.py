@@ -11,15 +11,15 @@ import torch
 from tests.v1.core.long_context_kv_utils import SPAN, mtp_config, mtp_specs
 from tests.v1.core.test_long_context_kv_capacity import geometry
 from vllm.config.kernel import LongContextKVConfig
-from vllm.models.qwen4_exp.nvidia.host_kv.planning import (
-    history_groups,
-    max_local_tokens,
-    pass_working_set,
-    plan_passes,
-    validate_graph_capacity,
-)
 from vllm.v1.core.kv_cache_utils import get_kv_cache_groups, get_long_context_geometry
 from vllm.v1.kv_cache_interface import FullAttentionSpec, KVQuantMode
+from vllm.v1.kv_offload.host.device.planning import (
+    history_groups,
+    max_local_tokens,
+    plan_passes,
+    union_bound,
+    validate_graph_capacity,
+)
 
 pytestmark = pytest.mark.cpu_test
 
@@ -60,12 +60,12 @@ def _check(rows, groups, avail, cap):
     for start, end in plan:
         assert start == cursor and 1 <= end - start <= cap
         counts = [request_rows[start:end].count(req) for req in range(len(rows))]
-        assert pass_working_set(counts, groups) <= avail
+        assert union_bound(counts, groups) <= avail
         # Greediness: the next row must fail either R_cap or the byte-free
         # group bound, including tails of requests absent from this pass.
         if end < len(request_rows) and end - start < cap:
             counts[request_rows[end]] += 1
-            assert pass_working_set(counts, groups) > avail
+            assert union_bound(counts, groups) > avail
         cursor = end
     assert cursor == sum(rows)
     assert len(plan) <= sum(rows)
@@ -84,7 +84,7 @@ def test_short_history_still_obeys_row_cap():
 
 @pytest.mark.parametrize("dcp,interleave", product((1, 2), (1, 4, 16)))
 def test_128_token_requests_make_progress(dcp, interleave):
-    groups = [history_groups(128, dcp, interleave)] * 8
+    groups = [history_groups(128, dcp, interleave, 4)] * 8
     plan = _check([128] * 8, groups, sum(groups), 256)
     assert plan and all(end > start for start, end in plan)
 
@@ -102,7 +102,7 @@ def test_exhaustive_progress_and_maximality():
             avail = max(
                 [sum(min(g, 9) for g in groups)]
                 + [
-                    pass_working_set([int(i == q) for i in range(2)], groups)
+                    union_bound([int(i == q) for i in range(2)], groups)
                     for q in range(2)
                     if rows[q]
                 ]
@@ -135,11 +135,11 @@ def test_interleave_matches_maximum_over_ranks_and_ledger():
         ]
         assert max_local_tokens(length, dcp, il) == max(lengths) == lengths[0]
         groups = (max(lengths) + 3) // 4
-        assert history_groups(length, dcp, il) == groups
+        assert history_groups(length, dcp, il, 4) == groups
         g = replace(geo, dcp_world_size=dcp, dcp_interleave=il)
         assert g.hot_reserve_groups(length) == min(groups, 8 * 513 + 9)
     # ceil(17 / 2) would give 9 tokens / 3 groups, but rank 0 holds 16 / 4.
-    assert history_groups(17, 2, 16) == 4
+    assert history_groups(17, 2, 16, 4) == 4
 
 
 @pytest.mark.parametrize(
@@ -165,7 +165,7 @@ def test_for_each_pass_consumes_planner_intervals_and_fixed_decode():
 
     import torch
 
-    from vllm.models.qwen4_exp.nvidia.host_kv.history import (
+    from vllm.v1.kv_offload.host.device.history import (
         HostHistoryShape,
         for_each_pass,
     )
@@ -221,7 +221,7 @@ def test_for_each_pass_consumes_planner_intervals_and_fixed_decode():
 def test_short_static_pool_has_a_proven_positive_pass_bound():
     import torch
 
-    from vllm.models.qwen4_exp.nvidia.host_kv.history import HostHistoryShape
+    from vllm.v1.kv_offload.host.device.history import HostHistoryShape
 
     shape = HostHistoryShape(
         num_blocks=2,

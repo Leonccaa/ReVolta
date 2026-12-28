@@ -833,6 +833,15 @@ async def fanout_encoder_primer(
                         for feature in item_meta[idx]
                     ]
 
+    # A duplicate may have been evicted by one producer. Use the grid
+    # from the surviving copy without replacing per-occurrence transfer IDs.
+    for features in item_meta.values():
+        for feature in features:
+            if not feature["metadata"]:
+                live = ec_params[feature["mm_hash"]]
+                if "peer_host" in live and live.get("modality") == feature["modality"]:
+                    feature["metadata"] = live.get("metadata") or {}
+
     if transfer_items:
         ec_params["ec_items"] = [
             feature for idx in sorted(transfer_items) for feature in transfer_items[idx]

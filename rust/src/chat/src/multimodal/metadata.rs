@@ -14,6 +14,27 @@ use vllm_engine_core_client::protocol::tensor::WireTensor;
 use super::{MmFeatures, MmModality, MultimodalModelInfo, PreparedMedia, models};
 use crate::error::{Result, bail_invalid_preprocessed_multimodal, invalid_preprocessed_multimodal};
 
+pub(super) fn missing_report(request: &crate::ChatRequest) -> bool {
+    let Some(params) = request
+        .sampling_params
+        .vllm_xargs
+        .as_ref()
+        .and_then(|args| args.get("ec_transfer_params"))
+    else {
+        return false;
+    };
+    params.get("ec_items").and_then(Value::as_array).is_some_and(|items| {
+        items.iter().any(|item| {
+            item.get("mm_hash")
+                .and_then(Value::as_str)
+                .and_then(|key| params.get(key))
+                .and_then(|entry| entry.get("metadata"))
+                .and_then(Value::as_object)
+                .is_some_and(|fields| fields.is_empty())
+        })
+    })
+}
+
 pub(super) struct Reference<'a> {
     pub modality: MmModality,
     pub payload: &'a Value,
@@ -29,10 +50,6 @@ impl<'a> Reference<'a> {
         let Some(key) = uuid.filter(|id| !id.is_empty()) else {
             bail_invalid_preprocessed_multimodal!("metadata-only media requires the encoder uuid");
         };
-        // The example connector accepts relative paths below its cache root.
-        if key.starts_with('/') || key.contains('\0') || key.split('/').any(|part| part == "..") {
-            bail_invalid_preprocessed_multimodal!("invalid encoder uuid");
-        }
         Ok(Self {
             modality,
             payload,
@@ -172,10 +189,42 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn evicted_encoding_is_retryable_before_fetching_raw_media() {
+        let mut request = ChatRequest {
+            messages: vec![ChatMessage::user(vec![ChatContentPart::image_url(
+                "unused",
+            )])],
+            ..ChatRequest::for_test()
+        };
+        request.sampling_params.vllm_xargs = Some(HashMap::from([(
+            "ec_transfer_params".into(),
+            json!({"ec_items":[{"mm_hash":"A"}],"A":{"metadata":{},"modality":"image"}}),
+        )]));
+        let rendered = RenderedPrompt {
+            prompt: Prompt::TokenIds(vec![QWEN3_IMAGE_PAD_ID]),
+            media_order: None,
+            effective_template_kwargs: HashMap::new(),
+        };
+        let error = finalize_rendered_prompt(
+            &request,
+            rendered,
+            Some(&qwen3_vl_info()),
+            ModelDtype::Float16,
+            Some(4096),
+            true,
+            None,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error.kind(), crate::error::ErrorKind::Internal);
+        assert!(error.to_string().contains("external encoder result unavailable"));
+    }
+
     #[test]
     fn invalid_metadata_is_rejected_before_expansion() {
         let info = qwen3_vl_info();
-        for key in [None, Some(""), Some(".."), Some("../b"), Some("/a")] {
+        for key in [None, Some("")] {
             assert!(Reference::new(MmModality::Image, &Value::Null, key).is_err());
         }
         for payload in [

@@ -1124,6 +1124,12 @@ pub(crate) async fn finalize_rendered_prompt(
             .map_err(|error| multimodal!("{error}"))?,
         Prompt::TokenIds(token_ids) => token_ids,
     };
+    // An evicted encoder result leaves a raw item with an empty metadata
+    // report. A local content hash cannot recover the producer's key.
+    // Fail before streaming so the EPD proxy can re-encode and retry.
+    if allow_missing_mm_embeddings && !media_parts.is_empty() && metadata::missing_report(request) {
+        bail_multimodal!("external encoder result unavailable");
+    }
     if !references.is_empty() {
         if !allow_missing_mm_embeddings || !media_parts.is_empty() {
             bail_invalid_preprocessed_multimodal!(

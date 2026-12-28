@@ -141,6 +141,25 @@ def test_compatible_cache_loads_on_cpu(
     assert torch.equal(loaded["image"], expected)
 
 
+def test_uri_keys_remain_distinct_on_disk(
+    mock_vllm_config_producer, mock_vllm_config_consumer
+):
+    producer = ECExampleConnector(mock_vllm_config_producer, ECConnectorRole.WORKER)
+    consumer = ECExampleConnector(mock_vllm_config_consumer, ECConnectorRole.WORKER)
+    expected = {
+        "https://example.com/a/1.png": torch.ones(2, 8),
+        "https://example.com/a//1.png": torch.zeros(2, 8),
+    }
+    metadata = ECExampleConnectorMetadata()
+    for key in expected:
+        producer.save_caches(expected, key)
+        metadata.add_mm_data(MMMeta.make_meta(key, 2))
+    loaded: dict[str, torch.Tensor] = {}
+    consumer.load_for_lane(loaded, metadata)
+    for key, tensor in expected.items():
+        assert torch.equal(loaded[key], tensor)
+
+
 def _placed_request(items: list[tuple[str, int, int]]) -> MockRequest:
     request = MockRequest("lane", [h for h, _, _ in items], [n for _, _, n in items])
     for feature, (_, offset, length) in zip(request.mm_features, items):

@@ -474,8 +474,8 @@ def tight_settings(
     The long-context arms keep one max_model_len request's worth of state
     blocks plus half again, and history IDs for one such request plus three
     blocks; ``num_gpu_blocks_override`` fixes the budget the plan splits.
-    With manual sizing both placements get the same state and history ID
-    counts. The GPU arm's count follows from the rounded-up budget. The host
+    Manual sizing targets the same state and active history capacity for
+    both placements. Shared hot slots require extra history IDs. The host
     arm's host pool backs exactly that many IDs (plus the null page). Its
     budget also carries the hot pool and the per-block store metadata. The reference arm
     gets a unified pool of about the same per-request slack. Every value
@@ -503,20 +503,16 @@ def tight_settings(
     state_blocks = s_req + max(1, s_req // 2)
     target = history + ring + 3
     state_bytes = (state_blocks + 1) * int(geometry["state_bytes_per_block"])
-    # The tight arm uses the profiled budget. Only the union reader adds
-    # transient workspace beyond its already resident grouped plan.
-    staging = 0
-    if (
-        placement == "host"
-        and (prefill_gather or LongContextKVConfig().prefill_gather) == "union"
-    ):
-        from vllm.v1.core.long_context_kv import union_gather_bytes
-
-        staging = union_gather_bytes(
-            _capacity_geometry(geometry), 4, grouped_plan=False
-        )
+    gather = prefill_gather or LongContextKVConfig().prefill_gather
     gpu_block = index + int(geometry["main_kv_bytes_per_block"])
     if hot_pool_gib == "auto":
+        from vllm.v1.core.long_context_kv import union_gather_bytes
+
+        staging = 0
+        if placement == "host" and gather == "union":
+            staging = union_gather_bytes(
+                _capacity_geometry(geometry), 4, grouped_plan=False
+            )
         # Leave room for four full verify working sets. State remains tight
         # enough to exercise preemption; host history is demand-sized by auto.
         target = 4 * (history + ring)
@@ -546,14 +542,32 @@ def tight_settings(
     history_blocks = (gpu_override * unified - state_bytes) // gpu_block - 1
     override = gpu_override
     if placement == "host":
-        hot = hot_bytes_for_groups(
-            geometry, hot_groups_for_bytes(geometry, int(hot_pool_gib * GIB), 4), 4
+        from vllm.v1.core.long_context_kv import plan_long_context_capacity
+
+        # Use the engine's actual layout and charges. In a shared pool the
+        # hot floor occupies donated index pages in addition to active IDs.
+        settings = LongContextKVConfig(
+            enabled=True,
+            main_kv_placement="host",
+            host_pool_tokens=(history_blocks + 1) * block_tokens,
+            hot_pool_gib=hot_pool_gib,
+            state_blocks=state_blocks,
+            prefill_gather=gather,
+            staged_writethrough=geometry["hot_staged_writethrough"],
         )
-        host_block = index + host_metadata_bytes_per_block(geometry)
-        override = -(
-            -(state_bytes + staging + hot + (history_blocks + 1) * host_block)
-            // unified
+        geo = _capacity_geometry(geometry)
+        plan = plan_long_context_capacity(settings, geo, gpu_override * unified, 4)
+        ids = history_blocks + 1
+        if plan.hot_slots_per_block:
+            floor = plan.hot_floor_groups(geo.hot_reserve_groups(max_model_len))
+            ids += math.ceil(floor / plan.hot_slots_per_block)
+        budget = (
+            plan.gpu_state_bytes
+            + plan.staging_bytes
+            + plan.gpu_hot_pool_bytes
+            + ids * plan.history_bytes_per_block
         )
+        override = -(-budget // unified)
     return {
         "state_blocks": state_blocks,
         "num_gpu_blocks_override": override,

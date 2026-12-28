@@ -704,6 +704,38 @@ def test_engine_args_by_arm(tmp_path):
     assert derived["placement"] == LongContextKVConfig().main_kv_placement
 
 
+@pytest.mark.parametrize(
+    "gather,hot_gib", [("union", 1), ("passes", 1), ("union", 0.25)]
+)
+def test_tight_shared_pool_covers_active_ids_and_floor(tmp_path, gather, hot_gib):
+    from vllm.config.kernel import LongContextKVConfig
+    from vllm.v1.core.long_context_kv import plan_long_context_capacity
+
+    # The stand-in's padded index page also backs 13 shared hot slots.
+    geometry = dict(
+        GEOMETRY,
+        index_bytes_per_block=106496,
+        index_page_strides=[106496],
+        hot_read_rows=256,
+    )
+    receipt = tmp_path / "shared.json"
+    receipt.write_text(json.dumps({"structure": {"plan": {"geometry": geometry}}}))
+    args = _args(
+        "--arm", "on-host", "--config", "tight", "--geometry-from", str(receipt),
+        "--prefill-gather", gather, "--hot-pool-gib", str(hot_gib),
+    )  # fmt: skip
+    kw, derived = ab.resolve_engine_args(args, ab.CONFIGS["tight"])
+    settings = LongContextKVConfig(**kw["kernel_config"]["long_context_kv"])
+    budget = kw["num_gpu_blocks_override"] * geometry["unified_bytes_per_block"]
+    plan = plan_long_context_capacity(settings, _geometry_object(geometry), budget, 4)
+    assert plan.hot_slots_per_block == 13
+    assert not plan.startup_problems()
+    assert (
+        plan.gpu_history_blocks - math.ceil(plan.hot_pool_min_groups / 13)
+        >= (derived["history_blocks"])
+    )
+
+
 def test_engine_args_size_pools_from_a_geometry(tmp_path):
     source = tmp_path / "gpu.json"
     source.write_text(json.dumps({"structure": {"plan": {"geometry": GEOMETRY}}}))

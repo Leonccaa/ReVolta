@@ -303,6 +303,7 @@ def test_hy4_worker_binds_planned_single_token_slots(
     import torch
 
     from vllm.v1.kv_offload.host.device.engine import build_host_history_store
+    from vllm.v1.worker.utils import clear_layer_kv_caches
 
     if os.environ.get("TRITON_INTERPRET") != "1":
         pytest.skip("CPU history store needs the Triton interpreter")
@@ -327,6 +328,7 @@ def test_hy4_worker_binds_planned_single_token_slots(
         cache, vllm_config, layers, sizes, torch.device("cpu")
     )
     assert store is not None
+    mapping = store.region.mmap_obj
     try:
         s = store.shape
         assert (s.dcp_world_size, s.group_tokens, s.planes) == (4, 1, 1)
@@ -335,7 +337,9 @@ def test_hy4_worker_binds_planned_single_token_slots(
         for name in cache.host_kv_layers:
             assert layers[name].host_history is store.layer(name)
     finally:
+        clear_layer_kv_caches(layers.values())
         store.close()
+    assert mapping.closed
 
 
 def test_host_kv_batch_uses_the_hot_group_size(vllm_config, monkeypatch):  # noqa: F811

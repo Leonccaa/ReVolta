@@ -354,6 +354,27 @@ def test_h4_host_decode_over_row_limit_uses_sparse(monkeypatch):
     assert seen == [rows]
 
 
+def test_route_probe_observes_both_forward_paths(monkeypatch):
+    from tools.long_context_kv_ab import QSARouteProbe
+    from vllm.models.qwen4_exp.nvidia.ops import qsa as ops
+    from vllm.v1.kv_offload.host.device import history
+
+    arms = Arms(e4m3=False, topk=8, rows_per_pass=2)
+    arms.store.shape = replace(arms.store.shape, prefill_gather="passes")
+    probe = QSARouteProbe()
+    monkeypatch.setattr(
+        ops,
+        "qsa_sparse_paged_attention",
+        probe.attention(ops.qsa_sparse_paged_attention),
+    )
+    monkeypatch.setattr(history, "for_each_pass", probe.passes(history.for_each_pass))
+    arms.write(0, [0, 1, 2])
+    arms.step([(0, 0), (0, 1), (0, 2)])
+    assert probe.stats["host_steps"] == 1
+    assert probe.stats["host_max_passes"] == 2
+    assert probe.stats["attention_calls"] == 3  # One GPU call and two host passes.
+
+
 def _trace(arms):
     # Prefill request 0 in two chunks, request 1 in one, then decode both.
     arms.write(0, list(range(0, 20)))

@@ -375,6 +375,10 @@ def test_worker_binds_one_host_store_to_the_qsa_layers(monkeypatch, planar):
     }
     vllm_config = production_config(max_model_len=4 * SPAN, max_num_seqs=1)
     vllm_config.instance_id = "cpu-binding-fixture"
+    # Worker allocation must follow the admitted budget even if defaults differ.
+    vllm_config.kernel_config.long_context_kv.staged_writethrough = (
+        not plan.geometry.hot_staged_writethrough
+    )
     monkeypatch.setattr(
         "vllm.distributed.get_dcp_group", lambda: SimpleNamespace(rank_in_group=1)
     )
@@ -388,6 +392,7 @@ def test_worker_binds_one_host_store_to_the_qsa_layers(monkeypatch, planar):
     assert store is not None
     shape = store.shape
     assert (shape.dcp_world_size, shape.dcp_rank) == (2, 1)
+    assert shape.staged_writethrough == plan.geometry.hot_staged_writethrough
     assert shape.group_tokens == plan.geometry.hot_group_tokens == 4
     assert shape.selection_width == plan.geometry.selection_width == 2051
     assert shape.num_blocks == cfg.num_blocks == plan.gpu_history_blocks + 1 == 8

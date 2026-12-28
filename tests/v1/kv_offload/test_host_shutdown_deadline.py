@@ -324,17 +324,22 @@ def test_process_exit_releases_host_region_after_retirement_receipt(
         if multiproc:
             assert executor._defer_worker_reap
             events.append("executor-stop")
-        else:
-            stop_worker()
+        stop_worker()
+
+    releasing = Event()
+    reaped = Event()
 
     def reap():
-        assert receipt.observe()
-        stop_worker()
+        assert releasing.wait(5)
         events.append("reap")
+        reaped.set()
 
     def release_after_receipt():
         assert receipt.observe()
         events.append("release")
+        if multiproc:
+            releasing.set()
+            assert reaped.wait(5)
         release()
 
     executor.shutdown = stop
@@ -348,15 +353,16 @@ def test_process_exit_releases_host_region_after_retirement_receipt(
         writer.close()
 
     if multiproc:
-        # The executor stops before the receipt; the workers exit in the reap.
+        # The workers unmap before retirement. Reaping proceeds even when
+        # the core's last close blocks.
         expected = [
             "step=scheduler-shutdown",
             "executor-stop",
+            "worker-released(nlink=0)",
             "step=model-executor-shutdown",
             "step=dist-env-cleanup",
-            "worker-released(nlink=0)",
-            "reap",
             "release",
+            "reap",
             "step=host-kv-release",
         ]
     else:

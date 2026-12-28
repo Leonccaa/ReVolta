@@ -4284,7 +4284,7 @@ class Scheduler(SchedulerInterface):
                 )
                 raise TimeoutError("Host KV SSD shutdown quarantined; retaining region")
         # EngineCore releases the region with release_host_region() once the
-        # workers have exited.
+        # workers have retired.
         self.host_kv_ssd = None
 
     def release_host_region(self) -> None:
@@ -4292,7 +4292,7 @@ class Scheduler(SchedulerInterface):
 
         The name was removed at startup, so the last process to release the
         region frees all of its pages synchronously. Call this only after the
-        workers have exited, so that this work stays out of their shutdown.
+        workers have retired, so this work stays out of their shutdown.
         """
         if self.host_region is not None:
             self.host_region.cleanup()

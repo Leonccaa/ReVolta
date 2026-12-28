@@ -3,6 +3,7 @@
 """Real shared host rows, alias strides, indirection, null and logical seals."""
 
 import os
+from collections.abc import Callable
 from contextlib import nullcontext
 from pathlib import Path
 from types import SimpleNamespace
@@ -118,7 +119,8 @@ def test_constructor_failure_closes_local_mapping_but_owner_unlinks(
 
 @requires_cpu_history
 @pytest.mark.parametrize("active_rows", [None, 9])
-def test_close_releases_both_lane_views_before_unmapping(active_rows):
+@pytest.mark.parametrize("defer", [False, True])
+def test_close_releases_both_lane_views_before_unmapping(active_rows, defer):
     shape = HostHistoryShape(
         num_blocks=8,
         kernel_blocks_per_block=1,
@@ -146,6 +148,7 @@ def test_close_releases_both_lane_views_before_unmapping(active_rows):
             region_layout=layout,
             hot_views=[torch.zeros(shape.hot_shape(), dtype=shape.dtype)],
         )
+        pending: list[Callable[[], None]] = []
         try:
             assert store.region is not None
             mapping = store.region.mmap_obj
@@ -154,8 +157,13 @@ def test_close_releases_both_lane_views_before_unmapping(active_rows):
             twin = store.lane_view.twin(store)
             assert twin.layers[0].host_view.data_ptr() == store.host.data_ptr()
         finally:
-            store.close()
-        assert mapping is not None and mapping.closed
+            store.close(after_peers=pending if defer else None)
+        assert mapping is not None
+        if defer:
+            assert not mapping.closed and not twin.layers
+            (unmap,) = pending
+            unmap()
+        assert mapping.closed
     finally:
         owner.cleanup()
 

@@ -222,6 +222,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
     # None from construction: shutdown reads it even when startup failed
     # before the KV cache was initialized.
     host_history: "HostHistoryStore | None" = None
+    _shutdown_host_unmaps: "list[Callable[[], None]] | None" = None
     # Set by the worker while it runs a prefill lane: queues the step's lane
     # jobs after the step head below (host KV bindings, roles, zeroing).
     submit_lane_jobs: "Callable[[list[LaneJob]], None] | None" = None
@@ -2936,7 +2937,11 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             self.kv_caches.clear()
         if self.host_history is not None:
             with shutdown_step("runner.host-history"):
-                attempt(self.host_history.close)
+                attempt(
+                    functools.partial(
+                        self.host_history.close, after_peers=self._shutdown_host_unmaps
+                    )
+                )
             with shutdown_step("runner.host-kv"):
                 attempt(self.kv_connector.close_host_kv)
         self.host_history = None

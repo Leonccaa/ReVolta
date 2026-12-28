@@ -9,7 +9,7 @@ import threading
 import time
 from collections import defaultdict, deque
 from collections.abc import Callable, Generator, Sequence
-from concurrent.futures import Future
+from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager
 from enum import IntEnum
 from functools import partial
@@ -1115,7 +1115,7 @@ class EngineCore:
             self.model_executor.shutdown()
 
     def _release_host_region(self) -> None:
-        """Release the Host KV region last, after every worker has exited."""
+        """Release the Host KV region after worker retirement."""
         scheduler = cast(Any, self.scheduler)
         if getattr(scheduler, "host_region", None) is not None:
             with _shutdown_step("host-kv-release"):
@@ -1169,8 +1169,7 @@ class EngineCore:
                 if self.model_executor:
                     self._shutdown_model_executor()
             # An exiting process releases the region after its retirement
-            # receipt (and after reaping retired workers), inside its reap
-            # budget; see _shutdown_for_process_exit().
+            # receipt, inside its reap budget. See _shutdown_for_process_exit().
             if not getattr(self, "_exiting_process", False):
                 self._release_host_region()
             if self.scheduler and deadline is None:
@@ -1901,6 +1900,15 @@ class EngineCoreProc(EngineCore):
         if complete:
             notify_process_retired(retirement_pipe)
         if isinstance(executor, MultiprocExecutor):
+            # Retired workers have already unmapped their views. Reclaim
+            # the backing while polling their exits, so the two waits do
+            # not add up inside the core's own reap deadline.
+            if complete and getattr(self.scheduler, "host_region", None) is not None:
+                with ThreadPoolExecutor(max_workers=1) as pool:
+                    release = pool.submit(self._release_host_region)
+                    executor.reap_workers()
+                    release.result()
+                return
             executor.reap_workers()
         if complete:
             # After this process's receipt, inside its reap budget.

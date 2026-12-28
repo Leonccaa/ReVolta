@@ -307,6 +307,7 @@ class Scheduler(SchedulerInterface):
                 "multimodal interface with at most one modality."
             )
 
+        self.mm_encoder_budget = mm_budget.get_encoder_budget() if mm_budget else 0
         self.max_num_encoder_input_tokens = (
             mm_budget.encoder_compute_budget if mm_budget else 0
         )

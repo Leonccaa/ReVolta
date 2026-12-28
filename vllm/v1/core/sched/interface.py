@@ -35,6 +35,9 @@ class PauseState(enum.IntEnum):
 
 
 class SchedulerInterface(ABC):
+    # Maximum embeddings for one input, independent of the current free space.
+    mm_encoder_budget: int | None = None
+
     @abstractmethod
     def __init__(
         self,

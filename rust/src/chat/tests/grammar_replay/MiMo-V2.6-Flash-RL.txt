@@ -24,7 +24,7 @@ sequence
       token `<think>`
       tokens excluding [`</think>`]
       token `</think>`
-  token_triggered_tags [`<tool_call>`] excluding [`<think>`, `</think>`, `</tool_call>`] at_least_one
+  tags_with_separator `` at_least_one
     tag token `<tool_call>` .. token `</tool_call>`
       sequence
         `<function=get_weather>`
@@ -66,7 +66,7 @@ sequence
       tokens excluding [`</think>`]
       token `</think>`
   or
-    token_triggered_tags [`<tool_call>`] excluding [`<think>`, `</think>`, `</tool_call>`] at_least_one
+    tags_with_separator `` at_least_one
       tag token `<tool_call>` .. token `</tool_call>`
         sequence
           `<function=get_weather>`

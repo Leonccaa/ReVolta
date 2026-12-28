@@ -218,6 +218,7 @@ if TYPE_CHECKING:
     VLLM_ALLOW_LONG_MAX_MODEL_LEN: bool = False
     VLLM_RPC_TIMEOUT: int = 10000  # ms
     VLLM_HTTP_TIMEOUT_KEEP_ALIVE: int = 5  # seconds
+    VLLM_HTTP_MAX_REQUEST_BODY_SIZE: int = 32 * 1024 * 1024
     VLLM_MAX_N_SEQUENCES: int = 16384
     VLLM_PLUGINS: list[str] | None = None
     VLLM_LORA_RESOLVER_CACHE_DIR: str | None = None
@@ -3197,6 +3198,18 @@ environment_variables: dict[str, Callable[[], Any]] = {
         category="configuration",
         declared_default="5",
         effective_default="5",
+        automatic_conditions=(),
+        acceleration_paths=(),
+        user_visible=True,
+    ),
+    "VLLM_HTTP_MAX_REQUEST_BODY_SIZE": env_var(
+        lambda: int(
+            os.environ.get("VLLM_HTTP_MAX_REQUEST_BODY_SIZE", str(32 * 1024 * 1024))
+        ),
+        description="Rust frontend HTTP request body limit in bytes. Zero disables it.",
+        category="configuration",
+        declared_default="33554432",
+        effective_default="33554432",
         automatic_conditions=(),
         acceleration_paths=(),
         user_visible=True,
@@ -19641,6 +19654,7 @@ def compile_factors(speculative_config: Any = None) -> dict[str, object]:
         "VLLM_SM70_QSA_REQUEST_SEGMENTS",
         "VLLM_ENGINE_ITERATION_TIMEOUT_S",
         "VLLM_HTTP_TIMEOUT_KEEP_ALIVE",
+        "VLLM_HTTP_MAX_REQUEST_BODY_SIZE",
         "VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS",
         "VLLM_KEEP_ALIVE_ON_ENGINE_DEATH",
         "VLLM_MAX_MEDIA_DOWNLOAD_SIZE_MB",

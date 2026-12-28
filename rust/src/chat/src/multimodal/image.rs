@@ -17,14 +17,38 @@ use super::{
     MmCachePins, MmModality, MultimodalModelInfo, PreparedMedia, RawMediaInput,
     VisionModalitySupport,
 };
-use crate::error::{Result, multimodal};
+use crate::error::{Error, Result, multimodal};
 
 /// Forward-kwargs name of the primary image encoder input.
 pub(super) const IMAGE_PRIMARY_KEY: &str = "pixel_values";
 
+impl super::ImageLimits {
+    fn charge_raster(self, bytes: &[u8], used: &mut u64) -> Result<()> {
+        // Use the decoder's header dimensions, before allocating a raster or
+        // applying any resize. Match Python's four bytes per source pixel.
+        let (width, height) = image::ImageReader::new(std::io::Cursor::new(bytes))
+            .with_guessed_format()
+            .map_err(|_| Error::InvalidImage("unknown format"))?
+            .into_dimensions()
+            .map_err(|_| Error::InvalidImage("cannot read dimensions"))?;
+        let pixels = u64::from(width) * u64::from(height);
+        if self.max_pixels != 0 && pixels > self.max_pixels {
+            return Err(Error::InvalidImage("VLLM_MAX_IMAGE_PIXELS exceeded"));
+        }
+        *used = used.saturating_add(pixels.saturating_mul(4));
+        if self.decoded_bytes != 0 && *used > self.decoded_bytes {
+            return Err(Error::InvalidImage(
+                "VLLM_MAX_MEDIA_REQUEST_DECODE_BYTES exceeded",
+            ));
+        }
+        Ok(())
+    }
+}
+
 impl MultimodalModelInfo {
-    /// Decode and preprocess fetched image inputs as one batch, skipping
-    /// decode and preprocessing on SHM cache hits.
+    /// Decode and preprocess fetched image inputs, as one batch unless the
+    /// model takes each image separately or image budgets are set. Skip work on
+    /// SHM cache hits.
     #[tracing::instrument(
         name = "mm_stage",
         target = MM_STAGE_TARGET,
@@ -49,17 +73,46 @@ impl MultimodalModelInfo {
             sources,
             mm_cache,
             async |misses| {
-                let (inputs, hashes): (Vec<_>, Vec<_>) = misses.into_iter().unzip();
-                let frames = futures::future::try_join_all(
-                    inputs
-                        .into_iter()
-                        .zip(&hashes)
-                        .map(|(input, key)| self.decode_image_input(input, key)),
-                )
-                .await?;
-                let preprocessed =
-                    self.preprocess_images(support, &frames, preprocessing_context).await?;
-                support.spec.build_batch(&self.context, preprocessed, hashes, model_dtype)
+                // A bounded image service releases decoded rasters and processor
+                // scratch space between items. Keep the upstream batch path for
+                // other models, including processors with cross-image padding.
+                let batch_size = if self.image_limits.is_some() || support.spec.separate_items {
+                    1
+                } else {
+                    misses.len()
+                };
+                let (mut replacements, mut items) = (Vec::new(), Vec::new());
+                if let Some(limits) = self.image_limits {
+                    let mut used = 0;
+                    for (input, _) in &misses {
+                        if let RawMediaInput::Fetched(raw, _) = input {
+                            limits.charge_raster(&raw.bytes, &mut used)?;
+                        }
+                    }
+                }
+                let mut pending = misses.into_iter();
+                while pending.len() > 0 {
+                    let (inputs, hashes): (Vec<_>, Vec<_>) =
+                        pending.by_ref().take(batch_size).unzip();
+                    let frames = futures::future::try_join_all(
+                        inputs
+                            .into_iter()
+                            .zip(&hashes)
+                            .map(|(input, key)| self.decode_image_input(input, key)),
+                    )
+                    .await?;
+                    let preprocessed =
+                        self.preprocess_images(support, &frames, preprocessing_context).await?;
+                    let (batch_replacements, batch_items) = support.spec.build_batch(
+                        &self.context,
+                        preprocessed,
+                        hashes,
+                        model_dtype,
+                    )?;
+                    replacements.extend(batch_replacements);
+                    items.extend(batch_items);
+                }
+                Ok((replacements, items))
             },
         )
         .await
@@ -99,14 +152,14 @@ impl MultimodalModelInfo {
         preprocessing_context: VisionPreprocessingContext,
     ) -> Result<PreprocessedEncoderInputs> {
         let processor = Arc::clone(&support.processor);
-        let images = image_frames
-            .iter()
-            .map(|frame| frame.image().cloned())
-            .collect::<std::result::Result<Vec<_>, _>>()?;
+        let image_frames = image_frames.to_vec();
 
         // TODO: is it still necessary given that we've already in a dedicated runtime?
         tokio::task::spawn_blocking(move || {
-            let images = images.iter().collect::<Vec<_>>();
+            let images = image_frames
+                .iter()
+                .map(|frame| frame.image())
+                .collect::<std::result::Result<Vec<_>, _>>()?;
             Ok(processor.preprocess_with_context(&images, &preprocessing_context)?)
         })
         .await

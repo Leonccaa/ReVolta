@@ -175,3 +175,91 @@ def test_missing_packaged_binary(serve, monkeypatch, tmp_path):
     monkeypatch.setenv("VLLM_USE_RUST_FRONTEND", "1")
     with pytest.raises(FileNotFoundError, match="vllm-rs"):
         selection.select_frontend(args)
+
+
+@pytest.fixture
+def image_service(serve, monkeypatch):
+    from vllm.config.multimodal import MultiModalConfig
+
+    args, model = serve
+    args.language_model_only = False
+    args.limit_mm_per_prompt = {"image": 16, "video": 0}
+    model.architectures = ["Qwen4ExpForConditionalGeneration"]
+    model.is_multimodal_model = True
+    model.multimodal_config = MultiModalConfig(
+        limit_per_prompt=args.limit_mm_per_prompt
+    )
+    model.get_multimodal_config = lambda: model.multimodal_config
+    monkeypatch.setenv("VLLM_USE_RUST_FRONTEND", "1")
+    monkeypatch.setattr(selection, "check_rust_frontend", lambda *_: None)
+    return args, model
+
+
+def test_image_service_passes_resolved_limits(image_service, monkeypatch):
+    args, _ = image_service
+    monkeypatch.setenv("VLLM_MEDIA_URL_ALLOW_REDIRECTS", "0")
+    monkeypatch.setenv("VLLM_MEDIA_FETCH_MAX_RETRIES", "5")
+    monkeypatch.setenv("VLLM_IMAGE_FETCH_TIMEOUT", "2")
+    monkeypatch.setenv("VLLM_HTTP_MAX_REQUEST_BODY_SIZE", "167772160")
+    monkeypatch.setenv("VLLM_MAX_MEDIA_REQUEST_ITEMS", "8")
+    monkeypatch.setenv("VLLM_MAX_MEDIA_REQUEST_DECODE_BYTES", "4194304")
+    frontend = selection.select_frontend(args)
+    assert frontend is not None
+    payload = json.loads(frontend.args_json)
+    assert payload["limit_mm_per_prompt"] == {"image": 8, "video": 0}
+    assert payload["mm_processor_kwargs"] == {"images_kwargs": {"max_pixels": 1048576}}
+    assert payload["http_max_request_body_size"] == 167772160
+    assert payload["media_url_allow_redirects"] is False
+    assert payload["media_fetch_max_retries"] == 5
+    assert payload["image_limits"]["fetch_timeout_secs"] == 2
+    assert payload["image_limits"]["decoded_bytes"] == 4194304
+    assert args.limit_mm_per_prompt == {"image": 16, "video": 0}
+    assert not args.mm_processor_kwargs
+
+
+def test_image_service_uses_model_count_and_operator_pixels(image_service, monkeypatch):
+    from vllm.platforms import current_platform
+
+    args, model = image_service
+    monkeypatch.setattr(current_platform, "is_cuda", lambda: True)
+    del model.multimodal_config.limit_per_prompt["image"]
+    args.limit_mm_per_prompt = {"video": 0}
+    args.mm_processor_kwargs = {
+        "max_pixels": 123456,
+        "images_kwargs": {"max_pixels": 524288},
+    }
+    frontend = selection.select_frontend(args)
+    assert frontend is not None
+    payload = json.loads(frontend.args_json)
+    assert payload["limit_mm_per_prompt"] == {"image": 128, "video": 0}
+    assert payload["mm_processor_kwargs"] == {"images_kwargs": {"max_pixels": 524288}}
+
+
+@pytest.mark.parametrize(
+    "case", ["model", "video", "epd", "embeds", "new", "resize", "trusted", "local"]
+)
+def test_image_service_keeps_unhandled_configurations_on_python(
+    image_service, monkeypatch, case
+):
+    args, model = image_service
+    if case == "model":
+        model.architectures = ["HYV4FlashVLForConditionalGeneration"]
+    elif case == "video":
+        model.multimodal_config.limit_per_prompt["video"].count = 1
+    elif case == "epd":
+        args.ec_transfer_config = object()
+    elif case == "embeds":
+        model.multimodal_config.enable_mm_embeds = True
+    elif case == "new":
+        args.mm_max_new_images = 0
+    elif case == "resize":
+        args.mm_processor_kwargs = {"do_resize": False}
+    elif case == "local":
+        args.allowed_local_media_path = "/images"
+    elif case == "trusted":
+        args.trust_request_mm_kwargs = True
+    with pytest.raises(ValueError):
+        selection.select_frontend(args)
+    monkeypatch.setenv("VLLM_USE_RUST_FRONTEND", "auto")
+    assert selection.select_frontend(args) is None
+    assert envs.VLLM_USE_RUST_FRONTEND is False

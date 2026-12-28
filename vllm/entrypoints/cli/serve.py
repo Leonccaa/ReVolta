@@ -301,20 +301,12 @@ def run_multi_api_server(
     from vllm.v1.engine.utils import get_engine_zmq_addresses
 
     is_ray_dp = parallel_config.data_parallel_backend == "ray"
-    if frontend:
-        if (
-            parallel_config.data_parallel_size != 1
-            or parallel_config.data_parallel_size_local != 1
-            or is_ray_dp
-        ):
-            raise ValueError("Rust frontend requires a single local engine (DP1)")
-        if (
-            vllm_config.model_config.is_multimodal_model
-            and not args.language_model_only
-        ):
-            raise ValueError(
-                "Rust frontend requires --language-model-only for multimodal models"
-            )
+    if frontend and (
+        parallel_config.data_parallel_size != 1
+        or parallel_config.data_parallel_size_local != 1
+        or is_ray_dp
+    ):
+        raise ValueError("Rust frontend requires a single local engine (DP1)")
 
     addresses = get_engine_zmq_addresses(
         vllm_config, num_api_servers, defer_api_server_ports=not is_ray_dp

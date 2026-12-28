@@ -83,6 +83,8 @@ class RevoltaModelProfile:
     # Video frames to sample unless --media-io-kwargs sets num_frames; None
     # keeps the video loader's default.
     MM_VIDEO_NUM_FRAMES: int | None = None
+    # Opt in only for processors that can resize and encode images independently.
+    RUST_IMAGE_MAX_PIXELS: int | None = None
     # Keep encoder outputs in an ECCPUConnector host region (ec_both, no
     # NIXL) unless --ec-transfer-config is given; see _apply_default_ec_cache.
     EC_CPU_CACHE_DEFAULT = False

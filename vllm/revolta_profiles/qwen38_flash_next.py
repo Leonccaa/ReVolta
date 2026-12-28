@@ -58,6 +58,7 @@ class Qwen38FlashNextProfile(RevoltaModelProfile):
     # pairs frames), each about 0.5 MP by the video pixel default (see the
     # ProcessingInfo): a video still takes at most about 2,048 tokens.
     MM_VIDEO_NUM_FRAMES = 8
+    RUST_IMAGE_MAX_PIXELS = qwen_qsa.IMAGE_MAX_PIXELS
     # Multimodal encoder outputs are cached in an ECCPUConnector host region.
     EC_CPU_CACHE_DEFAULT = True
     # Dynamic DFlash2 schedule with seven drafts.

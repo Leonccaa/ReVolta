@@ -11,19 +11,28 @@
 use std::future::Future;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
-use llm_multimodal::media::MAX_LONG_SIDE_PIXEL_FACTOR;
-use llm_multimodal::tracker::{
-    MAX_SAMPLE_FPS, MAX_VIDEO_LONG_SIDE, MIN_SAMPLE_FPS, MIN_VIDEO_LONG_SIDE,
-    VIDEO_LONG_SIDE_FACTOR,
-};
+use llm_multimodal::media::HttpBodyEvent;
 use llm_multimodal::{
     AudioSource, FetchSourceKind, FrameSampling, ImageDetail, ImageFetchConfig, ImageSource,
     MediaConnector, MediaConnectorError, MediaContentPart, MediaSource, Modality, MultiModalError,
     RawMedia, TransparencyPolicy, VideoFetchConfig, VideoSource,
 };
 
+use super::ImageLimits;
 use crate::error::{Result, bail_mm_uuid_reference};
+
+// The MiniMax-M3 media extension bounds `llm-multimodal` enforces.
+/// Multiple of a requested image `max_long_side_pixel`.
+const MAX_LONG_SIDE_PIXEL_FACTOR: u32 = 28;
+/// Range of a requested video sampling rate.
+pub const MIN_SAMPLE_FPS: f64 = 0.2;
+pub const MAX_SAMPLE_FPS: f64 = 5.0;
+/// Range and multiple of a requested video `max_long_side_pixel`.
+const MIN_VIDEO_LONG_SIDE: u32 = 150;
+const MAX_VIDEO_LONG_SIDE: u32 = 3584;
+const VIDEO_LONG_SIDE_FACTOR: u32 = 28;
 
 /// Encoded media payload ready for decoding on cache miss, or a warm-UUID
 /// reference whose fetch is deferred until a miss actually occurs.
@@ -111,14 +120,16 @@ impl AsyncMultiModalTracker {
     pub(super) async fn fetch_all(
         self,
         parts: Vec<MediaContentPart>,
+        image_limits: Option<ImageLimits>,
         is_cached: impl Fn(Modality, &str) -> bool,
     ) -> Result<TrackedRawMedia> {
         let (image_plans, video_plans, audio_plans) = self.plan_parts(parts, is_cached)?;
 
+        let budget = image_limits.map(ImageBudget::new);
         let (images, videos, audios) = tokio::try_join!(
             fetch_plans(
                 image_plans,
-                |s| self.connector.fetch_image_bytes(s),
+                |s| fetch_image(&self.connector, s, budget.as_ref()),
                 |b, c| {
                     llm_multimodal::hasher::hash_image_with_transparency(
                         b,
@@ -216,6 +227,7 @@ impl AsyncMultiModalTracker {
                     uuid,
                     fps,
                     max_long_side_pixel,
+                    detail: _,
                 } => (
                     url_source(url)?,
                     uuid,
@@ -316,6 +328,91 @@ type PlannedParts = (
 enum FetchPlan {
     Fetch(MediaSource, Option<String>),
     Deferred(Option<MediaSource>, usize, String),
+}
+
+/// Charge actual input bytes across all images and all HTTP attempts.
+/// A connector memory reservation includes reallocations and cannot do this.
+#[derive(Clone)]
+struct ImageBudget {
+    limits: ImageLimits,
+    used: Arc<AtomicU64>,
+}
+
+impl ImageBudget {
+    fn new(limits: ImageLimits) -> Self {
+        Self {
+            limits,
+            used: Arc::default(),
+        }
+    }
+
+    fn charge(&self, bytes: usize) -> std::result::Result<(), String> {
+        let limit = self.limits.encoded_bytes;
+        if limit != 0 && self.used.fetch_add(bytes as u64, Ordering::Relaxed) + bytes as u64 > limit
+        {
+            return Err("VLLM_MAX_MEDIA_REQUEST_BYTES exceeded".into());
+        }
+        Ok(())
+    }
+
+    fn observe(&self, event: HttpBodyEvent) -> std::result::Result<(), String> {
+        let response_bytes = match event {
+            HttpBodyEvent::ContentLength(n) => n,
+            HttpBodyEvent::Chunk { response_bytes, .. } => response_bytes,
+        };
+        if self.limits.download_bytes != 0 && response_bytes as u64 > self.limits.download_bytes {
+            return Err("VLLM_MAX_MEDIA_DOWNLOAD_SIZE_MB exceeded".into());
+        }
+        match event {
+            HttpBodyEvent::Chunk { len, .. } => self.charge(len),
+            // A failed attempt may deliver less than the declared length.
+            HttpBodyEvent::ContentLength(n) => {
+                let limit = self.limits.encoded_bytes;
+                if limit != 0 && self.used.load(Ordering::Relaxed) + n as u64 > limit {
+                    return Err("VLLM_MAX_MEDIA_REQUEST_BYTES exceeded".into());
+                }
+                Ok(())
+            }
+        }
+    }
+}
+
+async fn fetch_image(
+    connector: &MediaConnector,
+    source: MediaSource,
+    budget: Option<&ImageBudget>,
+) -> std::result::Result<RawMedia<ImageSource>, MediaConnectorError> {
+    let Some(budget) = budget else {
+        return connector.fetch_image_bytes(source).await;
+    };
+    let encoded_len = |s: &str| s.trim_end_matches('=').len() * 3 / 4;
+    let bytes = match &source {
+        MediaSource::Url(url) => {
+            // Match the asynchronous Python deadline, including backoff.
+            let timeout = budget.limits.fetch_timeout() * 2;
+            let budget = budget.clone();
+            let connector = connector.with_http_body_observer(move |event| budget.observe(event));
+            let url = Arc::clone(url);
+            return tokio::time::timeout(timeout, connector.fetch_image_bytes(source))
+                .await
+                .map_err(|_| MediaConnectorError::Timeout {
+                    url: url.to_string(),
+                    budget: timeout,
+                })?;
+        }
+        MediaSource::DataUrl(data) => {
+            encoded_len(llm_multimodal::data_url::data_url_payload(data)?)
+        }
+        MediaSource::Base64 { data, .. } => encoded_len(data.trim()),
+        MediaSource::InlineBytes(bytes) => bytes.len(),
+        MediaSource::File(path) => {
+            return Err(MediaConnectorError::DisallowedLocalPath(
+                path.display().to_string(),
+            ));
+        }
+    };
+    budget.charge(bytes).map_err(MediaConnectorError::InputBudgetExhausted)?;
+    connector.fetch_image_bytes(source).await
 }
 
 async fn fetch_plans<S, Cfg, Fut>(
@@ -437,6 +534,34 @@ fn local_file_path(url: &str) -> Result<Option<PathBuf>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn image_budget_charges_failed_attempts_without_charging_headers() {
+        use HttpBodyEvent::{Chunk, ContentLength};
+        let limits = ImageLimits {
+            encoded_bytes: 10,
+            download_bytes: 8,
+            max_pixels: 0,
+            decoded_bytes: 0,
+            fetch_timeout_secs: 5,
+        };
+        let budget = ImageBudget::new(limits);
+        let chunk = |len, response_bytes| {
+            budget.observe(Chunk {
+                len,
+                response_bytes,
+            })
+        };
+        budget.observe(ContentLength(8)).unwrap();
+        chunk(2, 2).unwrap();
+        // Only the two received bytes count against the retry.
+        budget.observe(ContentLength(8)).unwrap();
+        chunk(4, 4).unwrap();
+        chunk(4, 8).unwrap();
+        assert!(chunk(1, 9).unwrap_err().contains("DOWNLOAD_SIZE"));
+        assert!(budget.clone().observe(ContentLength(1)).unwrap_err().contains("REQUEST_BYTES"));
+        assert!(chunk(1, 1).unwrap_err().contains("REQUEST_BYTES"));
+    }
 
     #[test]
     fn long_side_pixel_bounds_match_upstream() {

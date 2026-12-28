@@ -12,7 +12,7 @@ use std::path::PathBuf;
 use clap::builder::TypedValueParser as _;
 use clap::{Args, ValueEnum};
 use serde::Deserialize;
-use vllm_chat::multimodal::MediaAccess;
+use vllm_chat::multimodal::{ImageLimits, MediaAccess};
 
 use super::unsupported::{AtMost, Fixed, Noop, Unsupported};
 use super::{parse_int, parse_int_flag};
@@ -21,6 +21,11 @@ use super::{parse_int, parse_int_flag};
 /// which both fetch media.
 #[derive(Clone, Debug, Default, Args, PartialEq, Eq, Deserialize)]
 pub struct MediaArgs {
+    /// Image budgets resolved by the Python launcher for this service.
+    #[arg(skip)]
+    #[serde(default)]
+    pub image_limits: Option<ImageLimits>,
+
     /// Allowing API requests to read local images or videos from directories
     /// specified by the server file system. This is a security risk. Should
     /// only be enabled in trusted environments.
@@ -54,16 +59,16 @@ pub struct MediaArgs {
     #[serde(default)]
     pub media_cache: Option<Noop>,
 
-    /// Total fetch attempts per media URL (Python's default is 3). The Rust
-    /// frontend makes one attempt, so only up to 1 is accepted.
+    /// Total attempts per media URL. The Rust frontend defaults to one attempt.
     #[arg(
         long,
         hide = true,
         env = "VLLM_MEDIA_FETCH_MAX_RETRIES",
-        value_parser = parse_int.try_map(AtMost::<1>::try_from)
+        value_parser = parse_int.try_map(MediaFetchRetries::try_from),
+        allow_negative_numbers = true
     )]
     #[serde(default)]
-    pub media_fetch_max_retries: Option<AtMost<1>>,
+    pub media_fetch_max_retries: Option<MediaFetchRetries>,
 
     /// Whether media URL fetches follow redirects (on by default). The Rust
     /// frontend always follows them, so only on is accepted.
@@ -118,11 +123,13 @@ pub struct MediaArgs {
 }
 
 impl MediaArgs {
-    /// The media sources requests may name.
+    /// Access and retry policy for media requests.
     pub fn media_access(&self) -> MediaAccess {
         MediaAccess {
+            image_limits: self.image_limits,
             allowed_domains: self.allowed_media_domains.clone(),
             allowed_local_media_path: self.allowed_local_media_path.clone(),
+            fetch_max_retries: self.media_fetch_max_retries.map_or(0, |retries| retries.0),
         }
     }
 
@@ -131,6 +138,21 @@ impl MediaArgs {
         // Python's `DEFAULT_RENDERER_NUM_WORKERS`.
         const DEFAULT: NonZeroUsize = NonZeroUsize::new(4).unwrap();
         self.renderer_num_workers.unwrap_or(DEFAULT)
+    }
+}
+
+/// Python counts the initial attempt; the media connector counts only retries.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[serde(try_from = "i64")]
+pub struct MediaFetchRetries(u32);
+
+impl TryFrom<i64> for MediaFetchRetries {
+    type Error = String;
+
+    fn try_from(attempts: i64) -> Result<Self, Self::Error> {
+        u32::try_from(attempts.max(1) - 1)
+            .map(Self)
+            .map_err(|_| format!("too many media fetch attempts: {attempts}"))
     }
 }
 

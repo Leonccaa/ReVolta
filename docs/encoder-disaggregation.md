@@ -17,7 +17,9 @@ It applies to Qwen3.8 Flash-Next and Hy4-flash. Text-only requests skip the enco
 3. The encoder reports, for each item, the few numbers that size its place in the prompt: the patch grid, and for a video also its frame timestamps.
 4. The proxy replaces each image and video with a reference that carries only these numbers and sends the request to the inference server. The inference server builds the prompt from them and loads the stored embeddings, so it neither receives nor decodes, resizes or runs the vision encoder on the media.
 
-When the encoder reports nothing for an item, the proxy sends the original media of that whole modality instead, exactly as the encoder received it, and the inference server derives the same embedding key from it. This happens when the encoder's NIXL entry was evicted before the request finished, or when a hit in an encoder's `--mm-processor-cache-type shm` cache leaves the item without its grid. `vllm epd-proxy --no-rewrite` always sends the original media; use it for troubleshooting and comparisons.
+On encoder-only instances, the shared-memory processor cache keeps the model's placeholder fields alongside the handle. The scheduler can report the grid and timestamps on a cache hit while the pixels stay in shared memory.
+
+If an encoder cannot report metadata, for example after a NIXL eviction, the proxy forwards the original media of that modality. The Python frontend can reconstruct the original embedding key from the media and processing options. Use Python for this fallback and for comparisons with `vllm epd-proxy --no-rewrite`. The opt-in Flash-Next Rust consumer requires complete metadata from the encoder.
 
 The encoder keys each embedding by the media it loaded and the request's processing options, or by the `uuid` the client gives the item (combined with the request's processing options, if any), and the proxy passes that key on with the reference. The same media therefore reuses its stored embedding across requests, while new content behind a URL, or other options such as the number of video frames, gets its own.
 

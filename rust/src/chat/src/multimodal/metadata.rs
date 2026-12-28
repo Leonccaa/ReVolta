@@ -30,7 +30,7 @@ impl<'a> Reference<'a> {
             bail_invalid_preprocessed_multimodal!("metadata-only media requires the encoder uuid");
         };
         // The example connector accepts relative paths below its cache root.
-        if key.contains('\0') || key.split('/').any(|part| matches!(part, "" | "." | "..")) {
+        if key.starts_with('/') || key.contains('\0') || key.split('/').any(|part| part == "..") {
             bail_invalid_preprocessed_multimodal!("invalid encoder uuid");
         }
         Ok(Self {
@@ -115,7 +115,7 @@ mod tests {
         let info = qwen3_vl_info();
         let image = ChatContentPart::ImageEmbeds {
             image_embeds: json!({"image_grid_thw": [1, 30, 40]}),
-            uuid: Some("album/1.png".into()),
+            uuid: Some("https://example.com/album/1.png".into()),
         };
         let video = ChatContentPart::VideoEmbeds {
             video_embeds: json!({"video_grid_thw": [4, 6, 8], "timestamps": [0.5,2.5,4.5,6.5]}),
@@ -164,7 +164,11 @@ mod tests {
             .collect();
         assert_eq!(
             items,
-            [("album/1.png", 300), ("second", 48), ("album/1.png", 300)]
+            [
+                ("https://example.com/album/1.png", 300),
+                ("second", 48),
+                ("https://example.com/album/1.png", 300)
+            ]
         );
     }
 

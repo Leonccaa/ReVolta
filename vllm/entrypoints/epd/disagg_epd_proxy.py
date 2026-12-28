@@ -514,16 +514,8 @@ def rewrite_for_decode(req_data: dict, item_meta: dict[int, list[dict]]) -> dict
             # not need to know their names.
             # Downstream stacks per item; keep the existing per-item vector shape.
             if EMBEDS_TYPES[item["type"]] in raw_types:
-                # Nothing to size the placeholder range with. A processor cache
-                # hit is not a cause on its own: with the default `lru` type the
-                # engine restores the item before the scheduler reports it. It
-                # goes missing when the encode request failed, or under
-                # `--mm-processor-cache-type shm`, where a hit replaces the item
-                # with its shared-memory address and only the worker restores
-                # it. Send the media as the encoder got it, so the decoder
-                # derives the grid itself and, from the same media and options
-                # (or the caller's uuid), the key the encoder used: a decoder
-                # without a vision tower cannot encode a key that missed.
+                # Missing metadata (for example after eviction) leaves the
+                # decoder to derive the grid and key from the original media.
                 new_content.append(item)
                 continue
             metadata = {

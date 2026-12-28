@@ -1370,6 +1370,7 @@ class Worker(WorkerBase):
             # The lane picks the SM tier of its next chunk from this. The
             # running requests include the step's scheduled ones.
             self._prefill_lane.main_load = scheduler_output.num_main_requests
+            self._prefill_lane.aborted_job_ids = scheduler_output.aborted_lane_job_ids
         # ensure any previous non-blocking PP sends are complete
         if self._pp_send_work:
             for handle in self._pp_send_work:

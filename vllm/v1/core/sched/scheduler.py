@@ -2044,6 +2044,16 @@ class Scheduler(SchedulerInterface):
         )
         if self.lane is not None:
             scheduler_output.lane_jobs = self.lane.take_jobs()
+            # Publish a snapshot, including on a finish-only step. Keep the
+            # abort visible until every rank has reported the job.
+            if self.lane.jobs:
+                scheduler_output.aborted_lane_job_ids = tuple(
+                    jid
+                    for jid, state in self.lane.jobs.items()
+                    # Encoder loads and saves were reserved at dispatch.
+                    # Let those jobs deliver all their transfer receipts.
+                    if state.aborted and state.job.ec_metadata is None
+                )
             # The worker samples main_load on submission, including zero. A
             # step that schedules none of the running requests (one still
             # in flight, say) leaves them load: the lane's tier follows the

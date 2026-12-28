@@ -213,3 +213,42 @@ def test_compact_job_binds_cached_and_new_history_once(end, expected):
     for _ in range(2):
         runner.enter_job(job.job_id, job.host_hot_ids, job)
     view.begin_job.assert_called_once_with([15, 16], expected)
+
+
+@pytest.mark.parametrize("twin", [False, True])
+@pytest.mark.parametrize("remote", [False, True])
+def test_cancel_between_turns_stops_only_the_aborted_job(lane_calls, twin, remote):
+    lane, calls = lane_calls
+    if not twin:
+        lane.twin_runner = None
+    steps = lane._run_job(_job(1, 12, [3, 4]))
+    next(steps)
+    assert calls.forward.call_count == (4 if twin else 1)
+    calls.reset_mock()
+
+    # Only one rank has seen the abort when the next tier is chosen.
+    if remote:
+        lane._agree_max = Mock(return_value=len(lane.tiers))
+    else:
+        lane.aborted_job_ids = (1,)
+    assert list(steps) == []
+    calls.forward.assert_not_called()
+    assert lane.runner._host_job is None
+    assert not lane.runner._host_saved
+
+    lane._agree_max = lambda value: value
+    assert list(lane._run_job(_job(2, 1, [5]))) == []
+    calls.forward.assert_called_once_with(0, "2", 0, ROWS, fresh=False)
+
+
+def test_cancel_stops_twin_before_starting_the_next_forward(lane_calls):
+    lane, calls = lane_calls
+
+    def cancel(*args, **kwargs):
+        lane.aborted_job_ids = (1,)
+
+    calls.forward.side_effect = cancel
+    # No yield back to the queue: an unrelated job may run for seconds.
+    assert list(lane._run_job(_job(1, 12, [3, 4]))) == []
+    calls.forward.assert_called_once_with(0, "1", 0, ROWS, fresh=False)
+    assert lane.runner._host_job is None

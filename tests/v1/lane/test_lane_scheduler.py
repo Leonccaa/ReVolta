@@ -314,10 +314,14 @@ def test_abort_frees_blocks_after_all_ranks_report():
     assert request.request_id in scheduler.requests
     assert pool.get_num_free_blocks() == free_in_lane
     assert scheduler.has_finished_requests()
-    _step(scheduler)
+    assert not scheduler.can_wait_for_lane()
+    out = _step(scheduler)
+    assert out.aborted_lane_job_ids == (job.job_id,)
     assert request.request_id in scheduler.requests
 
     _step(scheduler, LaneReport(finished={job.job_id}))
+    assert _step(scheduler).aborted_lane_job_ids == ()
+    assert scheduler.lane.stats.lane_tokens == 0
 
     assert request.request_id not in scheduler.requests
     assert pool.get_num_free_blocks() > free_in_lane
@@ -747,6 +751,27 @@ def _encoding_to_host(monkeypatch, num_blocks=8, lane_kwargs=None):
     lane.ec_connector = host
     lane.encodes_to_host = True
     return scheduler, lane, host
+
+
+@pytest.mark.parametrize("hit", [False, True])
+def test_abort_keeps_lane_encoder_transfers_running(monkeypatch, hit):
+    # The first chunk can finish before the job reaches its image. Its
+    # pending save (miss) or pinned load (hit) still needs a worker report.
+    scheduler, _, host = _encoding_to_host(monkeypatch)
+    try:
+        if hit:
+            host._cache.alloc("L-image", 1, (HOST_ROWS, 32))
+            _ready(host, "L-image")
+        scheduler.add_request(_image(num_tokens=2000, offset=1500))
+        (job,) = _step(scheduler).lane_jobs
+        meta = job.ec_metadata
+        assert meta.loads if hit else meta.saves
+        scheduler.finish_requests("L", RequestStatus.FINISHED_ABORTED)
+        out = _step(scheduler)
+        assert "L" in out.finished_req_ids
+        assert not out.aborted_lane_job_ids
+    finally:
+        host.shutdown()
 
 
 def _ready(host, *hashes):

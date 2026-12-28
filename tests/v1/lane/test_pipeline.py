@@ -440,7 +440,7 @@ def _seat_job(
     ``per_layer``, forward n takes ``per_layer[n][layer]`` collectives at
     each layer instead."""
     from vllm.distributed.device_communicators.peer_copy import PeerCopyCommunicator
-    from vllm.v1.lane.prefill import PrefillLane
+    from vllm.v1.lane.prefill import PrefillLane, _PipelineStop
 
     comm = NS()
     baton = _baton(comm)
@@ -453,13 +453,10 @@ def _seat_job(
         rounds.append(value)
         return value
 
-    lane = NS(
-        main_load=tier,
-        _chunk_in_flight=None,
-        _twin_in_flight=None,
-        _agree_max=agree_max,
-        _tier=lambda load: min(load, 1),
-    )
+    lane = object.__new__(PrefillLane)
+    lane.main_load = tier
+    lane.tiers = [NS(), NS()]
+    lane._agree_max = agree_max
     sizes = sizes or [2] * spans
     bounds = [0]
     for size in sizes:
@@ -485,7 +482,7 @@ def _seat_job(
         log.append(("end", n))
 
     job = NS(job_id=0, new_req=NS(num_computed_tokens=0))
-    stop = [spans]
+    stop = _PipelineStop(spans)
     errors = {}
 
     def seat(s):
@@ -510,7 +507,7 @@ def _seat_job(
     assert baton._next_ticket == baton._serving
     # Every load round first waited for the collectives before it.
     assert baton.comm_stream.syncs == len(rounds)
-    return sorted(ran), stop[0], len(rounds)
+    return sorted(ran), stop.index, len(rounds)
 
 
 def test_the_pipeline_stops_when_the_main_path_gets_load(fake_cuda):
@@ -547,7 +544,7 @@ def _ranks_job(
     value of the k-th calls. Returns each rank's forwards run, stop and
     agreed values."""
     from vllm.distributed.device_communicators.peer_copy import PeerCopyCommunicator
-    from vllm.v1.lane.prefill import PrefillLane
+    from vllm.v1.lane.prefill import PrefillLane, _PipelineStop
 
     ranks = len(load_at)
     cond = threading.Condition()
@@ -575,13 +572,10 @@ def _ranks_job(
                 agreed.append(max(values[k].values()))
                 return agreed[-1]
 
-        lane = NS(
-            main_load=tier,
-            _chunk_in_flight=None,
-            _twin_in_flight=None,
-            _agree_max=agree_max,
-            _tier=lambda load: min(load, 1),
-        )
+        lane = object.__new__(PrefillLane)
+        lane.main_load = tier
+        lane.tiers = [NS(), NS()]
+        lane._agree_max = agree_max
         spans_ = [(2 * n, 2 * n + 2) for n in range(spans)]
 
         def run_chunk(new_req, lo, hi, fresh=False):
@@ -594,7 +588,7 @@ def _ranks_job(
                     time.sleep(random.random() * 1e-3)
 
         job = NS(job_id=0, new_req=NS(num_computed_tokens=0))
-        stop = [spans]
+        stop = _PipelineStop(spans)
 
         def seat(s):
             ls._local.scope = ls.RunnerScope(name=f"rank {rank} seat {s}")
@@ -622,7 +616,7 @@ def _ranks_job(
         t.join(timeout=60)
         assert not t.is_alive(), "pipelined job hung"
     assert errors == {}, errors
-    return [(sorted(ran), stop[0], agreed) for ran, stop, agreed in out]
+    return [(sorted(ran), stop.index, agreed) for ran, stop, agreed in out]
 
 
 @pytest.mark.parametrize(

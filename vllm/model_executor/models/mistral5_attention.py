@@ -362,12 +362,13 @@ class SparseMQA(nn.Module, AttentionLayerBase):
             dtype=torch.int8 if int8 else self.wq.weight.dtype,
         )
 
-    def _write_kv(self, x, m):
-        n = m.num_actual_tokens
+    def _write_kv(self, x, m, start=0):
+        n = m.num_actual_tokens - start
+        x = x[start:]
         parts = (self.wk(x), self.wv(x), self.indexer.k_norm(self.indexer.wk(x)))
         cache = self.kv_cache
         rows = pack_int8(parts) if cache.dtype == torch.int8 else torch.cat(parts, -1)
-        slots = m.slot_mapping[:n].long()
+        slots = m.slot_mapping[start : m.num_actual_tokens].long()
         valid = slots >= 0
         slots = slots[valid]
         addr = (slots // cache.size(1), slots % cache.size(1))
@@ -398,23 +399,37 @@ class SparseMQA(nn.Module, AttentionLayerBase):
         if not metadata or context.is_dummy_run:
             return torch.zeros_like(x)
         m = metadata[self.prefix]
-        if hasattr(self, "packed") and m.max_query_len <= 4:
+        native = hasattr(self, "packed")
+        if native:
             from .mistral5_paged import paged_decode
 
-            return reduce_tp(self.wo(paged_decode(self, x, m)), self.tp)
+            if m.max_query_len <= 4:
+                return reduce_tp(self.wo(paged_decode(self, x, m)), self.tp)
         if m.is_dummy_batch:
             return torch.zeros_like(x)
-        q = self.wq(x).view(-1, self.heads, self.width)
-        self._write_kv(x, m)
+        starts = m.query_start_loc_cpu.tolist()
+        result = x.new_zeros((len(x), self.heads, self.width))
+        # V2 sorts requests by query length. Keep leading decode/verify rows
+        # on the hot pool even when a prefix miss needs a prefill in this step.
+        # Their original offsets and page tables are already correct.
+        cut = 0
+        if native and self.host_hot is not None:
+            for start, end in zip(starts, starts[1:]):
+                if end - start > 4:
+                    break
+                cut = end
+        # A short request can share a page first populated by the long
+        # prefill in this very batch. Publish it before the paged read.
+        self._write_kv(x, m, cut)
+        if cut:
+            result[:cut] = paged_decode(self, x[:cut], m).view_as(result[:cut])
+        q = self.wq(x[cut:]).view(-1, self.heads, self.width)
         cache = self.kv_cache
         quantized = cache.dtype == torch.int8
-        result = torch.zeros_like(q)
-        starts = m.query_start_loc_cpu.tolist()
         block = cache.size(1)
-        native = hasattr(self, "packed")
         for i, length in enumerate(m.seq_lens.tolist()):
             start, end = starts[i : i + 2]
-            if start == end:
+            if end <= cut or start == end:
                 continue
             pages = m.block_table_tensor[i, : (length + block - 1) // block].long()
             history = cache[pages].flatten(0, 1)
@@ -429,7 +444,12 @@ class SparseMQA(nn.Module, AttentionLayerBase):
             if native:
                 s = slice(start, end)
                 result[s] = sm70.prefill_attention(
-                    self, x[s], q[s], history, positions[s], dense_end - start
+                    self,
+                    x[s],
+                    q[start - cut : end - cut],
+                    history,
+                    positions[s],
+                    dense_end - start,
                 )
                 continue
             history = history[:length]

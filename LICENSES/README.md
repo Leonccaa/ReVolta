@@ -25,7 +25,7 @@ and per-file notices; they do not replace those notices.
 | DeepGEMM | `deepgemm.txt` (MIT) | Build pin `deepseek-ai/DeepGEMM@891d57b4db1071624b5c8fa0d1e51cb317fa709f` |
 | Triton kernels | `triton.txt` (MIT) | Build tag v3.5.1, `triton-lang/triton@0add68262ab0a2e33b84524346cb27cbb2787356` |
 | QuTLASS | `qutlass.txt` (Apache-2.0) | Build pin `IST-DASLab/qutlass@830d2c4537c7396e14a02a46fbddd18b5d107c65` |
-| 1CatRT | `1catrt-notices.txt` (NOTICE), [Apache-2.0](../LICENSE) | Optional Nano SM70 extension, `1CatAI/1CatRT@2c1fdd7dd5edd9cb9912ad006eb70be787c5a74b` |
+| 1CatRT | `1catrt-mitnc.txt` (MITNC-1.0), `1catrt-notices.txt` (NOTICE, with the Apache-2.0 and MIT portions) | Optional Nano SM70 extension, `1CatAI/1CatRT@008994d2ff25cc0134afeb4c6f8beeb722221082` |
 
 An evidence snapshot is not an assertion that every modified file was imported
 from that revision. [NOTICE](../NOTICE) records the remaining source-history

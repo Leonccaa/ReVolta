@@ -243,14 +243,25 @@
     "file": "LICENSES/qutlass.txt"
   },
   {
+    "name": "1catrt-mitnc",
+    "repo": "1CatAI/1CatRT",
+    "ref": "008994d2ff25cc0134afeb4c6f8beeb722221082",
+    "license_path": "LICENSE",
+    "sha": "008994d2ff25cc0134afeb4c6f8beeb722221082",
+    "url": "https://raw.githubusercontent.com/1CatAI/1CatRT/008994d2ff25cc0134afeb4c6f8beeb722221082/LICENSE",
+    "sha256": "4c302bf8061611c043edc29def6930e42200050d663e2ab4afbb2b1eff155fce",
+    "bytes": 5188,
+    "file": "LICENSES/1catrt-mitnc.txt"
+  },
+  {
     "name": "1catrt-notices",
     "repo": "1CatAI/1CatRT",
-    "ref": "2c1fdd7dd5edd9cb9912ad006eb70be787c5a74b",
+    "ref": "008994d2ff25cc0134afeb4c6f8beeb722221082",
     "license_path": "NOTICE",
-    "sha": "2c1fdd7dd5edd9cb9912ad006eb70be787c5a74b",
-    "url": "https://raw.githubusercontent.com/1CatAI/1CatRT/2c1fdd7dd5edd9cb9912ad006eb70be787c5a74b/NOTICE",
-    "sha256": "41625ed19ec646ce6687517e2ae155b4f92ce26ba95991ad4e375f0bc76c4172",
-    "bytes": 2769,
+    "sha": "008994d2ff25cc0134afeb4c6f8beeb722221082",
+    "url": "https://raw.githubusercontent.com/1CatAI/1CatRT/008994d2ff25cc0134afeb4c6f8beeb722221082/NOTICE",
+    "sha256": "01500a76c7dd4c5f50ce1c2c6c430a110e8c8c391e44a6f278a7368b99d45f3b",
+    "bytes": 6760,
     "file": "LICENSES/1catrt-notices.txt"
   }
 ]

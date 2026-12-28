@@ -405,25 +405,33 @@ class SparseMQA(nn.Module, AttentionLayerBase):
         result = torch.zeros_like(q)
         starts = m.query_start_loc_cpu.tolist()
         block = cache.size(1)
+        native = hasattr(self, "packed")
         for i, length in enumerate(m.seq_lens.tolist()):
             start, end = starts[i : i + 2]
             if start == end:
                 continue
-            pages = m.block_table_tensor[i, : (length + block - 1) // block]
-            history = cache[pages.long()].flatten(0, 1)[:length]
+            pages = m.block_table_tensor[i, : (length + block - 1) // block].long()
+            history = cache[pages].flatten(0, 1)
             if self.host_history is not None:
                 # Prefill reuses the same history for all queries in the chunk.
-                kv = self.host_history[pages.long()].flatten(0, 1)[:length]
+                kv = self.host_history[pages].flatten(0, 1)
                 history = torch.cat((kv, history), dim=-1)
+            # The queries are the last (end - start) positions of this
+            # sequence. Up to topk visible tokens, no key can be pruned,
+            # even if the chunk ends in the sparse region.
+            dense_end = min(end, max(start, end - length + self.topk))
+            if native:
+                s = slice(start, end)
+                result[s] = sm70.prefill_attention(
+                    self, x[s], q[s], history, positions[s], dense_end - start
+                )
+                continue
+            history = history[:length]
             widths = (self.width, self.width, self.indexer.width)
             k, v, index = (
                 unpack_int8(history, widths) if quantized else history.split(widths, -1)
             )
             offsets = torch.arange(length, device=x.device)
-            # The queries are the last (end - start) positions of this
-            # sequence. Up to topk visible tokens, no key can be pruned,
-            # even if the chunk ends in the sparse region.
-            dense_end = min(end, max(start, end - length + self.topk))
             if start < dense_end:
                 keys, values = k[: self.topk].float(), v[: self.topk].float()
                 for j in range(start, dense_end, 256):

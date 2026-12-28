@@ -300,6 +300,56 @@ def test_native_gdp():
             torch.testing.assert_close(got.cpu(), want, atol=0.01, rtol=0.03)
 
 
+@requires_native
+@torch.inference_mode()
+@pytest.mark.parametrize(
+    "length,n,host",
+    [
+        (2100, 200, True),  # the chunk crosses from dense to sparse rows
+        (40001, 900, False),  # partial last page, two score chunks
+    ],
+)
+def test_native_prefill(length, n, host):
+    torch.manual_seed(97)
+    cfg = NS(
+        hidden_size=64,
+        num_attention_heads=4,
+        head_dim=256,
+        dsa=dict(head_dim=128, n_heads=4, norm_eps=1e-6, topk=2048),
+    )
+    layer = SparseMQA(cfg, 1, "attn").half().cuda()
+    # A new 400-token request and one decoding a single row share the batch.
+    block, lengths, rows = 352, [400, 4200, length], [400, 1, n]
+    pages = [-(-size // block) for size in lengths]
+    total = sum(pages) + 1
+    layer.kv_cache = pack_int8(
+        torch.randn(total * block, 640, device="cuda").half().split((256, 256, 128), -1)
+    ).view(total, block, 648)
+    if host:
+        packed = layer.kv_cache
+        layer.kv_cache = packed[..., 512:].contiguous()
+        layer.bind_host_kv()
+        layer.host_history.copy_(packed[..., :512])
+    ids = iter(range(total - 1, 0, -1))
+    table = [[next(ids) for _ in range(p)] + [0] * (max(pages) - p) for p in pages]
+    starts = [0, 400, 401, 401 + n]
+    m = meta(starts, table, starts[-1])
+    m.max_query_len = max(rows)
+    m.seq_lens = torch.tensor(lengths, device="cuda")
+    m.query_start_loc_cpu = m.query_start_loc.cpu()
+    pos = torch.cat([torch.arange(a - b, a) for a, b in zip(lengths, rows)]).cuda()
+    seq = torch.arange(3).repeat_interleave(torch.tensor(rows)).cuda()
+    m.slot_mapping = m.block_table_tensor[seq, pos // block] * block + pos % block
+    x = torch.randn(starts[-1], 64, device="cuda").half()
+    with override_forward_context(ForwardContext({}, {"attn": m}, {})):
+        ref = layer(x, pos)
+        layer.packed = sm.combine(layer.wq, layer.wk, layer.wv, layer.indexer.wk)
+        out = layer(x, pos)
+    # Index scores are rounded to FP16, which swaps a few tokens with nearly
+    # equal scores at the top-k boundary.
+    torch.testing.assert_close(out, ref, rtol=0.02, atol=0.01)
+
+
 def test_tied_index_scores():
     from vllm.model_executor.models.mistral5_attention import Indexer
 

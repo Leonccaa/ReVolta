@@ -4063,10 +4063,10 @@ fn kv_event_sources_expose_the_zmq_publisher_and_this_frontends_stream() {
     );
 
     let config = ready.kv_events_config.as_mut().unwrap();
-    config.snapshot_endpoint = Some("tcp://10.0.0.2:5561".to_string());
+    config.snapshot_endpoint = Some("tcp://192.0.2.2:5561".to_string());
     assert_eq!(
         kv_event_sources(&ready)[0].snapshot_endpoint,
-        "tcp://10.0.0.2:5561"
+        "tcp://192.0.2.2:5561"
     );
 }
 

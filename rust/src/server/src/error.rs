@@ -326,11 +326,11 @@ mod tests {
             "1 validation error:\n  {'type': 'list_type', 'loc': ('body', 'messages')}\n\n  File \
              \"/usr/local/lib/python3.12/dist-packages/vllm/entrypoints/serve/utils/api_utils.py\", \
              line 40, in create_chat_completion\n    POST /v1/chat/completions",
-            "Error in /home/user/project/vllm/server.py",
+            "Error in /opt/example/project/vllm/server.py",
             "Error in /app/server.py",
             "Error in /workspace/server.py",
             "<Request at 0x7f123> failed at /usr/local/lib/python3.12/dist-packages/vllm/server.py",
-            "failed to open /mnt/models/llama: No such file or directory (os error 2)",
+            "failed to open /srv/models/llama: No such file or directory (os error 2)",
             "POST /v1/chat/completions failed",
             "Invalid value for field 'body.messages'",
             "No adapter found for /not/an/adapter",
@@ -351,7 +351,7 @@ mod tests {
               => "<obj> and <obj>"
             "1 validation error:\n  {'type': 'list_type', 'loc': ('body', 'messages')}\n\n  File \"/usr/local/lib/python3.12/dist-packages/vllm/entrypoints/serve/utils/api_utils.py\", line 40, in create_chat_completion\n    POST /v1/chat/completions"
               => "1 validation error:\n  {'type': 'list_type', 'loc': ('body', 'messages')}"
-            "Error in /home/user/project/vllm/server.py"
+            "Error in /opt/example/project/vllm/server.py"
               => "Error in <path>"
             "Error in /app/server.py"
               => "Error in <path>"
@@ -359,7 +359,7 @@ mod tests {
               => "Error in <path>"
             "<Request at 0x7f123> failed at /usr/local/lib/python3.12/dist-packages/vllm/server.py"
               => "<Request> failed at <path>"
-            "failed to open /mnt/models/llama: No such file or directory (os error 2)"
+            "failed to open /srv/models/llama: No such file or directory (os error 2)"
               => "failed to open <path>: No such file or directory (os error 2)"
             "POST /v1/chat/completions failed"
               => "POST /v1/chat/completions failed"
@@ -385,7 +385,7 @@ mod tests {
     #[tokio::test]
     async fn error_response_sanitizes_body_but_not_logged_message() {
         let response =
-            server_error!("failed to load /mnt/models/llama/config.json: <obj at 0xdead>")
+            server_error!("failed to load /srv/models/llama/config.json: <obj at 0xdead>")
                 .into_response();
         let logged = response.extensions().get::<ErrorResponse>().unwrap().error.message.clone();
         let body = axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
@@ -393,7 +393,7 @@ mod tests {
         assert_eq!(sent.error.message, "failed to load <path>: <obj>");
         assert_eq!(
             logged,
-            "failed to load /mnt/models/llama/config.json: <obj at 0xdead>"
+            "failed to load /srv/models/llama/config.json: <obj at 0xdead>"
         );
     }
 

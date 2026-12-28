@@ -4889,7 +4889,7 @@ async fn kv_event_sources_reports_each_ready_engine() {
                 publisher: "zmq".to_string(),
                 endpoint: "tcp://192.0.2.2:41233".to_string(),
                 replay_endpoint: None,
-                snapshot_endpoint: Some("tcp://10.0.0.2:41235".to_string()),
+                snapshot_endpoint: Some("tcp://192.0.2.2:41235".to_string()),
                 buffer_steps: 10_000,
                 hwm: 100_000,
                 max_queue_size: 100_000,
@@ -4921,7 +4921,7 @@ async fn kv_event_sources_reports_each_ready_engine() {
                 "publisher": "zmq",
                 "endpoint": "tcp://192.0.2.2:41233",
                 "replay_endpoint": null,
-                "snapshot_endpoint": "tcp://10.0.0.2:41235",
+                "snapshot_endpoint": "tcp://192.0.2.2:41235",
                 "buffer_steps": 10000,
                 "hwm": 100000,
                 "max_queue_size": 100000,
@@ -17763,7 +17763,7 @@ async fn error_log_lines(log_error_stack: bool) -> Vec<String> {
         Request::post("/v1/messages")
             .header("content-type", "application/json")
             .body(Body::from(
-                r#"{"model":"/mnt/models/missing","max_tokens":1,"messages":[{"role":"user","content":"hi"}]}"#,
+                r#"{"model":"/srv/models/missing","max_tokens":1,"messages":[{"role":"user","content":"hi"}]}"#,
             ))
             .expect("build request"),
     ];
@@ -17785,7 +17785,7 @@ async fn log_error_stack_logs_error_responses() {
             "ERROR message=Error response method=POST path=\"/v1/chat/completions\" status=404 error_type=\"NotFoundError\" error=\"The model `missing` does not exist. Valid aliases: test-model.\"",
             "ERROR message=Error response method=POST path=\"/v1/chat/completions\" status=400 error_type=\"Bad Request\" error=\"Failed to parse the request body as JSON: key must be a string at line 1 column 2\"",
             "ERROR message=Error response method=POST path=\"/v1/messages\" status=400 error_type=\"Bad Request\" error=\"Failed to parse the request body as JSON: key must be a string at line 1 column 2\"",
-            "ERROR message=Error response method=POST path=\"/v1/messages\" status=404 error_type=\"NotFoundError\" error=\"The model `/mnt/models/missing` does not exist. Valid aliases: test-model.\"",
+            "ERROR message=Error response method=POST path=\"/v1/messages\" status=404 error_type=\"NotFoundError\" error=\"The model `/srv/models/missing` does not exist. Valid aliases: test-model.\"",
         ]
     "#]].assert_debug_eq(&error_log_lines(true).await);
 }

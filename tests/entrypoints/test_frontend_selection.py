@@ -195,6 +195,17 @@ def image_service(serve, monkeypatch):
     return args, model
 
 
+@pytest.mark.parametrize("connector", ["ECCPUConnector", "ECExampleConnector"])
+def test_image_service_accepts_external_consumer(image_service, connector):
+    from vllm.config.ec_transfer import ECTransferConfig
+
+    args, _ = image_service
+    args.ec_transfer_config = ECTransferConfig(
+        ec_connector=connector, ec_role="ec_consumer"
+    )
+    assert selection.select_frontend(args) is not None
+
+
 def test_image_service_passes_resolved_limits(image_service, monkeypatch):
     args, _ = image_service
     monkeypatch.setenv("VLLM_MEDIA_URL_ALLOW_REDIRECTS", "0")
@@ -259,7 +270,11 @@ def test_image_service_keeps_unhandled_configurations_on_python(
     elif case == "video":
         model.multimodal_config.limit_per_prompt["video"].count = 2
     elif case == "epd":
-        args.ec_transfer_config = object()
+        from vllm.config.ec_transfer import ECTransferConfig
+
+        args.ec_transfer_config = ECTransferConfig(
+            ec_connector="ECCPUConnector", ec_role="ec_producer"
+        )
     elif case == "embeds":
         model.multimodal_config.enable_mm_embeds = True
     elif case == "new":

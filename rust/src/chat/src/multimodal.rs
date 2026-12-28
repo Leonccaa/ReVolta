@@ -51,6 +51,7 @@ mod expand;
 mod image;
 mod input;
 mod item;
+mod metadata;
 mod models;
 pub(crate) mod preprocessed;
 mod registry;
@@ -1104,10 +1105,11 @@ pub(crate) async fn finalize_rendered_prompt(
     info: Option<&MultimodalModelInfo>,
     model_dtype: ModelDtype,
     max_model_len: Option<usize>,
+    allow_missing_mm_embeddings: bool,
     mm_cache: Option<&MmCachePins>,
 ) -> Result<(Prompt, Option<MmFeatures>)> {
-    let media_parts = extract_media_parts(request, rendered.media_order.as_deref())?;
-    if media_parts.is_empty() {
+    let (media_parts, references) = extract_media_parts(request, rendered.media_order.as_deref())?;
+    if media_parts.is_empty() && references.is_empty() {
         return Ok((rendered.prompt, None));
     }
     let info = info.ok_or(Error::UnsupportedMultimodalRenderer)?;
@@ -1122,6 +1124,26 @@ pub(crate) async fn finalize_rendered_prompt(
             .map_err(|error| multimodal!("{error}"))?,
         Prompt::TokenIds(token_ids) => token_ids,
     };
+    if !references.is_empty() {
+        if !allow_missing_mm_embeddings || !media_parts.is_empty() {
+            bail_invalid_preprocessed_multimodal!(
+                "metadata-only inputs require a consumer and cannot be mixed with raw media"
+            );
+        }
+        let transfer = request
+            .sampling_params
+            .vllm_xargs
+            .as_ref()
+            .and_then(|args| args.get("ec_transfer_params"))
+            .and_then(Value::as_object);
+        if transfer.is_none_or(|params| params.is_empty()) {
+            bail_invalid_preprocessed_multimodal!(
+                "metadata-only inputs require ec_transfer_params"
+            );
+        }
+        let features = info.prepare_references(references, &mut prompt_token_ids, max_model_len)?;
+        return Ok((Prompt::TokenIds(prompt_token_ids), Some(features)));
+    }
     let prepared = info
         .prepare_multimodal(
             media_parts,
@@ -1137,10 +1159,10 @@ pub(crate) async fn finalize_rendered_prompt(
 }
 
 /// Resolve media parts in the placeholder order reported by the renderer.
-fn extract_media_parts(
-    request: &ChatRequest,
+fn extract_media_parts<'a>(
+    request: &'a ChatRequest,
     media_order: Option<&[MediaPartSource]>,
-) -> Result<Vec<MediaContentPart>> {
+) -> Result<(Vec<MediaContentPart>, Vec<metadata::Reference<'a>>)> {
     let parts = match media_order {
         // Resolve exactly the sources selected by the renderer, in placeholder order.
         Some(media_order) => Either::Left(media_order.iter().map(|source| -> Result<_> {
@@ -1179,45 +1201,64 @@ fn extract_media_parts(
             .map(Ok)
         })),
     };
-    parts
-        .map(|part| match part? {
+    let mut raw = Vec::new();
+    let mut references = Vec::new();
+    for part in parts {
+        raw.push(match part? {
             ChatContentPart::Text { .. } | ChatContentPart::ToolReference { .. } => {
                 bail_multimodal!("renderer reported a non-media part as multimodal content")
+            }
+            ChatContentPart::ImageEmbeds { image_embeds, uuid } => {
+                references.push(metadata::Reference::new(
+                    MmModality::Image,
+                    image_embeds,
+                    uuid.as_deref(),
+                )?);
+                continue;
+            }
+            ChatContentPart::VideoEmbeds { video_embeds, uuid } => {
+                references.push(metadata::Reference::new(
+                    MmModality::Video,
+                    video_embeds,
+                    uuid.as_deref(),
+                )?);
+                continue;
             }
             ChatContentPart::ImageUrl {
                 image_url,
                 detail,
                 uuid,
-            } => Ok(MediaContentPart::ImageUrl {
+            } => MediaContentPart::ImageUrl {
                 url: Arc::new(image_url.clone()),
                 detail: *detail,
                 uuid: uuid.clone(),
                 max_long_side_pixel: None,
-            }),
-            ChatContentPart::VideoUrl { video_url, uuid } => Ok(MediaContentPart::VideoUrl {
+            },
+            ChatContentPart::VideoUrl { video_url, uuid } => MediaContentPart::VideoUrl {
                 url: Arc::new(video_url.clone()),
                 detail: None,
                 uuid: uuid.clone(),
                 fps: None,
                 max_long_side_pixel: None,
-            }),
+            },
             ChatContentPart::InputAudio { data, format, uuid } => {
                 let url = if data.is_empty() && uuid.is_some() {
                     String::new()
                 } else {
                     input_audio_data_url(data, *format)
                 };
-                Ok(MediaContentPart::AudioUrl {
+                MediaContentPart::AudioUrl {
                     url: Arc::new(url),
                     uuid: uuid.clone(),
-                })
+                }
             }
-            ChatContentPart::AudioUrl { audio_url, uuid } => Ok(MediaContentPart::AudioUrl {
+            ChatContentPart::AudioUrl { audio_url, uuid } => MediaContentPart::AudioUrl {
                 url: Arc::new(audio_url.clone()),
                 uuid: uuid.clone(),
-            }),
-        })
-        .collect()
+            },
+        });
+    }
+    Ok((raw, references))
 }
 
 /// Container format of an `input_audio` content block. Serde takes OpenAI's
@@ -1596,6 +1637,14 @@ impl MultimodalModelInfo {
         let fetched = self.fetch_raw_media(media_parts, mm_cache).await?;
         let prepared = self.prepare_fetched(fetched, model_dtype, vision_context, mm_cache).await?;
 
+        Self::expand_features(prepared, prompt_token_ids, media_parts_len)
+    }
+
+    fn expand_features(
+        prepared: Vec<PreparedMedia>,
+        prompt_token_ids: &mut Vec<u32>,
+        media_parts_len: usize,
+    ) -> Result<MmFeatures> {
         let mut ranges = expand_prompt_token_ids(prompt_token_ids, &prepared)?;
 
         let mut features = Vec::with_capacity(media_parts_len);
@@ -3605,6 +3654,7 @@ mod tests {
         let uuids = selections.map(|order| {
             extract_media_parts(&request, order)
                 .unwrap()
+                .0
                 .into_iter()
                 .map(|part| match part {
                     MediaContentPart::ImageUrl { uuid, .. } => uuid,

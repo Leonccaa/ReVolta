@@ -11,6 +11,7 @@
 //! The default item limits hold vLLM's own per-model serving defaults, which
 //! stay here whichever crate provides the spec.
 
+use crate::error::invalid_preprocessed_multimodal;
 use llm_multimodal::PreProcessorConfig;
 
 use super::{MmModality, MultimodalRegistry};
@@ -20,6 +21,19 @@ mod inkling2;
 mod muse_spark;
 mod qwen4_exp;
 mod step3_vl;
+pub(super) fn prepare_reference(
+    context: &super::MultimodalModelContext,
+    support: &super::VisionModalitySupport,
+    reference: &super::metadata::Reference<'_>,
+    remaining: usize,
+) -> crate::error::Result<(llm_multimodal::PromptReplacement, super::PreparedItem)> {
+    match support.spec.raw.name() {
+        "qwen3_vl" => qwen4_exp::prepare_reference(context, support, reference, remaining),
+        _ => Err(invalid_preprocessed_multimodal!(
+            "metadata-only media is unsupported for this model"
+        )),
+    }
+}
 
 /// Register the built-in multimodal specs, model type aliases, and default
 /// item limits.

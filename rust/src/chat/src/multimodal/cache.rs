@@ -793,7 +793,7 @@ pub(super) mod tests {
             messages: vec![ChatMessage::user(vec![part(Some("aud-uuid")), part(None)])],
             ..ChatRequest::for_test()
         };
-        let parts = extract_media_parts(&req, None).unwrap();
+        let (parts, _) = extract_media_parts(&req, None).unwrap();
         assert!(
             matches!(&parts[0], MediaContentPart::AudioUrl { url, uuid } if url.is_empty() && uuid.as_deref() == Some("aud-uuid"))
         );

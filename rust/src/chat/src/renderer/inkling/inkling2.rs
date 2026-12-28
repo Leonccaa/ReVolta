@@ -226,7 +226,7 @@ impl InklingChatRenderer {
                         ChatContentPart::Text { text } => {
                             self.write_text_block(out, role_token_id, author_name, text)?;
                         }
-                        ChatContentPart::ImageUrl { .. } => {
+                        ChatContentPart::ImageUrl { .. } | ChatContentPart::ImageEmbeds { .. } => {
                             self.write_image_block(out, role_token_id, author_name)?;
                         }
                         ChatContentPart::InputAudio { .. } => {
@@ -235,7 +235,7 @@ impl InklingChatRenderer {
                         ChatContentPart::AudioUrl { .. } => {
                             return Err(Error::UnsupportedMultimodalContent("audio_url"));
                         }
-                        ChatContentPart::VideoUrl { .. } => {
+                        ChatContentPart::VideoUrl { .. } | ChatContentPart::VideoEmbeds { .. } => {
                             return Err(Error::UnsupportedMultimodalContent("video_url"));
                         }
                         ChatContentPart::ToolReference { .. } => {

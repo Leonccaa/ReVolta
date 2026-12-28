@@ -1,0 +1,192 @@
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+
+//! Placeholder metadata from an external encoder. The proxy supplies the
+//! encoder's key verbatim. These items never enter the raw-media cache.
+
+use llm_multimodal::Modality;
+use serde_json::Value;
+use vllm_engine_core_client::protocol::multimodal::{
+    MmBatchedField, MmField, MmFieldElem, MmKwargValue,
+};
+use vllm_engine_core_client::protocol::tensor::WireTensor;
+
+use super::{MmFeatures, MmModality, MultimodalModelInfo, PreparedMedia, models};
+use crate::error::{Result, bail_invalid_preprocessed_multimodal, invalid_preprocessed_multimodal};
+
+pub(super) struct Reference<'a> {
+    pub modality: MmModality,
+    pub payload: &'a Value,
+    pub key: &'a str,
+}
+
+impl<'a> Reference<'a> {
+    pub(super) fn new(
+        modality: MmModality,
+        payload: &'a Value,
+        uuid: Option<&'a str>,
+    ) -> Result<Self> {
+        let Some(key) = uuid.filter(|id| !id.is_empty()) else {
+            bail_invalid_preprocessed_multimodal!("metadata-only media requires the encoder uuid");
+        };
+        // The example connector uses the key as one directory name.
+        if matches!(key, "." | "..") || key.contains(['/', '\0']) {
+            bail_invalid_preprocessed_multimodal!("invalid encoder uuid");
+        }
+        Ok(Self {
+            modality,
+            payload,
+            key,
+        })
+    }
+}
+
+pub(super) fn batched(value: WireTensor) -> MmFieldElem {
+    MmFieldElem {
+        data: Some(MmKwargValue::Tensor(value)),
+        field: MmField::Batched(MmBatchedField { keep_on_cpu: true }),
+    }
+}
+
+impl MultimodalModelInfo {
+    pub(super) fn prepare_references(
+        &self,
+        references: Vec<Reference<'_>>,
+        ids: &mut Vec<u32>,
+        max_len: Option<usize>,
+    ) -> Result<MmFeatures> {
+        self.validate_modality_limits(references.iter().map(|r| r.modality))?;
+        let mut remaining = max_len.ok_or_else(|| {
+            invalid_preprocessed_multimodal!("metadata-only media requires max_model_len")
+        })?;
+        let mut prepared = Vec::new();
+        for (kind, support) in [
+            (MmModality::Image, &self.image),
+            (MmModality::Video, &self.video),
+        ] {
+            let mut items = Vec::new();
+            let mut replacements = Vec::new();
+            for reference in references.iter().filter(|r| r.modality == kind) {
+                let support = support.as_ref().ok_or_else(|| self.unsupported_modality(kind))?;
+                let (replacement, item) =
+                    models::prepare_reference(&self.context, support, reference, remaining)?;
+                remaining = remaining.checked_sub(replacement.tokens.len()).ok_or_else(|| {
+                    invalid_preprocessed_multimodal!("media placeholders exceed max_model_len")
+                })?;
+                replacements.push(replacement);
+                items.push(item);
+            }
+            if let Some(support) = support
+                && !items.is_empty()
+            {
+                prepared.push(PreparedMedia::from_preprocessed(
+                    if kind == MmModality::Image {
+                        Modality::Image
+                    } else {
+                        Modality::Video
+                    },
+                    support.placeholder.clone(),
+                    replacements,
+                    items,
+                ));
+            }
+        }
+        let mut features = Self::expand_features(prepared, ids, references.len())?;
+        for f in &mut features {
+            f.is_metadata_only = true;
+        }
+        Ok(features)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashMap;
+
+    use serde_json::json;
+
+    use super::super::tests::{QWEN3_IMAGE_PAD_ID, QWEN3_VIDEO_PAD_ID, qwen3_vl_info};
+    use super::super::{ModelDtype, Prompt, RenderedPrompt, finalize_rendered_prompt};
+    use super::*;
+    use crate::{ChatContentPart, ChatMessage, ChatRequest};
+
+    #[tokio::test]
+    async fn proxy_metadata_preserves_order_encoder_keys_and_embedding_masks() {
+        let info = qwen3_vl_info();
+        let image = ChatContentPart::ImageEmbeds {
+            image_embeds: json!({"image_grid_thw": [1, 30, 40]}),
+            uuid: Some("first".into()),
+        };
+        let video = ChatContentPart::VideoEmbeds {
+            video_embeds: json!({"video_grid_thw": [4, 6, 8], "timestamps": [0.5,2.5,4.5,6.5]}),
+            uuid: Some("second".into()),
+        };
+        let mut request = ChatRequest {
+            messages: vec![ChatMessage::user(vec![image.clone(), video, image])],
+            ..ChatRequest::for_test()
+        };
+        let rendered = || RenderedPrompt {
+            prompt: Prompt::TokenIds(vec![
+                QWEN3_IMAGE_PAD_ID,
+                151652,
+                QWEN3_VIDEO_PAD_ID,
+                151653,
+                QWEN3_IMAGE_PAD_ID,
+            ]),
+            media_order: None,
+            effective_template_kwargs: HashMap::new(),
+        };
+        let run = async |r: &ChatRequest, consumer| {
+            finalize_rendered_prompt(
+                r,
+                rendered(),
+                Some(&info),
+                ModelDtype::Float16,
+                Some(4096),
+                consumer,
+                None,
+            )
+            .await
+        };
+        assert!(run(&request, true).await.is_err());
+        request.sampling_params.vllm_xargs = Some(HashMap::from([(
+            "ec_transfer_params".into(),
+            json!({"ec_items":[{"mm_hash":"first"},{"mm_hash":"second"},{"mm_hash":"first"}]}),
+        )]));
+        assert!(run(&request, false).await.is_err());
+        let (_, features) = run(&request, true).await.unwrap();
+        let features = features.unwrap();
+        let items: Vec<_> = features
+            .iter()
+            .map(|feature| {
+                assert!(feature.is_metadata_only && !feature.has_encoder_input());
+                assert_eq!(feature.mm_hash.as_ref(), Some(&feature.identifier));
+                (
+                    feature.identifier.as_str(),
+                    feature.mm_position.num_embeds().unwrap(),
+                )
+            })
+            .collect();
+        assert_eq!(items, [("first", 300), ("second", 48), ("first", 300)]);
+    }
+
+    #[test]
+    fn invalid_metadata_is_rejected_before_expansion() {
+        let info = qwen3_vl_info();
+        for key in [None, Some(""), Some(".."), Some("a/b")] {
+            assert!(Reference::new(MmModality::Image, &Value::Null, key).is_err());
+        }
+        for payload in [
+            json!({"video_grid_thw": [1,6,8], "timestamps":[]}),
+            json!({"video_grid_thw": [1,6,8], "timestamps":[-1.0]}),
+            json!({"video_grid_thw": [1,3,8], "timestamps":[0.5]}),
+            json!({"video_grid_thw": [1,65536,65536], "timestamps":[0.5]}),
+            json!({"video_grid_thw": [1,6,8], "timestamps":[0.5], "pixel_values":[]}),
+        ] {
+            let reference = Reference::new(MmModality::Video, &payload, Some("video")).unwrap();
+            let mut ids = vec![QWEN3_VIDEO_PAD_ID];
+            assert!(info.prepare_references(vec![reference], &mut ids, Some(4096)).is_err());
+            assert_eq!(ids, [QWEN3_VIDEO_PAD_ID]);
+        }
+    }
+}

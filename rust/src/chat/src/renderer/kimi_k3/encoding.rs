@@ -499,11 +499,11 @@ fn write_content(
             for (content_part_index, part) in parts.iter().enumerate() {
                 match part {
                     ChatContentPart::Text { text } => text_run.push_str(text),
-                    ChatContentPart::ImageUrl { .. } => {
+                    ChatContentPart::ImageUrl { .. } | ChatContentPart::ImageEmbeds { .. } => {
                         write_text_with_images(out, &std::mem::take(&mut text_run))?;
                         out.image(message_index, content_part_index)?;
                     }
-                    ChatContentPart::VideoUrl { .. } => {
+                    ChatContentPart::VideoUrl { .. } | ChatContentPart::VideoEmbeds { .. } => {
                         return Err(Error::UnsupportedMultimodalContent("video_url"));
                     }
                     ChatContentPart::InputAudio { .. } => {

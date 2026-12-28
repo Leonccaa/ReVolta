@@ -4283,10 +4283,21 @@ class Scheduler(SchedulerInterface):
                     getattr(self.host_region, "mmap_path", "?"),
                 )
                 raise TimeoutError("Host KV SSD shutdown quarantined; retaining region")
-            else:
-                self.host_region.cleanup()
-            self.host_region = None
+            # IO has stopped. Unmap now, but keep the fd so the last worker
+            # to unmap never has to reclaim the backing pages.
+            self.host_region.unmap()
         self.host_kv_ssd = None
+
+    def release_host_region(self) -> None:
+        """Close the scheduler's last reference to the Host KV region.
+
+        The name was removed at startup, so the last process to release the
+        region frees all of its pages synchronously. Call this only after the
+        workers have retired, so this work stays out of their shutdown.
+        """
+        if self.host_region is not None:
+            self.host_region.cleanup()
+            self.host_region = None
 
     ########################################################################
     # KV Connector Related Methods

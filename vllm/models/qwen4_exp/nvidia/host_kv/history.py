@@ -38,7 +38,7 @@ from __future__ import annotations
 import math
 import os
 import weakref
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any
 
@@ -1042,8 +1042,8 @@ class HostHistoryStore(_RunnerState):
                 self._seal_sources.append(packed)
                 target[ticket.handle.page_id].copy_(packed, non_blocking=True)
 
-    def close(self) -> None:
-        """Called only after all workers' drain acknowledgements were collected."""
+    def close(self, *, after_peers: list[Callable[[], None]] | None = None) -> None:
+        """Drop all exports after drain. A worker can defer the shared unmap."""
         # Each seat and its layers form a cycle. Drop both seats' exports
         # before unregistering the host pages, even if GC has not run yet.
         twin = self._lane_twin() if self._lane_twin is not None else None
@@ -1061,7 +1061,10 @@ class HostHistoryStore(_RunnerState):
             self._registration_finalizer()
             self._registration_finalizer = None
         if self.region is not None:
-            self.region.cleanup()
+            if after_peers is None:
+                self.region.cleanup()
+            else:
+                after_peers.append(self.region.cleanup)
             self.region = None
 
     def fence(self) -> torch.cuda.Event | None:

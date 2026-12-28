@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """One monotonic budget across request drain, worker control and tiering IO."""
 
+import os
 import time
 from contextlib import nullcontext
 from pathlib import Path
@@ -117,6 +118,173 @@ def _host_engine(monkeypatch, core, timeout, executor, scheduler):
     engine.structured_output_manager = SimpleNamespace(clear_backend=lambda: None)
     engine.batch_queue = []
     return engine
+
+
+def _region_engine(monkeypatch, executor, events, timeout=5.1):
+    """An engine whose scheduler and one worker map a real unlinked region."""
+    from vllm.v1.core.sched.scheduler import Scheduler
+    from vllm.v1.engine import core
+    from vllm.v1.kv_offload.host.page_table import HostPageTable
+    from vllm.v1.kv_offload.host.region import HostRegionLayout, HostRegionOwner
+
+    monkeypatch.setattr(
+        core.logger, "info", lambda msg, *args: events.append(msg % args)
+    )
+    layout = HostRegionLayout(uuid4().hex, 4, 1, 128, ())
+    owner = HostRegionOwner(layout)
+    worker = layout.open(0)
+    scheduler = Scheduler.__new__(Scheduler)
+    scheduler.kv_event_publisher = scheduler.connector = None
+    scheduler.ec_connector = scheduler.host_kv_ssd = None
+    scheduler.host_history_pool = SimpleNamespace(host_pages=HostPageTable(2))
+    scheduler.host_region = layout.open(None)
+    scheduler.host_region.unlink()
+    assert not Path(owner.mmap_path).exists()
+    engine = _host_engine(monkeypatch, core, timeout, executor, scheduler)
+    engine._host_kv_drained = True
+
+    def stop_worker():
+        # The worker's release must not be the last: the scheduler still
+        # holds the populated backing.
+        worker.cleanup()
+        backing = os.fstat(scheduler.host_region.fd)
+        events.append(f"worker-released(nlink={backing.st_nlink})")
+        assert backing.st_blocks > 0
+
+    return engine, scheduler, stop_worker
+
+
+def _steps(events):
+    return [e.split()[1] if e.startswith("Shutdown step=") else e for e in events]
+
+
+def test_engine_releases_host_region_after_executor_stop(monkeypatch):
+    events: list[str] = []
+    executor = SimpleNamespace()
+    engine, scheduler, stop_worker = _region_engine(monkeypatch, executor, events)
+    executor.shutdown = stop_worker
+    mapping = scheduler.host_region.mmap_obj
+
+    engine.shutdown()
+
+    assert _steps(events) == [
+        "step=scheduler-shutdown",
+        "worker-released(nlink=0)",
+        "step=model-executor-shutdown",
+        "step=host-kv-release",
+        "step=dist-env-cleanup",
+    ]
+    assert scheduler.host_region is None
+    assert mapping.closed
+    assert engine._resources_shutdown_complete
+
+
+@pytest.mark.parametrize("multiproc", [True, False])
+def test_process_exit_releases_host_region_after_retirement_receipt(
+    monkeypatch, multiproc
+):
+    import multiprocessing
+
+    from vllm.utils.process_reaping import ProcessRetirement
+    from vllm.v1.executor.multiproc_executor import MultiprocExecutor
+    from vllm.v1.executor.uniproc_executor import UniProcExecutor
+
+    events: list[str] = []
+    cls = MultiprocExecutor if multiproc else UniProcExecutor
+    executor = cls.__new__(cls)
+    engine, scheduler, stop_worker = _region_engine(monkeypatch, executor, events)
+    reader, writer = multiprocessing.Pipe(duplex=False)
+    receipt = ProcessRetirement(reader)
+    mapping = scheduler.host_region.mmap_obj
+    release = scheduler.release_host_region
+
+    def stop():
+        assert mapping.closed
+        if multiproc:
+            assert executor._defer_worker_reap
+            events.append("executor-stop")
+        stop_worker()
+
+    releasing = Event()
+    reaped = Event()
+
+    def reap():
+        assert releasing.wait(5)
+        events.append("reap")
+        reaped.set()
+
+    def release_after_receipt():
+        assert receipt.observe()
+        events.append("release")
+        if multiproc:
+            releasing.set()
+            assert reaped.wait(5)
+        release()
+
+    executor.shutdown = stop
+    executor.reap_workers = reap
+    scheduler.release_host_region = release_after_receipt
+    try:
+        engine._shutdown_for_process_exit(writer)
+        engine.shutdown()
+    finally:
+        reader.close()
+        writer.close()
+
+    if multiproc:
+        # The workers unmap before retirement. Reaping proceeds even when
+        # the core's last close blocks.
+        expected = [
+            "step=scheduler-shutdown",
+            "executor-stop",
+            "worker-released(nlink=0)",
+            "step=model-executor-shutdown",
+            "step=dist-env-cleanup",
+            "release",
+            "reap",
+            "step=host-kv-release",
+        ]
+    else:
+        # The in-process worker releases its mapping in the executor stop.
+        expected = [
+            "step=scheduler-shutdown",
+            "worker-released(nlink=0)",
+            "step=model-executor-shutdown",
+            "step=dist-env-cleanup",
+            "release",
+            "step=host-kv-release",
+        ]
+    assert _steps(events) == expected
+    assert scheduler.host_region is None
+    assert mapping.closed
+
+
+def test_incomplete_process_exit_keeps_host_region(monkeypatch):
+    from vllm.v1.executor.multiproc_executor import MultiprocExecutor
+
+    events: list[str] = []
+    executor = MultiprocExecutor.__new__(MultiprocExecutor)
+    engine, scheduler, stop_worker = _region_engine(
+        monkeypatch, executor, events, timeout=0
+    )
+    region = scheduler.host_region
+
+    def quarantined(**_):
+        raise TimeoutError("Host KV SSD shutdown quarantined; retaining region")
+
+    scheduler.shutdown = quarantined
+    executor.shutdown = lambda: events.append("executor-stop")
+    executor.reap_workers = lambda: events.append("reap")
+    try:
+        engine._shutdown_for_process_exit(None)
+        assert not getattr(engine, "_resources_shutdown_complete", False)
+        assert _steps(events)[-1] == "reap"
+        assert "step=host-kv-release" not in _steps(events)
+        assert scheduler.host_region is region
+        assert not region.mmap_obj.closed
+    finally:
+        stop_worker()
+        region.cleanup()
 
 
 def test_slow_executor_stop_cannot_skip_ssd_final_flush(monkeypatch):

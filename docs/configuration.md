@@ -215,7 +215,9 @@ Image resizing, video frames and per-request media budgets are in [Multimodal in
 
 Python remains the default. To try the optional Rust frontend with Flash-Next NVFP4, set `VLLM_USE_RUST_FRONTEND=auto` before launching the server. For a text-only deployment, replace `--no-language-model-only` in the [reference launch](getting-started.md) with `--language-model-only` and omit multimodal options. Keep TP4, DCP2, a single local engine and HTTP server, `--reasoning-parser qwen3`, `--enable-auto-tool-choice` and `--tool-call-parser qwen3_coder`. Check the startup log for `frontend=rust` or the Python fallback reason.
 
-Use Python for multimodal requests, stored Responses, Responses output log probabilities, the dashboard or control-token sanitization. The startup probe cannot inspect future requests. To switch back, restart with `VLLM_USE_RUST_FRONTEND=0`. See [build and selection modes](../BUILDING.md#testing-the-optional-rust-frontend).
+To test local Flash-Next image input, set `VLLM_USE_RUST_FRONTEND=1`, keep `--no-language-model-only` and pass `--limit-mm-per-prompt '{"image":16,"video":0}'`. Use the Rust executable from the same build. The launcher passes the image count and pixel limit from the model profile or your overrides. The optional `--mm-processor-kwargs` accepts `max_pixels` at the top level or under `images_kwargs`. Rust processes images individually and checks the request's encoded and decoded byte budgets. The engine can still reuse encoded embeddings. The supervised frontend submits complete features on every request, so repeated images may be decoded again. Automatic selection stays text-only.
+
+Use Python for video, external encoders, embedding inputs, `--media-io-kwargs`, `--mm-max-new-images`, per-request processor overrides, stored Responses, Responses output log probabilities, the dashboard or control-token sanitization. The startup probe cannot inspect future requests. To switch back, restart with `VLLM_USE_RUST_FRONTEND=0`. See [build and selection modes](../BUILDING.md#testing-the-optional-rust-frontend).
 
 | Option | Type | Default | Since | Status | Effect and trade-offs |
 | --- | --- | --- | --- | --- | --- |

@@ -100,6 +100,7 @@ from vllm.multimodal import MULTIMODAL_REGISTRY
 from vllm.multimodal.inputs import MultiModalFeatureSpec
 from vllm.multimodal.parse import ImageSize
 from vllm.multimodal.pixel_limits import apply_default_max_pixels
+from vllm.revolta_profiles import qwen_qsa
 from vllm.sequence import IntermediateTensors
 from vllm.tokenizers.registry import cached_tokenizer_from_config
 from vllm.transformers_utils.configs.qwen4_exp import (
@@ -1977,7 +1978,7 @@ class Qwen4ExpForCausalLM(
 
 # Out-of-the-box image budget: 1024 x 1024 in area, against the checkpoint's
 # 16,777,216 pixels. An explicit max_pixels or size.longest_edge replaces it.
-DEFAULT_IMAGE_MAX_PIXELS = 1024 * 1024
+DEFAULT_IMAGE_MAX_PIXELS = qwen_qsa.IMAGE_MAX_PIXELS
 # Out-of-the-box video budget, all frames together: the profiles' 8 frames of
 # about 0.5 MP each (about 2,048 tokens), against the checkpoint's 25,165,824
 # pixels (12,288 tokens). It sizes the startup encoder profile, so it does not

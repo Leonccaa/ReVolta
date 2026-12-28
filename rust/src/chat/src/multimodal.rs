@@ -128,6 +128,16 @@ impl From<(MmKwargsItem, MmCacheLocal)> for MmCacheItem {
     }
 }
 
+/// Limits on the original images before the processor resizes them. Zero disables
+/// an individual limit. The supervised launcher supplies the operator's values.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
+pub struct ImageLimits {
+    pub max_pixels: u64,
+    pub encoded_bytes: u64,
+    pub download_bytes: u64,
+    pub decoded_bytes: u64,
+}
+
 /// How a request may access media besides inline data.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize)]
 pub struct MediaAccess {
@@ -139,6 +149,8 @@ pub struct MediaAccess {
     pub allowed_local_media_path: Option<PathBuf>,
     /// Additional attempts after a transient HTTP fetch failure.
     pub fetch_max_retries: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub image_limits: Option<ImageLimits>,
 }
 
 /// Resolved multimodal support for one loaded model.
@@ -154,6 +166,7 @@ pub struct MultimodalModelInfo {
     /// serves, so requests carrying them name the Rust frontend.
     unserved_modalities: Vec<MmModality>,
     media_connector: Arc<MediaConnector>,
+    image_limits: Option<ImageLimits>,
     /// Maximum number of input items allowed per prompt for each modality:
     /// the `--limit-mm-per-prompt` count, else the model's default, else 999.
     item_limits: HashMap<MmModality, usize>,
@@ -812,6 +825,7 @@ impl MultimodalModelInfo {
             audio,
             unserved_modalities,
             media_connector,
+            image_limits: media_access.image_limits,
             item_limits,
         }))
     }
@@ -1639,7 +1653,7 @@ impl MultimodalModelInfo {
             apply_video_fps(part, video_sampling)?;
         }
         tracker
-            .fetch_all(media_parts, |modality, key| {
+            .fetch_all(media_parts, self.image_limits, |modality, key| {
                 self.mm_cache_for(modality, mm_cache).is_some_and(|cache| cache.is_cached(key))
             })
             .await
@@ -2482,6 +2496,43 @@ mod tests {
             uuid: None,
             max_long_side_pixel: None,
         }
+    }
+
+    #[tokio::test]
+    async fn supervised_image_limits_apply_before_resize_and_reset_per_request() {
+        let mut info = qwen3_vl_info();
+        let mut limits = ImageLimits {
+            max_pixels: 640 * 480,
+            decoded_bytes: 640 * 480 * 4,
+            encoded_bytes: 0,
+            download_bytes: 0,
+        };
+        async fn prepare(info: &MultimodalModelInfo, count: usize) -> Result<usize> {
+            let parts = (0..count).map(|_| png_640x480()).collect();
+            let mut tokens = vec![QWEN3_IMAGE_PAD_ID; count];
+            let features = info
+                .prepare_multimodal(parts, &mut tokens, ModelDtype::Float16, None, None)
+                .await?;
+            Ok(features.len())
+        }
+        info.image_limits = Some(limits);
+        assert_eq!(prepare(&info, 1).await.unwrap(), 1);
+        let error = prepare(&info, 2).await.unwrap_err();
+        assert!(error.to_string().contains("VLLM_MAX_MEDIA_REQUEST_DECODE_BYTES"));
+        assert_eq!(prepare(&info, 1).await.unwrap(), 1);
+        limits.decoded_bytes = 0;
+        limits.max_pixels -= 1;
+        info.image_limits = Some(limits);
+        let error = prepare(&info, 1).await.unwrap_err();
+        assert!(error.to_string().contains("VLLM_MAX_IMAGE_PIXELS"));
+        limits.max_pixels = 0;
+        limits.encoded_bytes = 1;
+        info.image_limits = Some(limits);
+        let error = prepare(&info, 1).await.unwrap_err();
+        assert!(error.to_string().contains("VLLM_MAX_MEDIA_REQUEST_BYTES"));
+        limits.encoded_bytes = 0;
+        info.image_limits = Some(limits);
+        assert_eq!(prepare(&info, 2).await.unwrap(), 2);
     }
 
     #[tokio::test]

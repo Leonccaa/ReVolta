@@ -24,6 +24,8 @@ if TYPE_CHECKING:
 
 logger = init_logger(__name__)
 
+IMAGE_MAX_PIXELS = 1024 * 1024
+
 # The shared Qwen QSA switches, with every weight format and method.
 COMMON_DEFAULTS = {
     "VLLM_SM70_QWEN38_WIDE_M": "1",

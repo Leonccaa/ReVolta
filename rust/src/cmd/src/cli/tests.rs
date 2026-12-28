@@ -283,6 +283,7 @@ fn serve_render_and_args_json_read_media_access_flags() {
                 "/srv/media",
             ),
             fetch_max_retries: 2,
+            image_limits: None,
         }
     "#]]
     .assert_debug_eq(&media_access);
@@ -469,6 +470,7 @@ fn serve_args_forward_python_flags_with_separator() {
                         mm_processor_kwargs: {},
                         video_pruning_rate: None,
                         media: MediaArgs {
+                            image_limits: None,
                             allowed_local_media_path: None,
                             allowed_media_domains: None,
                             renderer_num_workers: None,
@@ -4530,6 +4532,7 @@ fn serve_args_accept_handshake_aliases() {
                         mm_processor_kwargs: {},
                         video_pruning_rate: None,
                         media: MediaArgs {
+                            image_limits: None,
                             allowed_local_media_path: None,
                             allowed_media_domains: None,
                             renderer_num_workers: None,
@@ -4930,6 +4933,7 @@ fn serve_frontend_config_uses_dp_address_as_advertised_host() {
                     allowed_domains: None,
                     allowed_local_media_path: None,
                     fetch_max_retries: 0,
+                    image_limits: None,
                 },
                 media_concurrency: 4,
                 chat_template_content_format: Auto,
@@ -5098,6 +5102,7 @@ fn serve_frontend_config_keeps_tcp_transport_for_non_local_only_topology() {
                     allowed_domains: None,
                     allowed_local_media_path: None,
                     fetch_max_retries: 0,
+                    image_limits: None,
                 },
                 media_concurrency: 4,
                 chat_template_content_format: Auto,
@@ -5372,6 +5377,7 @@ fn frontend_config_uses_external_coordinator_when_coordinator_address_is_present
                     allowed_domains: None,
                     allowed_local_media_path: None,
                     fetch_max_retries: 0,
+                    image_limits: None,
                 },
                 media_concurrency: 4,
                 chat_template_content_format: Auto,

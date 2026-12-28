@@ -18,7 +18,8 @@ use llm_multimodal::{
     RawMedia, TransparencyPolicy, VideoFetchConfig, VideoSource,
 };
 
-use crate::error::{Result, bail_mm_uuid_reference};
+use super::ImageLimits;
+use crate::error::{Error, Result, bail_mm_uuid_reference};
 
 // The MiniMax-M3 media extension bounds `llm-multimodal` enforces.
 /// Multiple of a requested image `max_long_side_pixel`.
@@ -117,6 +118,7 @@ impl AsyncMultiModalTracker {
     pub(super) async fn fetch_all(
         self,
         parts: Vec<MediaContentPart>,
+        image_limits: Option<ImageLimits>,
         is_cached: impl Fn(Modality, &str) -> bool,
     ) -> Result<TrackedRawMedia> {
         let (image_plans, video_plans, audio_plans) = self.plan_parts(parts, is_cached)?;
@@ -124,6 +126,7 @@ impl AsyncMultiModalTracker {
         let (images, videos, audios) = tokio::try_join!(
             fetch_plans(
                 image_plans,
+                image_limits,
                 |s| self.connector.fetch_image_bytes(s),
                 |b, c| {
                     llm_multimodal::hasher::hash_image_with_transparency(
@@ -135,6 +138,7 @@ impl AsyncMultiModalTracker {
             ),
             fetch_plans(
                 video_plans,
+                None,
                 |s| self.connector.fetch_video_bytes(s),
                 |b, c| {
                     llm_multimodal::hasher::hash_video_with_sampling(
@@ -147,6 +151,7 @@ impl AsyncMultiModalTracker {
             ),
             fetch_plans(
                 audio_plans,
+                None,
                 |s| self.connector.fetch_audio_bytes(s),
                 |b, _| llm_multimodal::hasher::hash_audio(b),
             ),
@@ -327,13 +332,14 @@ enum FetchPlan {
 
 async fn fetch_plans<S, Cfg, Fut>(
     plans: Vec<(FetchPlan, Cfg)>,
+    limits: Option<ImageLimits>,
     fetch: impl Fn(MediaSource) -> Fut,
     hash: impl Fn(&[u8], &Cfg) -> String,
 ) -> Result<Vec<(RawMediaInput<S, Cfg>, String)>>
 where
     Fut: Future<Output = std::result::Result<RawMedia<S>, MediaConnectorError>>,
 {
-    futures::future::try_join_all(plans.into_iter().map(|(plan, cfg)| {
+    let tasks = plans.into_iter().map(|(plan, cfg)| {
         let (fetch, hash) = (&fetch, &hash);
         async move {
             match plan {
@@ -346,15 +352,43 @@ where
                     key,
                 )),
                 FetchPlan::Fetch(source, uuid_key) => {
+                    let remote = matches!(source, MediaSource::Url(_));
                     let raw = fetch(source).await?;
+                    if remote
+                        && let Some(limit) = limits.map(|l| l.download_bytes)
+                        && limit != 0
+                        && raw.bytes.len() as u64 > limit
+                    {
+                        return Err(Error::InvalidImage(
+                            "VLLM_MAX_MEDIA_DOWNLOAD_SIZE_MB exceeded",
+                        ));
+                    }
                     let key =
                         uuid_key.unwrap_or_else(|| format!("content:{}", hash(&raw.bytes, &cfg)));
                     Ok((RawMediaInput::Fetched(raw, cfg), key))
                 }
             }
         }
-    }))
-    .await
+    });
+    let Some(limits) = limits else {
+        return futures::future::try_join_all(tasks).await;
+    };
+    // Charge each response before starting the next fetch. Do not retain an
+    // entire over-budget batch just to discover its total size.
+    let mut total = 0;
+    let mut items = Vec::new();
+    for task in tasks {
+        let item = task.await?;
+        if let RawMediaInput::Fetched(raw, _) = &item.0 {
+            let size = raw.bytes.len() as u64;
+            total += size;
+            if limits.encoded_bytes != 0 && total > limits.encoded_bytes {
+                return Err(Error::InvalidImage("VLLM_MAX_MEDIA_REQUEST_BYTES exceeded"));
+            }
+        }
+        items.push(item);
+    }
+    Ok(items)
 }
 
 fn image_fetch_config(

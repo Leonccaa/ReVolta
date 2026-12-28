@@ -185,21 +185,19 @@ def _merge_schemas(
                 for b in selected
                 if b.get("enum") != []
                 and b.get("minimum", -math.inf) <= b.get("maximum", math.inf)
-                and (
-                    "enum" not in local
-                    or "enum" not in b
-                    or any(value in local["enum"] for value in b["enum"])
-                )
             ]
-            if selected:
-                rest = {k: v for k, v in target.items() if k != union}
-                if len(selected) == 1:
-                    return _merge_schemas(rest, selected[0], root, hops)
-                # Retain root definitions and properties for the parser.
-                # Repeating a scalar type or enum outside the union overrides it.
-                target = {**rest, union: selected}
-                local = {k: v for k, v in local.items() if k not in ("type", "enum")}
-                break
+            if not selected:
+                # Propagate the empty intersection so a parent union can
+                # discard this branch instead of restoring its original enum.
+                return {"enum": []}
+            rest = {k: v for k, v in target.items() if k != union}
+            if len(selected) == 1:
+                return _merge_schemas(rest, selected[0], root, hops)
+            # Retain root definitions and properties for the parser.
+            # Repeating a scalar type or enum outside the union overrides it.
+            target = {**rest, union: selected}
+            local = {k: v for k, v in local.items() if k not in ("type", "enum")}
+            break
     merged = target | local
     for key in target.keys() & local.keys():
         ours, theirs = target[key], local[key]
@@ -241,7 +239,8 @@ def _merge_schemas(
                 )
             ):
                 both.append("integer")
-            both = both or ours
+            if key == "type":
+                both = both or ours
             merged[key] = both[0] if key == "type" and len(both) == 1 else both
     # After narrowing number to integer, XGrammar needs integral bounds.
     if merged.get("type") == "integer":

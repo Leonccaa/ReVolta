@@ -68,7 +68,7 @@ vllm serve-epd /data/revolta/views/target-512k --encoder-device cpu --dtype half
 
    Add `--video-pruning` if a Flash-Next encoder will run with `--video-pruning-rate` above 0; only the PyTorch backend supports that. Copy the directory to the encoder host and **serve it under the same path string** that the inference server uses as `--model` (here `/data/revolta/views/target-512k`), for example by mounting it at that path in a container.
 
-2. **Install on the encoder host.** On a host without an NVIDIA GPU, install `revolta-encoder`, the pure-Python package of the same release, preferably at the same version as `revolta` on the inference server (another release works if it has the same EC protocol version). On Linux, install the CPU build of PyTorch first so that pip does not fetch the CUDA build, then the package from PyPI:
+2. **Install on the encoder host.** On a host without an NVIDIA GPU, install `revolta-encoder`, the pure-Python package matching `revolta` on the inference server. If you use different releases, check the EC protocol and the shared directory layout on both hosts. On Linux, install the CPU build of PyTorch first so that pip does not fetch the CUDA build, then the package from PyPI:
 
    ```bash
    version=0.3.0   # the version of the inference server

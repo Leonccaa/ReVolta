@@ -373,12 +373,10 @@ class ECExampleConnector(ECConnectorBase):
         # Instances with different compatibility fingerprints (version, model,
         # dtype) never share a file: a newer producer cannot replace an entry
         # between the scheduler's fingerprint check and the worker's read.
-        # Caller UUIDs can be URLs. Keep the wire key opaque and avoid
-        # collapsing distinct keys such as a/b and a//b on the filesystem.
-        if "/" in mm_hash or mm_hash in ("", ".", "..") or "\0" in mm_hash:
-            digest = hashlib.sha256(mm_hash.encode()).hexdigest()
-            mm_hash = os.path.join("keys", digest)
-        foldername = os.path.join(self._storage_path, self._compat_hash, mm_hash)
+        # Legacy files used the raw key as a path and could alias distinct
+        # URLs. Never reuse them, even for a key without slashes.
+        digest = hashlib.sha256(mm_hash.encode()).hexdigest()
+        foldername = os.path.join(self._storage_path, "v2", self._compat_hash, digest)
         if create_folder:
             os.makedirs(foldername, exist_ok=True)
         return foldername

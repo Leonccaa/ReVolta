@@ -100,9 +100,7 @@ def test_cpu_encoder_publishes_declared_dtype_with_ple_env(
         schedule.ec_connector_metadata = ECExampleConnectorMetadata()
         executor.execute_model(schedule)
 
-        (artifact,) = tmp_path.glob(
-            f"**/{feature.identifier}/encoder_cache.safetensors"
-        )
+        (artifact,) = tmp_path.glob("v2/*/*/encoder_cache.safetensors")
         expected_hash = compute_ec_compatibility_hash(
             EC_CONNECTOR_VERSION, config.model_config.model, str(dtype), 0
         )

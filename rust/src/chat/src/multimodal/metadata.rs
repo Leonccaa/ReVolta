@@ -15,24 +15,22 @@ use super::{MmFeatures, MmModality, MultimodalModelInfo, PreparedMedia, models};
 use crate::error::{Result, bail_invalid_preprocessed_multimodal, invalid_preprocessed_multimodal};
 
 pub(super) fn missing_report(request: &crate::ChatRequest) -> bool {
-    let Some(params) = request
+    // The proxy keys reports by the caller's UUID, which can itself
+    // be "ec_items". Inspect the reports, not the transfer list.
+    request
         .sampling_params
         .vllm_xargs
         .as_ref()
         .and_then(|args| args.get("ec_transfer_params"))
-    else {
-        return false;
-    };
-    params.get("ec_items").and_then(Value::as_array).is_some_and(|items| {
-        items.iter().any(|item| {
-            item.get("mm_hash")
-                .and_then(Value::as_str)
-                .and_then(|key| params.get(key))
-                .and_then(|entry| entry.get("metadata"))
-                .and_then(Value::as_object)
-                .is_some_and(|fields| fields.is_empty())
+        .and_then(Value::as_object)
+        .is_some_and(|params| {
+            params.values().any(|entry| {
+                entry
+                    .get("metadata")
+                    .and_then(Value::as_object)
+                    .is_some_and(|fields| fields.is_empty())
+            })
         })
-    })
 }
 
 pub(super) struct Reference<'a> {
@@ -219,6 +217,31 @@ mod tests {
         .unwrap_err();
         assert_eq!(error.kind(), crate::error::ErrorKind::Internal);
         assert!(error.to_string().contains("external encoder result unavailable"));
+    }
+
+    #[test]
+    fn encoder_key_named_ec_items_can_replace_the_transfer_list() {
+        let mut request = ChatRequest::for_test();
+        for (first, second, missing) in [
+            (true, false, true),
+            (false, true, true),
+            (true, true, false),
+        ] {
+            let report = |live| {
+                if live {
+                    json!({"image_grid_thw":[1,2,2]})
+                } else {
+                    json!({})
+                }
+            };
+            let params = json!({
+                "ec_items":{"metadata":report(first)},
+                "other":{"metadata":report(second)}
+            });
+            request.sampling_params.vllm_xargs =
+                Some(HashMap::from([("ec_transfer_params".into(), params)]));
+            assert_eq!(missing_report(&request), missing);
+        }
     }
 
     #[test]

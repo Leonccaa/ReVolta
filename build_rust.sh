@@ -35,6 +35,12 @@ else
     PROFILE_DIR="release"
 fi
 
+# Match the package version supplied by the wheel build.
+version=${VLLM_VERSION_OVERRIDE:-${SETUPTOOLS_SCM_PRETEND_VERSION:-}}
+if [[ -n "$version" ]]; then
+    export VLLM_RS_BUILD_VERSION="$version"
+fi
+
 cargo +"$TOOLCHAIN" build --locked "${PROFILE_ARGS[@]}" \
     --manifest-path "$RUST_DIR/Cargo.toml" \
     --bin vllm-rs \

@@ -410,12 +410,15 @@ def check_rust_frontend(binary_path: str, args_json: str) -> None:
             f"Rust frontend dry-run timed out after {exc.timeout} seconds"
         ) from None
     if result.returncode:
-        raise RuntimeError(f"Rust frontend dry-run failed: {result.stderr.strip()}")
-    verdict = json.loads(result.stdout)
-    if not verdict["supported"]:
-        raise ValueError(
-            f"Rust frontend does not support this configuration: {verdict['reason']}"
-        )
+        raise RuntimeError(f"Rust frontend dry-run exited with {result.returncode}")
+    try:
+        verdict = json.loads(result.stdout)
+        if verdict["supported"] is True:
+            return
+        reason = verdict["reason"]
+    except (ValueError, KeyError, TypeError):
+        raise RuntimeError("Invalid Rust frontend dry-run verdict") from None
+    raise ValueError(f"Rust frontend does not support this configuration: {reason}")
 
 
 class RustFrontendProcessManager:

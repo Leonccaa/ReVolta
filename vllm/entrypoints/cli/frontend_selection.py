@@ -1,0 +1,108 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+"""Adapt vLLM's frontend selection to the ReVolta text-only rollout."""
+
+import argparse
+import os
+from dataclasses import dataclass, field
+from importlib.metadata import entry_points
+
+import vllm.envs as envs
+from vllm.engine.arg_utils import AsyncEngineArgs
+from vllm.logger import init_logger
+from vllm.plugins import DEFAULT_PLUGINS_GROUP, STAT_LOGGER_PLUGINS_GROUP
+from vllm.v1.utils import check_rust_frontend, rust_frontend_args
+
+logger = init_logger(__name__)
+
+
+@dataclass(frozen=True)
+class RustFrontend:
+    binary: str
+    args_json: str = field(repr=False)
+
+
+def _has_plugin(group: str) -> bool:
+    allowed = envs.VLLM_PLUGINS
+    return any(
+        (allowed is None or plugin.name in allowed)
+        and (plugin.dist is None or plugin.dist.name != "revolta")
+        for plugin in entry_points(group=group)
+    )
+
+
+def _check_scope(args: argparse.Namespace, *, automatic: bool) -> None:
+    if getattr(args, "grpc", False) or (args.api_server_count or 1) != 1:
+        raise ValueError("Rust frontend requires a single HTTP API server")
+    if (
+        args.data_parallel_size != 1
+        or args.data_parallel_size_local not in (None, 1)
+        or args.data_parallel_backend == "ray"
+        or args.data_parallel_multi_port_external_lb
+        or args.data_parallel_external_lb
+        or args.data_parallel_hybrid_lb
+        or args.data_parallel_rank is not None
+        or args.data_parallel_start_rank is not None
+    ):
+        raise ValueError("Rust frontend requires a single local engine (DP1)")
+    if _has_plugin(STAT_LOGGER_PLUGINS_GROUP):
+        raise ValueError("Custom stat loggers require Python")
+    if not automatic:
+        return
+    if not args.language_model_only:
+        raise ValueError("Auto requires --language-model-only")
+    if args.tensor_parallel_size != 4 or args.decode_context_parallel_size != 2:
+        raise ValueError("Auto requires TP4 and DCP2")
+    if args.reasoning_parser != "qwen3" or args.tool_call_parser != "qwen3_coder":
+        raise ValueError(
+            "Auto requires the Qwen3 reasoning and Qwen3 Coder tool parsers"
+        )
+    if _has_plugin(DEFAULT_PLUGINS_GROUP):
+        raise ValueError("Auto excludes third-party general plugins")
+    if any(key.startswith("SAGEMAKER_") for key in os.environ):
+        raise ValueError("Auto excludes SageMaker")
+    model = AsyncEngineArgs.from_cli_args(args).create_model_config()
+    if (
+        model.runner_type != "generate"
+        or model.hf_config.model_type != "qwen4_exp"
+        or getattr(model.hf_text_config, "num_experts", None) != 512
+        or (getattr(model.hf_config, "quantization_config", None) or {}).get(
+            "quant_algo"
+        )
+        != "NVFP4"
+    ):
+        raise ValueError("Auto requires Flash-Next NVFP4 text generation")
+
+
+def select_frontend(args: argparse.Namespace) -> RustFrontend | None:
+    """Choose once before binding HTTP or starting workers. Never replay a request."""
+    forced = envs.VLLM_USE_RUST_FRONTEND
+    if args.headless or args.api_server_count == 0:
+        # A standalone Rust frontend starts a headless engine with forced mode.
+        if forced is None:
+            os.environ["VLLM_USE_RUST_FRONTEND"] = "0"
+        return None
+    if forced is False:
+        logger.info("Frontend selection: frontend=python mode=forced")
+        return None
+
+    try:
+        binary = envs.VLLM_RUST_FRONTEND_PATH
+        if not binary:
+            raise FileNotFoundError("Rust frontend vllm-rs is not installed")
+        _check_scope(args, automatic=forced is None)
+        payload = rust_frontend_args(args)
+        check_rust_frontend(binary, payload)
+    except (OSError, RuntimeError, ValueError) as exc:
+        if forced:
+            raise
+        os.environ["VLLM_USE_RUST_FRONTEND"] = "0"
+        logger.warning("Frontend selection: frontend=python mode=auto reason=%s", exc)
+        return None
+
+    # Spawned EngineCore processes must see the resolved mode for admission.
+    os.environ["VLLM_USE_RUST_FRONTEND"] = "1"
+    logger.info(
+        "Frontend selection: frontend=rust mode=%s", "forced" if forced else "auto"
+    )
+    return RustFrontend(binary, payload)

@@ -177,7 +177,7 @@ mod tests {
     use super::CombinedParser;
     use crate::output_grammar::{
         BuiltOutputGrammar, GrammarCoverage, OutputGrammarContext, OutputGrammarError,
-        full_format_from_builder_for_test,
+        ToolStrictLevel, full_format_from_builder_for_test,
     };
     use crate::reasoning::{
         DeepSeekR1ReasoningParser, DeepSeekV3ReasoningParser, DeepSeekV4ReasoningParser,
@@ -259,9 +259,15 @@ mod tests {
                     tokenizer: Arc::new(tokenizer()),
                 })
                 .unwrap();
+                // Forced Qwen XML calls must match a parameter-constrained
+                // builder, even when the request omitted strict.
+                let mut reference = OutputGrammarContext { ..ctx };
+                if name == "qwen3.5" && tool_choice != ToolChoice::auto() {
+                    reference.tool_strict_level = ToolStrictLevel::Parameter;
+                }
                 let expected = full_format_from_builder_for_test(
                     tool.structural_tag_builder().unwrap(),
-                    &ctx,
+                    &reference,
                     mode,
                 )
                 .unwrap()

@@ -253,6 +253,8 @@ Start from the reference launch and replace `--kernel-config` and `--kv-transfer
 - The index layout is part of the SSD page identity. If a Host KV MTP deployment switches from a replicated index to a sharded one on upgrade, existing Host KV SSD pages miss and the prefixes are computed again.
 - `main_kv_placement` and `draft_main_placement` default to `"host"`; there is no need to set them.
 
+For a large store such as 115 GiB, start with `--shutdown-timeout 45` in place of the reference launch's 30 seconds. Leave `--shutdown-reap-timeout` unset so it follows that value. Increasing the reap timeout alone cannot exceed the shutdown timeout. This also gives in-flight Host KV requests up to 40 seconds to drain. Allow at least 120 seconds for the container to stop and check that the workers and EngineCore exit cleanly on your host. See [shutdown budgets](configuration.md#shutdown-and-diagnostics).
+
 ### Add an SSD to Host KV
 
 Add `host_kv.ssd` to `kv_connector_extra_config`. Create a [content manifest](#1-create-a-content-manifest) first; include the MTP draft as the `draft` role unless it is loaded from the target's directory.

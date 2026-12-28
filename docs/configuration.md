@@ -213,6 +213,10 @@ Image resizing, video frames and per-request media budgets are in [Multimodal in
 
 ### API server
 
+Python remains the default. To try the optional Rust frontend with Flash-Next NVFP4, set `VLLM_USE_RUST_FRONTEND=auto` before launching the server. For a text-only deployment, replace `--no-language-model-only` in the [reference launch](getting-started.md) with `--language-model-only` and omit multimodal options. Keep TP4, DCP2, a single local engine and HTTP server, `--reasoning-parser qwen3`, `--enable-auto-tool-choice` and `--tool-call-parser qwen3_coder`. Check the startup log for `frontend=rust` or the Python fallback reason.
+
+Use Python for multimodal requests, stored Responses, Responses output log probabilities, the dashboard or control-token sanitization. The startup probe cannot inspect future requests. To switch back, restart with `VLLM_USE_RUST_FRONTEND=0`. See [build and selection modes](../BUILDING.md#testing-the-optional-rust-frontend).
+
 | Option | Type | Default | Since | Status | Effect and trade-offs |
 | --- | --- | --- | --- | --- | --- |
 | `--enable-dashboard` | boolean | `false` | 0.2.0 | optional | Serves the built-in aggregate metrics page at `/dashboard/`. Off by default. Calculations run in the browser; the data routes follow the API key. See [Dashboard](dashboard.md). |

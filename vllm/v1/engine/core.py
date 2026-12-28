@@ -1440,18 +1440,20 @@ class EngineCore:
         req = Request.from_engine_core_request(request, self.request_block_hasher)
         params = req.sampling_params
         # Parallel sampling prefixes each internal ID with the sample index.
-        if (
-            envs.VLLM_USE_RUST_FRONTEND
-            and params
-            and params.extra_args
-            and (request.external_req_id or request.request_id).startswith("chatcmpl-")
-        ):
-            if params.extra_args.pop("_revolta_chat_reasoning", None) is True:
+        if envs.VLLM_USE_RUST_FRONTEND and params and params.extra_args:
+            external_id = request.external_req_id or request.request_id
+            if (
+                external_id.startswith("chatcmpl-")
+                and params.extra_args.pop("_revolta_chat_reasoning", None) is True
+            ):
                 self.structured_output_manager.apply_chat_reasoning_mask(
                     req, request.reasoning_parser_kwargs
                 )
-            forced = params.extra_args.pop("_revolta_forced_tools", None)
-            if forced is True and req.structured_output_request is not None:
+            if (
+                external_id.startswith(("chatcmpl-", "resp_"))
+                and params.extra_args.pop("_revolta_forced_tools", None) is True
+                and req.structured_output_request is not None
+            ):
                 req.structured_output_request.forced_tools = True
         if req.use_structured_output:
             # Note on thread safety: no race condition.

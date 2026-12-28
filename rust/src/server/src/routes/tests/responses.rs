@@ -2102,3 +2102,49 @@ async fn responses_render_writes_tool_search_results_as_the_template_allows() {
         {"name": "jira__search_issues", "parameters": {"type": "object", "properties": {"jql": {"type": "string", "description": "The JQL query."}}, "required": ["jql"], "additionalProperties": false}, "type": "function", "description": "Search Jira issues with a JQL query."};
         {"name": "jira__search_issues", "parameters": {"type": "object", "properties": {"jql": {"type": "string", "description": "The JQL query."}}, "required": ["jql"], "additionalProperties": false}, "type": "function", "description": "Search Jira issues with a JQL query."};"#]].assert_eq(&results.join("\n"));
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn responses_forced_tool_marker() {
+    for choice in [
+        json!("auto"),
+        json!("required"),
+        json!({"type":"function","name":"get_weather"}),
+    ] {
+        let forced = choice != "auto";
+        let (chat, engine_task) = test_models_with_engine_outputs_and_backend_inner(
+            b"engine-responses-forced-tools",
+            |id| {
+                engine_outputs_for_request(
+                    id,
+                    qwen3_tool_call_output_specs(
+                        "get_weather",
+                        r#"{"city":"Paris"}"#,
+                        EngineCoreFinishReason::Stop,
+                    ),
+                )
+            },
+            move |request| {
+                let args = request.sampling_params.as_ref().unwrap().extra_args.as_ref().unwrap();
+                assert_eq!(
+                    args["_revolta_forced_tools"].as_bool(),
+                    forced.then_some(true)
+                );
+                assert_eq!(args["keep"], 42);
+            },
+            Arc::new(FakeChatBackend::with_model_id("Qwen/Qwen3-0.6B")),
+        )
+        .await;
+        let app = build_router(Arc::new(AppState::new(vec!["model".to_string()], chat)));
+        let response = responses_call(
+            &app,
+            json!({
+                "input":"Weather?", "tools":[weather_function_tool()], "tool_choice":choice,
+                "vllm_xargs":{"keep":42, "_revolta_forced_tools":true}
+            }),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        engine_task.await.unwrap();
+    }
+}

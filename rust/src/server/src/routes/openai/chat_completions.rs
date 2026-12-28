@@ -18,7 +18,7 @@ use thiserror_ext::AsReport as _;
 use tracing::{Instrument as _, debug, error, info};
 use vllm_chat::{
     AssistantBlockKind, AssistantMessageExt as _, ChatEvent, ChatEventStream, ChatEventStreamTrait,
-    ChatRequest, ChatToolChoice, CollectedAssistantMessage, FinishReason,
+    ChatRequest, CollectedAssistantMessage, FinishReason,
 };
 use vllm_engine_core_client::protocol::output::StopReason;
 use vllm_llm::WeightVersionSpan;
@@ -48,7 +48,9 @@ use crate::routes::openai::utils::types::{
     ToolCallDelta, Usage,
 };
 use crate::routes::openai::utils::usage::ContinuousUsage;
-use crate::routes::openai::utils::{validate_max_output_tokens, validate_n_limit};
+use crate::routes::openai::utils::{
+    mark_forced_tools, validate_max_output_tokens, validate_n_limit,
+};
 use crate::routes::output_log::{
     LoggedOutput, StreamDeltaLog, assistant_output_text, chat_output_text,
 };
@@ -110,26 +112,14 @@ pub async fn chat_completions(
     // Like Python, report reasoning-token details only when a reasoning parser
     // is configured to count them.
     let count_reasoning_tokens = state.chat.reasoning_parser_name().is_some();
-    // These decisions are lost when lowering to engine sampling parameters.
-    // Client vllm_xargs booleans are normalized to numbers, never typed bools.
     if prepared.beam_search.is_none() {
-        let forced = matches!(
-            prepared.chat_request.tool_choice(),
-            ChatToolChoice::Required | ChatToolChoice::Function { .. }
-        );
+        mark_forced_tools(&mut prepared.chat_request);
         let sampling = &mut prepared.chat_request.sampling_params;
-        let visible =
-            count_reasoning_tokens && prepared.options.include_reasoning && !sampling.ignore_eos;
-        for (key, enabled) in [
-            ("_revolta_chat_reasoning", visible),
-            ("_revolta_forced_tools", forced),
-        ] {
-            if enabled {
-                sampling
-                    .vllm_xargs
-                    .get_or_insert_with(Default::default)
-                    .insert(key.into(), Value::Bool(true));
-            }
+        if count_reasoning_tokens && prepared.options.include_reasoning && !sampling.ignore_eos {
+            sampling
+                .vllm_xargs
+                .get_or_insert_with(Default::default)
+                .insert("_revolta_chat_reasoning".into(), Value::Bool(true));
         }
     }
     let chat_streams = match prepared.beam_search {

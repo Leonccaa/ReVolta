@@ -10,9 +10,24 @@ pub mod usage;
 
 use std::num::NonZeroU32;
 
+use vllm_chat::{ChatRequest, ChatToolChoice};
 use vllm_text::{BeamSearchParams, PromptTruncation, TruncationSide};
 
 use crate::error::{ApiError, bail_invalid_request};
+
+/// Preserve forced tool selection across lowering to engine sampling
+/// parameters. Client vllm_xargs booleans are normalized to numbers.
+pub(crate) fn mark_forced_tools(request: &mut ChatRequest) {
+    if matches!(
+        request.tool_choice(),
+        ChatToolChoice::Required | ChatToolChoice::Function { .. }
+    ) {
+        request.sampling_params.vllm_xargs.get_or_insert_with(Default::default).insert(
+            "_revolta_forced_tools".into(),
+            serde_json::Value::Bool(true),
+        );
+    }
+}
 
 /// Resolve the number of choices to generate, checked like Python's
 /// `SamplingParams` checks `n`.

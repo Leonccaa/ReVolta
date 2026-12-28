@@ -45,7 +45,7 @@ use self::types::{
 use crate::config::ApiServerOptions;
 use crate::error::{ApiError, chat_request_error, engine_error, server_error};
 use crate::routes::openai::utils::metrics::PerRequestMetrics;
-use crate::routes::openai::utils::validate_max_output_tokens;
+use crate::routes::openai::utils::{mark_forced_tools, validate_max_output_tokens};
 use crate::routes::output_log::{
     LoggedOutput, StreamDeltaLog, UpdateOutput, assistant_output_text,
 };
@@ -67,12 +67,13 @@ pub async fn create_responses(
         .resolve_model_with_loras(body.model.as_deref().filter(|model| !model.is_empty()))
         .await;
 
-    let prepared = prepare_responses_request(body, &lora_resolution, request_context)?;
+    let mut prepared = prepare_responses_request(body, &lora_resolution, request_context)?;
     validate_max_output_tokens(
         "max_output_tokens",
         prepared.chat_request.sampling_params.max_tokens,
         state.llm().info().max_model_len,
     )?;
+    mark_forced_tools(&mut prepared.chat_request);
     let request_span = tracing::info_span!(
         "responses",
         request_id = %prepared.request_id,

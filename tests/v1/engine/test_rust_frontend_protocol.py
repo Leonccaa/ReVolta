@@ -466,3 +466,29 @@ def test_streaming_input_failure_ends_session(reason):
     assert queue.get_nowait().finished
     assert result.reqs_to_abort == ["test"]
     assert "test" not in processor.request_states
+
+
+@pytest.mark.parametrize("marker,forced", [(True, True), (1, False), (None, False)])
+def test_responses_forced_tool_admission(monkeypatch, marker, forced):
+    from types import SimpleNamespace
+
+    from vllm.sampling_params import StructuredOutputsParams
+    from vllm.v1.engine.core import EngineCore
+
+    monkeypatch.setattr(envs, "VLLM_USE_RUST_FRONTEND", True)
+    request = _request([1])
+    request.external_req_id = "resp_test"
+    request.sampling_params = SamplingParams(
+        structured_outputs=StructuredOutputsParams(structural_tag="{}"),
+        extra_args={"_revolta_forced_tools": marker, "keep": 42},
+    )
+    seen: list[Request] = []
+    core = SimpleNamespace(
+        mm_receiver_cache=None,
+        request_block_hasher=None,
+        structured_output_manager=SimpleNamespace(grammar_init=seen.append),
+    )
+    req, _ = EngineCore.preprocess_add_request(core, request)
+    assert seen == [req]
+    assert req.structured_output_request.forced_tools is forced
+    assert req.sampling_params.extra_args == {"keep": 42}

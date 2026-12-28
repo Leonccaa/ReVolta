@@ -23,10 +23,9 @@ from vllm.triton_utils import triton
 from vllm.v1.kv_offload.host.device.validation import (
     HostKVResourceError,
     _check_product,
-    _check_storage,
 )
 
-from .pool import LayerScales
+from .pool import LayerScales, _check_storage
 
 
 class SparseAttentionPlan:

@@ -15,9 +15,9 @@ from vllm.models.qwen4_exp.nvidia.host_kv import (
     HostKVResourceError,
     LayerScales,
     UnsupportedHostKVConfig,
+    kernels,
 )
 from vllm.triton_utils import tl, triton
-from vllm.v1.kv_offload.host.device import kernels
 
 
 @triton.jit

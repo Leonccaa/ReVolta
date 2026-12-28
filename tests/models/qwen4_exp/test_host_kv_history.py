@@ -761,5 +761,7 @@ def test_nvfp4_host_remap_preserves_partial_page(monkeypatch, tail):
             torch.empty_like(q),
             torch.zeros(1, dtype=torch.int32),
             torch.tensor([12 + tail], dtype=torch.int32),
+            # Remapped addresses need synthetic bounds even with a logical position.
+            query_positions=torch.tensor([11 + tail], dtype=torch.int64),
         )
     assert (result == 1).all()

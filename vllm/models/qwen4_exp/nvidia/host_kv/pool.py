@@ -18,13 +18,23 @@ import torch
 
 from vllm.triton_utils import triton
 from vllm.utils.torch_utils import get_accelerator_view_from_cpu_tensor
-from vllm.v1.kv_offload.host.device import kernels
+from vllm.v1.kv_offload.host.device import kernels as slot_kernels
 from vllm.v1.kv_offload.host.device.validation import (
     HostKVResourceError,
     UnsupportedHostKVConfig,
     _check_product,
-    _check_storage,
 )
+
+from . import kernels
+
+
+def _check_storage(tensor: torch.Tensor, *, index_limit: int = 2**63 - 1) -> None:
+    # Check bytes as well as element offsets before any pointer arithmetic.
+    extent = 1 + sum((n - 1) * abs(s) for n, s in zip(tensor.shape, tensor.stride()))
+    _check_product("strided tensor elements", extent, limit=index_limit)
+    _check_product(
+        "strided tensor bytes", extent, tensor.element_size(), limit=2**63 - 1
+    )
 
 
 @dataclass(frozen=True)
@@ -572,13 +582,13 @@ class ActiveHostKV:
         query_positions: torch.Tensor,
     ) -> None:
         c = self.config
-        kernels.clear_wanted[(triton.cdiv(self.max_misses, 256),)](
+        slot_kernels.clear_wanted[(triton.cdiv(self.max_misses, 256),)](
             self.wanted,
             self.wanted_groups,
             self.wanted_count,
             256,
         )
-        kernels.begin_gather[(1,)](self.wanted_count, self.miss_count, self.clock)
+        slot_kernels.begin_gather[(1,)](self.wanted_count, self.miss_count, self.clock)
         kernels.mark_tail[(c.requests,)](
             lengths,
             self.ready,
@@ -611,7 +621,7 @@ class ActiveHostKV:
             c.row_groups * c.qsa_group_columns,
             debug=True,
         )
-        kernels.collect_misses[(triton.cdiv(self.max_misses, 256),)](
+        slot_kernels.collect_misses[(triton.cdiv(self.max_misses, 256),)](
             self.wanted_groups,
             self.wanted_count,
             self.group_to_slot,
@@ -654,7 +664,7 @@ class ActiveHostKV:
     def _select_victims(self) -> None:
         if self.config.eviction_policy == "lru":
             return
-        kernels.count_victim_buckets[(self.victim_tiles,)](
+        slot_kernels.count_victim_buckets[(self.victim_tiles,)](
             self.wanted,
             self.slot_owner,
             self.age,
@@ -666,7 +676,7 @@ class ActiveHostKV:
             self.victim_tiles,
             512,
         )
-        kernels.select_bucket_victims[(self.victim_tiles,)](
+        slot_kernels.select_bucket_victims[(self.victim_tiles,)](
             self.wanted,
             self.slot_owner,
             self.age,
@@ -683,7 +693,7 @@ class ActiveHostKV:
         )
 
     def _update_mapping(self) -> None:
-        kernels.allocate_slots[(triton.cdiv(self.max_misses, 256),)](
+        slot_kernels.allocate_slots[(triton.cdiv(self.max_misses, 256),)](
             self.group_to_slot,
             self.slot_owner,
             self.age,

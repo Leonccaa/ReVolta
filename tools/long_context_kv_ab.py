@@ -2002,7 +2002,7 @@ def resolve_long_context(
                 config.max_model_len,
                 placement,
                 hot_gib,
-                prefill_gather=getattr(args, "prefill_gather", None),
+                prefill_gather=args.prefill_gather,
             )
         )
         host_tokens = derived["host_pool_tokens"]
@@ -2016,7 +2016,7 @@ def resolve_long_context(
         settings["host_pool_tokens"] = args.host_pool_tokens or host_tokens
     if args.state_blocks is not None:
         settings["state_blocks"] = args.state_blocks
-    if getattr(args, "prefill_gather", None) is not None:
+    if args.prefill_gather is not None:
         settings["prefill_gather"] = args.prefill_gather
     return settings, derived
 

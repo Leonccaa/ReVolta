@@ -134,9 +134,7 @@ def build_host_history_store(
         geometry.decode_rows_per_request,
         mixed_full=mode.mixed_mode() == CUDAGraphMode.FULL,
     )
-    long_context = getattr(
-        getattr(vllm_config, "kernel_config", None), "long_context_kv", None
-    )
+    long_context = vllm_config.kernel_config.long_context_kv
     dcp_world, dcp_rank = geometry.dcp_world_size, 0
     if dcp_world > 1:
         from vllm.distributed import get_dcp_group
@@ -180,9 +178,9 @@ def build_host_history_store(
         read_rows=read_rows,
         max_context_tokens=geometry.max_model_len,
         decode_rows=geometry.decode_rows_per_request,
-        staged_writethrough=getattr(long_context, "staged_writethrough", True),
-        prefill_gather=getattr(long_context, "prefill_gather", "union"),
-        prefill_insert_age=getattr(long_context, "prefill_insert_age", "old"),
+        staged_writethrough=geometry.hot_staged_writethrough,
+        prefill_gather=long_context.prefill_gather,
+        prefill_insert_age=long_context.prefill_insert_age,
         hot_mode=plan.host_hot_mode,
     )
     # Check before allocating (and again before publishing layer bindings).

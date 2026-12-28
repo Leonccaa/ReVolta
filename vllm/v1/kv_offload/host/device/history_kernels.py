@@ -2,9 +2,8 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Block-ID-keyed kernels for the engine's host history store.
 
-These mirror the host KV pool single-layer kernels in ``kernels.py`` but address the
-host pages and the hot groups by the scheduler's history block IDs instead of
-a request slot. A hot group ID is ``slot // group_tokens`` in the rank-local
+Host pages and hot groups are addressed by the scheduler's history block IDs.
+A hot group ID is ``slot // group_tokens`` in the rank-local
 physical token space (four tokens per QSA group), so shared prefix pages are one
 identity and a batch reorder never moves residency. Victim selection and the
 mapping update are identity-agnostic and reuse ``kernels.py``.

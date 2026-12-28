@@ -481,6 +481,7 @@ def test_dummy_wrapper_restores_connector_after_rejection():
 
     runner = SimpleNamespace(
         max_num_reqs=8,
+        is_encoder_only=False,
         is_first_pp_rank=True,
         execute_model=reject_dummy,
         kv_connector=SimpleNamespace(set_disabled=disabled.append),

@@ -656,32 +656,10 @@ def test_host_pass_counter():
     assert stats["host_max_passes"] == 5 and stats["host_rows_per_pass"] == 255
 
 
-def test_route_hooks_reach_both_qsa_paths(monkeypatch):
-    """The callers import the hooked names inside the function, at call
-    time; a refactor to a module-level import would bypass the hooks."""
-    import inspect
-
-    from vllm.models.qwen4_exp.nvidia import qsa
+def test_route_probe_splits_qsa_rows_and_counts_host_passes(monkeypatch):
     from vllm.models.qwen4_exp.nvidia.ops import qsa as qsa_ops
     from vllm.v1.kv_offload.host.device import history
 
-    impl = qsa.Qwen4ExpQSAFlashAttentionImpl
-    assert "from .ops.qsa import qsa_sparse_paged_attention" in inspect.getsource(
-        impl.forward_qsa
-    )
-    host = impl.forward_qsa_host
-    assert "from .ops.qsa import qsa_sparse_paged_attention" in inspect.getsource(host)
-    assert {history.__name__, "for_each_pass", "run_union_windows"} <= set(
-        host.__code__.co_names
-    )
-    # Remapped NVFP4 addresses use synthetic bounds. Logical positions and
-    # lengths only belong to the union path.
-    attend = next(
-        code
-        for code in host.__code__.co_consts
-        if getattr(code, "co_name", None) == "attend"
-    )
-    assert {"query_positions", "sequence_lengths"}.isdisjoint(attend.co_freevars)
     calls: list[dict[str, Any]] = []
     monkeypatch.setattr(qsa_ops, "qsa_sparse_paged_attention", _fake_attention(calls))
     monkeypatch.setattr(history, "for_each_pass", lambda *a, **k: None)

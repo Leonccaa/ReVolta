@@ -2606,13 +2606,8 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 if pre_hc_hidden_states is not None:
                     spec_hidden_states = pre_hc_hidden_states[: hidden_states.shape[0]]  # type: ignore[union-attr]
             store = getattr(self, "host_history", None)
-            if store is not None and any(
-                "mtp" in name.split(".") for name in store.layer_index
-            ):
-                # An MTP draft layer in the host store writes its own rows:
-                # the target's staged prefill write plan does not describe
-                # the draft's recursive positions.
-                host_execution.clear_write_plan(store)
+            if store is not None:
+                host_execution.prepare_draft(store)
             mtp_draft_start = self._sm70_v2_mtp_profile_start(mtp_profile_ctx)
             update_tail = getattr(self.speculator, "update_draft_vocab_tail", None)
             if update_tail is not None:

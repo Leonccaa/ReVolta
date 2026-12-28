@@ -40,6 +40,14 @@ def clear_write_plan(store: _RunnerState) -> None:
     store.write_plan_all_prefill = False
 
 
+def prepare_draft(store: _RunnerState) -> None:
+    """Recursive MTP positions cannot use the target's staged prefill rows."""
+    from vllm.v1.kv_cache_interface import is_mtp_draft_prefix
+
+    if any(map(is_mtp_draft_prefix, store.layer_index)):
+        clear_write_plan(store)
+
+
 def plan_writes(
     store: _RunnerState,
     batch: InputBatch,

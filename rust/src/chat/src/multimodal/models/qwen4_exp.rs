@@ -135,7 +135,7 @@ pub(super) fn prepare_reference(
         };
         let mut tokens = Vec::with_capacity(count);
         for seconds in &times {
-            if !seconds.is_finite() || *seconds < 0.0 {
+            if *seconds < 0.0 {
                 bail_invalid_preprocessed_multimodal!("invalid video timestamp");
             }
             tokens.extend(metadata.encode_plain("qwen3_vl", &format!("<{seconds:.1} seconds>"))?);

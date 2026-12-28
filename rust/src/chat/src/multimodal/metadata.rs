@@ -29,8 +29,8 @@ impl<'a> Reference<'a> {
         let Some(key) = uuid.filter(|id| !id.is_empty()) else {
             bail_invalid_preprocessed_multimodal!("metadata-only media requires the encoder uuid");
         };
-        // The example connector uses the key as one directory name.
-        if matches!(key, "." | "..") || key.contains(['/', '\0']) {
+        // The example connector accepts relative paths below its cache root.
+        if key.contains('\0') || key.split('/').any(|part| matches!(part, "" | "." | "..")) {
             bail_invalid_preprocessed_multimodal!("invalid encoder uuid");
         }
         Ok(Self {
@@ -115,13 +115,13 @@ mod tests {
         let info = qwen3_vl_info();
         let image = ChatContentPart::ImageEmbeds {
             image_embeds: json!({"image_grid_thw": [1, 30, 40]}),
-            uuid: Some("first".into()),
+            uuid: Some("album/1.png".into()),
         };
         let video = ChatContentPart::VideoEmbeds {
             video_embeds: json!({"video_grid_thw": [4, 6, 8], "timestamps": [0.5,2.5,4.5,6.5]}),
             uuid: Some("second".into()),
         };
-        let mut request = ChatRequest {
+        let request = ChatRequest {
             messages: vec![ChatMessage::user(vec![image.clone(), video, image])],
             ..ChatRequest::for_test()
         };
@@ -148,11 +148,6 @@ mod tests {
             )
             .await
         };
-        assert!(run(&request, true).await.is_err());
-        request.sampling_params.vllm_xargs = Some(HashMap::from([(
-            "ec_transfer_params".into(),
-            json!({"ec_items":[{"mm_hash":"first"},{"mm_hash":"second"},{"mm_hash":"first"}]}),
-        )]));
         assert!(run(&request, false).await.is_err());
         let (_, features) = run(&request, true).await.unwrap();
         let features = features.unwrap();
@@ -167,13 +162,16 @@ mod tests {
                 )
             })
             .collect();
-        assert_eq!(items, [("first", 300), ("second", 48), ("first", 300)]);
+        assert_eq!(
+            items,
+            [("album/1.png", 300), ("second", 48), ("album/1.png", 300)]
+        );
     }
 
     #[test]
     fn invalid_metadata_is_rejected_before_expansion() {
         let info = qwen3_vl_info();
-        for key in [None, Some(""), Some(".."), Some("a/b")] {
+        for key in [None, Some(""), Some(".."), Some("../b"), Some("/a")] {
             assert!(Reference::new(MmModality::Image, &Value::Null, key).is_err());
         }
         for payload in [

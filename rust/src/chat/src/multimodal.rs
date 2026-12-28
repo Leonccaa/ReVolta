@@ -1130,17 +1130,6 @@ pub(crate) async fn finalize_rendered_prompt(
                 "metadata-only inputs require a consumer and cannot be mixed with raw media"
             );
         }
-        let transfer = request
-            .sampling_params
-            .vllm_xargs
-            .as_ref()
-            .and_then(|args| args.get("ec_transfer_params"))
-            .and_then(Value::as_object);
-        if transfer.is_none_or(|params| params.is_empty()) {
-            bail_invalid_preprocessed_multimodal!(
-                "metadata-only inputs require ec_transfer_params"
-            );
-        }
         let features = info.prepare_references(references, &mut prompt_token_ids, max_model_len)?;
         return Ok((Prompt::TokenIds(prompt_token_ids), Some(features)));
     }

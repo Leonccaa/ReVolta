@@ -190,7 +190,7 @@ def _merge_schemas(
                 rest = {k: v for k, v in target.items() if k != union}
                 if len(selected) == 1:
                     return _merge_schemas(rest, selected[0], root, hops)
-                return {**rest, union: selected}
+                target = {**rest, union: selected}
     merged = target | local
     for key in target.keys() & local.keys():
         ours, theirs = target[key], local[key]
@@ -241,15 +241,11 @@ def _merge_schemas(
         if "maximum" in merged:
             merged["maximum"] = math.floor(merged["maximum"])
     # An enum takes priority over numeric bounds in XGrammar.
-    if "enum" in merged and merged.get("type") in ("integer", "number"):
+    if "enum" in merged and ("minimum" in merged or "maximum" in merged):
         lo = merged.get("minimum", -math.inf)
         hi = merged.get("maximum", math.inf)
         merged["enum"] = [
-            x
-            for x in merged["enum"]
-            if type(x) in (int, float)
-            and lo <= x <= hi
-            and (merged["type"] == "number" or int(x) == x)
+            x for x in merged["enum"] if type(x) not in (int, float) or lo <= x <= hi
         ]
     return merged
 
@@ -269,6 +265,7 @@ def resolve_refs(schema: Any, root: Any, hops: int = 8) -> Any:
             target = resolve_refs(target, root, hops - 1)
             if not local or not isinstance(target, dict):
                 return target
+            local = resolve_refs(local, root, hops - 1)
             return _merge_schemas(target, local, root, hops - 1)
         if target is not None:
             return target

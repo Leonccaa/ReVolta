@@ -703,6 +703,8 @@ def test_rust_forced_xml_preserves_sibling_constraints_and_relaxes_one_tool():
             2,
             ["oops", 1, 1.5],
         ),
+        ({"enum": [1, 2, 3]}, {"minimum": 2}, 2, [1]),
+        ({"type": ["integer", "null"], "enum": [1, 2, None]}, {"minimum": 2}, 2, [1]),
     ],
 )
 def test_qwen_forced_reference_preserves_target(choice, target, local, valid, invalid):
@@ -724,3 +726,40 @@ def test_qwen_forced_reference_preserves_target(choice, target, local, valid, in
     assert accepts(valid)
     for value in invalid:
         assert not accepts(value)
+
+
+def test_parameter_union_keeps_root_definitions_and_resolves_local_branches():
+    from vllm.tool_parsers.utils import resolve_parameters
+
+    defs = {
+        "Action": {
+            "oneOf": [
+                {"type": "object", "properties": {"p": {"$ref": "#/$defs/P"}}},
+                {"type": "object", "properties": {"q": {"type": "string"}}},
+            ]
+        },
+        "P": {"type": "integer"},
+        "Base": {"description": "Optional count"},
+    }
+    root = resolve_parameters(
+        {
+            "$defs": defs,
+            "$ref": "#/$defs/Action",
+            "type": "object",
+            "properties": {"days": {"type": "integer"}},
+        }
+    )
+    assert root["$defs"] == defs
+    assert root["properties"]["days"] == {"type": "integer"}
+    params = resolve_parameters(
+        {
+            "$defs": defs,
+            "properties": {
+                "days": {
+                    "$ref": "#/$defs/Base",
+                    "anyOf": [{"$ref": "#/$defs/P"}, {"type": "null"}],
+                }
+            },
+        }
+    )
+    assert params["properties"]["days"]["anyOf"][0] == {"type": "integer"}

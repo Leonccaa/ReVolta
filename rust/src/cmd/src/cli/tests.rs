@@ -4159,7 +4159,7 @@ fn serve_args_reject_mm_processor_cache_type_lru() {
     let error = parse_serve_flags(&["--mm-processor-cache-type", "lru"]).unwrap_err();
 
     expect![[r#"
-        error: invalid value 'lru' for '--mm-processor-cache-type <TYPE>': unsupported multi-modal processor cache type `lru`: only `shm` is implemented in the Rust frontend
+        error: invalid value 'lru' for '--mm-processor-cache-type <TYPE>': unsupported multi-modal processor cache type `lru`: only `shm` is supported by the standalone CLI
 
         For more information, try '--help'.
     "#]]
@@ -4282,6 +4282,22 @@ fn frontend_args_json_configures_supervised_image_cache() {
     assert_eq!(cache.shm_name, "sample");
     assert_eq!(cache.data_buffer_size, 128 << 20);
     assert_eq!(cache.max_object_size, 1 << 20);
+}
+
+#[test]
+fn supervised_lru_without_a_ring_keeps_the_byte_budget() {
+    let config = Cli::try_parse_from([
+        "vllm-rs",
+        "frontend",
+        "--dry-run",
+        "--args-json",
+        r#"{"model_tag":"Qwen/Qwen3-0.6B","mm_processor_cache_type":"lru","mm_processor_cache_gb":0.25}"#,
+    ])
+    .unwrap()
+    .frontend_config()
+    .unwrap();
+    assert_eq!(config.server.processor_lru_bytes, Some(1 << 28));
+    assert!(config.mm_cache.is_none());
 }
 
 #[test]
@@ -4972,6 +4988,7 @@ fn serve_frontend_config_uses_dp_address_as_advertised_host() {
                     media_limits: None,
                 },
                 media_concurrency: 4,
+                processor_lru_bytes: None,
                 chat_template_content_format: Auto,
                 max_logprobs: None,
                 api_server_options: ApiServerOptions {
@@ -5144,6 +5161,7 @@ fn serve_frontend_config_keeps_tcp_transport_for_non_local_only_topology() {
                     media_limits: None,
                 },
                 media_concurrency: 4,
+                processor_lru_bytes: None,
                 chat_template_content_format: Auto,
                 max_logprobs: None,
                 api_server_options: ApiServerOptions {
@@ -5421,6 +5439,7 @@ fn frontend_config_uses_external_coordinator_when_coordinator_address_is_present
                     media_limits: None,
                 },
                 media_concurrency: 4,
+                processor_lru_bytes: None,
                 chat_template_content_format: Auto,
                 max_logprobs: None,
                 api_server_options: ApiServerOptions {

@@ -380,13 +380,16 @@ pub struct JsonStringList(pub Vec<String>);
 
 /// Type of cache to use for the multi-modal preprocessor/mapper.
 ///
-/// Python vLLM accepts `lru` (mirrored LRU cache) and `shm` (shared memory
-/// FIFO cache); only `shm` is implemented in the Rust frontend.
+/// The Python launcher can also request an LRU via supervised frontend JSON.
+/// The standalone CLI only accepts explicit SHM.
 ///
 /// Original Python definition (`MMCacheType`):
 /// <https://github.com/vllm-project/vllm/blob/bc2c0c86efb28e77677a3cfb8687e976914a313a/vllm/config/multimodal.py>
-#[derive(Clone, Copy, Debug, PartialEq, Eq, serde_with::DeserializeFromStr)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum MmProcessorCacheType {
+    /// Supervised frontend with a byte-bounded processor history.
+    Lru,
     /// Shared memory FIFO cache: the frontend writes processed items into a
     /// POSIX shm ring buffer and sends only the address to the engine.
     Shm,
@@ -400,7 +403,7 @@ impl FromStr for MmProcessorCacheType {
             "shm" => Ok(Self::Shm),
             _ => Err(format!(
                 "unsupported multi-modal processor cache type `{value}`: \
-                 only `shm` is implemented in the Rust frontend"
+                 only `shm` is supported by the standalone CLI"
             )),
         }
     }
@@ -595,7 +598,7 @@ pub struct SharedRuntimeArgs {
     pub limit_mm_per_prompt: MmLimitPerPrompt,
 
     /// Type of cache to use for the multi-modal preprocessor/mapper. Only
-    /// `shm` (shared memory FIFO cache) is implemented in the Rust frontend.
+    /// `shm` (shared memory FIFO cache) is available on the standalone CLI.
     #[arg(long, value_name = "TYPE")]
     #[serde(default)]
     pub mm_processor_cache_type: Option<MmProcessorCacheType>,
@@ -1139,7 +1142,7 @@ impl SharedRuntimeArgs {
                 self.mm_processor_cache_gb
             ));
         }
-        if self.mm_processor_cache_type == Some(MmProcessorCacheType::Shm) {
+        if self.mm_processor_cache_type.is_some() {
             return Ok(());
         }
         if self.mm_processor_cache_gb != 0.0
@@ -1171,7 +1174,9 @@ impl SharedRuntimeArgs {
     /// The shm segment that the frontend and the managed workers share, or
     /// `None` when media is sent inline.
     pub fn mm_shm_cache_config(&self, topology: &DataParallelTopology) -> Option<MmCacheConfig> {
-        let MmProcessorCacheType::Shm = self.mm_processor_cache_type?;
+        if !self.mm_shm_cache_enabled() {
+            return None;
+        }
         let colocated = topology.frontend_engine_count() == 1 && topology.frontend_local_only();
         if !colocated && self.mm_processor_cache_gb != 0.0 {
             tracing::warn!(
@@ -1248,6 +1253,9 @@ impl SharedRuntimeArgs {
             mm_processor_kwargs: self.mm_processor_kwargs.clone(),
             media_access: self.media.media_access(),
             media_concurrency: self.media.media_concurrency(),
+            processor_lru_bytes: (self.mm_processor_cache_type == Some(MmProcessorCacheType::Lru)
+                && self.mm_processor_cache_gb > 0.0)
+                .then(|| gib_to_bytes(self.mm_processor_cache_gb)),
             chat_template_content_format: self.chat_template_content_format,
             max_logprobs: self.max_logprobs,
             api_server_options: self.api_server_options(),
@@ -1666,7 +1674,11 @@ impl FrontendArgs {
         // `--dry-run`, which returns before any listener or transport is
         // adopted.
         let inherited = |fd: Option<i32>| fd.unwrap_or(-1);
-        let mm_cache = if runtime.mm_shm_cache_enabled() {
+        let lru = runtime.mm_processor_cache_type == Some(MmProcessorCacheType::Lru)
+            && runtime.mm_processor_cache_gb > 0.0;
+        let mm_cache = if runtime.mm_shm_cache_enabled()
+            || (lru && runtime.mm_shm_cache_buffer_name.is_some())
+        {
             if self.engine_count != 1
                 || data_parallel_size != 1
                 || runtime.media.media_limits.is_none()

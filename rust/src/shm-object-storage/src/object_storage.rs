@@ -196,6 +196,16 @@ impl<Metadata> SingleWriterShmObjectStorage<Metadata> {
         }
     }
 
+    /// Remove a transport-only key after its last pin. Outstanding readers
+    /// still have their handout counts and cannot be overwritten.
+    pub fn forget_unpinned(&mut self, id: u32) {
+        if !self.touched.contains_key(&id)
+            && let Some(key) = self.id_index.remove(&id)
+        {
+            self.key_index.remove(&key);
+        }
+    }
+
     /// Store a key-value pair in the object storage, touching the item until
     /// a matching `untouch`.
     ///

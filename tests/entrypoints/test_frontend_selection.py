@@ -561,6 +561,28 @@ def test_image_service_passes_new_image_limit(image_service, limit):
     assert json.loads(frontend.args_json)["media_limits"]["max_new_images"] == limit
 
 
+@pytest.mark.parametrize("has_space", [False, True])
+def test_forced_lru_keeps_policy_with_or_without_shm(
+    image_service, monkeypatch, has_space
+):
+    args, model = image_service
+    size = model.multimodal_config.mm_processor_cache_gb
+    monkeypatch.setattr(
+        "shutil.disk_usage",
+        lambda path: SimpleNamespace(free=(size + int(has_space)) * (1 << 30)),
+    )
+    monkeypatch.setenv("VLLM_OBJECT_STORAGE_SHM_BUFFER_NAME", "example_buffer")
+    frontend = selection.select_frontend(args)
+    assert frontend is not None
+    payload = json.loads(frontend.args_json)
+    assert payload["mm_processor_cache_type"] == "lru"
+    assert payload.get("mm_shm_cache_buffer_name") == (
+        "example_buffer" if has_space else None
+    )
+    monkeypatch.setenv("VLLM_USE_RUST_FRONTEND", "auto")
+    assert selection.select_frontend(args) is None
+
+
 def test_image_service_shares_processor_buffer_name(image_service, monkeypatch):
     args, model = image_service
     args.mm_processor_cache_type = "shm"

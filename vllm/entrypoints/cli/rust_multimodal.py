@@ -121,12 +121,23 @@ def rust_media_options(
         video["num_frames"] = frames
         processor["videos_kwargs"] = video
 
+    # Preserve the logical policy even if the CLI default was omitted.
+    cache = mm.mm_processor_cache_type
+    size = mm.mm_processor_cache_gb
+    share = cache == "shm"
+    if cache == "lru" and size > 0:
+        # No need to transport tensors to a metadata-only consumer.
+        try:
+            share = (ec is None or args.mm_encoder_only) and (
+                shutil.disk_usage("/dev/shm").free > size * (1 << 30)
+            )
+        except OSError:
+            share = False
+
     return {
-        # Resolve the process-tree name before spawning EngineCore.
+        **({"mm_processor_cache_type": cache} if size > 0 else {}),
         "mm_shm_cache_buffer_name": (
-            envs.VLLM_OBJECT_STORAGE_SHM_BUFFER_NAME
-            if mm.mm_processor_cache_type == "shm"
-            else None
+            envs.VLLM_OBJECT_STORAGE_SHM_BUFFER_NAME if share else None
         ),
         "media_url_allow_redirects": envs.VLLM_MEDIA_URL_ALLOW_REDIRECTS,
         "media_fetch_max_retries": envs.VLLM_MEDIA_FETCH_MAX_RETRIES,

@@ -183,3 +183,31 @@ pub(crate) mod test_helpers {
         }
     }
 }
+
+/// Charge tensors by default so a new model's input fields count towards
+/// its LRU budget. Exclude the Rust processor's auxiliary layout fields.
+pub(super) fn history_bytes(
+    data: &vllm_engine_core_client::protocol::multimodal::MmKwargsItem,
+) -> usize {
+    use vllm_engine_core_client::protocol::multimodal::MmKwargValue;
+    use vllm_engine_core_client::protocol::tensor::ShapeExt;
+    data.iter()
+        .map(|(key, elem)| {
+            let Some(MmKwargValue::Tensor(t)) = elem.data.as_ref() else {
+                return 0;
+            };
+            let n = t.shape.checked_numel().expect("validated shape");
+            match key.as_str() {
+                "patches_per_image"
+                | "patches_per_video"
+                | "video_second_per_grid"
+                | "image_patch_counts"
+                | "video_patch_counts"
+                | "video_timestamp_counts" => 0,
+                // Qwen timestamps are a list of Python floats.
+                "timestamps" => n * 24,
+                _ => n * t.dtype.element_size(),
+            }
+        })
+        .sum()
+}

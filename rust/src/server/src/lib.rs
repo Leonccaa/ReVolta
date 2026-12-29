@@ -247,6 +247,7 @@ async fn build_state(
         )
         .with_exclude_tools_when_tool_choice_none(config.exclude_tools_when_tool_choice_none)
         .with_mm_processor_cache(mm_processor_cache)
+        .with_processor_lru(config.processor_lru_bytes)
         .with_media_concurrency(config.media_concurrency);
 
     let decisions = match config.decisions_read_strategy {

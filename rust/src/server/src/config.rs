@@ -442,6 +442,9 @@ pub struct ServerConfig {
     pub media_access: MediaAccess,
     /// How many requests may prepare media at once.
     pub media_concurrency: NonZeroUsize,
+    /// Logical capacity of each supervised processor history.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub processor_lru_bytes: Option<usize>,
     /// How to serialize `message.content` for chat-template rendering.
     pub chat_template_content_format: ChatTemplateContentFormatOption,
     /// Optional maximum number of top log probabilities accepted by the

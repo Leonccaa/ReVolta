@@ -143,12 +143,26 @@ impl<Entry: MmCacheEntry> MmProcessorShmCache<Entry> {
         MmCachePins {
             cache: Arc::clone(self),
             ids: Mutex::new(Vec::new()),
+            transport_only: false,
         }
+    }
+
+    /// Keep handles valid exactly as long as the external LRU or a request
+    /// owns this pin. The FIFO must not retain a second copy of the key.
+    pub fn transport_pins(self: &Arc<Self>) -> MmCachePins<Entry> {
+        let mut pins = self.pins();
+        pins.transport_only = true;
+        pins
     }
 
     /// Clear the cache (used by /reset_mm_cache).
     pub fn clear(&self) {
         self.inner.lock().clear();
+        self.reset_metrics();
+    }
+
+    /// Reset lookup statistics independently of outstanding transport handles.
+    pub fn reset_metrics(&self) {
         if let Some(metrics) = self.metrics.get() {
             metrics.reset_recent();
         }
@@ -223,6 +237,7 @@ pub struct MmCachePins<Entry: MmCacheEntry> {
     cache: Arc<MmProcessorShmCache<Entry>>,
     /// Monotonic ids of the pinned items, one per pin.
     ids: Mutex<Vec<u32>>,
+    transport_only: bool,
 }
 
 impl<Entry: MmCacheEntry> MmCachePins<Entry> {
@@ -328,6 +343,9 @@ impl<Entry: MmCacheEntry> Drop for MmCachePins<Entry> {
         let mut inner = self.cache.inner.lock();
         for id in ids.drain(..) {
             inner.untouch(id);
+            if self.transport_only {
+                inner.forget_unpinned(id);
+            }
         }
     }
 }

@@ -56,6 +56,7 @@ mod models;
 pub(crate) mod preprocessed;
 mod registry;
 mod tensor;
+pub(crate) mod tier;
 mod timing;
 mod tracker;
 mod video;
@@ -73,8 +74,7 @@ pub use llm_multimodal::media::missing_video_decoder;
 /// SHM sender with the prompt replacement owned by each cached media entry.
 pub type MmProcessorCache = MmProcessorShmCache<MmCacheItem>;
 
-/// One request's pins on the [`MmProcessorCache`] items its media uses.
-pub type MmCachePins = vllm_mm_cache::MmCachePins<MmCacheItem>;
+pub use tier::MmCachePins;
 
 /// One prepared media item as the SHM processor cache takes and returns it.
 ///
@@ -83,7 +83,7 @@ pub type MmCachePins = vllm_mm_cache::MmCachePins<MmCacheItem>;
 /// `keep_on_cpu` fields, and the address item carries those fields too, so
 /// the frontend can still return them (gRPC `prompt_media`). The engine
 /// replaces the whole address item with the cached one.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct MmCacheItem {
     pub data: MmKwargsItem,
     pub replacement: Arc<PromptReplacement>,
@@ -2767,7 +2767,7 @@ mod tests {
                     &mut tokens,
                     ModelDtype::Float32,
                     max_model_len,
-                    Some(&cache.pins()),
+                    super::MmCachePins::new(Some(cache), None).as_ref(),
                 )
                 .await
                 .unwrap();

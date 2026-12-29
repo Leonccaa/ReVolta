@@ -47,6 +47,7 @@ if (root / (role + '.ignore-term')).exists():
     json.dumps({'pid': os.getpid(), 'address': sock.getsockname(),
                 'argv': json.loads(arguments)['argv'],
                 'inherited': json.loads(arguments)['inherited'],
+                'shm': os.environ.get('VLLM_OBJECT_STORAGE_SHM_BUFFER_NAME'),
                 'frontend': os.environ.get('VLLM_USE_RUST_FRONTEND'),
                 'device': os.environ.get('VLLM_TARGET_DEVICE')}))
 while role == "encoder":
@@ -146,6 +147,7 @@ async def test_real_processes_stop_together(tmp_path, cause):
             **os.environ,
             "VLLM_USE_RUST_FRONTEND": str(int(rust)),
             "VLLM_ENGINE_READY_TIMEOUT_S": "1800",
+            "VLLM_OBJECT_STORAGE_SHM_BUFFER_NAME": "parent-ring",
             "PATH": str(tmp_path) + os.pathsep + os.environ["PATH"],
         },
         stdout=asyncio.subprocess.DEVNULL,
@@ -204,6 +206,8 @@ async def test_real_processes_stop_together(tmp_path, cause):
         assert "--trust-remote-code" in encoder_argv
         assert "--mm-encoder-only" in encoder_argv
         assert children["encoder"]["device"] == "cpu"
+        assert children["engine"]["shm"] == "parent-ring"
+        assert children["encoder"]["shm"] is None
         assert (
             children["encoder"]["frontend"]
             == children["engine"]["frontend"]

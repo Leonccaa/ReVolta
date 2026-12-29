@@ -245,8 +245,19 @@ def test_auto_model_profiles(image_service, monkeypatch, native, text_only):
     forced = selection.select_frontend(args)
     monkeypatch.setenv("VLLM_USE_RUST_FRONTEND", "auto")
     assert forced is not None and selection.select_frontend(args) == forced
-    with pytest.raises(ValueError, match="local"):
-        selection.probe_rust_frontend(args, automatic=True, epd=True)
+    if not text_only:
+        assert selection.probe_rust_frontend(args, automatic=True, epd=True) == forced
+        encoder = make_arg_parser(FlexibleArgumentParser()).parse_args(
+            [
+                args.model,
+                "--mm-encoder-only",
+                "--mm-processor-cache-gb=0",
+                "--tokenizer-mode",
+                args.tokenizer_mode,
+            ]
+        )
+        encoder.model = encoder.model_tag
+        selection.probe_rust_frontend(encoder, automatic=True, epd=True)
 
     args.sanitize_control_tokens = False
     for obj, field, unsupported in [

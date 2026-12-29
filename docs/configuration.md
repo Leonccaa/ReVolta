@@ -233,7 +233,9 @@ To reuse preprocessed images and video across requests, add `--mm-processor-cach
 
 The Rust HTTP body limit defaults to 32 MiB, including base64 overhead. Set `VLLM_HTTP_MAX_REQUEST_BODY_SIZE` in bytes for larger inline requests. The media budgets still apply after parsing the request. Downloads and inline images share a request byte budget. Remote images count the body bytes read on every attempt, including interrupted transfers. The per-response limit resets on retry. Each attempt uses `VLLM_IMAGE_FETCH_TIMEOUT` (default 5 seconds). All attempts and backoff for one URL share a deadline of twice that value. A single image must fit the engine's encoder budget, even with chunked prefill.
 
-Use Python for local file URLs (`--allowed-local-media-path`), disabled URL redirects, raw embedding tensors, media I/O options other than `video.num_frames`, per-request processor overrides, stored Responses, Responses output log probabilities or the dashboard. The startup probe cannot inspect future requests. To switch back, restart with `VLLM_USE_RUST_FRONTEND=0`. See [build and selection modes](../BUILDING.md#testing-the-optional-rust-frontend).
+Set `VLLM_MEDIA_URL_ALLOW_REDIRECTS=0` to read the original HTTP response without following its `Location` header. Both frontends follow redirects by default.
+
+Use Python for local file URLs (`--allowed-local-media-path`), raw embedding tensors, media I/O options other than `video.num_frames`, per-request processor overrides, stored Responses, Responses output log probabilities or the dashboard. The startup probe cannot inspect future requests. To switch back, restart with `VLLM_USE_RUST_FRONTEND=0`. See [build and selection modes](../BUILDING.md#testing-the-optional-rust-frontend).
 
 | Option | Type | Default | Since | Status | Effect and trade-offs |
 | --- | --- | --- | --- | --- | --- |

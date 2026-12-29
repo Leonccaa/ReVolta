@@ -342,6 +342,7 @@ def test_qwen4_auto_parallel_sizes(image_service, monkeypatch, method, allowed):
 
     args, model = image_service
     args.mm_processor_cache_type = "shm"
+    model.multimodal_config.mm_processor_cache_type = "shm"
     args.decode_context_parallel_size = 1
     args.tokenizer_mode = args.reasoning_parser = args.tool_call_parser = "qwen4"
     model.architectures = ["Qwen4MoeForConditionalGeneration"]
@@ -355,7 +356,10 @@ def test_qwen4_auto_parallel_sizes(image_service, monkeypatch, method, allowed):
     for tp in (1, 2, 4, 8):
         args.tensor_parallel_size = tp
         monkeypatch.setenv("VLLM_USE_RUST_FRONTEND", "auto")
-        assert (selection.select_frontend(args) is not None) == (tp in allowed)
+        frontend = selection.select_frontend(args)
+        assert (frontend is not None) == (tp in allowed)
+        if frontend is not None:
+            assert json.loads(frontend.args_json)["mm_shm_cache_buffer_name"]
 
 
 def test_auto_epd_probes_both_roles(image_service, monkeypatch, tmp_path):

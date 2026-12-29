@@ -56,8 +56,8 @@ struct CachedEntry<Metadata> {
 /// once it is not touched and `reader_count >= writer_flag * n_readers`, i.e.
 /// every reader has read every handout. A handle is touched from `put` or
 /// `get_cached` until it is handed out, so it cannot be reclaimed in between.
-/// Reclamation is FIFO and only happens when a `put` runs out of space, so one
-/// unread chunk at the head blocks all later ones.
+/// Reclamation starts in FIFO order on a failed allocation. If the oldest
+/// chunk blocks reclamation, reuse other fully-read, unpinned chunks.
 ///
 /// Handles are `(address, monotonic_id)` signed with an HMAC over
 /// `(key, address, monotonic_id)`, keyed by the secret at the start of the
@@ -112,11 +112,11 @@ impl<Metadata> SingleWriterShmObjectStorage<Metadata> {
 
     /// Invalidate all keys, including handles pinned but not yet handed out.
     /// Keep the ring and handout counts until readers have finished copying.
-    /// Forget old IDs so their eviction cannot remove a new entry for the same key.
+    /// Keep pins until their owners release them, so a late untouch cannot
+    /// unpin a different chunk after ID wraparound.
     pub fn clear(&mut self) {
         self.key_index.clear();
         self.id_index.clear();
-        self.touched.clear();
     }
 
     /// Check if the object with the given key is cached.
@@ -186,7 +186,7 @@ impl<Metadata> SingleWriterShmObjectStorage<Metadata> {
 
     /// Release one `touch` of the item with monotonic id `id`.
     ///
-    /// A no-op if the item is not touched, e.g. after `clear`.
+    /// A no-op if the item is not touched.
     pub fn untouch(&mut self, id: u32) {
         if let Some(count) = self.touched.get_mut(&id) {
             *count -= 1;
@@ -199,8 +199,8 @@ impl<Metadata> SingleWriterShmObjectStorage<Metadata> {
     /// Store a key-value pair in the object storage, touching the item until
     /// a matching `untouch`.
     ///
-    /// Attempts to free `2 * max_object_size` bytes using FIFO order when the
-    /// ring buffer runs out of space during a put() operation.
+    /// Attempts to free `2 * max_object_size` bytes from the ring cursor.
+    /// If blocked, only evict a run that can hold the new item.
     pub fn put(
         &mut self,
         key: &str,
@@ -220,8 +220,7 @@ impl<Metadata> SingleWriterShmObjectStorage<Metadata> {
     /// the item until a matching `untouch`.
     ///
     /// On a `write` error the chunk is left unrecorded — it is untouched and
-    /// has no writer-flag entry, so the next eviction pass reclaims it
-    /// immediately.
+    /// has no writer-flag entry, so it is eligible for eviction immediately.
     pub fn put_with<E>(
         &mut self,
         key: &str,
@@ -243,7 +242,7 @@ impl<Metadata> SingleWriterShmObjectStorage<Metadata> {
         let (address, monotonic_id) = match self.ring_buffer.allocate_buf(buffer_size) {
             Ok(allocated) => allocated,
             Err(_) => {
-                self.free_unused();
+                self.free_unused(buffer_size);
                 // try again after freeing up space
                 match self.ring_buffer.allocate_buf(buffer_size) {
                     Ok(allocated) => allocated,
@@ -279,7 +278,7 @@ impl<Metadata> SingleWriterShmObjectStorage<Metadata> {
     }
 
     /// Free unused buffers in the ring buffer.
-    fn free_unused(&mut self) {
+    fn free_unused(&mut self, size: usize) {
         // try to free up 2*max_object_size bytes of space in the ring buffer,
         // since the buffer might be fragmented
         let budget = 2 * self.max_object_size;
@@ -291,7 +290,7 @@ impl<Metadata> SingleWriterShmObjectStorage<Metadata> {
             ..
         } = self;
         let n_readers = u64::from(*n_readers);
-        let freed_ids = ring_buffer.free_buf(
+        let freed_ids = ring_buffer.free_for_put(
             |id, reader_count| {
                 // Touched items stay until every touch is released.
                 if touched.contains_key(&id) {
@@ -302,7 +301,9 @@ impl<Metadata> SingleWriterShmObjectStorage<Metadata> {
                 let writer_count = *writer_flag.get(&id).unwrap_or(&0);
                 u64::try_from(reader_count).unwrap_or(0) >= writer_count * n_readers
             },
-            Some(budget),
+            budget,
+            size,
+            touched.len(),
         );
         // update the metadata after freeing up space
         for freed_id in freed_ids {
@@ -569,9 +570,9 @@ mod tests {
     }
 
     #[test]
-    fn clear_empties_all_indices() {
-        let mut storage = create_storage(4096, 1024);
-        let (_, id) = storage.put("hash-a", &body(10), ()).unwrap();
+    fn clear_invalidates_keys_but_keeps_active_pins() {
+        let mut storage = create_storage(120, 128);
+        let (_, id) = storage.put("hash-a", &body(108), ()).unwrap();
         storage.touch("hash-a");
         storage.clear();
 
@@ -579,8 +580,104 @@ mod tests {
         assert_eq!(storage.cached_len(), 0);
         assert!(storage.writer_flag.is_empty());
         assert!(storage.id_index.is_empty());
-        assert!(storage.touched.is_empty());
-        // Releasing a touch taken before the clear is a no-op.
         storage.untouch(id);
+        assert_eq!(
+            storage.put("new", &body(108), ()),
+            Err(PutFailure::BufferFull)
+        );
+        storage.untouch(id);
+        storage.put("new", &body(108), ()).unwrap();
+    }
+
+    #[test]
+    fn bypass_preserves_a_short_prefix_for_the_next_put() {
+        let mut storage = create_storage(480, 240);
+        for (key, len) in [("a", 68), ("b", 108), ("c", 148), ("d", 108)] {
+            let (pos, id) = storage.put(key, &body(len), ()).unwrap();
+            storage.hand_out(id);
+            storage.set_reader_count(pos, 1);
+            storage.untouch(id);
+        }
+        storage.touch("b");
+        storage.touch("d");
+        assert_eq!(storage.put("e", &body(148), ()).unwrap().0 % 480, 200);
+        assert_eq!(storage.put("f", &body(68), ()).unwrap().0 % 480, 0);
+        assert!(["b", "d", "e"].iter().all(|k| storage.is_cached(k)));
+    }
+
+    #[test]
+    fn active_head_then_readable_middle() {
+        let mut storage = create_storage(360, 128);
+        let (head, id) = storage.put("hot", &body(108), ()).unwrap();
+        let middle = put_handed_out(&mut storage, "done");
+        let last = put_handed_out(&mut storage, "reading");
+        storage.set_reader_count(middle, 1);
+        let (slot, _) = storage.put("d", &body(108), ()).unwrap();
+        assert_eq!(slot % 360, middle);
+        assert_eq!(storage.ring_buffer.chunk_header(head).0, id);
+        assert!(storage.is_cached("hot") && storage.is_cached("reading"));
+        assert!(!storage.is_cached("done"));
+        storage.set_reader_count(last, 1);
+        assert_eq!(storage.put("e", &body(108), ()).unwrap().0 % 360, last);
+    }
+
+    #[test]
+    fn reclamation_stops_at_byte_budget() {
+        let mut storage = create_storage(120 * 16, 128);
+        for k in 0..16 {
+            let at = put_handed_out(&mut storage, &k.to_string());
+            storage.set_reader_count(at, 1);
+        }
+        storage.put("extra", &body(108), ()).unwrap();
+        assert_eq!(storage.cached_len() - 1, 13);
+    }
+
+    #[test]
+    fn scattered_space_does_not_evict_cached_keys() {
+        let mut storage = create_storage(480, 240);
+        put_handed_out(&mut storage, "a");
+        let b = put_handed_out(&mut storage, "b");
+        let c = put_handed_out(&mut storage, "c");
+        let d = put_handed_out(&mut storage, "d");
+        storage.set_reader_count(b, 1);
+        storage.set_reader_count(d, 1);
+        assert_eq!(
+            storage.put("large", &body(218), ()),
+            Err(PutFailure::BufferFull)
+        );
+        assert_eq!(storage.cached_len(), 4);
+        storage.set_reader_count(c, 1);
+        storage.put("large", &body(218), ()).unwrap();
+        assert!(storage.is_cached("a") && storage.is_cached("d"));
+        assert!(!storage.is_cached("b") && !storage.is_cached("c"));
+    }
+
+    #[test]
+    fn replacement_can_grow_into_unused_space_before_the_next_live_chunk() {
+        let mut storage = create_storage(480, 240);
+        put_handed_out(&mut storage, "a");
+        let b = put_handed_out(&mut storage, "b");
+        let c = put_handed_out(&mut storage, "c");
+        put_handed_out(&mut storage, "d");
+        storage.set_reader_count(b, 1);
+        storage.set_reader_count(c, 1);
+        let (e, id) = storage.put("e", &body(124), ()).unwrap();
+        storage.untouch(id);
+        assert_eq!(storage.put("f", &body(188), ()).unwrap().0 % 480, e % 480);
+        assert!(storage.is_cached("a") && storage.is_cached("d"));
+    }
+
+    #[test]
+    fn short_fifo_prefix_does_not_prevent_reuse_behind_an_unread_chunk() {
+        let mut storage = create_storage(480, 240);
+        let a = put_handed_out(&mut storage, "a");
+        put_handed_out(&mut storage, "b");
+        let c = put_handed_out(&mut storage, "c");
+        let d = put_handed_out(&mut storage, "d");
+        for addr in [a, c, d] {
+            storage.set_reader_count(addr, 1);
+        }
+        assert_eq!(storage.put("e", &body(218), ()).unwrap().0 % 480, c);
+        assert!(storage.is_cached("b"));
     }
 }

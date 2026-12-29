@@ -6,9 +6,9 @@
 //! The writer process owns a POSIX shm ring buffer; reader processes attach
 //! by name. Objects are serialized by the caller and stored as opaque bytes;
 //! handles are signed with an HMAC over `(key, address, monotonic_id)` keyed
-//! by a random secret at the start of the segment. Eviction is FIFO, driven
+//! by a random secret at the start of the segment. Eviction follows the ring cursor, driven
 //! by a reader reference-count protocol: an object is reclaimable once its
-//! reader count reaches `writer handouts * n_readers`.
+//! reader count reaches `writer handouts * n_readers` and no touches remain.
 //!
 //! Rust port of `SingleWriterShmRingBuffer` / `SingleWriterShmObjectStorage`
 //! from `vllm/distributed/device_communicators/shm_object_storage.py`.

@@ -664,9 +664,60 @@ def test_video_service_rejects_unsupported_settings(image_service, monkeypatch, 
     elif case == "max_frames":
         args.mm_processor_kwargs = {"videos_kwargs": {"max_frames": 32}}
     elif case == "resize":
-        args.mm_processor_kwargs = {"videos_kwargs": {"min_pixels": 1024}}
+        args.mm_processor_kwargs = {"videos_kwargs": {"do_resize": False}}
     with pytest.raises(ValueError):
         selection.select_frontend(args)
+
+
+def test_pixel_limits_merge_before_aliases(image_service, monkeypatch):
+    args, model = image_service
+    model.multimodal_config.limit_per_prompt["video"].count = 1
+    monkeypatch.setattr("shutil.which", lambda name: name)
+    args.mm_processor_kwargs = {
+        "size": {"shortest_edge": 16384, "longest_edge": 524288},
+        "images_kwargs": {"size": {"longest_edge": 393216}},
+        "videos_kwargs": {"min_pixels": 65536, "max_pixels": 262144},
+    }
+    frontend = selection.select_frontend(args)
+    assert frontend is not None
+    assert json.loads(frontend.args_json)["mm_processor_kwargs"] == {
+        "images_kwargs": {"min_pixels": 16384, "max_pixels": 393216},
+        "videos_kwargs": {"min_pixels": 65536, "max_pixels": 262144, "num_frames": 8},
+    }
+
+
+@pytest.mark.parametrize(
+    "size",
+    [
+        256,
+        {"width": 256},
+        {"shortest_edge": 0},
+        {"shortest_edge": 2048, "longest_edge": 1024},
+    ],
+)
+def test_image_service_rejects_unsupported_size(image_service, size):
+    args, _ = image_service
+    args.mm_processor_kwargs = {"size": size}
+    with pytest.raises(ValueError):
+        selection.select_frontend(args)
+
+
+def test_video_only_ignores_image_pixel_ceiling(image_service, monkeypatch):
+    args, model = image_service
+    mm = model.multimodal_config
+    mm.limit_per_prompt["image"].count = 0
+    mm.limit_per_prompt["video"].count = 1
+    args.mm_processor_kwargs = {"min_pixels": 2097152}
+    monkeypatch.setattr("shutil.which", lambda name: name)
+    frontend = selection.select_frontend(args)
+    assert frontend is not None
+    assert json.loads(frontend.args_json)["mm_processor_kwargs"] == {
+        "videos_kwargs": {
+            "min_pixels": 2097152,
+            "max_pixels": 4194304,
+            "num_frames": 8,
+        },
+    }
 
 
 def test_hy4_video_service_uses_processor_limits(image_service, monkeypatch):

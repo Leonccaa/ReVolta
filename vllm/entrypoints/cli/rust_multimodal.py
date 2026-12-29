@@ -8,6 +8,7 @@ import shutil
 from vllm import envs
 from vllm.config import ModelConfig
 from vllm.config.vllm import _apply_default_mm_limits
+from vllm.multimodal.processing.context import _resolve_mm_processor_kwargs
 from vllm.revolta_profiles import get_revolta_model_profile
 
 
@@ -48,32 +49,51 @@ def rust_media_options(
         raise ValueError("Rust media IO only supports video num_frames")
 
     kwargs = args.mm_processor_kwargs or {}
-    supported = {"max_pixels", "images_kwargs"}
+    pixel_keys = {"min_pixels", "max_pixels", "size"}
+    scopes = {"images_kwargs": pixel_keys}
     if videos:
-        supported.add("videos_kwargs")
-    if kwargs.keys() - supported:
+        scopes["videos_kwargs"] = pixel_keys
+    if kwargs.keys() - scopes.keys() - pixel_keys or any(
+        not isinstance(kwargs.get(key, {}), dict) for key in scopes
+    ):
         raise ValueError("Unsupported Rust media processor options")
+    scoped = _resolve_mm_processor_kwargs(kwargs, scopes)
 
     def processor_options(
         key: str, pixels: int, max_frames: int | None = None
     ) -> dict[str, int]:
-        resolved = {"max_pixels": kwargs.get("max_pixels", pixels)}
+        # Merge flat and scoped settings before resolving pixel aliases, as
+        # in the Python processors. Named bounds override the size edges.
+        options = scoped.get(key, {})
+        assert isinstance(options, dict)
+        size = options.get("size", {})
+        if not isinstance(size, dict) or size.keys() - {
+            "shortest_edge",
+            "longest_edge",
+        }:
+            raise ValueError(f"Unsupported Rust size in {key}")
+        resolved = {"max_pixels": pixels}
+        if "longest_edge" in size:
+            resolved["max_pixels"] = size["longest_edge"]
+        if "shortest_edge" in size:
+            resolved["min_pixels"] = size["shortest_edge"]
         if max_frames is not None:
             resolved["max_frames"] = max_frames
-        options = kwargs.get(key, {})
-        if not isinstance(options, dict) or options.keys() - resolved.keys():
+        if options.keys() - pixel_keys - resolved.keys():
             raise ValueError(f"Unsupported Rust media options in {key}")
-        resolved.update(options)
+        resolved.update({k: v for k, v in options.items() if k != "size"})
         for name, value in resolved.items():
             if type(value) is not int or value <= 0:
                 raise ValueError(f"{name} must be a positive integer")
+        if resolved.get("min_pixels", 0) > resolved["max_pixels"]:
+            raise ValueError(f"min_pixels exceeds max_pixels in {key}")
         return resolved
 
-    processor = {
-        "images_kwargs": processor_options(
+    processor = {}
+    if images:
+        processor["images_kwargs"] = processor_options(
             "images_kwargs", profile.RUST_IMAGE_MAX_PIXELS
         )
-    }
     if videos:
         if profile.RUST_VIDEO_MAX_PIXELS is None:
             raise ValueError("Rust video input is not enabled for this model")

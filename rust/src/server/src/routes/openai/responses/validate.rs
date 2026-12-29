@@ -93,14 +93,14 @@ fn reject_unsupported_fields(request: &ResponsesRequest) -> Result<(), ApiError>
         );
     }
 
-    if request.media_io_kwargs.is_some() {
+    if request.media_io_kwargs.as_ref().is_some_and(|options| !options.is_empty()) {
         bail_invalid_request!(
             param = "media_io_kwargs",
             "media_io_kwargs is not supported."
         );
     }
 
-    if request.mm_processor_kwargs.is_some() {
+    if request.mm_processor_kwargs.as_ref().is_some_and(|options| !options.is_empty()) {
         bail_invalid_request!(
             param = "mm_processor_kwargs",
             "mm_processor_kwargs is not supported."
@@ -183,6 +183,17 @@ mod tests {
         let mut request = base_request();
         request.echo.max_tool_calls = Some(1);
         assert!(validate_request(&request).is_ok());
+    }
+
+    #[test]
+    fn empty_media_options_are_accepted() {
+        let request = serde_json::from_value(json!({
+            "input": "hello",
+            "media_io_kwargs": {},
+            "mm_processor_kwargs": {},
+        }))
+        .unwrap();
+        validate_request(&request).unwrap();
     }
 
     #[test]

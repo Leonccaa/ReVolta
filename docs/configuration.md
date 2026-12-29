@@ -213,13 +213,13 @@ Image resizing, video frames and per-request media budgets are in [Multimodal in
 
 ### API server
 
-Python remains the default. Set `VLLM_USE_RUST_FRONTEND=auto` to try Rust with the configurations below. Use a single local engine and HTTP server, TP4 and `--enable-auto-tool-choice`. Check the startup log for `frontend=rust` or the Python fallback reason.
+Python remains the default. Set `VLLM_USE_RUST_FRONTEND=auto` to try Rust with the configurations below. Use a single local engine and HTTP server with `--enable-auto-tool-choice`. Check the startup log for `frontend=rust` or the Python fallback reason.
 
-| Local model | DCP | Reasoning parser | Tool call parser | Additional settings |
-| --- | --- | --- | --- | --- |
-| Flash-Next AWQ-g32 or NVFP4 | 2 | `qwen3` | `qwen3_coder` | Use the [reference launch](getting-started.md) with the cache settings below. |
-| [Qwen4-35B-A3B FP8](qwen4-35b-a3b.md#launch) | 1 | `qwen4` | `qwen4` | Set `--tokenizer-mode qwen4` and point `--tokenizer` to the native tokenizer. |
-| [Hy4-flash VL AWQ-g32](hy4-flash.md) | 4 | `hy_v4` | `hy_v4` | The built-in template uses Python string formatting. Use `--chat-template-content-format openai` to preserve interleaved media and text. |
+| Local model | TP | DCP | Reasoning parser | Tool call parser | Additional settings |
+| --- | --- | --- | --- | --- | --- |
+| Flash-Next AWQ-g32 or NVFP4 | 4 | 2 | `qwen3` | `qwen3_coder` | Use the [reference launch](getting-started.md) with the cache settings below. |
+| [Qwen4-35B-A3B](qwen4-35b-a3b.md#launch) | FP8 2 or 4, NVFP4 1, 2 or 4 | 1 | `qwen4` | `qwen4` | Set `--tokenizer-mode qwen4` and point `--tokenizer` to the native tokenizer. |
+| [Hy4-flash VL AWQ-g32](hy4-flash.md) | 4 | 4 | `hy_v4` | `hy_v4` | The built-in template uses Python string formatting. Use `--chat-template-content-format openai` to preserve interleaved media and text. |
 
 For local images and video, keep `--no-language-model-only` and add `--mm-processor-cache-type shm --mm-processor-cache-gb 1` or disable the processor cache with `--mm-processor-cache-gb 0`. The default LRU cache keeps Python so that UUID reuse still works. For text only, use `--language-model-only` and omit media options.
 

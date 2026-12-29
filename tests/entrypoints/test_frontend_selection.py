@@ -269,6 +269,7 @@ def test_auto_model_profiles(image_service, monkeypatch, native, text_only):
         args.sanitize_control_tokens = True
         model.architectures = ["Qwen4MoeForConditionalGeneration"]
         model.hf_text_config = SimpleNamespace(**dict(Qwen4_35BA3BProfile.GDN_SHAPE))
+        model.quantization = "fp8"
         model.hf_config.quantization_config = {"quant_method": "fp8"}
     else:
         args.decode_context_parallel_size = 4
@@ -330,6 +331,31 @@ def test_auto_model_profiles(image_service, monkeypatch, native, text_only):
             patch.setenv("VLLM_USE_RUST_FRONTEND", "auto")
             assert selection.select_frontend(args) is None
             assert envs.VLLM_USE_RUST_FRONTEND is False
+
+
+@pytest.mark.parametrize(
+    "method,allowed",
+    [("fp8", (2, 4)), ("modelopt_mixed", (1, 2, 4))],
+)
+def test_qwen4_auto_parallel_sizes(image_service, monkeypatch, method, allowed):
+    from vllm.revolta_profiles import Qwen4_35BA3BProfile
+
+    args, model = image_service
+    args.mm_processor_cache_type = "shm"
+    args.decode_context_parallel_size = 1
+    args.tokenizer_mode = args.reasoning_parser = args.tool_call_parser = "qwen4"
+    model.architectures = ["Qwen4MoeForConditionalGeneration"]
+    model.hf_text_config = SimpleNamespace(**dict(Qwen4_35BA3BProfile.GDN_SHAPE))
+    model.quantization = method
+    model.hf_config.quantization_config = (
+        {"quant_method": "fp8"}
+        if method == "fp8"
+        else {"quantized_layers": {"experts": {"quant_algo": "NVFP4"}}}
+    )
+    for tp in (1, 2, 4, 8):
+        args.tensor_parallel_size = tp
+        monkeypatch.setenv("VLLM_USE_RUST_FRONTEND", "auto")
+        assert (selection.select_frontend(args) is not None) == (tp in allowed)
 
 
 def test_auto_epd_probes_both_roles(image_service, monkeypatch, tmp_path):

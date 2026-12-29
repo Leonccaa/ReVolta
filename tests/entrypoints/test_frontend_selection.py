@@ -372,6 +372,31 @@ def test_rust_encoder_uses_shared_storage_and_the_model_limits(
         selection.select_frontend(args)
 
 
+def test_local_files_require_a_budget_aware_binary(
+    image_service, monkeypatch, tmp_path
+):
+    from vllm.v1.utils import check_rust_frontend
+
+    args, _ = image_service
+    args.allowed_local_media_path = str(tmp_path)
+    args.mm_processor_cache_gb = 0
+    monkeypatch.setattr(selection, "check_rust_frontend", check_rust_frontend)
+    verdict = {"supported": True}
+
+    def probe(cmd, **kwargs):
+        assert json.loads(cmd[-1])["allowed_local_media_path"] == str(tmp_path)
+        return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps(verdict))
+
+    monkeypatch.setattr(subprocess, "run", probe)
+    with pytest.raises(ValueError, match="local media budget"):
+        selection.select_frontend(args)
+    monkeypatch.setenv("VLLM_USE_RUST_FRONTEND", "auto")
+    assert selection.select_frontend(args) is None
+    verdict["local_media_budget"] = True
+    monkeypatch.setenv("VLLM_USE_RUST_FRONTEND", "auto")
+    assert selection.select_frontend(args) is not None
+
+
 def test_image_service_passes_resolved_limits(image_service, monkeypatch):
     args, _ = image_service
     monkeypatch.setenv("VLLM_MEDIA_URL_ALLOW_REDIRECTS", "0")
@@ -433,9 +458,7 @@ def test_image_service_uses_model_count_and_operator_pixels(image_service, monke
     assert payload["mm_processor_kwargs"] == {"images_kwargs": {"max_pixels": 524288}}
 
 
-@pytest.mark.parametrize(
-    "case", ["model", "epd", "embeds", "resize", "trusted", "local"]
-)
+@pytest.mark.parametrize("case", ["model", "epd", "embeds", "resize", "trusted"])
 def test_image_service_keeps_unhandled_configurations_on_python(
     image_service, monkeypatch, case
 ):
@@ -453,8 +476,6 @@ def test_image_service_keeps_unhandled_configurations_on_python(
         model.multimodal_config.enable_mm_embeds = True
     elif case == "resize":
         args.mm_processor_kwargs = {"do_resize": False}
-    elif case == "local":
-        args.allowed_local_media_path = "/images"
     elif case == "trusted":
         args.trust_request_mm_kwargs = True
     with pytest.raises(ValueError):

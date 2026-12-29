@@ -235,7 +235,11 @@ The Rust HTTP body limit defaults to 32 MiB, including base64 overhead. Set `VLL
 
 Set `VLLM_MEDIA_URL_ALLOW_REDIRECTS=0` to read the original HTTP response without following its `Location` header. Both frontends follow redirects by default.
 
-Use Python for local file URLs (`--allowed-local-media-path`), raw embedding tensors, media I/O options other than `video.num_frames`, per-request processor overrides, stored Responses, Responses output log probabilities or the dashboard. The startup probe cannot inspect future requests. To switch back, restart with `VLLM_USE_RUST_FRONTEND=0`. See [build and selection modes](../BUILDING.md#testing-the-optional-rust-frontend).
+For trusted clients, set `--allowed-local-media-path` to a directory to allow `file:` URLs for images and videos. File reads share the request byte budget with downloads and inline media. Supplying the file again with a warm UUID still counts its bytes. A UUID-only reference skips the read.
+
+For `serve-epd`, include the directory in `--engine-args` and make it available to both services. The byte budget applies to each encoder request. Images sent together share one budget. The router sends each video separately.
+
+Use Python for raw embedding tensors, media I/O options other than `video.num_frames`, per-request processor overrides, stored Responses, Responses output log probabilities or the dashboard. The startup probe cannot inspect future requests. To switch back, restart with `VLLM_USE_RUST_FRONTEND=0`. See [build and selection modes](../BUILDING.md#testing-the-optional-rust-frontend).
 
 | Option | Type | Default | Since | Status | Effect and trade-offs |
 | --- | --- | --- | --- | --- | --- |

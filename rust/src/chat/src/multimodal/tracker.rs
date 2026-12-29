@@ -292,7 +292,7 @@ impl AsyncMultiModalTracker {
                 MediaSource::InlineBytes(bytes) => !bytes.is_empty(),
                 MediaSource::File(_) => true,
             };
-            // A warm UUID skips fetching and decoding, but the caller still
+            // A warm UUID skips decoding, but the caller still
             // sent the inline bytes. An empty reference contributes nothing.
             if let Some(budget) = budget
                 && modality != Modality::Audio
@@ -307,7 +307,10 @@ impl AsyncMultiModalTracker {
                         Modality::Image => format!("uuid:{uuid}"),
                         _ => format!("{modality}-uuid:{uuid}"),
                     };
-                    if is_cached(modality, &key) {
+                    // Like Python, count a supplied local file even on a warm UUID.
+                    // A UUID-only reference still skips I/O.
+                    let read_file = budget.is_some() && matches!(source, MediaSource::File(_));
+                    if !read_file && is_cached(modality, &key) {
                         FetchPlan::Deferred(has_content.then_some(source), modality_index, key)
                     } else if !has_content {
                         match missing_without_data.iter_mut().find(|(m, _)| *m == modality) {
@@ -395,12 +398,7 @@ impl MediaBudget {
             }
             MediaSource::Base64 { data, .. } => encoded_len(data),
             MediaSource::InlineBytes(bytes) => bytes.len(),
-            MediaSource::Url(_) => return Ok(()),
-            MediaSource::File(path) => {
-                return Err(MediaConnectorError::DisallowedLocalPath(
-                    path.display().to_string(),
-                ));
-            }
+            MediaSource::Url(_) | MediaSource::File(_) => return Ok(()),
         };
         self.charge(bytes).map_err(MediaConnectorError::InputBudgetExhausted)
     }
@@ -437,8 +435,17 @@ async fn fetch_media<S>(
         MediaSource,
     ) -> std::result::Result<RawMedia<S>, MediaConnectorError>,
 ) -> std::result::Result<RawMedia<S>, MediaConnectorError> {
-    let (Some(budget), MediaSource::Url(url)) = (budget, &source) else {
+    let Some(budget) = budget else {
         return fetch(connector, source).await;
+    };
+    let url = match &source {
+        MediaSource::File(_) => {
+            let budget = budget.clone();
+            let connector = connector.with_byte_reservation(move |n| budget.charge(n));
+            return fetch(&connector, source).await;
+        }
+        MediaSource::Url(url) => url,
+        _ => return fetch(connector, source).await,
     };
     // Match the asynchronous Python deadline, including backoff.
     let timeout = deadline(budget.limits) * 2;
@@ -572,6 +579,48 @@ fn local_file_path(url: &str) -> Result<Option<PathBuf>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn file_urls_share_the_request_budget_even_with_a_warm_uuid() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("clip.mp4");
+        std::fs::write(&path, [0; 5]).unwrap();
+        let connector = super::super::new_media_connector(llm_multimodal::MediaConnectorConfig {
+            allowed_local_media_path: Some(dir.path().into()),
+            ..Default::default()
+        })
+        .unwrap();
+        let fetch = |encoded_bytes| {
+            let tracker = AsyncMultiModalTracker::new(Arc::new(connector.clone()));
+            let video = MediaContentPart::VideoUrl {
+                url: reqwest_0_13::Url::from_file_path(&path).unwrap().to_string().into(),
+                uuid: Some("warm".into()),
+                detail: None,
+                fps: None,
+                max_long_side_pixel: None,
+            };
+            let image = MediaContentPart::ImageUrl {
+                url: "data:image/png;base64,YWJj".to_string().into(),
+                uuid: None,
+                detail: None,
+                max_long_side_pixel: None,
+            };
+            let limits = MediaLimits {
+                encoded_bytes,
+                download_bytes: 1,
+                max_pixels: 0,
+                decoded_bytes: 0,
+                fetch_timeout_secs: 5,
+                max_new_images: None,
+                max_items: 0,
+                video_fetch_timeout_secs: 30,
+            };
+            tracker.fetch_all(vec![video, image], Some(limits), |_, _| true)
+        };
+        fetch(8).await.unwrap();
+        let error = fetch(7).await.err().unwrap();
+        assert!(error.to_string().contains("VLLM_MAX_MEDIA_REQUEST_BYTES"));
+    }
 
     #[tokio::test]
     async fn warm_video_charges_each_inline_frame_but_not_uuid_only_references() {

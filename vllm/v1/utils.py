@@ -431,8 +431,14 @@ def check_rust_frontend(binary_path: str, args_json: str) -> None:
     try:
         verdict = json.loads(result.stdout)
         if verdict["supported"] is True:
-            return
-        reason = verdict["reason"]
+            # Older binaries accept the directory but reject file URLs at runtime.
+            if verdict.get("local_media_budget") or not json.loads(args_json).get(
+                "allowed_local_media_path"
+            ):
+                return
+            reason = "the installed binary lacks local media budget support"
+        else:
+            reason = verdict["reason"]
     except (ValueError, KeyError, TypeError):
         raise RuntimeError("Invalid Rust frontend dry-run verdict") from None
     raise ValueError(f"Rust frontend does not support this configuration: {reason}")

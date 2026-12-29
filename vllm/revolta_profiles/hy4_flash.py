@@ -58,7 +58,7 @@ class Hy4FlashProfile(RevoltaModelProfile):
     # eight requests at these limits is in docs/hy4-flash.md (033d24cbb8).
     MM_LIMITS = {"image": 16, "video": 1}
     # Match HYV4Renderer for the built-in chat template.
-    RUST_CHAT_TEMPLATE_CONTENT_FORMAT = "string"
+    RUST_STRING_CHAT_FORMAT = True
     RUST_IMAGE_MAX_PIXELS = DEFAULT_IMAGE_MAX_PIXELS
     RUST_VIDEO_MAX_PIXELS = DEFAULT_VIDEO_MAX_PIXELS
     RUST_VIDEO_MAX_FRAMES = DEFAULT_VIDEO_MAX_FRAMES

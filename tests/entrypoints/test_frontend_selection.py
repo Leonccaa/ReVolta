@@ -262,10 +262,15 @@ def test_auto_model_profiles(image_service, monkeypatch, native, text_only):
     if not native:
         args.chat_template_content_format = "auto"
         auto = selection.probe_rust_frontend(args, automatic=True)
+        assert selection.probe_rust_frontend(args, automatic=False) == auto
         assert json.loads(auto.args_json)["chat_template_content_format"] == (
             "string" if text_only else "string_with_media_prefix"
         )
         assert args.chat_template_content_format == "auto"
+        with monkeypatch.context() as patch:
+            patch.setattr(args, "trust_request_chat_template", True)
+            custom = selection.probe_rust_frontend(args, automatic=False)
+            assert "chat_template_content_format" not in json.loads(custom.args_json)
         args.interleave_mm_strings = True
         interleaved = selection.probe_rust_frontend(args, automatic=True)
         assert (

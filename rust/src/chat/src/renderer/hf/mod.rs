@@ -1023,6 +1023,25 @@ mod tests {
     }
 
     #[test]
+    fn prefixed_strings_keep_media_in_the_attached_turn() {
+        let request = sample_request(vec![
+            ChatMessage::user("HTML <image> tag"),
+            ChatMessage::assistant_text("ok"),
+            ChatMessage::user(vec![ChatContentPart::image_url("image")]),
+        ]);
+        let rendered = render_mm(
+            "{{ messages[0].content }}|{{ messages[2].content }}",
+            &request,
+            ChatTemplateContentFormatOption::StringWithMediaPrefix,
+        )
+        .unwrap();
+        assert_eq!(
+            rendered.prompt,
+            Prompt::Text("HTML <image> tag|<image>".into())
+        );
+    }
+
+    #[test]
     fn string_content_format_replaces_image_with_placeholder_text() {
         let rendered = render_mm(
             "{{ messages[0].content }}",

@@ -85,7 +85,7 @@ class RevoltaModelProfile:
     # keeps the video loader's default.
     MM_VIDEO_NUM_FRAMES: int | None = None
     # Models with a dedicated Python renderer can override HF format detection.
-    RUST_CHAT_TEMPLATE_CONTENT_FORMAT: str = "auto"
+    RUST_STRING_CHAT_FORMAT = False
     # Opt in only for processors that can resize and encode images independently.
     RUST_IMAGE_MAX_PIXELS: int | None = None
     RUST_VIDEO_MAX_PIXELS: int | None = None

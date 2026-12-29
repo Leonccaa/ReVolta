@@ -586,6 +586,7 @@ mod tests {
         };
         let budget = |encoded_bytes| {
             MediaBudget::new(MediaLimits {
+                max_new_images: None,
                 encoded_bytes,
                 download_bytes: 0,
                 max_pixels: 0,

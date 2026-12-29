@@ -59,6 +59,7 @@ class Hy4FlashProfile(RevoltaModelProfile):
     MM_LIMITS = {"image": 16, "video": 1}
     # Match HYV4Renderer for the built-in chat template.
     RUST_STRING_CHAT_FORMAT = True
+    RUST_HF_SANITIZE = True
     RUST_IMAGE_MAX_PIXELS = DEFAULT_IMAGE_MAX_PIXELS
     RUST_VIDEO_MAX_PIXELS = DEFAULT_VIDEO_MAX_PIXELS
     RUST_VIDEO_MAX_FRAMES = DEFAULT_VIDEO_MAX_FRAMES

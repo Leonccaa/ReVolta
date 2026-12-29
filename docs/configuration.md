@@ -213,9 +213,17 @@ Image resizing, video frames and per-request media budgets are in [Multimodal in
 
 ### API server
 
-Python remains the default. To try the optional Rust frontend with Flash-Next NVFP4, set `VLLM_USE_RUST_FRONTEND=auto` before launching the server. For a text-only deployment, replace `--no-language-model-only` in the [reference launch](getting-started.md) with `--language-model-only` and omit multimodal options. Keep TP4, DCP2, a single local engine and HTTP server, `--reasoning-parser qwen3`, `--enable-auto-tool-choice` and `--tool-call-parser qwen3_coder`. Check the startup log for `frontend=rust` or the Python fallback reason.
+Python remains the default. Set `VLLM_USE_RUST_FRONTEND=auto` to try Rust with the configurations below. Use a single local engine and HTTP server, TP4 and `--enable-auto-tool-choice`. Check the startup log for `frontend=rust` or the Python fallback reason.
 
-For local Flash-Next image and video chat with `auto`, keep `--no-language-model-only` and add `--mm-processor-cache-type shm --mm-processor-cache-gb 1` or disable the processor cache with `--mm-processor-cache-gb 0`. The default LRU cache keeps the Python frontend so that UUID reuse still works. Standalone `vllm serve` keeps Python for external encoding. For [same-host `serve-epd`](encoder-disaggregation.md#same-host-one-command), the launcher selects both frontends and the router together. A failed startup probe selects Python before workers start.
+| Local model | DCP | Reasoning parser | Tool call parser | Additional settings |
+| --- | --- | --- | --- | --- |
+| Flash-Next NVFP4 | 2 | `qwen3` | `qwen3_coder` | Use the NVFP4 checkpoint with the [reference launch](getting-started.md). |
+| [Qwen4-35B-A3B FP8](qwen4-35b-a3b.md#launch) | 1 | `qwen4` | `qwen4` | Set `--tokenizer-mode qwen4` and point `--tokenizer` to the native tokenizer. |
+| [Hy4-flash VL AWQ-g32](hy4-flash.md) | 4 | `hy_v4` | `hy_v4` | Set `--chat-template-content-format openai` even for text only. The default format can change how text parts are joined. |
+
+For local images and video, keep `--no-language-model-only` and add `--mm-processor-cache-type shm --mm-processor-cache-gb 1` or disable the processor cache with `--mm-processor-cache-gb 0`. The default LRU cache keeps Python so that UUID reuse still works. For text only, use `--language-model-only` and omit media options.
+
+With `auto`, standalone `vllm serve` keeps Python for external encoding. Only Flash-Next NVFP4 supports automatic selection for [same-host `serve-epd`](encoder-disaggregation.md#same-host-one-command). The launcher selects both frontends and the router together. A failed startup probe selects Python before workers start.
 
 To require Rust for local Flash-Next image input, set `VLLM_USE_RUST_FRONTEND=1`, keep `--no-language-model-only` and pass `--limit-mm-per-prompt '{"image":16,"video":0}'`. Use the Rust executable from the same build. The launcher passes the image count and pixel limit from the model profile or your overrides. The optional `--mm-processor-kwargs` accepts `max_pixels` at the top level or under `images_kwargs`. Rust processes images individually and checks the request's encoded and decoded byte budgets. The engine can still reuse encoded embeddings.
 

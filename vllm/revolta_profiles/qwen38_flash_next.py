@@ -6,6 +6,7 @@ Takes the shared Qwen QSA tables in qwen_qsa.py; the AWQ QPN tables below
 are Flash-Next's alone. Measurement notes sit next to each value.
 """
 
+from argparse import Namespace
 from typing import TYPE_CHECKING, Any
 
 from vllm.logger import init_logger
@@ -64,6 +65,24 @@ class Qwen38FlashNextProfile(RevoltaModelProfile):
     EC_CPU_CACHE_DEFAULT = True
     # Dynamic DFlash2 schedule with seven drafts.
     DFLASH2_K7_SCHEDULE = [(1, 3, 7), (4, 4, 3), (5, 8, 4)]
+
+    @classmethod
+    def check_rust_auto(cls, model_config: Any, args: Namespace, *, epd: bool) -> None:
+        quant = getattr(model_config.hf_config, "quantization_config", None) or {}
+        if (
+            model_config.hf_config.model_type != "qwen4_exp"
+            or getattr(model_config.hf_text_config, "num_experts", None) != 512
+            or quant.get("quant_algo") != "NVFP4"
+        ):
+            raise ValueError("Auto requires Flash-Next NVFP4")
+        if epd and args.mm_encoder_only:
+            return
+        if (
+            args.decode_context_parallel_size != 2
+            or args.reasoning_parser != "qwen3"
+            or args.tool_call_parser != "qwen3_coder"
+        ):
+            raise ValueError("Flash-Next auto requires DCP2 and Qwen3/Coder parsers")
 
     @classmethod
     def prefill_lane_defaults(cls, ctx: RevoltaProfileContext) -> dict[str, Any]:

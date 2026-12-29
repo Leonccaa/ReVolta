@@ -183,13 +183,27 @@ class _Runner:
         layer.bind_deferred_replay(self.replay, 0)
         self.forward_context = NS(attn_metadata={}, no_compile_layers={LAYER: layer})
         self.native = _Verifier()
+        self.fused_calls = 0
+        layer.norm = NS(weight=torch.ones(D), eps=1e-6, activation="sigmoid")
+        # Stand-in for the gated RMSNorm: adds z, so norming twice is visible.
+        layer._gated_norm = lambda rows, z, *_: rows + z
         monkeypatch.setattr(gdn.ops, "sm70_gdn_verify_out", self.native)
+        monkeypatch.setattr(
+            gdn.ops, "sm70_gdn_verify_gated_norm_out", self._verify_and_norm
+        )
         monkeypatch.setattr(gdn, "get_forward_context", lambda: self.forward_context)
         monkeypatch.setattr(gdn, "is_conv_state_dim_first", lambda: False)
         monkeypatch.setattr(gdn, "causal_conv1d_update", lambda x, *a, **k: x)
         monkeypatch.setattr(gdn, "causal_conv1d_fn", lambda x, *a, **k: x)
         monkeypatch.setattr(gdn, "fused_gdn_gating", lambda a, b, *k: (b, b))
         monkeypatch.setattr(gdn, "fused_sigmoid_gating_delta_rule_update", _ordinary)
+
+    def _verify_and_norm(self, *args):
+        *verify, z, weight, eps = args
+        assert weight is self.layer.norm.weight and eps == -1e-6
+        self.native(*verify)
+        verify[6].add_(z)
+        self.fused_calls += 1
 
     def prepare(self, reqs, before, widths, drafts, prefills, *, scheduler_before=None):
         self.mapping = _i(reqs)
@@ -219,7 +233,7 @@ class _Runner:
         self.ends[self.mapping.long()] += _i(accepted)
         self.worker.postprocess_state(self.mapping, _i(accepted), self.ends)
 
-    def forward(self, metadata, values, *, qkv=None, output=None):
+    def forward(self, metadata, values, *, qkv=None, output=None, z=None):
         size = len(values)
         if qkv is None:
             qkv = torch.empty((size, 2560), dtype=torch.float16)
@@ -231,7 +245,20 @@ class _Runner:
         name = gdn._encode_layer_name(LAYER)
         operands = (qkv, a, a, output, *self.layer.kv_cache)
         empty = _i([])
-        if metadata.spec_sequence_masks is not None:
+        if z is not None:
+            # Call the core directly: its op has no CPU kernel in a CUDA build.
+            with pytest.MonkeyPatch.context() as mp:
+                mp.setattr(
+                    gdn,
+                    "_qwen_gdn_run_recurrent_core",
+                    lambda *_, **__: self.forward(
+                        metadata, values, qkv=qkv, output=output
+                    ),
+                )
+                gdn.qwen_gdn_attention_core_fused_norm(
+                    qkv, a, a, z, output, *self.layer.kv_cache, name
+                )
+        elif metadata.spec_sequence_masks is not None:
             gdn.qwen_gdn_attention_core_standard_spec(
                 *operands,
                 metadata.non_spec_query_start_loc
@@ -564,8 +591,17 @@ def test_group_checkpoint_rows_follow_requests_and_reset_reused_slots():
     assert replay.plain_replay.tolist() == [0] * 4
 
 
-def test_ragged_then_mixed_spec_and_prefill_on_different_runtime_rows(monkeypatch):
+@pytest.mark.parametrize("fused_norm", [False, True])
+def test_ragged_then_mixed_spec_and_prefill_on_different_runtime_rows(
+    monkeypatch, fused_norm
+):
     r = _Runner(monkeypatch, 6)
+    step = 100 if fused_norm else 0  # A different gate value for each token.
+
+    def z(tokens):
+        gate = step * torch.arange(tokens).view(-1, 1, 1).half()
+        return gate.expand(tokens, HV, D) if fused_norm else None
+
     table = r.prepare([2, 0], [40, 60], [3, 6], [2, 5], [False, False])
     first = GDNAttentionMetadata(
         0,
@@ -581,17 +617,10 @@ def test_ragged_then_mixed_spec_and_prefill_on_different_runtime_rows(monkeypatc
         spec_state_slot_selectors=_i([1, 1]),
         max_query_len=6,
     )
-    assert r.forward(first, [1] * 3 + [2] * 6) == [
-        11,
-        12,
-        13,
-        22,
-        24,
-        26,
-        28,
-        30,
-        32,
+    assert r.forward(first, [1] * 3 + [2] * 6, z=z(9)) == [
+        x + step * t for t, x in enumerate((11, 12, 13, 22, 24, 26, 28, 30, 32))
     ]
+    assert r.fused_calls == int(fused_norm)
     r.sample([1, 3])
     # Request zero changes to plain prefill; the next verification of request
     # two moves to batch row one. Its payload stays with the original slot.
@@ -617,7 +646,11 @@ def test_ragged_then_mixed_spec_and_prefill_on_different_runtime_rows(monkeypatc
         spec_state_slot_selectors=_i([1]),
         max_query_len=3,
     )
-    assert r.forward(mixed, [8] * 2 + [1] * 3) == [34, 42, 12, 13, 14]
+    assert r.forward(mixed, [8] * 2 + [1] * 3, z=z(5)) == [
+        x + step * t for t, x in enumerate((34, 42, 12, 13, 14))
+    ]
+    # The merged batch is normed once, after the plain verifier.
+    assert r.fused_calls == int(fused_norm)
     assert r.native.calls[-2:] == [([0, 0], [3], [0]), ([0, 3], [1], [4])]
 
 

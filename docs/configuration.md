@@ -223,7 +223,7 @@ Python remains the default. Set `VLLM_USE_RUST_FRONTEND=auto` to try Rust with t
 
 For local images and video, keep `--no-language-model-only` and add `--mm-processor-cache-type shm --mm-processor-cache-gb 1` or disable the processor cache with `--mm-processor-cache-gb 0`. The default LRU cache keeps Python so that UUID reuse still works. For text only, use `--language-model-only` and omit media options.
 
-With `auto`, standalone `vllm serve` keeps Python for external encoding. Only Flash-Next NVFP4 supports automatic selection for [same-host `serve-epd`](encoder-disaggregation.md#same-host-one-command). The launcher selects both frontends and the router together. A failed startup probe selects Python before workers start.
+With `auto`, standalone `vllm serve` keeps Python for external encoding. For [same-host `serve-epd`](encoder-disaggregation.md#same-host-one-command), use the inference settings above with a single CPU encoder and the official vLLM Router. The launcher selects both frontends and the router together. A failed startup probe selects Python before workers start.
 
 To require Rust for local Flash-Next image input, set `VLLM_USE_RUST_FRONTEND=1`, keep `--no-language-model-only` and pass `--limit-mm-per-prompt '{"image":16,"video":0}'`. Use the Rust executable from the same build. The launcher passes the image count and pixel limit from the model profile or your overrides. The optional `--mm-processor-kwargs` accepts `max_pixels` at the top level or under `images_kwargs`. Rust processes images individually and checks the request's encoded and decoded byte budgets. The engine can still reuse encoded embeddings.
 

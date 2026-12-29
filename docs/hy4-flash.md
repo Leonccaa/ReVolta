@@ -82,6 +82,8 @@ To try the [Rust frontend](configuration.md) with the same model, install a matc
 
 For [automatic frontend selection](configuration.md#api-server) with the AWQ-g32 launch above, set `VLLM_USE_RUST_FRONTEND=auto` and add `--chat-template-content-format openai --mm-processor-cache-type shm --mm-processor-cache-gb 1`. For text only, add `--language-model-only --chat-template-content-format openai` to the original launch command and omit the media cache options. With the default content format, the server stays on Python.
 
+If generation reaches EOS before the closing thinking marker, Python counts that final token in `completion_tokens_details.reasoning_tokens` and Rust excludes it. Both count it in `completion_tokens`.
+
 The image default was previously the checkpoint's 4,194,304 pixels. Small text in large images can now be blurrier; crop the relevant region, or restore the previous budget with `--mm-processor-kwargs '{"images_kwargs": {"max_pixels": 4194304}}'`. Earlier versions needed `--limit-mm-per-prompt '{"image":16,"video":1}'`, `--media-io-kwargs` and `--mm-processor-kwargs` for these limits; they are now the defaults, and existing settings keep working.
 
 On Python, per-request `mm_processor_kwargs` are rejected unless the server is started with `--trust-request-mm-kwargs`, so clients cannot raise these limits. See [Multimodal input limits](multimodal.md).

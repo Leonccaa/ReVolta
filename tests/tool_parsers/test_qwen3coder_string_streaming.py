@@ -163,9 +163,11 @@ def _non_streaming_args(tokenizer, tools, model_output):
     return info.tool_calls[0].function.arguments
 
 
+@pytest.mark.parametrize("prefix", ["", "<tool_call><parameter=content>"])
 @pytest.mark.parametrize("burst", [1, 5])
-def test_long_string_value_streams_before_close(tokenizer, burst):
-    content = _long_markdown()
+def test_long_string_value_streams_before_close(tokenizer, burst, prefix):
+    # The prefix is a literal opener and parameter tag at the value start.
+    content = prefix + _long_markdown()
     model_output = _write_call("/tmp/report.md", content)
     tools = [WRITE_TOOL]
     request = ChatCompletionRequest(model=MODEL, messages=[], tools=tools)
@@ -222,6 +224,7 @@ CASES = {
     "literal_param_prefix_no_gt": "Use the prefix <parameter= to start.",
     "literal_param_prefix_code": 'PREFIX = "<parameter="\nEND = "</parameter"',
     "literal_param_prefix_then_func_prefix": "see <parameter=foo </func",
+    "literal_opener_then_param": "<tool_call><parameter=content>abc",
 }
 
 

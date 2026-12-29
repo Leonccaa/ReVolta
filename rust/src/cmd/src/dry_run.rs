@@ -16,6 +16,8 @@ use serde::Serialize;
 #[derive(Debug, Serialize)]
 struct Verdict<'a> {
     supported: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    local_media_budget: Option<bool>,
     /// The startup error, on one line.
     #[serde(skip_serializing_if = "Option::is_none")]
     reason: Option<&'a str>,
@@ -26,6 +28,7 @@ struct Verdict<'a> {
 pub fn report(outcome: Result<(), String>) -> Result<()> {
     let verdict = Verdict {
         supported: outcome.is_ok(),
+        local_media_budget: outcome.is_ok().then_some(true),
         reason: outcome.as_ref().err().map(String::as_str),
     };
     let mut stdout = std::io::stdout().lock();

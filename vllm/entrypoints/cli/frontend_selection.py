@@ -60,15 +60,16 @@ def _check_scope(
         and (args.ec_transfer_config is not None or args.mm_encoder_only)
     ):
         raise ValueError("Auto requires local encoding")
-    if epd and args.mm_encoder_only:
+    encoder = epd and args.mm_encoder_only
+    if encoder:
         if (
             args.tensor_parallel_size != 1
             or args.pipeline_parallel_size != 1
             or args.prefill_context_parallel_size != 1
         ):
             raise ValueError("Auto requires a single CPU encoder")
-    elif args.tensor_parallel_size != 4 or not args.enable_auto_tool_choice:
-        raise ValueError("Auto requires TP4 and automatic tool choice")
+    elif not args.enable_auto_tool_choice:
+        raise ValueError("Auto requires automatic tool choice")
     if _has_plugin(DEFAULT_PLUGINS_GROUP):
         raise ValueError("Auto excludes third-party general plugins")
     if any(key.startswith("SAGEMAKER_") for key in os.environ):
@@ -77,6 +78,10 @@ def _check_scope(
     profile = get_revolta_model_profile(model)
     if model.runner_type != "generate" or profile is None:
         raise ValueError("Auto requires a supported generation model")
+    if not encoder and not profile.admits_parallel(
+        args.tensor_parallel_size, args.decode_context_parallel_size
+    ):
+        raise ValueError("Auto requires a supported model parallel configuration")
     profile.check_rust_auto(model, args, epd=epd)
     return model
 
@@ -89,15 +94,34 @@ def probe_rust_frontend(
     if not binary:
         raise FileNotFoundError("Rust frontend vllm-rs is not installed")
     model = _check_scope(args, automatic=automatic, epd=epd)
+    if model is None:
+        model = AsyncEngineArgs.from_cli_args(args).create_model_config()
     media_options = None
     if not args.language_model_only:
         from vllm.entrypoints.cli.rust_multimodal import rust_media_options
 
-        if model is None:
-            model = AsyncEngineArgs.from_cli_args(args).create_model_config()
         if model.is_multimodal_model:
             media_options = rust_media_options(args, model)
-    payload = rust_frontend_args(args, media_options=media_options)
+    profile = get_revolta_model_profile(model)
+    if profile and profile.RUST_STRING_CHAT_FORMAT:
+        fmt = args.chat_template_content_format
+        if fmt == "string" or (
+            fmt == "auto"
+            and not (args.chat_template or args.trust_request_chat_template)
+        ):
+            # Plain Rust string mode interleaves placeholders. An old binary
+            # must reject the prefixed form during the startup probe.
+            args = argparse.Namespace(**vars(args))
+            args.chat_template_content_format = (
+                "string_with_media_prefix"
+                if media_options and not args.interleave_mm_strings
+                else "string"
+            )
+    payload = rust_frontend_args(
+        args,
+        media_options=media_options,
+        hf_sanitize=bool(profile and profile.RUST_HF_SANITIZE),
+    )
     check_rust_frontend(binary, payload)
     return RustFrontend(binary, payload)
 

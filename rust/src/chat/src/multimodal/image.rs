@@ -27,7 +27,7 @@ impl super::MediaLimits {
         used: &mut u64,
     ) -> Result<()> {
         for (input, _) in misses {
-            let RawMediaInput::Fetched(raw, _) = input else {
+            let RawMediaInput::Fetched(raw, ..) = input else {
                 // Only an explicit reset can invalidate a pinned UUID.
                 bail_mm_uuid_reference!("Image cache reset during request. Retry with image data.");
             };
@@ -62,7 +62,7 @@ impl MultimodalModelInfo {
         let digests: Vec<Option<Arc<str>>> = images
             .iter()
             .map(|(input, key)| match input {
-                RawMediaInput::Fetched(raw, _) => {
+                RawMediaInput::Fetched(raw, ..) => {
                     Some(llm_multimodal::hasher::hash_image(&raw.bytes).into())
                 }
                 RawMediaInput::Deferred { .. } => cache?.get_cached(key)?.image_digest,

@@ -357,9 +357,8 @@ class BaseRenderer(ABC, Generic[_T]):
             mm_cache_stats.record(delta.total, delta.hits)
 
     def clear_mm_cache(self) -> None:
-        mm_processor_cache = self.mm_processor_cache
-        if mm_processor_cache is not None:
-            mm_processor_cache.clear_cache()
+        self._clear_processor_cache(self.mm_processor)
+        self._clear_processor_cache(self._readonly_mm_processor)
 
         if self._mm_cache_stats is not None:
             self._mm_cache_stats.reset = True

@@ -94,7 +94,7 @@ def test_serve_reuses_checked_args(serve, monkeypatch, mode):
     [
         ("api_server_count", 2),
         ("data_parallel_size", 2),
-        ("language_model_only", False),
+        ("language_model_only", False),  # Default Python LRU cache.
         ("tensor_parallel_size", 1),
         ("decode_context_parallel_size", 1),
         ("enable_lora", True),
@@ -195,15 +195,39 @@ def image_service(serve, monkeypatch):
     return args, model
 
 
+@pytest.mark.parametrize(("cache", "size"), [("shm", 1), ("lru", 0)])
+def test_auto_local_media_uses_forced_payload(image_service, monkeypatch, cache, size):
+    from vllm.config.multimodal import MultiModalConfig
+
+    args, model = image_service
+    args.mm_processor_cache_type = cache
+    args.mm_processor_cache_gb = size
+    args.limit_mm_per_prompt = {"image": 16, "video": 2}
+    model.multimodal_config = MultiModalConfig(
+        limit_per_prompt=args.limit_mm_per_prompt,
+        mm_processor_cache_type=cache,
+        mm_processor_cache_gb=size,
+    )
+    monkeypatch.setattr("shutil.which", lambda name: name)
+    forced = selection.select_frontend(args)
+    monkeypatch.setenv("VLLM_USE_RUST_FRONTEND", "auto")
+    auto = selection.select_frontend(args)
+    assert auto is not None and auto == forced
+    assert envs.VLLM_USE_RUST_FRONTEND is True
+
+
 @pytest.mark.parametrize("connector", ["ECCPUConnector", "ECExampleConnector"])
-def test_image_service_accepts_external_consumer(image_service, connector):
+def test_image_service_accepts_external_consumer(image_service, connector, monkeypatch):
     from vllm.config.ec_transfer import ECTransferConfig
 
     args, _ = image_service
     args.ec_transfer_config = ECTransferConfig(
         ec_connector=connector, ec_role="ec_consumer"
     )
+    args.mm_processor_cache_gb = 0
     assert selection.select_frontend(args) is not None
+    monkeypatch.setenv("VLLM_USE_RUST_FRONTEND", "auto")
+    assert selection.select_frontend(args) is None
 
 
 def test_rust_encoder_uses_shared_storage_and_the_model_limits(
@@ -303,6 +327,7 @@ def test_image_service_keeps_unhandled_configurations_on_python(
     image_service, monkeypatch, case
 ):
     args, model = image_service
+    args.mm_processor_cache_gb = 0
     if case == "model":
         model.architectures = ["MuseGlimmerForConditionalGeneration"]
     elif case == "epd":

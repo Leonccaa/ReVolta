@@ -8,6 +8,7 @@ from dataclasses import dataclass, field
 from importlib.metadata import entry_points
 
 import vllm.envs as envs
+from vllm.config import ModelConfig
 from vllm.engine.arg_utils import AsyncEngineArgs
 from vllm.logger import init_logger
 from vllm.plugins import DEFAULT_PLUGINS_GROUP, STAT_LOGGER_PLUGINS_GROUP
@@ -31,7 +32,7 @@ def _has_plugin(group: str) -> bool:
     )
 
 
-def _check_scope(args: argparse.Namespace, *, automatic: bool) -> None:
+def _check_scope(args: argparse.Namespace, *, automatic: bool) -> ModelConfig | None:
     if getattr(args, "grpc", False) or (args.api_server_count or 1) != 1:
         raise ValueError("Rust frontend requires a single HTTP API server")
     if (
@@ -49,9 +50,14 @@ def _check_scope(args: argparse.Namespace, *, automatic: bool) -> None:
     if _has_plugin(STAT_LOGGER_PLUGINS_GROUP):
         raise ValueError("Custom stat loggers require Python")
     if not automatic:
-        return
+        return None
     if not args.language_model_only:
-        raise ValueError("Auto requires --language-model-only")
+        if args.ec_transfer_config is not None or args.mm_encoder_only:
+            raise ValueError("Auto requires local encoding")
+        # Rust would silently replace the Python LRU with inline media,
+        # losing UUID reuse even if the binary accepts the default size.
+        if args.mm_processor_cache_type != "shm" and args.mm_processor_cache_gb != 0:
+            raise ValueError("Auto requires SHM or a disabled media processor cache")
     if args.tensor_parallel_size != 4 or args.decode_context_parallel_size != 2:
         raise ValueError("Auto requires TP4 and DCP2")
     if (
@@ -76,7 +82,8 @@ def _check_scope(args: argparse.Namespace, *, automatic: bool) -> None:
         )
         != "NVFP4"
     ):
-        raise ValueError("Auto requires Flash-Next NVFP4 text generation")
+        raise ValueError("Auto requires Flash-Next NVFP4 generation")
+    return model
 
 
 def select_frontend(args: argparse.Namespace) -> RustFrontend | None:
@@ -95,12 +102,13 @@ def select_frontend(args: argparse.Namespace) -> RustFrontend | None:
         binary = envs.VLLM_RUST_FRONTEND_PATH
         if not binary:
             raise FileNotFoundError("Rust frontend vllm-rs is not installed")
-        _check_scope(args, automatic=forced is None)
+        model = _check_scope(args, automatic=forced is None)
         media_options = None
         if not args.language_model_only:
             from vllm.entrypoints.cli.rust_multimodal import rust_media_options
 
-            model = AsyncEngineArgs.from_cli_args(args).create_model_config()
+            if model is None:
+                model = AsyncEngineArgs.from_cli_args(args).create_model_config()
             if model.is_multimodal_model:
                 media_options = rust_media_options(args, model)
         payload = rust_frontend_args(args, media_options=media_options)

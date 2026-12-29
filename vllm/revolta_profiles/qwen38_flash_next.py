@@ -70,11 +70,13 @@ class Qwen38FlashNextProfile(RevoltaModelProfile):
     @classmethod
     def check_rust_auto(cls, model_config: Any, args: Namespace, *, epd: bool) -> None:
         quant = getattr(model_config.hf_config, "quantization_config", None) or {}
-        awq_g32 = (
-            quant.get("quant_method") == "awq"
-            and quant.get("bits") == 4
-            and quant.get("group_size") == 32
-        )
+        bits, group = quant.get("bits"), quant.get("group_size")
+        if model_config.quantization == "awq":
+            # Native AWQ prefers the legacy names. AWQ Marlin reads only the
+            # standard fields, even when both spellings are present.
+            bits = quant.get("w_bit", bits)
+            group = quant.get("q_group_size", group)
+        awq_g32 = quant.get("quant_method") == "awq" and bits == 4 and group == 32
         if (
             model_config.hf_config.model_type != "qwen4_exp"
             or getattr(model_config.hf_text_config, "num_experts", None) != 512

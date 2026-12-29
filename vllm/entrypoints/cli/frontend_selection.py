@@ -54,12 +54,12 @@ def _check_scope(
         raise ValueError("Custom stat loggers require Python")
     if not automatic:
         return None
-    if not args.language_model_only:
-        if not epd and (args.ec_transfer_config is not None or args.mm_encoder_only):
-            raise ValueError("Auto requires local encoding")
-        # Keep positive LRU opt-in until automatic selection is validated.
-        if args.mm_processor_cache_type != "shm" and args.mm_processor_cache_gb != 0:
-            raise ValueError("Auto requires SHM or a disabled media processor cache")
+    if (
+        not args.language_model_only
+        and not epd
+        and (args.ec_transfer_config is not None or args.mm_encoder_only)
+    ):
+        raise ValueError("Auto requires local encoding")
     if epd and args.mm_encoder_only:
         if (
             args.tensor_parallel_size != 1

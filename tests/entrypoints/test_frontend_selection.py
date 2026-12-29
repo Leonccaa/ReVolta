@@ -95,7 +95,6 @@ def test_serve_reuses_checked_args(serve, monkeypatch, mode):
     [
         ("api_server_count", 2),
         ("data_parallel_size", 2),
-        ("language_model_only", False),  # Default Python LRU cache.
         ("tensor_parallel_size", 1),
         ("decode_context_parallel_size", 1),
         ("enable_lora", True),
@@ -195,7 +194,7 @@ def image_service(serve, monkeypatch):
     return args, model
 
 
-@pytest.mark.parametrize(("cache", "size"), [("shm", 1), ("lru", 0)])
+@pytest.mark.parametrize(("cache", "size"), [("shm", 1), ("lru", 0), ("lru", 1)])
 def test_auto_local_media_uses_forced_payload(image_service, monkeypatch, cache, size):
     from vllm.config.multimodal import MultiModalConfig
 
@@ -323,9 +322,20 @@ def test_auto_epd_probes_both_roles(image_service, monkeypatch, tmp_path):
     assert not serve_epd._use_rust(args, backends)
     assert len(calls) == 3
     backends["engine"].pop()
-    backends["encoder"].extend(["--mm-processor-cache-type", "lru"])
+    for tokens in backends.values():
+        tokens[tokens.index("shm")] = "lru"
+    assert serve_epd._use_rust(args, backends)
+    assert [json.loads(a[1])["mm_processor_cache_type"] for a in calls[3:]] == [
+        "lru",
+        "lru",
+    ]
+
+    def old_binary(_binary, payload):
+        if not json.loads(payload).get("mm_encoder_only"):
+            raise RuntimeError("unsupported LRU")
+
+    monkeypatch.setattr(selection, "check_rust_frontend", old_binary)
     assert not serve_epd._use_rust(args, backends)
-    assert len(calls) == 3
     assert envs.VLLM_USE_RUST_FRONTEND is None
 
 
@@ -404,7 +414,7 @@ def test_image_service_passes_new_image_limit(image_service, limit):
 
 
 @pytest.mark.parametrize("has_space", [False, True])
-def test_forced_lru_keeps_policy_with_or_without_shm(
+def test_default_lru_keeps_policy_with_or_without_shm(
     image_service, monkeypatch, has_space
 ):
     args, model = image_service
@@ -422,7 +432,7 @@ def test_forced_lru_keeps_policy_with_or_without_shm(
         "example_buffer" if has_space else None
     )
     monkeypatch.setenv("VLLM_USE_RUST_FRONTEND", "auto")
-    assert selection.select_frontend(args) is None
+    assert selection.select_frontend(args) == frontend
 
 
 def test_image_service_shares_processor_buffer_name(image_service, monkeypatch):

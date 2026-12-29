@@ -603,7 +603,15 @@ pub(super) mod tests {
         .await
         .unwrap();
         assert_eq!(info.seen_images.lock().unwrap().len(), 1);
-        info.media_limits.as_mut().unwrap().encoded_bytes = 1;
+        // A warm UUID avoids decoding, but resending the PNG still costs input bytes.
+        use base64::Engine as _;
+        let bytes = base64::prelude::BASE64_STANDARD.decode(TEST_PNG_BASE64).unwrap().len() as u64;
+        info.media_limits.as_mut().unwrap().encoded_bytes = bytes - 1;
+        let over = prepare_with(&info, vec![image()], &[QWEN3_IMAGE_PAD_ID], Some(&cache))
+            .await
+            .unwrap_err();
+        assert!(over.to_string().contains("VLLM_MAX_MEDIA_REQUEST_BYTES"));
+        info.media_limits.as_mut().unwrap().encoded_bytes = bytes;
         prepare_with(&info, vec![image()], &[QWEN3_IMAGE_PAD_ID], Some(&cache))
             .await
             .unwrap();

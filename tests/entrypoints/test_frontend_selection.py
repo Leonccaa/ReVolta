@@ -548,6 +548,24 @@ def test_image_service_rejects_unsupported_size(image_service, size):
         selection.select_frontend(args)
 
 
+def test_video_only_ignores_image_pixel_ceiling(image_service, monkeypatch):
+    args, model = image_service
+    mm = model.multimodal_config
+    mm.limit_per_prompt["image"].count = 0
+    mm.limit_per_prompt["video"].count = 1
+    args.mm_processor_kwargs = {"min_pixels": 2097152}
+    monkeypatch.setattr("shutil.which", lambda name: name)
+    frontend = selection.select_frontend(args)
+    assert frontend is not None
+    assert json.loads(frontend.args_json)["mm_processor_kwargs"] == {
+        "videos_kwargs": {
+            "min_pixels": 2097152,
+            "max_pixels": 4194304,
+            "num_frames": 8,
+        },
+    }
+
+
 def test_hy4_video_service_uses_processor_limits(image_service, monkeypatch):
     args, model = image_service
     model.architectures = ["HYV4FlashVLForConditionalGeneration"]

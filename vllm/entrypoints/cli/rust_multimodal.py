@@ -75,17 +75,16 @@ def rust_media_options(
             "longest_edge",
         }:
             raise ValueError(f"Unsupported Rust size in {key}")
-        resolved = {
-            "max_pixels": options.get("max_pixels", size.get("longest_edge", pixels))
-        }
-        if "min_pixels" in options or "shortest_edge" in size:
-            resolved["min_pixels"] = options.get(
-                "min_pixels", size.get("shortest_edge")
-            )
+        resolved = {"max_pixels": pixels}
+        if "longest_edge" in size:
+            resolved["max_pixels"] = size["longest_edge"]
+        if "shortest_edge" in size:
+            resolved["min_pixels"] = size["shortest_edge"]
         if max_frames is not None:
-            resolved["max_frames"] = options.get("max_frames", max_frames)
-        if options.keys() - resolved.keys() - {"size"}:
+            resolved["max_frames"] = max_frames
+        if options.keys() - pixel_keys - resolved.keys():
             raise ValueError(f"Unsupported Rust media options in {key}")
+        resolved.update({k: v for k, v in options.items() if k != "size"})
         for name, value in resolved.items():
             if type(value) is not int or value <= 0:
                 raise ValueError(f"{name} must be a positive integer")
@@ -93,11 +92,11 @@ def rust_media_options(
             raise ValueError(f"min_pixels exceeds max_pixels in {key}")
         return resolved
 
-    processor = {
-        "images_kwargs": processor_options(
+    processor = {}
+    if images:
+        processor["images_kwargs"] = processor_options(
             "images_kwargs", profile.RUST_IMAGE_MAX_PIXELS
         )
-    }
     if videos:
         if profile.RUST_VIDEO_MAX_PIXELS is None:
             raise ValueError("Rust video input is not enabled for this model")

@@ -307,7 +307,7 @@ class Qwen4_35BA3BProfile(RevoltaModelProfile):
     def check_rust_auto(cls, model_config: Any, args: Namespace, *, epd: bool) -> None:
         from vllm import revolta_profile
 
-        quant = getattr(model_config.hf_config, "quantization_config", None) or {}
+        quant = model_config.model_arch_config.quantization_config or {}
         nvfp4 = revolta_profile.has_nvfp4_weights(model_config)
         if (quant.get("quant_method") != "fp8" and not nvfp4) or not cls.has_gdn_shape(
             model_config

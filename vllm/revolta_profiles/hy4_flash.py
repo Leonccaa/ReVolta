@@ -66,7 +66,7 @@ class Hy4FlashProfile(RevoltaModelProfile):
 
     @classmethod
     def check_rust_auto(cls, model_config: Any, args: Namespace, *, epd: bool) -> None:
-        quant = getattr(model_config.hf_config, "quantization_config", None) or {}
+        quant = model_config.model_arch_config.quantization_config or {}
         if (
             "HYV4FlashVLForConditionalGeneration" not in model_config.architectures
             or quant.get("quant_method") != "awq"

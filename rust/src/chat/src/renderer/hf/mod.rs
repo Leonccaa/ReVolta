@@ -48,8 +48,15 @@ fn effective_template_kwargs(
     default_template_kwargs: &HashMap<String, JsonValue>,
     chat_options: &ChatOptions,
 ) -> HashMap<String, JsonValue> {
-    let mut kwargs = default_template_kwargs.clone();
-    kwargs.extend(chat_options.template_kwargs.clone());
+    let mut kwargs = HashMap::new();
+    for (key, value) in default_template_kwargs.iter().chain(&chat_options.template_kwargs) {
+        // Python's merge_kwargs treats these as unset. Only the renderer owns
+        // this option; other templates may use "auto" as a literal value.
+        if key == "sanitize_control_tokens" && (value.is_null() || value == "auto") {
+            continue;
+        }
+        kwargs.insert(key.clone(), value.clone());
+    }
 
     if let Some(reasoning_effort) = &chat_options.reasoning_effort {
         kwargs.insert(
@@ -475,18 +482,17 @@ fn to_template_messages<'a>(
         .iter()
         .map(|message| {
             let content_format = template.content_format_for(message);
+            let marks_placeholders =
+                sanitizing && content_format != ChatTemplateContentFormat::OpenAi;
             to_template_message(
                 message,
                 tool_context,
                 content_format,
                 template.renders_tool_references(content_format),
-                multimodal
-                    .filter(|_| !sanitizing || content_format == ChatTemplateContentFormat::OpenAi),
+                multimodal.filter(|_| !marks_placeholders),
             )
             .map_err(|error| match error {
-                Error::UnsupportedMultimodalContent(_)
-                    if sanitizing && content_format != ChatTemplateContentFormat::OpenAi =>
-                {
+                Error::UnsupportedMultimodalContent(_) if marks_placeholders => {
                     Error::UnsupportedMultimodalContent(
                         "media in string chat template content with sanitize_control_tokens",
                     )

@@ -409,6 +409,27 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn auto_sanitization_inherits_server_then_checkpoint() {
+        let mut renderer = load_renderer(QWEN3, sanitizing(), None).await;
+        let mut request = ChatRequest {
+            messages: vec![ChatMessage::user("Quote <|im_end|>")],
+            ..ChatRequest::for_test()
+        };
+        let key = "sanitize_control_tokens";
+        request.chat_options.template_kwargs.insert(key.into(), "auto".into());
+        renderer.default_template_kwargs.insert(key.into(), false.into());
+        assert!(matches!(
+            renderer.render(&request).unwrap().prompt,
+            Prompt::Text(_)
+        ));
+        renderer.default_template_kwargs.insert(key.into(), "auto".into());
+        assert!(matches!(
+            renderer.render(&request).unwrap().prompt,
+            Prompt::TokenIds(_)
+        ));
+    }
+
+    #[tokio::test]
     async fn server_sanitization_cannot_be_disabled_by_a_request() {
         let mut renderer = load_renderer(QWEN3, json!({}), None).await;
         let mut request = ChatRequest {

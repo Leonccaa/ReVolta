@@ -90,6 +90,11 @@ class SchedulerConfig:
     and running requests. Only applies when long_prefill_token_threshold is
     nonzero."""
 
+    idle_batch_wait_ms: float = Field(default=0.0, ge=0, allow_inf_nan=False)
+    """Maximum time in milliseconds to collect arrivals when the engine wakes
+    for a new request. Zero disables waiting. Only synchronous scheduling with
+    one data-parallel rank uses this window. It adds latency to isolated requests."""
+
     mixed_prefill_step_latency_ms: float = Field(default=250.0, ge=0)
     """GPU step latency target when prefill shares a batch with resident decode.
     The prefill token budget adapts to completed GPU measurements. Pure prefill

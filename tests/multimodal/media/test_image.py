@@ -1,12 +1,17 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+import struct
+import zlib
+from io import BytesIO
 from pathlib import Path
 
 import numpy as np
 import pytest
-from PIL import Image
+from PIL import Image, TiffImagePlugin, features
 
+from vllm import envs
 from vllm.multimodal.media import ImageMediaIO
+from vllm.multimodal.media.budget import MediaBudget
 
 pytestmark = pytest.mark.cpu_test
 
@@ -234,3 +239,145 @@ def test_image_media_io_load_file(tmp_path):
 
     with pytest.raises(ValueError, match="Failed to load image"):
         image_io.load_file(truncated_real_file)
+
+
+def _encode(image: Image.Image, fmt: str, **save_kwargs) -> bytes:
+    buffer = BytesIO()
+    image.save(buffer, fmt, **save_kwargs)
+    return buffer.getvalue()
+
+
+@pytest.mark.parametrize(
+    "fmt",
+    [
+        "PNG",
+        "JPEG",
+        "WEBP",
+        "GIF",
+        "BMP",
+        "TIFF",
+        "PPM",
+        "TGA",
+        "DDS",
+        "PCX",
+        "SGI",
+        "JPEG2000",
+    ],
+)
+def test_common_raster_formats_load(fmt):
+    data = _encode(Image.new("RGB", (4, 4), (1, 2, 3)), fmt)
+    assert ImageMediaIO().load_bytes(data).media.size == (4, 4)
+
+
+@pytest.mark.parametrize(
+    ("fmt", "mode"),
+    [
+        ("BLP", "P"),
+        ("EPS", "RGB"),
+        ("ICNS", "RGB"),
+        ("ICO", "RGB"),
+        pytest.param(
+            "AVIF",
+            "RGB",
+            marks=pytest.mark.skipif(
+                not features.check("avif"), reason="Pillow built without AVIF"
+            ),
+        ),
+    ],
+)
+def test_unsupported_format_rejected_without_decoding(monkeypatch, fmt, mode):
+    data = _encode(Image.new(mode, (128, 128)), fmt)
+
+    def no_decode(*args, **kwargs):
+        raise AssertionError("decoded a rejected image")
+
+    monkeypatch.setattr(Image.Image, "load", no_decode)
+    with pytest.raises(ValueError, match="Failed to load image"):
+        ImageMediaIO().load_bytes(data)
+
+
+@pytest.mark.parametrize(
+    ("mode", "save_kwargs"),
+    [("RGB", {}), ("RGB", {"lossless": True}), ("RGBA", {})],
+    ids=["lossy", "lossless", "extended"],
+)
+def test_webp_canvas_is_checked_before_open(monkeypatch, mode, save_kwargs):
+    # Width and height differ, so that swapping them would be noticed.
+    data = _encode(Image.new(mode, (48, 32)), "WEBP", **save_kwargs)
+    size_bytes = 48 * 32 * 4
+
+    # The header alone supplies the canvas size. The body is needed to open.
+    monkeypatch.setattr(envs, "VLLM_MAX_IMAGE_PIXELS", 48 * 32 - 1, raising=False)
+    with pytest.raises(ValueError, match="VLLM_MAX_IMAGE_PIXELS"):
+        ImageMediaIO().load_bytes(data[:30])
+    monkeypatch.setattr(envs, "VLLM_MAX_IMAGE_PIXELS", 48 * 32, raising=False)
+
+    monkeypatch.setattr(
+        envs, "VLLM_MAX_MEDIA_REQUEST_DECODE_BYTES", size_bytes - 1, raising=False
+    )
+    with pytest.raises(ValueError, match="VLLM_MAX_MEDIA_REQUEST_DECODE_BYTES"):
+        ImageMediaIO()._decode_bytes(data[:30])
+
+    monkeypatch.setattr(
+        envs, "VLLM_MAX_MEDIA_REQUEST_DECODE_BYTES", size_bytes, raising=False
+    )
+    budget = MediaBudget()
+    image = ImageMediaIO(budget=budget).load_bytes(data)
+    # Nothing is charged until the pixels are needed.
+    assert budget._used["decoded"] == 0
+    assert image.media.size == (48, 32)
+    assert budget._used["decoded"] == size_bytes
+
+
+def test_truncated_webp_header_rejected():
+    data = _encode(Image.new("RGB", (8, 8)), "WEBP")
+    with pytest.raises(ValueError, match="Failed to load image"):
+        ImageMediaIO().load_bytes(data[:20])
+
+
+def test_tiff_charges_a_tile_larger_than_the_image(monkeypatch):
+    # One standard 16x16 tile for an 8x8 image, including edge padding.
+    tiff = TiffImagePlugin
+    tile = zlib.compress(bytes(16 * 16))
+    tags = tiff.ImageFileDirectory_v2()
+    tags[tiff.IMAGEWIDTH] = tags[tiff.IMAGELENGTH] = 8
+    tags[tiff.BITSPERSAMPLE] = (8,)
+    tags[tiff.COMPRESSION] = 8  # Deflate
+    tags[tiff.PHOTOMETRIC_INTERPRETATION] = 1  # Grayscale
+    tags[tiff.TILEWIDTH] = tags[tiff.TILELENGTH] = 16
+    tags[tiff.TILEOFFSETS] = (0,)
+    tags[tiff.TILEBYTECOUNTS] = (len(tile),)
+    with BytesIO() as buffer:
+        tags[tiff.TILEOFFSETS] = (tags.save(buffer),)
+        buffer.seek(0)
+        tags.save(buffer)
+        buffer.write(tile)
+        data = buffer.getvalue()
+
+    monkeypatch.setattr(
+        envs, "VLLM_MAX_MEDIA_REQUEST_DECODE_BYTES", 1023, raising=False
+    )
+    with pytest.raises(ValueError, match="VLLM_MAX_MEDIA_REQUEST_DECODE_BYTES"):
+        _ = ImageMediaIO().load_bytes(data).media
+
+    monkeypatch.setattr(
+        envs, "VLLM_MAX_MEDIA_REQUEST_DECODE_BYTES", 1024, raising=False
+    )
+    budget = MediaBudget()
+    assert ImageMediaIO(budget=budget).load_bytes(data).media.size == (8, 8)
+    assert budget._used["decoded"] == 1024
+
+
+def test_tiff_rejects_duplicate_directory_entries():
+    data = bytearray(_encode(Image.new("L", (8, 8)), "TIFF"))
+    (directory_offset,) = struct.unpack_from("<I", data, 4)
+    (count,) = struct.unpack_from("<H", data, directory_offset)
+    for offset in range(directory_offset + 2, directory_offset + 2 + count * 12, 12):
+        (tag,) = struct.unpack_from("<H", data, offset)
+        if tag == TiffImagePlugin.PHOTOMETRIC_INTERPRETATION:
+            # Give the directory two identical entries for the compression tag.
+            struct.pack_into("<H", data, offset, TiffImagePlugin.COMPRESSION)
+            break
+
+    with pytest.raises(ValueError, match="Duplicate TIFF directory tags"):
+        _ = ImageMediaIO().load_bytes(bytes(data)).media

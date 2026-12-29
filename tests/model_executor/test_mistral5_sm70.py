@@ -525,3 +525,64 @@ def test_nano_hot_wake_up():
         assert torch.equal(layer.hot_rows[ids.long().item(), 0], row[0])
     finally:
         store.close()
+
+
+@pytest.mark.parametrize("verify", [2, 4])
+@torch.inference_mode()
+def test_nano_hot_mixed_prefix(monkeypatch, verify):
+    from vllm.model_executor.models.mistral5_paged import bind_hot_pool
+
+    torch.manual_seed(97)
+    cfg = NS(
+        hidden_size=64,
+        num_attention_heads=4,
+        head_dim=256,
+        dsa=dict(head_dim=128, n_heads=4, norm_eps=1e-6, topk=2048),
+    )
+    layer = SparseMQA(cfg, 1, "attn").half().to(device)
+    # The one-row request reads page 3, first populated by the prefill
+    # in this same batch. V2 sorts by query length, not dependency order.
+    starts = [0, 1, 1 + verify, 1 + verify + 22]
+    m = meta(starts, [[3, 1], [2, 0], [3, 4]], starts[-1])
+    m.max_seq_len, m.max_query_len = 22, 22
+    m.query_start_loc_cpu = m.query_start_loc.cpu()
+    m.seq_lens = torch.tensor([17, 12, 22], device=device, dtype=torch.int32)
+    pos = torch.tensor([16, *range(12 - verify, 12), *range(22)], device=device)
+    req = torch.tensor([0] + [1] * verify + [2] * 22, device=device)
+    m.slot_mapping = m.block_table_tensor[req, pos // 16] * 16 + pos % 16
+    x = torch.randn(starts[-1], 64, device=device).half()
+    cold = pack_int8(
+        torch.randn(80, 640, device=device).half().split((256, 256, 128), -1)
+    ).view(5, 16, 648)
+    layer.kv_cache = cold.clone()
+    calls = []
+
+    def prefill(layer, x, q, history, positions, dense):
+        from vllm.model_executor.models.mistral5_attention import unpack_int8
+
+        calls.append(len(q))
+        k, v, _ = unpack_int8(history, (256, 256, 128))
+        mask = torch.arange(len(k), device=device)[None, :] > positions[:, None]
+        return layer._attend(q, k.float(), v.float(), mask).half()
+
+    monkeypatch.setattr(sm, "prefill_attention", prefill)
+    with override_forward_context(ForwardContext({}, {"attn": m}, {})):
+        ref = layer(x, pos)
+        expected = layer.kv_cache
+        layer.packed = sm.combine(layer.wq, layer.wk, layer.wv, layer.indexer.wk)
+        layer.kv_cache = cold[..., 512:].contiguous()
+        store = bind_hot_pool({"attn": layer}, nano_hot_shape(5, 16, 1, 3))
+        try:
+            store.begin_blocks([1, 2, 3, 4])
+            layer.host_history.copy_(cold[..., :512])
+            # Only the verifier has history from an earlier step.
+            store.ready[32 : 32 + 12 - verify] = 1
+            out = layer(x, pos)
+            assert calls == [22]
+            assert store.ready[48:64].all()
+            torch.testing.assert_close(out, ref, rtol=0.02, atol=0.003)
+            if interp:
+                assert torch.equal(layer.kv_cache, expected[..., 512:])
+                assert torch.equal(layer.host_history, expected[..., :512])
+        finally:
+            store.close()

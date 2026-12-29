@@ -14,6 +14,7 @@ from vllm.revolta_profiles import qwen_qsa
 from vllm.revolta_profiles.base import (
     RevoltaModelProfile,
     RevoltaProfileContext,
+    is_awq_g32,
 )
 
 if TYPE_CHECKING:
@@ -70,17 +71,10 @@ class Qwen38FlashNextProfile(RevoltaModelProfile):
     @classmethod
     def check_rust_auto(cls, model_config: Any, args: Namespace, *, epd: bool) -> None:
         quant = model_config.model_arch_config.quantization_config or {}
-        bits, group = quant.get("bits"), quant.get("group_size")
-        if model_config.quantization == "awq":
-            # Native AWQ prefers the legacy names. AWQ Marlin reads only the
-            # standard fields, even when both spellings are present.
-            bits = quant.get("w_bit", bits)
-            group = quant.get("q_group_size", group)
-        awq_g32 = quant.get("quant_method") == "awq" and bits == 4 and group == 32
         if (
             model_config.hf_config.model_type != "qwen4_exp"
             or getattr(model_config.hf_text_config, "num_experts", None) != 512
-            or (quant.get("quant_algo") != "NVFP4" and not awq_g32)
+            or (quant.get("quant_algo") != "NVFP4" and not is_awq_g32(model_config))
         ):
             raise ValueError("Auto requires Flash-Next AWQ-g32 or NVFP4")
         if epd and args.mm_encoder_only:

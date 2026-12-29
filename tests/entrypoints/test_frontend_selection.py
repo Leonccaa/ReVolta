@@ -228,13 +228,20 @@ def image_service(serve, monkeypatch):
         ("awq", {"bits": 4, "group_size": 32}, True),
         ("awq", {"w_bit": 4, "q_group_size": 32}, True),
         ("awq", {"bits": 4, "group_size": 32, "q_group_size": 128}, False),
+        ("awq", {"bits": 4, "group_size": 128, "q_group_size": 32}, True),
         ("awq_marlin", {"bits": 4, "group_size": 32, "q_group_size": 128}, True),
         ("awq", {"bits": 8, "group_size": 32}, False),
         ("gptq", {"bits": 4, "group_size": 32}, False),
     ],
 )
-def test_flash_next_auto_awq(image_service, monkeypatch, loader, fields, accepted):
+@pytest.mark.parametrize("hy4", [False, True])
+def test_auto_awq(image_service, monkeypatch, loader, fields, accepted, hy4):
     args, model = image_service
+    if hy4:
+        model.architectures = ["HYV4FlashVLForConditionalGeneration"]
+        args.decode_context_parallel_size = 4
+        args.reasoning_parser = args.tool_call_parser = "hy_v4"
+        args.chat_template_content_format = "openai"
     args.mm_processor_cache_gb = 0
     model.quantization = loader
     model.hf_config.quantization_config = {

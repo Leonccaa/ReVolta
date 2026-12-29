@@ -2584,6 +2584,14 @@ class VllmConfig:
                 in ("auto", "float16")
             )
 
+        # Non-MoE replicas reset their local DP size to one at startup.
+        # Resolve the idle window while the original group size is available.
+        if (
+            self.scheduler_config.async_scheduling
+            or self.parallel_config.data_parallel_size > 1
+        ):
+            self.scheduler_config.idle_batch_wait_ms = 0.0
+
         logger.info_once(
             "Asynchronous scheduling is %s.",
             "enabled" if self.scheduler_config.async_scheduling else "disabled",

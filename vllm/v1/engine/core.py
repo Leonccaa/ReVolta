@@ -1591,13 +1591,9 @@ class EngineCoreProc(EngineCore):
                 internal_dp_balancing,
             )
 
-            if (
-                not self.async_scheduling
-                and vllm_config.parallel_config.data_parallel_size == 1
-            ):
-                self._idle_batch_wait_s = (
-                    vllm_config.scheduler_config.idle_batch_wait_ms / 1000
-                )
+            self._idle_batch_wait_s = (
+                vllm_config.scheduler_config.idle_batch_wait_ms / 1000
+            )
             self._lane_readers = self._start_lane_reports()
             # Background Threads and Queues for IO. These enable us to
             # overlap ZMQ socket IO with GPU since they release the GIL,
@@ -2023,6 +2019,9 @@ class EngineCoreProc(EngineCore):
         while self._handle_shutdown():
             # 1) Poll the input queue until there is work to do.
             self._process_input_queue()
+            # A shutdown wakeup may have interrupted first-batch collection.
+            if self.shutdown_state == EngineShutdownState.REQUESTED:
+                continue
             # 2) Step the engine core and return the outputs.
             self._process_engine_step()
 

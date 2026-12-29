@@ -305,11 +305,18 @@ class Qwen4_35BA3BProfile(RevoltaModelProfile):
 
     @classmethod
     def check_rust_auto(cls, model_config: Any, args: Namespace, *, epd: bool) -> None:
+        from vllm import revolta_profile
+
         quant = getattr(model_config.hf_config, "quantization_config", None) or {}
-        if quant.get("quant_method") != "fp8" or not cls.has_gdn_shape(model_config):
-            raise ValueError("Qwen4-35B auto requires FP8 serving")
+        nvfp4 = revolta_profile.has_nvfp4_weights(model_config)
+        if (quant.get("quant_method") != "fp8" and not nvfp4) or not cls.has_gdn_shape(
+            model_config
+        ):
+            raise ValueError("Qwen4-35B auto requires FP8 or NVFP4 serving")
         if epd and args.mm_encoder_only:
             return
+        if args.tensor_parallel_size == 1 and not nvfp4:
+            raise ValueError("Qwen4-35B auto requires NVFP4 for TP1")
         if (
             args.decode_context_parallel_size != 1
             or args.tokenizer_mode != "qwen4"

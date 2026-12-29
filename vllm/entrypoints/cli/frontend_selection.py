@@ -61,15 +61,16 @@ def _check_scope(
         # losing UUID reuse even if the binary accepts the default size.
         if args.mm_processor_cache_type != "shm" and args.mm_processor_cache_gb != 0:
             raise ValueError("Auto requires SHM or a disabled media processor cache")
-    if epd and args.mm_encoder_only:
+    encoder = epd and args.mm_encoder_only
+    if encoder:
         if (
             args.tensor_parallel_size != 1
             or args.pipeline_parallel_size != 1
             or args.prefill_context_parallel_size != 1
         ):
             raise ValueError("Auto requires a single CPU encoder")
-    elif args.tensor_parallel_size != 4 or not args.enable_auto_tool_choice:
-        raise ValueError("Auto requires TP4 and automatic tool choice")
+    elif not args.enable_auto_tool_choice:
+        raise ValueError("Auto requires automatic tool choice")
     if _has_plugin(DEFAULT_PLUGINS_GROUP):
         raise ValueError("Auto excludes third-party general plugins")
     if any(key.startswith("SAGEMAKER_") for key in os.environ):
@@ -78,6 +79,10 @@ def _check_scope(
     profile = get_revolta_model_profile(model)
     if model.runner_type != "generate" or profile is None:
         raise ValueError("Auto requires a supported generation model")
+    if not encoder and not profile.admits_parallel(
+        args.tensor_parallel_size, args.decode_context_parallel_size
+    ):
+        raise ValueError("Auto requires a supported model parallel configuration")
     profile.check_rust_auto(model, args, epd=epd)
     return model
 

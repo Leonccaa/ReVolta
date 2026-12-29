@@ -270,36 +270,33 @@ __global__ void merge_paged_qsa(Args a) {
   constexpr int Heads = GROUPS * HG;
   const int row = blockIdx.x / Heads, head = blockIdx.x % Heads,
             t = threadIdx.x;
-  __shared__ float weights[64], denom_parts[64], scalars[2];
+  __shared__ float weights[64], scalars[2];
   const int64_t state_base = int64_t(row * Heads + head) * a.splits * 2;
   if (t < 32) {
     const int s0 = t, s1 = t + 32;
-    const float m0 = s0 < a.splits && a.state[state_base + s0 * 2 + 1] > 0
-                         ? a.state[state_base + s0 * 2]
-                         : -1e20f;
-    const float m1 = s1 < a.splits && a.state[state_base + s1 * 2 + 1] > 0
-                         ? a.state[state_base + s1 * 2]
-                         : -1e20f;
+    const float d0 = s0 < a.splits ? a.state[state_base + s0 * 2 + 1] : 0.f;
+    const float d1 = s1 < a.splits ? a.state[state_base + s1 * 2 + 1] : 0.f;
+    const bool valid0 = d0 > 0.f, valid1 = d1 > 0.f;
+    const float m0 = valid0 ? a.state[state_base + s0 * 2] : -1e20f;
+    const float m1 = valid1 ? a.state[state_base + s1 * 2] : -1e20f;
     float maximum = fmaxf(m0, m1);
 #pragma unroll
     for (int s = 16; s; s >>= 1)
       maximum = fmaxf(maximum, __shfl_xor_sync(0xffffffff, maximum, s));
-    if (!t) scalars[0] = maximum;
-  }
-  __syncthreads();
-  if (t < 64) {
-    const bool valid = t < a.splits && a.state[state_base + t * 2 + 1] > 0;
-    const float weight =
-        valid ? fast_exp2(a.state[state_base + t * 2] - scalars[0]) : 0.f;
-    weights[t] = weight;
-    denom_parts[t] = valid ? weight * a.state[state_base + t * 2 + 1] : 0.f;
-  }
-  __syncthreads();
-  if (t < 32) {
-    float sum = denom_parts[t] + denom_parts[t + 32];
+
+    const float w0 = valid0 ? fast_exp2(m0 - maximum) : 0.f;
+    const float w1 = valid1 ? fast_exp2(m1 - maximum) : 0.f;
+    weights[s0] = w0;
+    weights[s1] = w1;
+    // Preserve the separate FP32 rounding of each product before the pair sum.
+    float sum =
+        (valid0 ? __fmul_rn(w0, d0) : 0.f) + (valid1 ? __fmul_rn(w1, d1) : 0.f);
 #pragma unroll
     for (int s = 16; s; s >>= 1) sum += __shfl_xor_sync(0xffffffff, sum, s);
-    if (!t) scalars[1] = sum;
+    if (!t) {
+      scalars[0] = maximum;
+      scalars[1] = sum;
+    }
   }
   __syncthreads();
   float numerator = 0.f;

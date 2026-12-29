@@ -51,7 +51,7 @@ fn dry_run_supports_loadable_model() {
         // A no-op argument logs a warning, which stays off stdout.
         json!({"skip_tokenizer_init": true, "api_server_count": 2}),
         expect![[r#"
-            {"supported":true}
+            {"supported":true,"local_media_budget":true}
         "#]],
     );
 }

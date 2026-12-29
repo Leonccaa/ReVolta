@@ -193,6 +193,9 @@ pub struct MediaAccess {
     /// Directory whose files `file:` URLs may name; `None` refuses every
     /// `file:` URL.
     pub allowed_local_media_path: Option<PathBuf>,
+    /// Follow HTTP redirects unless the operator explicitly disables them.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub allow_redirects: Option<bool>,
     /// Additional attempts after a transient HTTP fetch failure.
     pub fetch_max_retries: u32,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -834,7 +837,7 @@ impl MultimodalModelInfo {
         // Hosts the operator listed may be private or loopback, as in Python.
         let allowed_domains =
             llm_multimodal::effective_allowed_domains(media_access.allowed_domains.as_deref());
-        let media_connector = Arc::new(new_media_connector(MediaConnectorConfig {
+        let media_connector = new_media_connector(MediaConnectorConfig {
             allow_private_hosts: allowed_domains.is_some(),
             allowed_domains,
             allowed_local_media_path: media_access.allowed_local_media_path.clone(),
@@ -851,7 +854,9 @@ impl MultimodalModelInfo {
                 ..Default::default()
             },
             ..MediaConnectorConfig::default()
-        })?);
+        })?;
+        let media_connector =
+            Arc::new(media_connector.with_redirects(media_access.allow_redirects.unwrap_or(true)));
 
         let placeholder_token_ids = [
             image.as_ref().map(|support| support.placeholder.marker_token_ids.as_slice()),

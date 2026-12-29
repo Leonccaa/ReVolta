@@ -196,7 +196,7 @@ too_many_arguments = "allow"
 # `fastokens`, which keeps the existing API.
 [patch.crates-io]
 # Keep HTTP transfer accounting separate from peak memory reservations.
-llm-multimodal = { git = "https://github.com/Leonccaa/smg", rev = "d3744ad6c7a5c6154f1ec292d8cebd76732a5e11" }
+llm-multimodal = { git = "https://github.com/Leonccaa/smg", rev = "8ebd0789ef519d9cb1ed16cab6f500c2d4c7c32c" }
 pcre2 = { git = "https://github.com/vllm-project/rust-pcre2", rev = "bb2f377c9f919c881860c210fad8375945c90d43" }
 
 [profile.dev]

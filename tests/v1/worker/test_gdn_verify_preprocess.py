@@ -11,6 +11,7 @@ import torch
 
 from vllm.forward_context import ForwardContext, override_forward_context
 from vllm.model_executor.layers.mamba.gdn import qwen_gdn_linear_attn as gdn
+from vllm.model_executor.models import qwen3_5
 from vllm.v1.attention.backends.gdn_attn import GDNAttentionMetadata
 from vllm.v1.attention.backends.utils import PAD_SLOT_ID
 
@@ -669,3 +670,39 @@ def test_fused_norm_core_norms_other_batches(monkeypatch, direct):
         empty, empty, empty, z, out, empty, empty, "gdn"
     )
     assert (out == 5).all() and not layer._sm70_norm_fused_done
+
+
+@pytest.mark.parametrize("fused", [False, True])
+def test_qwen3_5_gdn_forward_norms_once(monkeypatch, fused):
+    """Its own forward_cuda must agree with the shared output projection."""
+    layer = object.__new__(qwen3_5.Qwen3_5GatedDeltaNet)
+    torch.nn.Module.__init__(layer)
+    layer.prefix = "gdn"
+    layer.tp_size, layer.num_v_heads, layer.head_v_dim = 1, 2, 128
+    layer.key_dim = layer.value_dim = 256
+    layer.use_split_input_projections = False
+    layer.enable_sm70_dflash2_fused_gdn_combined_split = False
+    layer._sm70_fused_verify_norm = fused
+    row = torch.cat([torch.zeros(768), torch.full((256,), 3.0), torch.zeros(4)])
+    layer.in_proj_qkvz = lambda x: (row.expand(len(x), -1).clone(), None)
+    layer.out_proj = lambda x: (x, None)
+    layer._gated_norm = lambda rows, z, *_: rows + z
+
+    def core(self, *, core_attn_out, **_):
+        return core_attn_out.fill_(2)
+
+    monkeypatch.setattr(gdn, "_qwen_gdn_run_recurrent_core", core)
+    monkeypatch.setattr(
+        qwen3_5, "_sm70_gdn_qpn8_ba_dispatch_eligible", lambda *_: False
+    )
+    monkeypatch.setattr(
+        gdn,
+        "get_forward_context",
+        lambda: SimpleNamespace(no_compile_layers={"gdn": layer}, attn_metadata=None),
+    )
+    monkeypatch.setattr(
+        torch.ops.vllm,
+        "qwen_gdn_attention_core_fused_norm",
+        gdn.qwen_gdn_attention_core_fused_norm,
+    )
+    assert (layer.forward_cuda(torch.zeros(3, 8), None) == 5).all()

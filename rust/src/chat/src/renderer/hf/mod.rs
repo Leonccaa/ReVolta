@@ -12,7 +12,9 @@ use vllm_text::Prompt;
 use vllm_text::backend::hf::{
     HfChatTemplate, HfSpecialTokens, HfTokenizerConfig, ResolvedModelFiles, load_tokenizer_config,
 };
+use vllm_text::tokenizer::DynTokenizer;
 
+use self::control_tokens::{Sanitization, take_sanitize_control_tokens};
 use self::format::{
     ChatTemplateContentFormat, ChatTemplateContentFormatOption as ContentFormatOption, ProbeContext,
 };
@@ -27,6 +29,7 @@ use crate::{
     AssistantContentBlock, AssistantMessageExt, ChatTool, Error, LoadModelBackendsOptions,
 };
 
+mod control_tokens;
 mod developer;
 mod error;
 mod float;
@@ -45,8 +48,15 @@ fn effective_template_kwargs(
     default_template_kwargs: &HashMap<String, JsonValue>,
     chat_options: &ChatOptions,
 ) -> HashMap<String, JsonValue> {
-    let mut kwargs = default_template_kwargs.clone();
-    kwargs.extend(chat_options.template_kwargs.clone());
+    let mut kwargs = HashMap::new();
+    for (key, value) in default_template_kwargs.iter().chain(&chat_options.template_kwargs) {
+        // Python's merge_kwargs treats these as unset. Only the renderer owns
+        // this option; other templates may use "auto" as a literal value.
+        if key == "sanitize_control_tokens" && (value.is_null() || value == "auto") {
+            continue;
+        }
+        kwargs.insert(key.clone(), value.clone());
+    }
 
     if let Some(reasoning_effort) = &chat_options.reasoning_effort {
         kwargs.insert(
@@ -90,6 +100,8 @@ pub struct HfChatRenderer {
     trust_request_chat_template: bool,
     /// Fuel budget for request-supplied templates; `None` disables it.
     request_template_fuel: Option<u64>,
+    /// `None` without the model's tokenizer, where requests never sanitize.
+    sanitization: Option<Sanitization>,
 }
 
 impl HfChatRenderer {
@@ -116,6 +128,7 @@ impl HfChatRenderer {
                 std::env::var_os("VLLM_CHAT_TEMPLATE_FUEL").as_deref(),
             )
             .map_err(|error| Error::ChatTemplate(error.to_report_string()))?,
+            sanitization: None,
         };
         renderer.default_template =
             template.map(|template| renderer.compile_template(template, None)).transpose()?;
@@ -162,10 +175,13 @@ impl HfChatRenderer {
         files: &ResolvedModelFiles,
         options: LoadModelBackendsOptions,
         multimodal: Option<MultimodalRenderInfo>,
+        tokenizer: DynTokenizer,
     ) -> Result<Self> {
         let HfTokenizerConfig {
             special_tokens,
             chat_template,
+            chat_control_tokens,
+            sanitize_control_tokens,
             ..
         } = load_tokenizer_config(files.tokenizer_config_path.as_deref())?;
         let mut template = chat_template
@@ -208,12 +224,20 @@ impl HfChatRenderer {
             }
         }
 
-        Ok(Self::new(
-            template,
-            options.default_chat_template_kwargs,
-            special_tokens,
-            options.chat_template_content_format,
-        )?
+        Ok(Self {
+            sanitization: Some(Sanitization {
+                tokenizer,
+                chat_control_tokens,
+                by_default: sanitize_control_tokens,
+                required: options.renderer == crate::renderer::RendererSelection::HfSanitized,
+            }),
+            ..Self::new(
+                template,
+                options.default_chat_template_kwargs,
+                special_tokens,
+                options.chat_template_content_format,
+            )?
+        }
         .with_tool_use_template(tool_use_template)?
         .with_multimodal(multimodal)
         .with_trust_request_chat_template(options.trust_request_chat_template))
@@ -260,10 +284,21 @@ impl HfChatRenderer {
         request: &ChatRequest,
     ) -> Result<RenderedPrompt> {
         let lowered = effective_template.developer_role().lower(&request.messages);
+        let mut effective_template_kwargs =
+            effective_template_kwargs(&self.default_template_kwargs, &request.chat_options);
+        if self.sanitization.as_ref().is_some_and(|s| s.required) {
+            effective_template_kwargs.insert("sanitize_control_tokens".into(), true.into());
+        }
+        let sanitize = take_sanitize_control_tokens(&mut effective_template_kwargs)?;
+        let sanitizer = match &self.sanitization {
+            Some(sanitization) => sanitization.sanitizer(effective_template, sanitize)?,
+            None => None,
+        };
         let mut messages = to_template_messages(
             &lowered,
             &request.tool_context,
             effective_template,
+            sanitizer.is_some(),
             self.multimodal.as_ref(),
         )?;
 
@@ -287,26 +322,31 @@ impl HfChatRenderer {
             "applying chat template"
         );
 
-        let effective_template_kwargs =
-            effective_template_kwargs(&self.default_template_kwargs, &request.chat_options);
-        let prompt = effective_template
-            .apply(TemplateContext {
-                messages: &messages,
-                add_generation_prompt: request.chat_options.add_generation_prompt(),
-                continue_final_message: request.chat_options.continue_final_message(),
-                tools: tools.as_deref(),
-                documents: request.documents.as_deref(),
-                template_kwargs: Some(&effective_template_kwargs),
-                special_tokens: self.special_tokens.as_ref(),
-            })
-            .map_err(|error| Error::ChatTemplateRender {
-                message: (error.thrown_message().map(str::to_owned))
-                    .unwrap_or_else(|| error.to_report_string()),
-            })?;
+        let ctx = TemplateContext {
+            messages: &messages,
+            add_generation_prompt: request.chat_options.add_generation_prompt(),
+            continue_final_message: request.chat_options.continue_final_message(),
+            tools: tools.as_deref(),
+            documents: request.documents.as_deref(),
+            template_kwargs: Some(&effective_template_kwargs),
+            special_tokens: self.special_tokens.as_ref(),
+        };
+        let prompt = match sanitizer {
+            Some(sanitizer) => effective_template.apply(sanitizer.mark_context(ctx)?),
+            None => effective_template.apply(ctx),
+        }
+        .map_err(|error| Error::ChatTemplateRender {
+            message: (error.thrown_message().map(str::to_owned))
+                .unwrap_or_else(|| error.to_report_string()),
+        })?;
 
         let prompt = match &final_message_text {
             Some(final_message_text) => {
-                truncate_prompt_at_continue_final_message_tag(prompt, final_message_text)?
+                let final_message_text = match sanitizer {
+                    Some(sanitizer) => sanitizer.mark(final_message_text),
+                    None => final_message_text.into(),
+                };
+                truncate_prompt_at_continue_final_message_tag(prompt, &final_message_text)?
             }
             None => prompt,
         };
@@ -316,8 +356,12 @@ impl HfChatRenderer {
             prompt, "rendered chat template prompt"
         );
 
+        let prompt = match sanitizer {
+            Some(sanitizer) => Prompt::TokenIds(sanitizer.encode(&prompt)?),
+            None => Prompt::Text(prompt),
+        };
         Ok(RenderedPrompt {
-            prompt: Prompt::Text(prompt),
+            prompt,
             media_order: None,
             effective_template_kwargs,
         })
@@ -431,19 +475,30 @@ fn to_template_messages<'a>(
     messages: &'a [ChatMessage],
     tool_context: &ResolvedToolContext,
     template: &CompiledChatTemplate,
+    sanitizing: bool,
     multimodal: Option<&MultimodalRenderInfo>,
 ) -> Result<Vec<TemplateMessage<'a>>> {
     messages
         .iter()
         .map(|message| {
             let content_format = template.content_format_for(message);
+            let marks_placeholders =
+                sanitizing && content_format != ChatTemplateContentFormat::OpenAi;
             to_template_message(
                 message,
                 tool_context,
                 content_format,
                 template.renders_tool_references(content_format),
-                multimodal,
+                multimodal.filter(|_| !marks_placeholders),
             )
+            .map_err(|error| match error {
+                Error::UnsupportedMultimodalContent(_) if marks_placeholders => {
+                    Error::UnsupportedMultimodalContent(
+                        "media in string chat template content with sanitize_control_tokens",
+                    )
+                }
+                error => error,
+            })
         })
         .collect()
 }
@@ -627,7 +682,7 @@ fn to_template_tool_content(
     };
     if text_only {
         Ok(TemplateContent::String(to_template_string_content(
-            &content, multimodal,
+            &content, multimodal, false,
         )?))
     } else {
         format_content(&content, content_format, multimodal)
@@ -641,8 +696,12 @@ fn format_content(
     multimodal: Option<&MultimodalRenderInfo>,
 ) -> Result<TemplateContent> {
     Ok(match content_format {
-        ChatTemplateContentFormat::String => {
-            TemplateContent::String(to_template_string_content(content, multimodal)?)
+        ChatTemplateContentFormat::String | ChatTemplateContentFormat::StringWithMediaPrefix => {
+            TemplateContent::String(to_template_string_content(
+                content,
+                multimodal,
+                content_format == ChatTemplateContentFormat::StringWithMediaPrefix,
+            )?)
         }
         ChatTemplateContentFormat::OpenAi => {
             TemplateContent::OpenAi(to_template_openai_content(content, multimodal)?)
@@ -692,40 +751,70 @@ fn to_template_openai_content(
 fn to_template_string_content(
     content: &ChatContent,
     multimodal: Option<&MultimodalRenderInfo>,
+    prefix_media: bool,
 ) -> Result<String> {
     match content {
         ChatContent::Text(text) => Ok(text.clone()),
         ChatContent::Parts(parts) => {
-            // Same as Python with `--interleave-mm-strings`: each part becomes one segment,
-            // media as its modality's placeholder in place, a tool reference as the tool's
-            // name, empty text parts are dropped, and the segments are joined with "\n".
-            // Python's default moves placeholders to the front instead.
-            let segments: Vec<&str> = parts
-                .iter()
-                .filter(|part| !part.is_empty_text())
-                .map(|part| match part {
-                    ChatContentPart::Text { text } => Ok(text.as_str()),
-                    ChatContentPart::ImageUrl { .. } | ChatContentPart::ImageEmbeds { .. } => {
+            let mut segments = Vec::with_capacity(parts.len());
+            let mut counts = indexmap::IndexMap::new();
+            for part in parts.iter().filter(|part| !part.is_empty_text()) {
+                let (alias, marker) = match part {
+                    ChatContentPart::Text { text } => {
+                        segments.push(text.as_str());
+                        continue;
+                    }
+                    ChatContentPart::ImageUrl { .. } | ChatContentPart::ImageEmbeds { .. } => (
+                        "<image>",
                         multimodal
                             .and_then(|multimodal| multimodal.image_token.as_deref())
-                            .ok_or(Error::UnsupportedMultimodalContent("image_url"))
-                    }
-                    ChatContentPart::VideoUrl { .. } | ChatContentPart::VideoEmbeds { .. } => {
+                            .ok_or(Error::UnsupportedMultimodalContent("image_url"))?,
+                    ),
+                    ChatContentPart::VideoUrl { .. } | ChatContentPart::VideoEmbeds { .. } => (
+                        "<video>",
                         multimodal
                             .and_then(|multimodal| multimodal.video_token.as_deref())
-                            .ok_or(Error::UnsupportedMultimodalContent("video_url"))
-                    }
-                    ChatContentPart::InputAudio { .. } | ChatContentPart::AudioUrl { .. } => {
+                            .ok_or(Error::UnsupportedMultimodalContent("video_url"))?,
+                    ),
+                    ChatContentPart::InputAudio { .. } | ChatContentPart::AudioUrl { .. } => (
+                        "<audio>",
                         multimodal
                             .and_then(|multimodal| multimodal.audio_token.as_deref())
-                            .ok_or(Error::UnsupportedMultimodalContent("audio"))
-                    }
+                            .ok_or(Error::UnsupportedMultimodalContent("audio"))?,
+                    ),
                     ChatContentPart::ToolReference { .. } => {
                         unreachable!("tool references are written as schema lines")
                     }
-                })
-                .collect::<Result<_>>()?;
-            Ok(segments.join("\n"))
+                };
+                if prefix_media {
+                    *counts.entry((alias, marker)).or_insert(0usize) += 1;
+                } else {
+                    segments.push(marker);
+                }
+            }
+            let mut text = segments.join("\n");
+            if counts.is_empty() {
+                return Ok(text);
+            }
+            // Python groups missing placeholders by first appearance in the
+            // message. Honor any <image> and <video> the client already placed.
+            let mut prefix = Vec::new();
+            for ((alias, marker), count) in counts {
+                let placed = text.matches(alias).count();
+                let Some(missing) = count.checked_sub(placed) else {
+                    return Err(Error::UnsupportedMultimodalContent(
+                        "too many media placeholders",
+                    ));
+                };
+                if placed != 0 {
+                    text = text.replace(alias, marker);
+                }
+                prefix.extend(std::iter::repeat_n(marker, missing));
+            }
+            if !text.is_empty() {
+                prefix.push(&text);
+            }
+            Ok(prefix.join("\n"))
         }
     }
 }
@@ -959,6 +1048,52 @@ mod tests {
             ChatContentPart::audio_url("https://example.com/demo.mp3"),
             ChatContentPart::text("b"),
         ])])
+    }
+
+    #[test]
+    fn prefixed_strings_group_missing_media_and_honor_user_markers() {
+        let render = |text| {
+            let request = sample_request(vec![ChatMessage::user(vec![
+                ChatContentPart::text(text),
+                ChatContentPart::video_url("video"),
+                ChatContentPart::image_url("image"),
+                ChatContentPart::video_url("video"),
+                ChatContentPart::text("b"),
+            ])]);
+            render_mm(
+                "{{ messages[0].content }}",
+                &request,
+                ChatTemplateContentFormatOption::StringWithMediaPrefix,
+            )
+        };
+        assert_eq!(
+            render("a").unwrap().prompt,
+            Prompt::Text("<video>\n<video>\n<image>\na\nb".into())
+        );
+        assert_eq!(
+            render("a<image>").unwrap().prompt,
+            Prompt::Text("<video>\n<video>\na<image>\nb".into())
+        );
+        assert!(render("<image><image>").is_err());
+    }
+
+    #[test]
+    fn prefixed_strings_keep_media_in_the_attached_turn() {
+        let request = sample_request(vec![
+            ChatMessage::user("HTML <image> tag"),
+            ChatMessage::assistant_text("ok"),
+            ChatMessage::user(vec![ChatContentPart::image_url("image")]),
+        ]);
+        let rendered = render_mm(
+            "{{ messages[0].content }}|{{ messages[2].content }}",
+            &request,
+            ChatTemplateContentFormatOption::StringWithMediaPrefix,
+        )
+        .unwrap();
+        assert_eq!(
+            rendered.prompt,
+            Prompt::Text("HTML <image> tag|<image>".into())
+        );
     }
 
     #[test]

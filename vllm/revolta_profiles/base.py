@@ -71,6 +71,17 @@ def revolta_profile_context(
     )
 
 
+def is_awq_g32(model_config: Any) -> bool:
+    """Match the selected AWQ loader's field precedence."""
+    quant = model_config.model_arch_config.quantization_config or {}
+    bits, group = quant.get("bits"), quant.get("group_size")
+    if model_config.quantization == "awq":
+        # Native AWQ prefers the legacy names. Marlin uses only standard fields.
+        bits = quant.get("w_bit", bits)
+        group = quant.get("q_group_size", group)
+    return quant.get("quant_method") == "awq" and bits == 4 and group == 32
+
+
 class RevoltaModelProfile:
     """Out-of-the-box defaults of one model, registered by architecture name.
 
@@ -84,6 +95,10 @@ class RevoltaModelProfile:
     # Video frames to sample unless --media-io-kwargs sets num_frames; None
     # keeps the video loader's default.
     MM_VIDEO_NUM_FRAMES: int | None = None
+    # Models with a dedicated Python renderer can override HF format detection.
+    RUST_STRING_CHAT_FORMAT = False
+    # Enable only for models that use the HF renderer in automatic mode.
+    RUST_HF_SANITIZE = False
     # Opt in only for processors that can resize and encode images independently.
     RUST_IMAGE_MAX_PIXELS: int | None = None
     RUST_VIDEO_MAX_PIXELS: int | None = None

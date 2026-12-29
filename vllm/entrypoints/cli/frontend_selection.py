@@ -113,7 +113,11 @@ def probe_rust_frontend(
                 if media_options and not args.interleave_mm_strings
                 else "string"
             )
-    payload = rust_frontend_args(args, media_options=media_options)
+    payload = rust_frontend_args(
+        args,
+        media_options=media_options,
+        hf_sanitize=bool(profile and profile.RUST_HF_SANITIZE),
+    )
     check_rust_frontend(binary, payload)
     return RustFrontend(binary, payload)
 

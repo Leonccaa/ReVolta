@@ -7,12 +7,15 @@
 //! - thinking-related detection/state is removed
 //! - special tokens are wired to `vllm_text::backends::hf::HfSpecialTokens`
 
+use super::control_tokens::ControlTokenSanitizer;
 use fs_err as fs;
+use minijinja::machinery::{Token, tokenize};
 use std::collections::HashMap;
 use std::error::Error as _;
 use std::ffi::OsStr;
 use std::iter;
 use std::path::Path;
+use std::sync::OnceLock;
 
 use minijinja::syntax::SyntaxConfig;
 use minijinja::value::Serde;
@@ -57,7 +60,7 @@ pub(super) fn request_template_fuel(value: Option<&OsStr>) -> Result<Option<u64>
 }
 
 /// Render the `chat` template of `env` with `ctx`.
-fn render(env: &Environment<'_>, ctx: TemplateContext<'_>) -> Result<String> {
+fn render(env: &Environment<'_>, ctx: impl Serialize) -> Result<String> {
     let tmpl = env.get_template("chat")?;
     tmpl.render(Serde(ctx)).map_err(|error| match error.kind() {
         ErrorKind::OutOfFuel => TemplateError::OutOfFuel(error),
@@ -192,6 +195,21 @@ pub fn load_chat_template(template_path: &Path) -> Result<Option<String>> {
     Ok(Some(template))
 }
 
+/// The literal strings of a chat template (its template data and string
+/// literals), joined with NUL characters so that a substring search cannot match
+/// across two of them, like Transformers' `_get_template_literal_text`.
+pub(crate) fn template_literal_text(source: &str) -> std::result::Result<String, MinijinjaError> {
+    let mut literals = Vec::new();
+    for token in tokenize(source, false, Default::default()) {
+        match token?.0 {
+            Token::TemplateData(text) | Token::Str(text) => literals.push(text.to_owned()),
+            Token::String(text) => literals.push(text.into()),
+            _ => {}
+        }
+    }
+    Ok(literals.join("\0"))
+}
+
 /// Resolve a configured chat template value into a template string.
 pub fn resolve_chat_template(chat_template: &str) -> Result<String> {
     let path = Path::new(chat_template);
@@ -216,6 +234,7 @@ pub(super) struct CompiledChatTemplate {
     developer_role: DeveloperRole,
     /// Whether the template renders `tool_reference` parts.
     renders_tool_references: bool,
+    pub(super) sanitizer: OnceLock<Option<ControlTokenSanitizer>>,
     /// The effort to use for `none` if the template cannot turn reasoning off
     /// with it.
     none_effort_fallback: Option<&'static str>,
@@ -285,12 +304,21 @@ impl CompiledChatTemplate {
             developer_role,
             renders_tool_references,
             none_effort_fallback,
+            sanitizer: OnceLock::new(),
         })
+    }
+
+    pub fn source(&self) -> String {
+        self.env
+            .get_template("chat")
+            .expect("compiled with the template")
+            .source()
+            .to_owned()
     }
 
     /// Apply the compiled template to the given context and return the rendered
     /// prompt.
-    pub fn apply(&self, ctx: TemplateContext<'_>) -> Result<String> {
+    pub fn apply(&self, ctx: impl Serialize) -> Result<String> {
         render(&self.env, ctx)
     }
 
@@ -339,6 +367,19 @@ mod tests {
         template: &CompiledChatTemplate,
     ) -> ChatTemplateContentFormat {
         template.content_format_for(&ChatMessage::user("hello"))
+    }
+
+    #[test]
+    fn template_literal_text_has_text_and_unescaped_string_literals() {
+        let text = template_literal_text(
+            r#"<s>{% if x %}{{ '\n</parameter>' }}{% endif %}{{ x ~ "<b>" }}{# <c> #}"#,
+        )
+        .unwrap();
+        let literals: Vec<_> = text.split('\0').collect();
+        for literal in ["<s>", "\n</parameter>", "<b>"] {
+            assert!(literals.contains(&literal), "{literal:?} in {literals:?}");
+        }
+        assert!(!text.contains("<c>"));
     }
 
     #[test]

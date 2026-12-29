@@ -90,6 +90,21 @@ def test_serve_reuses_checked_args(serve, monkeypatch, mode):
     assert envs.VLLM_USE_RUST_FRONTEND is True
 
 
+@pytest.mark.parametrize("mode", ["auto", "hf"])
+def test_sanitize_hf_requires_support_at_startup(serve, monkeypatch, mode):
+    args, _ = serve
+    args.tokenizer_mode = mode
+    args.sanitize_control_tokens = True
+    checked = []
+    monkeypatch.setattr(
+        selection, "check_rust_frontend", lambda _, s: checked.append(s)
+    )
+    result = selection.select_frontend(args)
+    assert result is not None and checked == [result.args_json]
+    assert json.loads(result.args_json)["tokenizer_mode"] == "hf_sanitized"
+    assert args.tokenizer_mode == mode
+
+
 @pytest.mark.parametrize(
     "attr,value",
     [
@@ -99,7 +114,6 @@ def test_serve_reuses_checked_args(serve, monkeypatch, mode):
         ("tensor_parallel_size", 1),
         ("decode_context_parallel_size", 1),
         ("enable_lora", True),
-        ("sanitize_control_tokens", True),
         ("reasoning_parser", None),
         ("tool_call_parser", None),
         ("enable_auto_tool_choice", False),
@@ -350,12 +364,13 @@ def test_auto_epd_probes_both_roles(image_service, monkeypatch, tmp_path):
         parallel = [*backends["encoder"], option, "2"]
         assert not serve_epd._use_rust(args, {**backends, "encoder": parallel})
     backends["engine"].append("--sanitize-control-tokens")
-    assert not serve_epd._use_rust(args, backends)
-    assert len(calls) == 3
+    assert serve_epd._use_rust(args, backends)
+    assert len(calls) == 4
+    assert json.loads(calls[-1][1])["tokenizer_mode"] == "hf_sanitized"
     backends["engine"].pop()
     backends["encoder"].extend(["--mm-processor-cache-type", "lru"])
     assert not serve_epd._use_rust(args, backends)
-    assert len(calls) == 3
+    assert len(calls) == 4
     assert envs.VLLM_USE_RUST_FRONTEND is None
 
 

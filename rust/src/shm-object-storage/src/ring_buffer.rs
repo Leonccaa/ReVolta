@@ -6,7 +6,7 @@
 //! Rust port of `SingleWriterShmRingBuffer` (writer-only) from
 //! `vllm/distributed/device_communicators/shm_object_storage.py`.
 
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::fs::File;
 use std::sync::atomic::{AtomicI32, Ordering};
 
@@ -57,6 +57,8 @@ pub struct SingleWriterShmRingBuffer {
     map: MmapMut,
     /// (id, physical start) in ring order, beginning at the eviction cursor.
     metadata: VecDeque<(u32, usize)>,
+    // A pinned chunk can remain in the ring across an entire ID cycle.
+    live_ids: HashSet<u32>,
     monotonic_id_end: u32,
     data_buffer_start: usize,
     data_buffer_end: usize,
@@ -108,6 +110,7 @@ impl SingleWriterShmRingBuffer {
             data_buffer_size,
             map,
             metadata: VecDeque::new(),
+            live_ids: HashSet::new(),
             monotonic_id_end: 0,
             data_buffer_start: 0,
             data_buffer_end: 0,
@@ -140,6 +143,7 @@ impl SingleWriterShmRingBuffer {
     /// Clear the ring buffer.
     pub fn clear(&mut self) {
         self.metadata.clear();
+        self.live_ids.clear();
         // Keep IDs increasing so handles issued before the clear (e.g. for
         // requests still draining) fail the ID check once their chunk is
         // reused, instead of resolving to a different object.
@@ -147,17 +151,7 @@ impl SingleWriterShmRingBuffer {
         self.data_buffer_end = 0;
     }
 
-    /// Allocate a buffer of `MD_SIZE` + `size` bytes in the shared memory.
-    /// Memory layout:
-    /// `[4-byte monotonic_id][4-byte size][buffer data...]`
-    ///
-    /// Returns the logical start address and the assigned monotonic id.
-    pub fn allocate_buf(
-        &mut self,
-        size: usize,
-    ) -> std::result::Result<(usize, u32), NotEnoughSpace> {
-        assert!(size > 0, "size must be greater than 0");
-        let size = size + MD_SIZE; // add metadata size to the buffer size
+    fn allocation_start(&self, size: usize) -> std::result::Result<usize, NotEnoughSpace> {
         let lap_start = self.data_buffer_end - self.data_buffer_end % self.data_buffer_size;
         // Start each chunk at an aligned position so its reader count can be
         // loaded atomically. Readers locate chunks by handle address and slice
@@ -178,7 +172,28 @@ impl SingleWriterShmRingBuffer {
         if occupied_size_new > self.data_buffer_size {
             return Err(NotEnoughSpace);
         }
-        self.data_buffer_end = buffer_end_reset;
+        Ok(buffer_end_reset)
+    }
+
+    /// Allocate a buffer of `MD_SIZE` + `size` bytes in the shared memory.
+    /// Memory layout:
+    /// `[4-byte monotonic_id][4-byte size][buffer data...]`
+    ///
+    /// Returns the logical start address and the assigned monotonic id.
+    pub fn allocate_buf(
+        &mut self,
+        size: usize,
+    ) -> std::result::Result<(usize, u32), NotEnoughSpace> {
+        assert!(size > 0, "size must be greater than 0");
+        let size = size + MD_SIZE; // add metadata size to the buffer size
+        let start = self.allocation_start(size)?;
+        if self.live_ids.len() == ID_MAX as usize {
+            return Err(NotEnoughSpace);
+        }
+        while !self.live_ids.insert(self.monotonic_id_end) {
+            self.monotonic_id_end = (self.monotonic_id_end + 1) % ID_MAX;
+        }
+        self.data_buffer_end = start;
 
         // first 4 bytes as the monotonic id, next 4 bytes as the size
         let offset = self.chunk_offset(self.data_buffer_end);
@@ -268,8 +283,8 @@ impl SingleWriterShmRingBuffer {
         payload: usize,
         pinned: usize,
     ) -> Vec<u32> {
-        let freed = self.free_buf(&can_free, Some(budget));
-        if !freed.is_empty() || pinned == self.metadata.len() {
+        let mut freed = self.free_buf(&can_free, Some(budget));
+        if pinned == self.metadata.len() || self.allocation_start(payload + MD_SIZE).is_ok() {
             return freed;
         }
         let mut first = 1;
@@ -290,16 +305,27 @@ impl SingleWriterShmRingBuffer {
                 first = i;
             }
             let start = self.metadata[first].1;
-            if pos + self.chunk_header(pos).1 - start >= payload + MD_SIZE {
+            // Include unused space left by a smaller replacement. Never
+            // join the physical tail to space at the start of the ring.
+            let next = self.metadata.get(i + 1).unwrap_or(&self.metadata[0]).1;
+            let end = if next > pos {
+                next
+            } else {
+                self.data_buffer_size
+            };
+            if end - start >= payload + MD_SIZE {
                 self.metadata.rotate_left(first);
-                let ids = self.metadata.drain(..=i - first).map(|(id, _)| id).collect();
+                for (id, _) in self.metadata.drain(..=i - first) {
+                    self.live_ids.remove(&id);
+                    freed.push(id);
+                }
                 // The original blocked head is still live.
                 self.data_buffer_start = self.metadata[0].1;
                 self.data_buffer_end = start;
                 if start < self.data_buffer_start {
                     self.data_buffer_end += self.data_buffer_size;
                 }
-                return ids;
+                return freed;
             }
         }
         freed
@@ -336,6 +362,7 @@ impl SingleWriterShmRingBuffer {
             freed_bytes += self.chunk_header(address).1;
             freed_ids.push(id);
             self.metadata.pop_front();
+            self.live_ids.remove(&id);
         }
         if let Some(&(_, next)) = self.metadata.front() {
             if next < self.data_buffer_start {
@@ -643,6 +670,7 @@ mod tests {
             };
             assert!(kept.insert(id, i + seed.rotate_left(13) % 27).is_none());
             assert_eq!(b.metadata.len(), kept.len());
+            assert_eq!(b.live_ids.len(), kept.len());
             assert_eq!(b.chunk_header(pos), (id, n + MD_SIZE));
             let mut ranges = b
                 .metadata
@@ -660,5 +688,24 @@ mod tests {
             ranges.sort_unstable();
             assert!(ranges.windows(2).all(|r| r[0].1 <= r[1].0));
         }
+    }
+
+    #[test]
+    fn id_wrap_skips_a_live_head_after_reuse() {
+        let mut ring = create_buffer(360);
+        let (hot, id) = ring.allocate_buf(112).unwrap();
+        ring.allocate_buf(112).unwrap();
+        ring.allocate_buf(112).unwrap();
+        // Keep the first chunk in place through a full ID cycle.
+        ring.monotonic_id_end = ID_MAX - 1;
+        assert_eq!(ring.free_for_put(|k, _| k != id, 256, 112, 1), vec![1]);
+        assert_eq!(ring.allocate_buf(112).unwrap().1, ID_MAX - 1);
+        assert_eq!(ring.free_for_put(|k, _| k != id, 256, 112, 1), vec![2]);
+        let (_, new_id) = ring.allocate_buf(112).unwrap();
+        assert_ne!(new_id, id);
+        assert_eq!(ring.chunk_header(hot).0, id);
+        assert_eq!(ring.free_buf(|_, _| true, None).len(), 3);
+        ring.monotonic_id_end = id;
+        assert_eq!(ring.allocate_buf(240).unwrap().1, id);
     }
 }

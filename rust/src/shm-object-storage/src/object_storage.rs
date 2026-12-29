@@ -631,4 +631,33 @@ mod tests {
         assert!(storage.is_cached("a") && storage.is_cached("d"));
         assert!(!storage.is_cached("b") && !storage.is_cached("c"));
     }
+
+    #[test]
+    fn replacement_can_grow_into_unused_space_before_the_next_live_chunk() {
+        let mut storage = create_storage(480, 240);
+        put_handed_out(&mut storage, "a");
+        let b = put_handed_out(&mut storage, "b");
+        let c = put_handed_out(&mut storage, "c");
+        put_handed_out(&mut storage, "d");
+        storage.set_reader_count(b, 1);
+        storage.set_reader_count(c, 1);
+        let (e, id) = storage.put("e", &body(124), ()).unwrap();
+        storage.untouch(id);
+        assert_eq!(storage.put("f", &body(188), ()).unwrap().0 % 480, e % 480);
+        assert!(storage.is_cached("a") && storage.is_cached("d"));
+    }
+
+    #[test]
+    fn short_fifo_prefix_does_not_prevent_reuse_behind_an_unread_chunk() {
+        let mut storage = create_storage(480, 240);
+        let a = put_handed_out(&mut storage, "a");
+        put_handed_out(&mut storage, "b");
+        let c = put_handed_out(&mut storage, "c");
+        let d = put_handed_out(&mut storage, "d");
+        for addr in [a, c, d] {
+            storage.set_reader_count(addr, 1);
+        }
+        assert_eq!(storage.put("e", &body(218), ()).unwrap().0 % 480, c);
+        assert!(storage.is_cached("b"));
+    }
 }

@@ -273,31 +273,106 @@ pub(super) mod tests {
         )
     }
 
-    #[test]
-    fn lru_counts_tensor_bytes_and_keeps_hits_ahead_of_new_entries() {
-        use super::super::{metadata, tier};
+    fn tensor_item(n: usize) -> MmCacheItem {
         use vllm_engine_core_client::protocol::tensor::WireTensor;
 
-        let lru = tier::history(16);
-        let request = || MmCachePins::new(None, Some(lru.clone())).unwrap();
-        let image = |n| {
-            let tensor = WireTensor::from_i64(vec![n], vec![1; n]).unwrap();
-            entry(
-                MmKwargsItem::from([("pixel_values".into(), metadata::batched(tensor))]),
-                Arc::new(test_replacement()),
-            )
+        let tensor = WireTensor::from_i64(vec![n], vec![1; n]).unwrap();
+        entry(
+            MmKwargsItem::from([(
+                "pixel_values".into(),
+                super::super::metadata::batched(tensor),
+            )]),
+            Arc::new(test_replacement()),
+        )
+    }
+
+    #[test]
+    fn lru_reset_keeps_the_handle_valid_through_the_last_sample() {
+        use vllm_engine_core_client::protocol::multimodal::{
+            MmFeatureSpec, MmModality, PlaceholderRange,
         };
+        use vllm_mm_cache::MmHandouts;
+
+        let cache = test_shm_cache();
+        let history = super::super::tier::history(16);
+        let request = || MmCachePins::new(Some(&cache), Some(history.clone())).unwrap();
+        let key = "uuid:a";
+        let mut features = vec![MmFeatureSpec {
+            data: Some(test_item(1)),
+            modality: MmModality::Image,
+            identifier: key.into(),
+            mm_position: PlaceholderRange {
+                offset: 0,
+                length: 1,
+                is_embed: None,
+            },
+            mm_hash: None,
+            is_metadata_only: false,
+        }];
+        let warmup = request();
+        warmup.put_or_inline(key, entry(test_item(1), Arc::new(test_replacement())));
+        warmup.publish(Some(&mut features));
+        drop(warmup);
+        let delayed = request();
+        let hit = delayed.get_cached(key).unwrap();
+        assert!(is_address_item(&hit.data));
+        features[0].data = Some(hit.data);
+        cache.hand_out(&features).unwrap();
+        request().clear();
+        assert!(!request().is_cached(key));
+        cache.hand_out(&features).unwrap();
+        drop(delayed);
+        assert!(!cache.is_cached(key));
+        assert!(cache.hand_out(&features).is_err());
+    }
+
+    #[test]
+    fn lru_does_not_republish_an_evicted_hit() {
+        let history = super::super::tier::history(8);
+        let request = || MmCachePins::new(None, Some(history.clone())).unwrap();
+        let insert = |key| {
+            let current = request();
+            current.put_or_inline(key, tensor_item(1));
+            current.publish(None);
+        };
+        insert("uuid:a");
+        let delayed = request();
+        assert!(delayed.get_cached("uuid:a").is_some());
+        insert("uuid:b");
+        insert("uuid:a");
+        insert("uuid:c");
+        delayed.publish(None);
+        assert!(!request().is_cached("uuid:a"));
+        assert!(request().is_cached("uuid:c"));
+    }
+
+    #[test]
+    fn lru_orders_mixed_keys_without_the_transport_prefix() {
+        let history = super::super::tier::history(8);
+        let request = || MmCachePins::new(None, Some(history.clone())).unwrap();
+        let batch = request();
+        batch.put_or_inline("uuid:b", tensor_item(1));
+        batch.put_or_inline("content:0123", tensor_item(1));
+        batch.publish(None);
+        assert!(request().is_cached("uuid:b"));
+        assert!(!request().is_cached("content:0123"));
+    }
+
+    #[test]
+    fn lru_counts_tensor_bytes_and_keeps_hits_ahead_of_new_entries() {
+        let lru = super::super::tier::history(16);
+        let request = || MmCachePins::new(None, Some(lru.clone())).unwrap();
         let first = request();
-        first.put_or_inline("uuid:a", image(1));
-        first.put_or_inline("uuid:b", image(1));
+        first.put_or_inline("uuid:a", tensor_item(1));
+        first.put_or_inline("uuid:b", tensor_item(1));
         first.publish(None);
 
         let second = request();
-        second.put_or_inline("uuid:c", image(1));
+        second.put_or_inline("uuid:c", tensor_item(1));
         assert!(second.get_cached("uuid:a").is_some());
         second.publish(None);
         let oversized = request();
-        oversized.put_or_inline("uuid:d", image(3));
+        oversized.put_or_inline("uuid:d", tensor_item(3));
         oversized.publish(None);
 
         let lookup = request();

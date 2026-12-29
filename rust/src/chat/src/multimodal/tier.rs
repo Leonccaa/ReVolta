@@ -56,13 +56,18 @@ impl State {
     }
 }
 
+struct Held {
+    entry: Arc<Entry>,
+    hit: bool,
+}
+
 /// Pin all items needed by a request until it has submitted all samples.
 pub struct MmCachePins {
     cache: Option<Arc<MmProcessorCache>>,
     pins: Option<Pins>,
     lru: Option<Lru>,
     generation: u64,
-    held: Mutex<HashMap<String, Arc<Entry>>>,
+    held: Mutex<HashMap<String, Held>>,
 }
 
 impl MmCachePins {
@@ -88,8 +93,12 @@ impl MmCachePins {
                 generation: c.generation + 1,
                 ..Default::default()
             };
-        }
-        if let Some(cache) = &self.cache {
+            // The LRU owns the keys. Unlink each transport handle only
+            // after all requests that already resolved it are done.
+            if let Some(cache) = &self.cache {
+                cache.reset_metrics();
+            }
+        } else if let Some(cache) = &self.cache {
             cache.clear();
         }
     }
@@ -106,8 +115,9 @@ impl MmCachePins {
         // with its own pinned item but must not roll back the cache.
         let mut keys: Vec<_> = held
             .iter()
-            .filter(|(key, entry)| {
-                c.entries.get(*key).is_none_or(|(_, current)| Arc::ptr_eq(current, entry))
+            .filter(|(key, item)| match c.entries.get(*key) {
+                Some((_, current)) => Arc::ptr_eq(current, &item.entry),
+                None => !item.hit,
             })
             .map(|(key, _)| key.clone())
             .collect();
@@ -115,6 +125,7 @@ impl MmCachePins {
             fn identity(key: &str) -> &str {
                 key.strip_prefix("uuid:")
                     .or_else(|| key.strip_prefix("video-uuid:"))
+                    .or_else(|| key.strip_prefix("content:"))
                     .unwrap_or(key)
             }
             (!c.entries.contains_key(a), identity(a), a).cmp(&(
@@ -124,7 +135,7 @@ impl MmCachePins {
             ))
         });
         for key in &keys {
-            c.insert(key, &held[key]);
+            c.insert(key, &held[key].entry);
         }
         let (Some(cache), Some(features)) = (&self.cache, features) else {
             return;
@@ -151,7 +162,7 @@ impl MmCachePins {
             if entry.pins.is_some() {
                 continue;
             }
-            let pins = cache.pins();
+            let pins = cache.transport_pins();
             let item = pins.put_or_inline(&key, entry.item.clone());
             if item.data.contains_key("address") {
                 for &i in index {
@@ -162,7 +173,7 @@ impl MmCachePins {
                     item,
                     pins: Some(pins),
                 });
-                held.insert(key, entry.clone());
+                held.get_mut(&key).unwrap().entry = entry.clone();
             }
         }
     }
@@ -172,10 +183,10 @@ impl MmCachePins {
             return self.pins.as_ref().unwrap().is_cached(key);
         };
         let held = self.held.lock().unwrap();
-        if held.contains_key(key) {
-            return true;
-        }
         let c = lru.lock().unwrap();
+        if let Some(item) = held.get(key) {
+            return item.entry.bytes <= c.capacity;
+        }
         c.generation == self.generation && c.entries.contains_key(key)
     }
 
@@ -187,7 +198,7 @@ impl MmCachePins {
         // A reset prevents new lookups and publication. Already resolved
         // media stays valid while this request fetches the rest of its input.
         if let Some(e) = held.get(key) {
-            return Some(e.item.clone());
+            return Some(e.entry.item.clone());
         }
         let c = lru.lock().unwrap();
         if c.generation != self.generation {
@@ -195,7 +206,7 @@ impl MmCachePins {
         }
         let entry = c.entries.get(key)?.1.clone();
         let item = entry.item.clone();
-        held.insert(key.into(), entry);
+        held.insert(key.into(), Held { entry, hit: true });
         Some(item)
     }
 
@@ -204,12 +215,13 @@ impl MmCachePins {
             return self.pins.as_ref().unwrap().put_or_inline(key, item);
         }
         let bytes = super::models::history_bytes(&item.data);
-        self.held.lock().unwrap().entry(key.into()).or_insert_with(|| {
-            Arc::new(Entry {
+        self.held.lock().unwrap().entry(key.into()).or_insert_with(|| Held {
+            hit: false,
+            entry: Arc::new(Entry {
                 bytes,
                 item: item.clone(),
                 pins: None,
-            })
+            }),
         });
         item
     }

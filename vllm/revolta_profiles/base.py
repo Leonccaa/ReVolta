@@ -71,6 +71,17 @@ def revolta_profile_context(
     )
 
 
+def is_awq_g32(model_config: Any) -> bool:
+    """Match the selected AWQ loader's field precedence."""
+    quant = model_config.model_arch_config.quantization_config or {}
+    bits, group = quant.get("bits"), quant.get("group_size")
+    if model_config.quantization == "awq":
+        # Native AWQ prefers the legacy names. Marlin uses only standard fields.
+        bits = quant.get("w_bit", bits)
+        group = quant.get("q_group_size", group)
+    return quant.get("quant_method") == "awq" and bits == 4 and group == 32
+
+
 class RevoltaModelProfile:
     """Out-of-the-box defaults of one model, registered by architecture name.
 

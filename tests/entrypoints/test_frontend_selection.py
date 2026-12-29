@@ -42,10 +42,22 @@ def serve(monkeypatch):
         ),
         hf_text_config=SimpleNamespace(num_experts=512),
     )
+
+    def create_model_config():
+        from vllm.transformers_utils.model_arch_config_convertor import (
+            ModelArchConfigConvertorBase,
+        )
+
+        converter = ModelArchConfigConvertorBase(model.hf_config, model.hf_text_config)
+        model.model_arch_config = SimpleNamespace(
+            quantization_config=converter.get_quantization_config()
+        )
+        return model
+
     monkeypatch.setattr(
         selection.AsyncEngineArgs,
         "from_cli_args",
-        lambda _: SimpleNamespace(create_model_config=lambda: model),
+        lambda _: SimpleNamespace(create_model_config=create_model_config),
     )
     monkeypatch.setattr(selection, "entry_points", lambda **kwargs: [])
     monkeypatch.setenv("VLLM_USE_RUST_FRONTEND", "auto")
@@ -216,13 +228,20 @@ def image_service(serve, monkeypatch):
         ("awq", {"bits": 4, "group_size": 32}, True),
         ("awq", {"w_bit": 4, "q_group_size": 32}, True),
         ("awq", {"bits": 4, "group_size": 32, "q_group_size": 128}, False),
+        ("awq", {"bits": 4, "group_size": 128, "q_group_size": 32}, True),
         ("awq_marlin", {"bits": 4, "group_size": 32, "q_group_size": 128}, True),
         ("awq", {"bits": 8, "group_size": 32}, False),
         ("gptq", {"bits": 4, "group_size": 32}, False),
     ],
 )
-def test_flash_next_auto_awq(image_service, monkeypatch, loader, fields, accepted):
+@pytest.mark.parametrize("hy4", [False, True])
+def test_auto_awq(image_service, monkeypatch, loader, fields, accepted, hy4):
     args, model = image_service
+    if hy4:
+        model.architectures = ["HYV4FlashVLForConditionalGeneration"]
+        args.decode_context_parallel_size = 4
+        args.reasoning_parser = args.tool_call_parser = "hy_v4"
+        args.chat_template_content_format = "openai"
     args.mm_processor_cache_gb = 0
     model.quantization = loader
     model.hf_config.quantization_config = {
@@ -231,6 +250,21 @@ def test_flash_next_auto_awq(image_service, monkeypatch, loader, fields, accepte
     }
     monkeypatch.setenv("VLLM_USE_RUST_FRONTEND", "auto")
     assert (selection.select_frontend(args) is not None) is accepted
+
+
+@pytest.mark.parametrize("top_group", [None, 128])
+def test_auto_text_quantization(image_service, monkeypatch, top_group):
+    args, model = image_service
+    args.mm_processor_cache_gb = 0
+    model.quantization = "awq"
+    quant = {"quant_method": "awq", "bits": 4, "group_size": 32}
+    model.hf_text_config.quantization_config = quant
+    model.hf_config.text_config = model.hf_text_config
+    model.hf_config.quantization_config = (
+        None if top_group is None else dict(quant, group_size=top_group)
+    )
+    monkeypatch.setenv("VLLM_USE_RUST_FRONTEND", "auto")
+    assert (selection.select_frontend(args) is not None) == (top_group is None)
 
 
 @pytest.mark.parametrize(("cache", "size"), [("shm", 1), ("lru", 0)])

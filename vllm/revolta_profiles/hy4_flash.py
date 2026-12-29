@@ -13,7 +13,11 @@ from argparse import Namespace
 from typing import TYPE_CHECKING, Any
 
 from vllm.logger import init_logger
-from vllm.revolta_profiles.base import RevoltaModelProfile, RevoltaProfileContext
+from vllm.revolta_profiles.base import (
+    RevoltaModelProfile,
+    RevoltaProfileContext,
+    is_awq_g32,
+)
 
 if TYPE_CHECKING:
     from vllm.config.cache import CacheDType
@@ -66,12 +70,9 @@ class Hy4FlashProfile(RevoltaModelProfile):
 
     @classmethod
     def check_rust_auto(cls, model_config: Any, args: Namespace, *, epd: bool) -> None:
-        quant = getattr(model_config.hf_config, "quantization_config", None) or {}
         if (
             "HYV4FlashVLForConditionalGeneration" not in model_config.architectures
-            or quant.get("quant_method") != "awq"
-            or quant.get("bits") != 4
-            or quant.get("group_size") != 32
+            or not is_awq_g32(model_config)
         ):
             raise ValueError("Hy4 auto requires Hy4-flash VL AWQ-g32 serving")
         if epd and args.mm_encoder_only:

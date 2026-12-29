@@ -98,6 +98,18 @@ def probe_rust_frontend(
             model = AsyncEngineArgs.from_cli_args(args).create_model_config()
         if model.is_multimodal_model:
             media_options = rust_media_options(args, model)
+    profile = get_revolta_model_profile(model)
+    if profile and profile.RUST_CHAT_TEMPLATE_CONTENT_FORMAT == "string":
+        fmt = args.chat_template_content_format
+        if fmt == "string" or (fmt == "auto" and not args.chat_template):
+            # Plain Rust string mode interleaves placeholders. An old binary
+            # must reject the prefixed form during the startup probe.
+            args = argparse.Namespace(**vars(args))
+            args.chat_template_content_format = (
+                "string_with_media_prefix"
+                if media_options and not args.interleave_mm_strings
+                else "string"
+            )
     payload = rust_frontend_args(args, media_options=media_options)
     check_rust_frontend(binary, payload)
     return RustFrontend(binary, payload)

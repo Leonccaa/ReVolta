@@ -627,7 +627,7 @@ fn to_template_tool_content(
     };
     if text_only {
         Ok(TemplateContent::String(to_template_string_content(
-            &content, multimodal,
+            &content, multimodal, false,
         )?))
     } else {
         format_content(&content, content_format, multimodal)
@@ -641,8 +641,12 @@ fn format_content(
     multimodal: Option<&MultimodalRenderInfo>,
 ) -> Result<TemplateContent> {
     Ok(match content_format {
-        ChatTemplateContentFormat::String => {
-            TemplateContent::String(to_template_string_content(content, multimodal)?)
+        ChatTemplateContentFormat::String | ChatTemplateContentFormat::StringWithMediaPrefix => {
+            TemplateContent::String(to_template_string_content(
+                content,
+                multimodal,
+                content_format == ChatTemplateContentFormat::StringWithMediaPrefix,
+            )?)
         }
         ChatTemplateContentFormat::OpenAi => {
             TemplateContent::OpenAi(to_template_openai_content(content, multimodal)?)
@@ -692,40 +696,70 @@ fn to_template_openai_content(
 fn to_template_string_content(
     content: &ChatContent,
     multimodal: Option<&MultimodalRenderInfo>,
+    prefix_media: bool,
 ) -> Result<String> {
     match content {
         ChatContent::Text(text) => Ok(text.clone()),
         ChatContent::Parts(parts) => {
-            // Same as Python with `--interleave-mm-strings`: each part becomes one segment,
-            // media as its modality's placeholder in place, a tool reference as the tool's
-            // name, empty text parts are dropped, and the segments are joined with "\n".
-            // Python's default moves placeholders to the front instead.
-            let segments: Vec<&str> = parts
-                .iter()
-                .filter(|part| !part.is_empty_text())
-                .map(|part| match part {
-                    ChatContentPart::Text { text } => Ok(text.as_str()),
-                    ChatContentPart::ImageUrl { .. } | ChatContentPart::ImageEmbeds { .. } => {
+            let mut segments = Vec::with_capacity(parts.len());
+            let mut counts = indexmap::IndexMap::new();
+            for part in parts.iter().filter(|part| !part.is_empty_text()) {
+                let (alias, marker) = match part {
+                    ChatContentPart::Text { text } => {
+                        segments.push(text.as_str());
+                        continue;
+                    }
+                    ChatContentPart::ImageUrl { .. } | ChatContentPart::ImageEmbeds { .. } => (
+                        "<image>",
                         multimodal
                             .and_then(|multimodal| multimodal.image_token.as_deref())
-                            .ok_or(Error::UnsupportedMultimodalContent("image_url"))
-                    }
-                    ChatContentPart::VideoUrl { .. } | ChatContentPart::VideoEmbeds { .. } => {
+                            .ok_or(Error::UnsupportedMultimodalContent("image_url"))?,
+                    ),
+                    ChatContentPart::VideoUrl { .. } | ChatContentPart::VideoEmbeds { .. } => (
+                        "<video>",
                         multimodal
                             .and_then(|multimodal| multimodal.video_token.as_deref())
-                            .ok_or(Error::UnsupportedMultimodalContent("video_url"))
-                    }
-                    ChatContentPart::InputAudio { .. } | ChatContentPart::AudioUrl { .. } => {
+                            .ok_or(Error::UnsupportedMultimodalContent("video_url"))?,
+                    ),
+                    ChatContentPart::InputAudio { .. } | ChatContentPart::AudioUrl { .. } => (
+                        "<audio>",
                         multimodal
                             .and_then(|multimodal| multimodal.audio_token.as_deref())
-                            .ok_or(Error::UnsupportedMultimodalContent("audio"))
-                    }
+                            .ok_or(Error::UnsupportedMultimodalContent("audio"))?,
+                    ),
                     ChatContentPart::ToolReference { .. } => {
                         unreachable!("tool references are written as schema lines")
                     }
-                })
-                .collect::<Result<_>>()?;
-            Ok(segments.join("\n"))
+                };
+                if prefix_media {
+                    *counts.entry((alias, marker)).or_insert(0usize) += 1;
+                } else {
+                    segments.push(marker);
+                }
+            }
+            let mut text = segments.join("\n");
+            if counts.is_empty() {
+                return Ok(text);
+            }
+            // Python groups missing placeholders by first appearance in the
+            // message. Honor any <image> and <video> the client already placed.
+            let mut prefix = Vec::new();
+            for ((alias, marker), count) in counts {
+                let placed = text.matches(alias).count();
+                let Some(missing) = count.checked_sub(placed) else {
+                    return Err(Error::UnsupportedMultimodalContent(
+                        "too many media placeholders",
+                    ));
+                };
+                if placed != 0 {
+                    text = text.replace(alias, marker);
+                }
+                prefix.extend(std::iter::repeat_n(marker, missing));
+            }
+            if !text.is_empty() {
+                prefix.push(&text);
+            }
+            Ok(prefix.join("\n"))
         }
     }
 }
@@ -959,6 +993,33 @@ mod tests {
             ChatContentPart::audio_url("https://example.com/demo.mp3"),
             ChatContentPart::text("b"),
         ])])
+    }
+
+    #[test]
+    fn prefixed_strings_group_missing_media_and_honor_user_markers() {
+        let render = |text| {
+            let request = sample_request(vec![ChatMessage::user(vec![
+                ChatContentPart::text(text),
+                ChatContentPart::video_url("video"),
+                ChatContentPart::image_url("image"),
+                ChatContentPart::video_url("video"),
+                ChatContentPart::text("b"),
+            ])]);
+            render_mm(
+                "{{ messages[0].content }}",
+                &request,
+                ChatTemplateContentFormatOption::StringWithMediaPrefix,
+            )
+        };
+        assert_eq!(
+            render("a").unwrap().prompt,
+            Prompt::Text("<video>\n<video>\n<image>\na\nb".into())
+        );
+        assert_eq!(
+            render("a<image>").unwrap().prompt,
+            Prompt::Text("<video>\n<video>\na<image>\nb".into())
+        );
+        assert!(render("<image><image>").is_err());
     }
 
     #[test]

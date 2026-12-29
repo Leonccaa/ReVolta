@@ -259,6 +259,20 @@ def test_auto_model_profiles(image_service, monkeypatch, native, text_only):
         encoder.model = encoder.model_tag
         selection.probe_rust_frontend(encoder, automatic=True, epd=True)
 
+    if not native:
+        args.chat_template_content_format = "auto"
+        auto = selection.probe_rust_frontend(args, automatic=True)
+        assert json.loads(auto.args_json)["chat_template_content_format"] == (
+            "string" if text_only else "string_with_media_prefix"
+        )
+        assert args.chat_template_content_format == "auto"
+        args.interleave_mm_strings = True
+        interleaved = selection.probe_rust_frontend(args, automatic=True)
+        assert (
+            json.loads(interleaved.args_json)["chat_template_content_format"]
+            == "string"
+        )
+
     args.sanitize_control_tokens = False
     for obj, field, unsupported in [
         (model.hf_config, "quantization_config", None),
@@ -266,7 +280,7 @@ def test_auto_model_profiles(image_service, monkeypatch, native, text_only):
         (args, "tool_call_parser", "qwen3_coder"),
         (args, "tokenizer_mode", "hf")
         if native
-        else (args, "chat_template_content_format", "auto"),
+        else (args, "chat_template", "custom template"),
     ]:
         with monkeypatch.context() as patch:
             patch.setattr(obj, field, unsupported)

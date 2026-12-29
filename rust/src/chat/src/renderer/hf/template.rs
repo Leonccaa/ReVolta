@@ -261,6 +261,9 @@ impl CompiledChatTemplate {
             ChatTemplateContentFormatOption::String => {
                 ContentFormatSelection::Configured(ChatTemplateContentFormat::String)
             }
+            ChatTemplateContentFormatOption::StringWithMediaPrefix => {
+                ContentFormatSelection::Configured(ChatTemplateContentFormat::StringWithMediaPrefix)
+            }
             ChatTemplateContentFormatOption::OpenAi => {
                 ContentFormatSelection::Configured(ChatTemplateContentFormat::OpenAi)
             }

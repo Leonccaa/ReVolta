@@ -35,6 +35,7 @@ def serve(monkeypatch):
     args.model = args.model_tag
     model = SimpleNamespace(
         runner_type="generate",
+        architectures=["Qwen4ExpForConditionalGeneration"],
         hf_config=SimpleNamespace(
             model_type="qwen4_exp", quantization_config={"quant_algo": "NVFP4"}
         ),
@@ -184,7 +185,6 @@ def image_service(serve, monkeypatch):
     args, model = serve
     args.language_model_only = False
     args.limit_mm_per_prompt = {"image": 16, "video": 0}
-    model.architectures = ["Qwen4ExpForConditionalGeneration"]
     model.is_multimodal_model = True
     model.multimodal_config = MultiModalConfig(
         limit_per_prompt=args.limit_mm_per_prompt
@@ -214,6 +214,53 @@ def test_auto_local_media_uses_forced_payload(image_service, monkeypatch, cache,
     auto = selection.select_frontend(args)
     assert auto is not None and auto == forced
     assert envs.VLLM_USE_RUST_FRONTEND is True
+
+
+@pytest.mark.parametrize("native", [True, False], ids=["qwen4", "hy4"])
+def test_auto_model_profiles(image_service, monkeypatch, native):
+    from vllm.revolta_profiles import Qwen4_35BA3BProfile
+
+    args, model = image_service
+    args.mm_processor_cache_gb = 0
+    model.multimodal_config.mm_processor_cache_gb = 0
+    args.reasoning_parser = args.tool_call_parser = "qwen4" if native else "hy_v4"
+    if native:
+        args.decode_context_parallel_size = 1
+        args.tokenizer_mode = "qwen4"
+        args.sanitize_control_tokens = True
+        model.architectures = ["Qwen4MoeForConditionalGeneration"]
+        model.hf_text_config = SimpleNamespace(**dict(Qwen4_35BA3BProfile.GDN_SHAPE))
+        model.hf_config.quantization_config = {"quant_method": "fp8"}
+    else:
+        args.decode_context_parallel_size = 4
+        args.chat_template_content_format = "openai"
+        model.architectures = ["HYV4FlashVLForConditionalGeneration"]
+        model.hf_config.quantization_config = {
+            "quant_method": "awq",
+            "bits": 4,
+            "group_size": 32,
+        }
+
+    forced = selection.select_frontend(args)
+    monkeypatch.setenv("VLLM_USE_RUST_FRONTEND", "auto")
+    assert forced is not None and selection.select_frontend(args) == forced
+    with pytest.raises(ValueError, match="local"):
+        selection.probe_rust_frontend(args, automatic=True, epd=True)
+
+    args.sanitize_control_tokens = False
+    for obj, field, unsupported in [
+        (model.hf_config, "quantization_config", None),
+        (args, "decode_context_parallel_size", 2),
+        (args, "tool_call_parser", "qwen3_coder"),
+        (args, "tokenizer_mode", "hf")
+        if native
+        else (args, "chat_template_content_format", "auto"),
+    ]:
+        with monkeypatch.context() as patch:
+            patch.setattr(obj, field, unsupported)
+            patch.setenv("VLLM_USE_RUST_FRONTEND", "auto")
+            assert selection.select_frontend(args) is None
+            assert envs.VLLM_USE_RUST_FRONTEND is False
 
 
 def test_auto_epd_probes_both_roles(image_service, monkeypatch, tmp_path):

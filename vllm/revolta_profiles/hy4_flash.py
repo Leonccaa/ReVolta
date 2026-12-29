@@ -9,6 +9,7 @@ release runs in docs/hy4-flash.md and the commits that introduced each value
 """
 
 import os
+from argparse import Namespace
 from typing import TYPE_CHECKING, Any
 
 from vllm.logger import init_logger
@@ -59,6 +60,32 @@ class Hy4FlashProfile(RevoltaModelProfile):
     RUST_IMAGE_MAX_PIXELS = DEFAULT_IMAGE_MAX_PIXELS
     RUST_VIDEO_MAX_PIXELS = DEFAULT_VIDEO_MAX_PIXELS
     RUST_VIDEO_MAX_FRAMES = DEFAULT_VIDEO_MAX_FRAMES
+
+    @classmethod
+    def check_rust_auto(cls, model_config: Any, args: Namespace, *, epd: bool) -> None:
+        quant = getattr(model_config.hf_config, "quantization_config", None) or {}
+        if (
+            epd
+            or "HYV4FlashVLForConditionalGeneration" not in model_config.architectures
+            or quant.get("quant_method") != "awq"
+            or quant.get("bits") != 4
+            or quant.get("group_size") != 32
+        ):
+            raise ValueError("Hy4 auto requires local Hy4-flash VL AWQ-g32 serving")
+        if (
+            args.decode_context_parallel_size != 4
+            or args.reasoning_parser != "hy_v4"
+            or args.tool_call_parser != "hy_v4"
+        ):
+            raise ValueError("Hy4 auto requires DCP4 and hy_v4 parsers")
+        # Python defaults to string content, which can reorder interleaved media.
+        if (
+            not args.language_model_only
+            and args.chat_template_content_format != "openai"
+        ):
+            raise ValueError(
+                "Hy4 media auto requires --chat-template-content-format openai"
+            )
 
     @classmethod
     def has_qsa_capability(cls, model_config: Any) -> bool:

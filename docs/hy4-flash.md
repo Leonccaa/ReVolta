@@ -80,6 +80,8 @@ The recommended command enables image and video input with the [out-of-the-box d
 
 To try the [Rust frontend](configuration.md) with the same model, install a matching `vllm-rs`, put `ffmpeg` and `ffprobe` on `PATH`, and start the server with `VLLM_USE_RUST_FRONTEND=1`. For images only, set `--limit-mm-per-prompt.video=0`. Use `--chat-template-content-format openai` on both frontends to preserve the order of interleaved text, images and video. With automatic format detection, Python can group media before the text. To switch back, restart with `VLLM_USE_RUST_FRONTEND=0`.
 
+For [automatic frontend selection](configuration.md#api-server) with the AWQ-g32 launch above, set `VLLM_USE_RUST_FRONTEND=auto` and add `--chat-template-content-format openai --mm-processor-cache-type shm --mm-processor-cache-gb 1`. With the default content format, media requests stay on Python.
+
 The image default was previously the checkpoint's 4,194,304 pixels. Small text in large images can now be blurrier; crop the relevant region, or restore the previous budget with `--mm-processor-kwargs '{"images_kwargs": {"max_pixels": 4194304}}'`. Earlier versions needed `--limit-mm-per-prompt '{"image":16,"video":1}'`, `--media-io-kwargs` and `--mm-processor-kwargs` for these limits; they are now the defaults, and existing settings keep working.
 
 On Python, per-request `mm_processor_kwargs` are rejected unless the server is started with `--trust-request-mm-kwargs`, so clients cannot raise these limits. See [Multimodal input limits](multimodal.md).

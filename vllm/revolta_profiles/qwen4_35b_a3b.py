@@ -7,6 +7,7 @@ below are this model's alone. Measurement notes sit next to each value.
 """
 
 import os
+from argparse import Namespace
 from typing import TYPE_CHECKING, Any
 
 from vllm.logger import init_logger
@@ -301,6 +302,25 @@ class Qwen4_35BA3BProfile(RevoltaModelProfile):
                 lane.set_default_chunk_limits(7 * 1072)
         # This hook's return value selects the Flash-Next wide verifier.
         return False
+
+    @classmethod
+    def check_rust_auto(cls, model_config: Any, args: Namespace, *, epd: bool) -> None:
+        quant = getattr(model_config.hf_config, "quantization_config", None) or {}
+        if (
+            epd
+            or quant.get("quant_method") != "fp8"
+            or not cls.has_gdn_shape(model_config)
+        ):
+            raise ValueError("Qwen4-35B auto requires local FP8 serving")
+        if (
+            args.decode_context_parallel_size != 1
+            or args.tokenizer_mode != "qwen4"
+            or args.reasoning_parser != "qwen4"
+            or args.tool_call_parser != "qwen4"
+        ):
+            raise ValueError(
+                "Qwen4-35B auto requires DCP1 and native qwen4 tokenizer and parsers"
+            )
 
     @classmethod
     def admits_parallel(

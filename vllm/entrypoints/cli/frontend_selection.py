@@ -12,6 +12,7 @@ from vllm.config import ModelConfig
 from vllm.engine.arg_utils import AsyncEngineArgs
 from vllm.logger import init_logger
 from vllm.plugins import DEFAULT_PLUGINS_GROUP, STAT_LOGGER_PLUGINS_GROUP
+from vllm.revolta_profiles import get_revolta_model_profile
 from vllm.v1.utils import check_rust_frontend, rust_frontend_args
 
 logger = init_logger(__name__)
@@ -67,32 +68,17 @@ def _check_scope(
             or args.prefill_context_parallel_size != 1
         ):
             raise ValueError("Auto requires a single CPU encoder")
-    else:
-        if args.tensor_parallel_size != 4 or args.decode_context_parallel_size != 2:
-            raise ValueError("Auto requires TP4 and DCP2")
-        if (
-            args.reasoning_parser != "qwen3"
-            or args.tool_call_parser != "qwen3_coder"
-            or not args.enable_auto_tool_choice
-        ):
-            raise ValueError(
-                "Auto requires Qwen3 reasoning and Qwen3 Coder auto tool choice"
-            )
+    elif args.tensor_parallel_size != 4 or not args.enable_auto_tool_choice:
+        raise ValueError("Auto requires TP4 and automatic tool choice")
     if _has_plugin(DEFAULT_PLUGINS_GROUP):
         raise ValueError("Auto excludes third-party general plugins")
     if any(key.startswith("SAGEMAKER_") for key in os.environ):
         raise ValueError("Auto excludes SageMaker")
     model = AsyncEngineArgs.from_cli_args(args).create_model_config()
-    if (
-        model.runner_type != "generate"
-        or model.hf_config.model_type != "qwen4_exp"
-        or getattr(model.hf_text_config, "num_experts", None) != 512
-        or (getattr(model.hf_config, "quantization_config", None) or {}).get(
-            "quant_algo"
-        )
-        != "NVFP4"
-    ):
-        raise ValueError("Auto requires Flash-Next NVFP4 generation")
+    profile = get_revolta_model_profile(model)
+    if model.runner_type != "generate" or profile is None:
+        raise ValueError("Auto requires a supported generation model")
+    profile.check_rust_auto(model, args, epd=epd)
     return model
 
 

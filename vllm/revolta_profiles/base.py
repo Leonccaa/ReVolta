@@ -5,6 +5,7 @@
 Imported by vllm.revolta_profile before torch; keep module imports light.
 """
 
+from argparse import Namespace
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
@@ -90,6 +91,11 @@ class RevoltaModelProfile:
     # Keep encoder outputs in an ECCPUConnector host region (ec_both, no
     # NIXL) unless --ec-transfer-config is given; see _apply_default_ec_cache.
     EC_CPU_CACHE_DEFAULT = False
+
+    @classmethod
+    def check_rust_auto(cls, model_config: Any, args: Namespace, *, epd: bool) -> None:
+        """Narrow automatic selection to tested launches. Forced Rust bypasses this."""
+        raise ValueError("Auto is not enabled for this model")
 
     @classmethod
     def admits_parallel(

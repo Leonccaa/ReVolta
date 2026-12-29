@@ -19,9 +19,6 @@ def rust_media_options(
     mm = model.get_multimodal_config()
     if profile is None or profile.RUST_IMAGE_MAX_PIXELS is None:
         raise ValueError("Rust image input is not enabled for this model")
-    # The upstream connector's file reader cannot reserve bytes before I/O.
-    if args.allowed_local_media_path:
-        raise ValueError("Use Python for --allowed-local-media-path")
     ec = args.ec_transfer_config
     if ec is not None:
         if args.mm_encoder_only:

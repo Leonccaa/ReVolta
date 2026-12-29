@@ -14,6 +14,7 @@ from vllm.revolta_profiles import qwen_qsa
 from vllm.revolta_profiles.base import (
     RevoltaModelProfile,
     RevoltaProfileContext,
+    is_awq_g32,
 )
 
 if TYPE_CHECKING:
@@ -59,6 +60,7 @@ class Qwen38FlashNextProfile(RevoltaModelProfile):
     # pairs frames), each about 0.5 MP by the video pixel default (see the
     # ProcessingInfo): a video still takes at most about 2,048 tokens.
     MM_VIDEO_NUM_FRAMES = 8
+    RUST_HF_SANITIZE = True
     RUST_IMAGE_MAX_PIXELS = qwen_qsa.IMAGE_MAX_PIXELS
     RUST_VIDEO_MAX_PIXELS = qwen_qsa.VIDEO_MAX_PIXELS
     # Multimodal encoder outputs are cached in an ECCPUConnector host region.
@@ -68,13 +70,13 @@ class Qwen38FlashNextProfile(RevoltaModelProfile):
 
     @classmethod
     def check_rust_auto(cls, model_config: Any, args: Namespace, *, epd: bool) -> None:
-        quant = getattr(model_config.hf_config, "quantization_config", None) or {}
+        quant = model_config.model_arch_config.quantization_config or {}
         if (
             model_config.hf_config.model_type != "qwen4_exp"
             or getattr(model_config.hf_text_config, "num_experts", None) != 512
-            or quant.get("quant_algo") != "NVFP4"
+            or (quant.get("quant_algo") != "NVFP4" and not is_awq_g32(model_config))
         ):
-            raise ValueError("Auto requires Flash-Next NVFP4")
+            raise ValueError("Auto requires Flash-Next AWQ-g32 or NVFP4")
         if epd and args.mm_encoder_only:
             return
         if (

@@ -14895,6 +14895,7 @@ async fn reset_mm_cache_route_clears_shm_processor_cache() {
             "mm-hash-0",
             vllm_chat::multimodal::MmCacheItem {
                 image_digest: None,
+                encoded_bytes: 0,
                 data: item,
                 replacement,
             },

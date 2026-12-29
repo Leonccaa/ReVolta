@@ -13,7 +13,11 @@ from argparse import Namespace
 from typing import TYPE_CHECKING, Any
 
 from vllm.logger import init_logger
-from vllm.revolta_profiles.base import RevoltaModelProfile, RevoltaProfileContext
+from vllm.revolta_profiles.base import (
+    RevoltaModelProfile,
+    RevoltaProfileContext,
+    is_awq_g32,
+)
 
 if TYPE_CHECKING:
     from vllm.config.cache import CacheDType
@@ -57,32 +61,33 @@ class Hy4FlashProfile(RevoltaModelProfile):
     # Images default to 1 MP each (see the ProcessingInfo); the GPU memory of
     # eight requests at these limits is in docs/hy4-flash.md (033d24cbb8).
     MM_LIMITS = {"image": 16, "video": 1}
+    # Match HYV4Renderer for the built-in chat template.
+    RUST_STRING_CHAT_FORMAT = True
+    RUST_HF_SANITIZE = True
     RUST_IMAGE_MAX_PIXELS = DEFAULT_IMAGE_MAX_PIXELS
     RUST_VIDEO_MAX_PIXELS = DEFAULT_VIDEO_MAX_PIXELS
     RUST_VIDEO_MAX_FRAMES = DEFAULT_VIDEO_MAX_FRAMES
 
     @classmethod
     def check_rust_auto(cls, model_config: Any, args: Namespace, *, epd: bool) -> None:
-        quant = getattr(model_config.hf_config, "quantization_config", None) or {}
         if (
-            epd
-            or "HYV4FlashVLForConditionalGeneration" not in model_config.architectures
-            or quant.get("quant_method") != "awq"
-            or quant.get("bits") != 4
-            or quant.get("group_size") != 32
+            "HYV4FlashVLForConditionalGeneration" not in model_config.architectures
+            or not is_awq_g32(model_config)
         ):
-            raise ValueError("Hy4 auto requires local Hy4-flash VL AWQ-g32 serving")
-        # Python's default string format joins text parts with newlines and
-        # can move interleaved media ahead of the text.
+            raise ValueError("Hy4 auto requires Hy4-flash VL AWQ-g32 serving")
+        if epd and args.mm_encoder_only:
+            return
         if (
             args.decode_context_parallel_size != 4
             or args.reasoning_parser != "hy_v4"
             or args.tool_call_parser != "hy_v4"
-            or args.chat_template_content_format != "openai"
+        ):
+            raise ValueError("Hy4 auto requires DCP4 and hy_v4 parsers")
+        if args.chat_template_content_format == "auto" and (
+            args.chat_template or args.trust_request_chat_template
         ):
             raise ValueError(
-                "Hy4 auto requires DCP4, hy_v4 parsers and "
-                "--chat-template-content-format openai"
+                "Hy4 auto requires the built-in template or an explicit format"
             )
 
     @classmethod

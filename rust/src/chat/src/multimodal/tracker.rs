@@ -38,7 +38,8 @@ const VIDEO_LONG_SIDE_FACTOR: u32 = 28;
 /// Encoded media payload ready for decoding on cache miss, or a warm-UUID
 /// reference whose fetch is deferred until a miss actually occurs.
 pub(super) enum RawMediaInput<S, Cfg = ()> {
-    Fetched(RawMedia<S>, Cfg),
+    // The encoded length excludes base64 framing retained for JPEG sequences.
+    Fetched(RawMedia<S>, Cfg, usize),
     Deferred {
         source: Option<MediaSource>,
         cfg: Cfg,
@@ -56,7 +57,7 @@ impl<S, Cfg> RawMediaInput<S, Cfg> {
         Fut: Future<Output = std::result::Result<RawMedia<S>, MediaConnectorError>>,
     {
         match self {
-            Self::Fetched(raw, cfg) => Ok((raw, cfg)),
+            Self::Fetched(raw, cfg, _) => Ok((raw, cfg)),
             Self::Deferred {
                 source: Some(source),
                 cfg,
@@ -122,11 +123,11 @@ impl AsyncMultiModalTracker {
         self,
         parts: Vec<MediaContentPart>,
         media_limits: Option<MediaLimits>,
-        is_cached: impl Fn(Modality, &str) -> bool,
+        cached_bytes: impl Fn(Modality, &str) -> Option<usize>,
     ) -> Result<TrackedRawMedia> {
         let budget = media_limits.map(MediaBudget::new);
         let (image_plans, video_plans, audio_plans) =
-            self.plan_parts(parts, is_cached, budget.as_ref())?;
+            self.plan_parts(parts, cached_bytes, budget.as_ref())?;
 
         let (images, videos, audios) = tokio::try_join!(
             fetch_plans(
@@ -181,7 +182,7 @@ impl AsyncMultiModalTracker {
     fn plan_parts(
         &self,
         parts: Vec<MediaContentPart>,
-        is_cached: impl Fn(Modality, &str) -> bool,
+        cached_bytes: impl Fn(Modality, &str) -> Option<usize>,
         budget: Option<&MediaBudget>,
     ) -> Result<PlannedParts> {
         enum PartCfg {
@@ -292,13 +293,12 @@ impl AsyncMultiModalTracker {
                 MediaSource::InlineBytes(bytes) => !bytes.is_empty(),
                 MediaSource::File(_) => true,
             };
-            // A warm UUID skips fetching and decoding, but the caller still
+            // A warm UUID skips decoding, but the caller still
             // sent the inline bytes. An empty reference contributes nothing.
-            if let Some(budget) = budget
-                && modality != Modality::Audio
-            {
-                budget.charge_inline(&source)?;
-            }
+            let inline_bytes = match budget {
+                Some(budget) if modality != Modality::Audio => budget.charge_inline(&source)?,
+                _ => None,
+            };
             let plan = match uuid {
                 Some(uuid) => {
                     // The processor and encoder caches are shared across modalities.
@@ -307,7 +307,20 @@ impl AsyncMultiModalTracker {
                         Modality::Image => format!("uuid:{uuid}"),
                         _ => format!("{modality}-uuid:{uuid}"),
                     };
-                    if is_cached(modality, &key) {
+                    // Like Python, count a supplied local file even on a warm UUID.
+                    // A UUID-only reference still skips I/O.
+                    let read_file = budget.is_some() && matches!(source, MediaSource::File(_));
+                    if !read_file && let Some(bytes) = cached_bytes(modality, &key) {
+                        // A stable UUID avoids downloading the same URL again.
+                        // Charge its original payload, but not an empty reference.
+                        if let Some(budget) = budget
+                            && modality != Modality::Audio
+                            && matches!(&source, MediaSource::Url(url) if !url.is_empty())
+                        {
+                            budget
+                                .charge(bytes)
+                                .map_err(MediaConnectorError::InputBudgetExhausted)?;
+                        }
                         FetchPlan::Deferred(has_content.then_some(source), modality_index, key)
                     } else if !has_content {
                         match missing_without_data.iter_mut().find(|(m, _)| *m == modality) {
@@ -316,10 +329,10 @@ impl AsyncMultiModalTracker {
                         }
                         continue;
                     } else {
-                        FetchPlan::Fetch(source, Some(key))
+                        FetchPlan::Fetch(source, Some(key), inline_bytes)
                     }
                 }
-                None => FetchPlan::Fetch(source, None),
+                None => FetchPlan::Fetch(source, None, inline_bytes),
             };
 
             match cfg {
@@ -353,7 +366,7 @@ type PlannedParts = (
 );
 
 enum FetchPlan {
-    Fetch(MediaSource, Option<String>),
+    Fetch(MediaSource, Option<String>, Option<usize>),
     Deferred(Option<MediaSource>, usize, String),
 }
 
@@ -382,7 +395,10 @@ impl MediaBudget {
         Ok(())
     }
 
-    fn charge_inline(&self, source: &MediaSource) -> std::result::Result<(), MediaConnectorError> {
+    fn charge_inline(
+        &self,
+        source: &MediaSource,
+    ) -> std::result::Result<Option<usize>, MediaConnectorError> {
         let encoded_len = |s: &str| s.trim().trim_end_matches('=').len() * 3 / 4;
         let bytes = match source {
             MediaSource::DataUrl(data) => {
@@ -395,14 +411,10 @@ impl MediaBudget {
             }
             MediaSource::Base64 { data, .. } => encoded_len(data),
             MediaSource::InlineBytes(bytes) => bytes.len(),
-            MediaSource::Url(_) => return Ok(()),
-            MediaSource::File(path) => {
-                return Err(MediaConnectorError::DisallowedLocalPath(
-                    path.display().to_string(),
-                ));
-            }
+            MediaSource::Url(_) | MediaSource::File(_) => return Ok(None),
         };
-        self.charge(bytes).map_err(MediaConnectorError::InputBudgetExhausted)
+        self.charge(bytes).map_err(MediaConnectorError::InputBudgetExhausted)?;
+        Ok(Some(bytes))
     }
 
     fn observe(&self, event: HttpBodyEvent) -> std::result::Result<(), String> {
@@ -437,8 +449,22 @@ async fn fetch_media<S>(
         MediaSource,
     ) -> std::result::Result<RawMedia<S>, MediaConnectorError>,
 ) -> std::result::Result<RawMedia<S>, MediaConnectorError> {
-    let (Some(budget), MediaSource::Url(url)) = (budget, &source) else {
+    let Some(budget) = budget else {
         return fetch(connector, source).await;
+    };
+    let url = match &source {
+        MediaSource::File(_) => {
+            let budget = budget.clone();
+            let connector = connector.with_byte_reservation(move |n| budget.charge(n));
+            return fetch(&connector, source).await.map_err(|error| match error {
+                MediaConnectorError::PayloadTooLarge { .. } => {
+                    MediaConnectorError::InputBudgetExhausted(error.to_string())
+                }
+                _ => error,
+            });
+        }
+        MediaSource::Url(url) => url,
+        _ => return fetch(connector, source).await,
     };
     // Match the asynchronous Python deadline, including backoff.
     let timeout = deadline(budget.limits) * 2;
@@ -473,11 +499,12 @@ where
                     },
                     key,
                 )),
-                FetchPlan::Fetch(source, uuid_key) => {
+                FetchPlan::Fetch(source, uuid_key, inline_bytes) => {
                     let raw = fetch(source).await?;
                     let key =
                         uuid_key.unwrap_or_else(|| format!("content:{}", hash(&raw.bytes, &cfg)));
-                    Ok((RawMediaInput::Fetched(raw, cfg), key))
+                    let encoded_bytes = inline_bytes.unwrap_or(raw.bytes.len());
+                    Ok((RawMediaInput::Fetched(raw, cfg, encoded_bytes), key))
                 }
             }
         }
@@ -574,7 +601,49 @@ mod tests {
     use super::*;
 
     #[tokio::test]
-    async fn warm_video_charges_each_inline_frame_but_not_uuid_only_references() {
+    async fn file_urls_share_the_request_budget_even_with_a_warm_uuid() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("clip.mp4");
+        std::fs::write(&path, [0; 5]).unwrap();
+        let connector = super::super::new_media_connector(llm_multimodal::MediaConnectorConfig {
+            allowed_local_media_path: Some(dir.path().into()),
+            ..Default::default()
+        })
+        .unwrap();
+        let fetch = |encoded_bytes| {
+            let tracker = AsyncMultiModalTracker::new(Arc::new(connector.clone()));
+            let video = MediaContentPart::VideoUrl {
+                url: reqwest_0_13::Url::from_file_path(&path).unwrap().to_string().into(),
+                uuid: Some("warm".into()),
+                detail: None,
+                fps: None,
+                max_long_side_pixel: None,
+            };
+            let image = MediaContentPart::ImageUrl {
+                url: "data:image/png;base64,YWJj".to_string().into(),
+                uuid: None,
+                detail: None,
+                max_long_side_pixel: None,
+            };
+            let limits = MediaLimits {
+                encoded_bytes,
+                download_bytes: 1,
+                max_pixels: 0,
+                decoded_bytes: 0,
+                fetch_timeout_secs: 5,
+                max_new_images: None,
+                max_items: 0,
+                video_fetch_timeout_secs: 30,
+            };
+            tracker.fetch_all(vec![video, image], Some(limits), |_, _| Some(3))
+        };
+        fetch(8).await.unwrap();
+        let error = fetch(7).await.err().unwrap();
+        assert!(error.to_string().contains("VLLM_MAX_MEDIA_REQUEST_BYTES"));
+    }
+
+    #[tokio::test]
+    async fn warm_video_charges_inline_frames_and_urls_but_not_uuid_only_references() {
         let connector = super::super::new_media_connector(Default::default()).unwrap();
         let tracker = AsyncMultiModalTracker::new(Arc::new(connector));
         let part = |url: &str| MediaContentPart::VideoUrl {
@@ -596,15 +665,24 @@ mod tests {
                 video_fetch_timeout_secs: 30,
             })
         };
+        let frames = "data:video/jpeg;base64,YQ==,YWI=,YWJj";
+        let cold = AsyncMultiModalTracker::new(Arc::clone(&tracker.connector))
+            .fetch_all(vec![part(frames)], Some(budget(6).limits), |_, _| None)
+            .await
+            .unwrap();
+        let RawMediaInput::Fetched(_, _, size) = cold.videos[0].0 else {
+            panic!("expected a cold video")
+        };
+        assert_eq!(size, 6);
         let plans = |bytes| {
             tracker.plan_parts(
-                vec![part("data:video/jpeg;base64,YQ==,YWI=,YWJj"), part("")],
-                |_, _| true,
+                vec![part(frames), part(""), part("https://example.org/clip")],
+                |_, _| Some(size),
                 Some(&budget(bytes)),
             )
         };
-        assert!(plans(6).is_ok());
-        assert!(plans(5).is_err());
+        assert!(plans(12).is_ok());
+        assert!(plans(11).is_err());
     }
 
     #[test]

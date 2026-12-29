@@ -14,7 +14,8 @@ use vllm_engine_core_client::protocol::multimodal::MmKwargsItem;
 #[cfg(test)]
 use super::MmProcessorCache;
 use super::{
-    MmCacheItem, MmCachePins, MultimodalModelInfo, PreparedItem, PreparedMedia, ResolvedPlaceholder,
+    MmCacheItem, MmCachePins, MultimodalModelInfo, PreparedItem, PreparedMedia, RawMediaInput,
+    ResolvedPlaceholder,
 };
 use crate::error::Result;
 
@@ -23,7 +24,7 @@ pub(super) struct MediaPlan<'a, S> {
     pub(super) image_digests: Vec<Option<Arc<str>>>,
     pub(super) pending: Vec<(S, String)>,
     slots: Vec<Option<(Arc<PromptReplacement>, PreparedItem)>>,
-    positions: Vec<(usize, Vec<usize>)>,
+    positions: Vec<(usize, Vec<usize>, usize)>,
     hits: usize,
 }
 
@@ -53,12 +54,12 @@ impl MultimodalModelInfo {
         Some(cache)
     }
 
-    pub(super) fn plan_media<'a, S>(
+    pub(super) fn plan_media<'a, S, Cfg>(
         &self,
         modality: Modality,
-        sources: Vec<(S, String)>,
+        sources: Vec<(RawMediaInput<S, Cfg>, String)>,
         mm_cache: Option<&'a MmCachePins>,
-    ) -> MediaPlan<'a, S> {
+    ) -> MediaPlan<'a, RawMediaInput<S, Cfg>> {
         let Some(cache) = self.mm_cache_for(modality, mm_cache) else {
             return MediaPlan {
                 image_digests: Vec::new(),
@@ -72,7 +73,7 @@ impl MultimodalModelInfo {
         let count = sources.len();
         let mut slots = vec![None; count];
         let mut pending = Vec::new();
-        let mut positions: Vec<(usize, Vec<usize>)> = Vec::new();
+        let mut positions: Vec<(usize, Vec<usize>, usize)> = Vec::new();
         let mut content_misses = HashMap::<String, usize>::new();
         let mut hits = 0;
         for (index, (media, key)) in sources.into_iter().enumerate() {
@@ -88,7 +89,7 @@ impl MultimodalModelInfo {
             if count > 1 && key.starts_with("content:") {
                 match content_misses.entry(key.clone()) {
                     Entry::Occupied(entry) => {
-                        let (_, duplicates) = &mut positions[*entry.get()];
+                        let (_, duplicates, _) = &mut positions[*entry.get()];
                         duplicates.push(index);
                         continue;
                     }
@@ -97,8 +98,12 @@ impl MultimodalModelInfo {
                     }
                 }
             }
+            let encoded_bytes = match &media {
+                RawMediaInput::Fetched(_, _, bytes) => *bytes,
+                RawMediaInput::Deferred { .. } => 0,
+            };
             pending.push((media, key));
-            positions.push((index, Vec::new()));
+            positions.push((index, Vec::new(), encoded_bytes));
         }
 
         MediaPlan {
@@ -151,7 +156,7 @@ impl MultimodalModelInfo {
                 pending.len()
             };
             let (replacements, items) = compute(pending.by_ref().take(n).collect()).await?;
-            for ((first, duplicates), replacement, mut item) in
+            for ((first, duplicates, encoded_bytes), replacement, mut item) in
                 izip!(positions.by_ref().take(n), replacements, items)
             {
                 let MmCacheItem {
@@ -162,6 +167,7 @@ impl MultimodalModelInfo {
                         data: item.data,
                         replacement: Arc::new(replacement),
                         image_digest: image_digests.get(first).cloned().flatten(),
+                        encoded_bytes,
                     },
                 );
                 item.data = data;
@@ -237,7 +243,19 @@ pub(super) mod tests {
             data,
             replacement,
             image_digest: None,
+            encoded_bytes: 0,
         }
+    }
+
+    fn input(i: usize) -> RawMediaInput<usize> {
+        RawMediaInput::Fetched(
+            llm_multimodal::RawMedia {
+                bytes: Default::default(),
+                source: i,
+            },
+            (),
+            i + 1,
+        )
     }
 
     fn test_replacement() -> PromptReplacement {
@@ -506,7 +524,7 @@ pub(super) mod tests {
         let info = qwen3_vl_info();
         let placeholder = &info.image.as_ref().unwrap().placeholder;
         let keys = ["content:a", "uuid:b", "content:hot", "content:a", "uuid:b"];
-        let sources = keys.iter().enumerate().map(|(i, key)| (i, key.to_string())).collect();
+        let sources = keys.iter().enumerate().map(|(i, key)| (input(i), key.to_string())).collect();
         let PreparedMedia {
             replacements,
             items,
@@ -517,13 +535,15 @@ pub(super) mod tests {
                 placeholder,
                 info.plan_media(Modality::Image, sources, Some(&pins)),
                 async |misses| {
-                    assert_eq!(
-                        misses.iter().map(|(i, _)| *i).collect::<Vec<_>>(),
-                        [0, 1, 4]
-                    );
+                    assert_eq!(misses.len(), 3);
                     Ok(misses
                         .into_iter()
-                        .map(|(i, mm_hash)| {
+                        .zip([0, 1, 4])
+                        .map(|((input, mm_hash), i)| {
+                            let RawMediaInput::Fetched(raw, ..) = input else {
+                                panic!("expected cold input")
+                            };
+                            assert_eq!(raw.source, i);
                             (
                                 test_replacement(),
                                 PreparedItem {
@@ -542,6 +562,7 @@ pub(super) mod tests {
             items.iter().map(|item| item.mm_hash.as_str()).collect::<Vec<_>>(),
             keys
         );
+        assert_eq!(pins.get_cached("uuid:b").unwrap().encoded_bytes, 2);
         assert_eq!(items[2].data, hot);
         assert!(is_address_item(&items[0].data));
         assert_eq!(items[0].data, items[3].data);
@@ -565,7 +586,7 @@ pub(super) mod tests {
                 &info.image.as_ref().unwrap().placeholder,
                 info.plan_media(
                     Modality::Image,
-                    vec![((), "content:a".to_string())],
+                    vec![(input(0), "content:a".to_string())],
                     MmCachePins::new(Some(&cache), None).as_ref(),
                 ),
                 async |_| Err(crate::Error::Multimodal("undecodable image".to_string())),

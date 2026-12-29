@@ -371,7 +371,10 @@ class APIServerProcessManager:
 
 
 def rust_frontend_args(
-    args: argparse.Namespace, *, media_options: dict[str, object] | None = None
+    args: argparse.Namespace,
+    *,
+    media_options: dict[str, object] | None = None,
+    hf_sanitize: bool = False,
 ) -> str:
     """Serialize the resolved serve arguments once for dry-run and launch."""
     from vllm.entrypoints.utils import jsonify_non_default_args
@@ -383,14 +386,13 @@ def rust_frontend_args(
     # The Rust dry-run ignores unknown Python-only renderer options.
     if args.enable_dashboard:
         raise ValueError("Rust frontend does not support --enable-dashboard")
-    # The native Qwen4 renderer always encodes client text with encode_ordinary.
-    # Require an explicit renderer so auto cannot resolve to a Jinja template.
-    if args.sanitize_control_tokens and args.tokenizer_mode != "qwen4":
-        raise ValueError(
-            "Rust --sanitize-control-tokens requires --tokenizer-mode qwen4"
-        )
-
     payload = jsonify_non_default_args(args, exclude={"api_server_count"})
+    # Native Qwen4 already encodes client text with encode_ordinary.
+    if args.sanitize_control_tokens and args.tokenizer_mode != "qwen4":
+        if not hf_sanitize or args.tokenizer_mode not in ("auto", "hf"):
+            raise ValueError("Unsupported Rust renderer for --sanitize-control-tokens")
+        # An older binary must reject this renderer during its startup probe.
+        payload["tokenizer_mode"] = "hf_sanitized"
     payload["model_tag"] = args.model_tag or args.model
     # ReVolta defaults to thinking off. Omitting this value changes Qwen prompts.
     payload["default_chat_template_kwargs"] = args.default_chat_template_kwargs
@@ -431,8 +433,14 @@ def check_rust_frontend(binary_path: str, args_json: str) -> None:
     try:
         verdict = json.loads(result.stdout)
         if verdict["supported"] is True:
-            return
-        reason = verdict["reason"]
+            # Older binaries accept the directory but reject file URLs at runtime.
+            if verdict.get("local_media_budget") or not json.loads(args_json).get(
+                "allowed_local_media_path"
+            ):
+                return
+            reason = "the installed binary lacks local media budget support"
+        else:
+            reason = verdict["reason"]
     except (ValueError, KeyError, TypeError):
         raise RuntimeError("Invalid Rust frontend dry-run verdict") from None
     raise ValueError(f"Rust frontend does not support this configuration: {reason}")

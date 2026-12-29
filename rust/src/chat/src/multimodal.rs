@@ -89,6 +89,8 @@ pub struct MmCacheItem {
     pub replacement: Arc<PromptReplacement>,
     /// Writer-only source digest for the new-image limit.
     pub image_digest: Option<Arc<str>>,
+    /// Size of the source represented by a warm URL. Kept on the writer only.
+    pub encoded_bytes: usize,
 }
 
 /// What the writer keeps beside an item's SHM payload.
@@ -97,6 +99,7 @@ pub struct MmCacheLocal {
     replacement: Arc<PromptReplacement>,
     cpu_fields: MmKwargsItem,
     image_digest: Option<Arc<str>>,
+    encoded_bytes: usize,
 }
 
 impl MmCacheEntry for MmCacheItem {
@@ -109,6 +112,7 @@ impl From<MmCacheItem> for (MmKwargsItem, MmCacheLocal) {
             data,
             replacement,
             image_digest,
+            encoded_bytes,
         }: MmCacheItem,
     ) -> Self {
         let cpu_fields = data
@@ -122,6 +126,7 @@ impl From<MmCacheItem> for (MmKwargsItem, MmCacheLocal) {
                 replacement,
                 cpu_fields,
                 image_digest,
+                encoded_bytes,
             },
         )
     }
@@ -137,6 +142,7 @@ impl From<(MmKwargsItem, MmCacheLocal)> for MmCacheItem {
             data,
             replacement: local.replacement,
             image_digest: local.image_digest,
+            encoded_bytes: local.encoded_bytes,
         }
     }
 }
@@ -193,6 +199,9 @@ pub struct MediaAccess {
     /// Directory whose files `file:` URLs may name; `None` refuses every
     /// `file:` URL.
     pub allowed_local_media_path: Option<PathBuf>,
+    /// Follow HTTP redirects unless the operator explicitly disables them.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub allow_redirects: Option<bool>,
     /// Additional attempts after a transient HTTP fetch failure.
     pub fetch_max_retries: u32,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -834,7 +843,7 @@ impl MultimodalModelInfo {
         // Hosts the operator listed may be private or loopback, as in Python.
         let allowed_domains =
             llm_multimodal::effective_allowed_domains(media_access.allowed_domains.as_deref());
-        let media_connector = Arc::new(new_media_connector(MediaConnectorConfig {
+        let media_connector = new_media_connector(MediaConnectorConfig {
             allow_private_hosts: allowed_domains.is_some(),
             allowed_domains,
             allowed_local_media_path: media_access.allowed_local_media_path.clone(),
@@ -851,7 +860,9 @@ impl MultimodalModelInfo {
                 ..Default::default()
             },
             ..MediaConnectorConfig::default()
-        })?);
+        })?;
+        let media_connector =
+            Arc::new(media_connector.with_redirects(media_access.allow_redirects.unwrap_or(true)));
 
         let placeholder_token_ids = [
             image.as_ref().map(|support| support.placeholder.marker_token_ids.as_slice()),
@@ -1808,15 +1819,13 @@ impl MultimodalModelInfo {
         }
         tracker
             .fetch_all(media_parts, self.media_limits, |modality, key| {
-                self.mm_cache_for(modality, mm_cache).is_some_and(|cache| {
-                    // Keep a warm UUID alive while fetching the other items.
-                    // A later fetch would miss the request's download budget.
-                    if self.media_limits.is_some() {
-                        cache.get_cached(key).is_some()
-                    } else {
-                        cache.is_cached(key)
-                    }
-                })
+                let cache = self.mm_cache_for(modality, mm_cache)?;
+                if self.media_limits.is_some() {
+                    // Pin the exact entry we charge while fetching the other items.
+                    cache.get_cached(key).map(|item| item.encoded_bytes)
+                } else {
+                    cache.is_cached(key).then_some(0)
+                }
             })
             .await
     }

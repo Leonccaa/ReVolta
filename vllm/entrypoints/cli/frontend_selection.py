@@ -90,14 +90,29 @@ def probe_rust_frontend(
     if not binary:
         raise FileNotFoundError("Rust frontend vllm-rs is not installed")
     model = _check_scope(args, automatic=automatic, epd=epd)
+    if model is None:
+        model = AsyncEngineArgs.from_cli_args(args).create_model_config()
     media_options = None
     if not args.language_model_only:
         from vllm.entrypoints.cli.rust_multimodal import rust_media_options
 
-        if model is None:
-            model = AsyncEngineArgs.from_cli_args(args).create_model_config()
         if model.is_multimodal_model:
             media_options = rust_media_options(args, model)
+    profile = get_revolta_model_profile(model)
+    if profile and profile.RUST_STRING_CHAT_FORMAT:
+        fmt = args.chat_template_content_format
+        if fmt == "string" or (
+            fmt == "auto"
+            and not (args.chat_template or args.trust_request_chat_template)
+        ):
+            # Plain Rust string mode interleaves placeholders. An old binary
+            # must reject the prefixed form during the startup probe.
+            args = argparse.Namespace(**vars(args))
+            args.chat_template_content_format = (
+                "string_with_media_prefix"
+                if media_options and not args.interleave_mm_strings
+                else "string"
+            )
     payload = rust_frontend_args(args, media_options=media_options)
     check_rust_frontend(binary, payload)
     return RustFrontend(binary, payload)

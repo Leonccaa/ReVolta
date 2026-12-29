@@ -35,6 +35,7 @@ def serve(monkeypatch):
     args.model = args.model_tag
     model = SimpleNamespace(
         runner_type="generate",
+        quantization="modelopt_fp4",
         architectures=["Qwen4ExpForConditionalGeneration"],
         hf_config=SimpleNamespace(
             model_type="qwen4_exp", quantization_config={"quant_algo": "NVFP4"}
@@ -207,6 +208,29 @@ def image_service(serve, monkeypatch):
     monkeypatch.setenv("VLLM_USE_RUST_FRONTEND", "1")
     monkeypatch.setattr(selection, "check_rust_frontend", lambda *_: None)
     return args, model
+
+
+@pytest.mark.parametrize(
+    ("loader", "fields", "accepted"),
+    [
+        ("awq", {"bits": 4, "group_size": 32}, True),
+        ("awq", {"w_bit": 4, "q_group_size": 32}, True),
+        ("awq", {"bits": 4, "group_size": 32, "q_group_size": 128}, False),
+        ("awq_marlin", {"bits": 4, "group_size": 32, "q_group_size": 128}, True),
+        ("awq", {"bits": 8, "group_size": 32}, False),
+        ("gptq", {"bits": 4, "group_size": 32}, False),
+    ],
+)
+def test_flash_next_auto_awq(image_service, monkeypatch, loader, fields, accepted):
+    args, model = image_service
+    args.mm_processor_cache_gb = 0
+    model.quantization = loader
+    model.hf_config.quantization_config = {
+        "quant_method": "awq" if loader == "awq_marlin" else loader,
+        **fields,
+    }
+    monkeypatch.setenv("VLLM_USE_RUST_FRONTEND", "auto")
+    assert (selection.select_frontend(args) is not None) is accepted
 
 
 @pytest.mark.parametrize(("cache", "size"), [("shm", 1), ("lru", 0)])

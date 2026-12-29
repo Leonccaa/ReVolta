@@ -99,10 +99,11 @@ pub struct ChatRequestProcessor {
     /// Whether request-level tools are left out of the prompt when
     /// `tool_choice` is `none`.
     exclude_tools_when_tool_choice_none: bool,
-    /// Shm multimodal processor cache shared with the engine's workers, from
-    /// `--mm-processor-cache-type shm`. Only requests submitted to that
-    /// engine use it, since only its workers consume the shm handles.
+    /// The shared ring can back FIFO or transport LRU entries to EngineCore.
+    /// Render-only requests have no engine reader and always stay inline.
     mm_processor_cache: Option<Arc<multimodal::MmProcessorCache>>,
+    processor_history: Option<multimodal::tier::Lru>,
+    render_history: Option<multimodal::tier::Lru>,
     allow_missing_mm_embeddings: bool,
     /// One permit per request preparing media, which holds the fetched media
     /// and processed tensors until its features are built.
@@ -128,6 +129,8 @@ impl ChatRequestProcessor {
             reasoning_effort_map: HashMap::new(),
             exclude_tools_when_tool_choice_none: false,
             mm_processor_cache: None,
+            processor_history: None,
+            render_history: None,
             allow_missing_mm_embeddings: false,
             media_permits: Semaphore::new(Semaphore::MAX_PERMITS),
         }
@@ -337,6 +340,11 @@ impl ChatRequestProcessor {
         self.backend.chat_renderer().render(request)
     }
 
+    fn render_history(&self) -> Option<multimodal::MmCachePins> {
+        let history = self.render_history.clone()?;
+        multimodal::MmCachePins::new(None, Some(history))
+    }
+
     /// Prepare one chat request for tokenization without constructing an output processor.
     ///
     /// Tokenization never submits to the engine, so it bypasses the shm
@@ -347,7 +355,11 @@ impl ChatRequestProcessor {
         request.validate()?;
         self.map_reasoning_effort(&mut request);
         request.chat_options.normalize_template_kwargs()?;
-        let (text_request, _) = self.prepare_text_request(request, None, None).await?;
+        let history = self.render_history();
+        let (text_request, _) = self.prepare_text_request(request, history.as_ref(), None).await?;
+        if let Some(history) = history {
+            history.publish(None)
+        }
         Ok(text_request)
     }
 
@@ -362,7 +374,12 @@ impl ChatRequestProcessor {
         n: NonZeroU32,
         text_processor: &TextRequestProcessor,
     ) -> Result<PreparedChatRequest> {
-        self.prepare(request, n, text_processor, None).await
+        let history = self.render_history();
+        let prepared = self.prepare(request, n, text_processor, history.as_ref()).await?;
+        if let Some(history) = history {
+            history.publish(None)
+        }
+        Ok(prepared)
     }
 
     /// Prepare one chat request without submitting it to an engine.
@@ -524,10 +541,29 @@ impl ChatLlm {
         self.processor.mm_processor_cache.as_deref()
     }
 
-    /// New pins on the shm multimodal processor cache, when enabled, for the
-    /// media of one request submitted to the engine.
+    /// Hold the media for one request until all its samples are submitted.
     pub fn mm_cache_pins(&self) -> Option<multimodal::MmCachePins> {
-        self.processor.mm_processor_cache.as_ref().map(|cache| cache.pins())
+        multimodal::MmCachePins::new(
+            self.processor.mm_processor_cache.as_ref(),
+            self.processor.processor_history.clone(),
+        )
+    }
+
+    /// Keep read-only processing independent of requests sent to EngineCore.
+    pub fn with_processor_lru(mut self, bytes: Option<usize>) -> Self {
+        self.processor.processor_history = bytes.map(multimodal::tier::history);
+        self.processor.render_history = bytes.map(multimodal::tier::history);
+        self
+    }
+
+    /// Invalidate both generation and render-only processor entries.
+    pub fn clear_mm_cache(&self) {
+        if let Some(p) = self.mm_cache_pins() {
+            p.clear()
+        }
+        if let Some(p) = self.processor.render_history() {
+            p.clear()
+        }
     }
 
     /// Override the effective model dtype used for multimodal tensor encoding.
@@ -601,7 +637,11 @@ impl ChatLlm {
             return Ok(Some(media.preprocessed));
         }
         self.check_encoder_inputs(&mut media.preprocessed)?;
-        self.processor.prepare_media(media, token_ids, mm_cache).await
+        let mut features = self.processor.prepare_media(media, token_ids, mm_cache).await?;
+        if let Some(p) = mm_cache {
+            p.publish(features.as_mut())
+        }
+        Ok(features)
     }
 
     /// Mark inline features without an encoder input as metadata-only, and
@@ -650,12 +690,15 @@ impl ChatLlm {
         let render_start = Instant::now();
         let mm_cache = self.mm_cache_pins();
         let PreparedChatRequest {
-            text_request,
+            mut text_request,
             output_processors,
             prompt_text,
         } = (self.processor)
             .prepare(request, n, self.text.request_processor(), mm_cache.as_ref())
             .await?;
+        if let Some(p) = &mm_cache {
+            p.publish(text_request.mm_features.as_mut())
+        }
         let request_id = text_request.request_id.clone();
         let prepared = self.text.request_processor().prepare(text_request)?;
         METRICS.renderer.observe_request_render_duration(

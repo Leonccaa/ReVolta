@@ -328,9 +328,9 @@ class MultiModalRegistry:
         """Return the receiver for the engine process."""
         cache_type = self._get_cache_type(vllm_config)
         if envs.VLLM_USE_RUST_FRONTEND:
-            if cache_type == "shm":
+            # Rust owns the history. The reader attaches lazily on the first handle.
+            if cache_type in ("shm", "lru"):
                 return RustShmReceiver(envs.VLLM_OBJECT_STORAGE_SHM_BUFFER_NAME)
-            # Rust sends inline features without a mirrored Python LRU.
             return None
         if cache_type in (None, "processor_only", "shm"):
             return None

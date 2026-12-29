@@ -57,8 +57,7 @@ def _check_scope(
     if not args.language_model_only:
         if not epd and (args.ec_transfer_config is not None or args.mm_encoder_only):
             raise ValueError("Auto requires local encoding")
-        # Rust would silently replace the Python LRU with inline media,
-        # losing UUID reuse even if the binary accepts the default size.
+        # Keep positive LRU opt-in until automatic selection is validated.
         if args.mm_processor_cache_type != "shm" and args.mm_processor_cache_gb != 0:
             raise ValueError("Auto requires SHM or a disabled media processor cache")
     if epd and args.mm_encoder_only:

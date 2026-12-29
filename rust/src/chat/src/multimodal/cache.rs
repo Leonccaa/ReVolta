@@ -274,6 +274,90 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn lru_counts_tensor_bytes_and_keeps_hits_ahead_of_new_entries() {
+        use super::super::{metadata, tier};
+        use vllm_engine_core_client::protocol::tensor::WireTensor;
+
+        let lru = tier::history(16);
+        let request = || MmCachePins::new(None, Some(lru.clone())).unwrap();
+        let image = |n| {
+            let tensor = WireTensor::from_i64(vec![n], vec![1; n]).unwrap();
+            entry(
+                MmKwargsItem::from([("pixel_values".into(), metadata::batched(tensor))]),
+                Arc::new(test_replacement()),
+            )
+        };
+        let first = request();
+        first.put_or_inline("uuid:a", image(1));
+        first.put_or_inline("uuid:b", image(1));
+        first.publish(None);
+
+        let second = request();
+        second.put_or_inline("uuid:c", image(1));
+        assert!(second.get_cached("uuid:a").is_some());
+        second.publish(None);
+        let oversized = request();
+        oversized.put_or_inline("uuid:d", image(3));
+        oversized.publish(None);
+
+        let lookup = request();
+        assert!(lookup.is_cached("uuid:a"));
+        assert!(!lookup.is_cached("uuid:b"));
+        assert!(lookup.is_cached("uuid:c"));
+        assert!(!lookup.is_cached("uuid:d"));
+    }
+
+    #[test]
+    fn late_miss_cannot_replace_a_newer_cached_uuid() {
+        let lru = super::super::tier::history(1024);
+        let request = || MmCachePins::new(None, Some(lru.clone())).unwrap();
+        let old = request();
+        old.put_or_inline("uuid:a", entry(test_item(1), Arc::new(test_replacement())));
+        let fresh = request();
+        fresh.put_or_inline("uuid:a", entry(test_item(2), Arc::new(test_replacement())));
+        fresh.publish(None);
+        old.publish(None);
+        let item = request().get_cached("uuid:a").unwrap();
+        assert!(matches!(
+            item.data["pixel_values"].data,
+            Some(MmKwargValue::Int(2))
+        ));
+    }
+
+    #[test]
+    fn reset_blocks_late_lru_publication_under_a_reused_uuid() {
+        use super::super::tier::{MmCachePins, history};
+
+        let lru = history(1024);
+        let request = || MmCachePins::new(None, Some(lru.clone())).unwrap();
+        let image = |v| entry(test_item(v), Arc::new(test_replacement()));
+        let old = request();
+        old.put_or_inline("uuid:a", image(1));
+        old.publish(None);
+        let delayed = request();
+        assert!(delayed.get_cached("uuid:a").is_some());
+        delayed.put_or_inline("uuid:b", image(2));
+        request().clear();
+        let fresh = request();
+        fresh.put_or_inline("uuid:a", image(3));
+        fresh.publish(None);
+        // A warm UUID may have been resolved before another URL finished loading.
+        let pinned = delayed.get_cached("uuid:a").unwrap();
+        assert!(matches!(
+            pinned.data["pixel_values"].data,
+            Some(MmKwargValue::Int(1))
+        ));
+        delayed.publish(None);
+        let lookup = request();
+        assert!(!lookup.is_cached("uuid:b"));
+        let item = lookup.get_cached("uuid:a").unwrap();
+        assert!(matches!(
+            item.data["pixel_values"].data,
+            Some(MmKwargValue::Int(3))
+        ));
+    }
+
+    #[test]
     fn duplicate_put_preserves_cached_replacement_and_address() {
         let pins = test_shm_cache().pins();
         let MmCacheItem {
@@ -317,7 +401,7 @@ pub(super) mod tests {
         let cache = test_shm_cache();
         let metrics = vllm_metrics::Metrics::new();
         cache.set_metrics(metrics.mm_cache.resolve("model", 0));
-        let pins = cache.pins();
+        let pins = MmCachePins::new(Some(&cache), None).unwrap();
         let hot = pins
             .put_or_inline(
                 "content:hot",
@@ -387,7 +471,7 @@ pub(super) mod tests {
                 info.plan_media(
                     Modality::Image,
                     vec![((), "content:a".to_string())],
-                    Some(&cache.pins()),
+                    MmCachePins::new(Some(&cache), None).as_ref(),
                 ),
                 async |_| Err(crate::Error::Multimodal("undecodable image".to_string())),
             )
@@ -429,7 +513,10 @@ pub(super) mod tests {
                 .unwrap();
             (tokens, features)
         };
-        assert_eq!(prepare(Some(&shm.pins())).await, prepare(None).await);
+        assert_eq!(
+            prepare(MmCachePins::new(Some(&shm), None).as_ref()).await,
+            prepare(None).await
+        );
         // The second image reuses the first one's result, not a cached item.
         assert_eq!(mm_cache_counts(&metrics), (2, 0));
     }
@@ -455,7 +542,7 @@ pub(super) mod tests {
                     &mut tokens,
                     ModelDtype::Float32,
                     None,
-                    Some(&shm.pins()),
+                    MmCachePins::new(Some(&shm), None).as_ref(),
                 )
                 .await
                 .unwrap()
@@ -534,7 +621,7 @@ pub(super) mod tests {
         cache: Option<&Arc<MmProcessorCache>>,
     ) -> Result<MmFeatures> {
         let mut tokens = tokens.to_vec();
-        let pins = cache.map(|cache| cache.pins());
+        let pins = MmCachePins::new(cache, None);
         info.prepare_multimodal(parts, &mut tokens, ModelDtype::Float32, None, pins.as_ref())
             .await
     }
@@ -677,7 +764,7 @@ pub(super) mod tests {
             video_fetch_timeout_secs: 30,
         });
         seed(&info, &cache, "uuid:img", Modality::Image);
-        let pins = cache.pins();
+        let pins = MmCachePins::new(Some(&cache), None).unwrap();
         let part = img_url(
             format!("data:image/png;base64,{TEST_PNG_BASE64}"),
             Some("img"),
@@ -743,7 +830,12 @@ pub(super) mod tests {
         let info = qwen3_vl_info();
         let (video, vid_t) = seed(&info, &cache, "video-uuid:shared", Modality::Video);
         let image_ref = || img_url("", Some("shared"));
-        let miss = info.fetch_raw_media(vec![image_ref()], Some(&cache.pins())).await;
+        let miss = info
+            .fetch_raw_media(
+                vec![image_ref()],
+                MmCachePins::new(Some(&cache), None).as_ref(),
+            )
+            .await;
         assert!(matches!(miss, Err(crate::Error::MmUuidReference { .. })));
         let (image, img_t) = seed(&info, &cache, "uuid:shared", Modality::Image);
         let features = prepare_with(

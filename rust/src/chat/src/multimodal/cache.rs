@@ -99,7 +99,7 @@ impl MultimodalModelInfo {
                 }
             }
             let encoded_bytes = match &media {
-                RawMediaInput::Fetched(raw, _) => raw.bytes.len(),
+                RawMediaInput::Fetched(_, _, bytes) => *bytes,
                 RawMediaInput::Deferred { .. } => 0,
             };
             pending.push((media, key));
@@ -250,10 +250,11 @@ pub(super) mod tests {
     fn input(i: usize) -> RawMediaInput<usize> {
         RawMediaInput::Fetched(
             llm_multimodal::RawMedia {
-                bytes: vec![0; i + 1].into(),
+                bytes: Default::default(),
                 source: i,
             },
             (),
+            i + 1,
         )
     }
 
@@ -360,7 +361,7 @@ pub(super) mod tests {
                         .into_iter()
                         .zip([0, 1, 4])
                         .map(|((input, mm_hash), i)| {
-                            let RawMediaInput::Fetched(raw, _) = input else {
+                            let RawMediaInput::Fetched(raw, ..) = input else {
                                 panic!("expected cold input")
                             };
                             assert_eq!(raw.source, i);

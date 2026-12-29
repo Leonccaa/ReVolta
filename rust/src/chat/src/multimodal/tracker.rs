@@ -38,7 +38,8 @@ const VIDEO_LONG_SIDE_FACTOR: u32 = 28;
 /// Encoded media payload ready for decoding on cache miss, or a warm-UUID
 /// reference whose fetch is deferred until a miss actually occurs.
 pub(super) enum RawMediaInput<S, Cfg = ()> {
-    Fetched(RawMedia<S>, Cfg),
+    // The encoded length excludes base64 framing retained for JPEG sequences.
+    Fetched(RawMedia<S>, Cfg, usize),
     Deferred {
         source: Option<MediaSource>,
         cfg: Cfg,
@@ -56,7 +57,7 @@ impl<S, Cfg> RawMediaInput<S, Cfg> {
         Fut: Future<Output = std::result::Result<RawMedia<S>, MediaConnectorError>>,
     {
         match self {
-            Self::Fetched(raw, cfg) => Ok((raw, cfg)),
+            Self::Fetched(raw, cfg, _) => Ok((raw, cfg)),
             Self::Deferred {
                 source: Some(source),
                 cfg,
@@ -294,11 +295,10 @@ impl AsyncMultiModalTracker {
             };
             // A warm UUID skips decoding, but the caller still
             // sent the inline bytes. An empty reference contributes nothing.
-            if let Some(budget) = budget
-                && modality != Modality::Audio
-            {
-                budget.charge_inline(&source)?;
-            }
+            let inline_bytes = match budget {
+                Some(budget) if modality != Modality::Audio => budget.charge_inline(&source)?,
+                _ => None,
+            };
             let plan = match uuid {
                 Some(uuid) => {
                     // The processor and encoder caches are shared across modalities.
@@ -329,10 +329,10 @@ impl AsyncMultiModalTracker {
                         }
                         continue;
                     } else {
-                        FetchPlan::Fetch(source, Some(key))
+                        FetchPlan::Fetch(source, Some(key), inline_bytes)
                     }
                 }
-                None => FetchPlan::Fetch(source, None),
+                None => FetchPlan::Fetch(source, None, inline_bytes),
             };
 
             match cfg {
@@ -366,7 +366,7 @@ type PlannedParts = (
 );
 
 enum FetchPlan {
-    Fetch(MediaSource, Option<String>),
+    Fetch(MediaSource, Option<String>, Option<usize>),
     Deferred(Option<MediaSource>, usize, String),
 }
 
@@ -395,7 +395,10 @@ impl MediaBudget {
         Ok(())
     }
 
-    fn charge_inline(&self, source: &MediaSource) -> std::result::Result<(), MediaConnectorError> {
+    fn charge_inline(
+        &self,
+        source: &MediaSource,
+    ) -> std::result::Result<Option<usize>, MediaConnectorError> {
         let encoded_len = |s: &str| s.trim().trim_end_matches('=').len() * 3 / 4;
         let bytes = match source {
             MediaSource::DataUrl(data) => {
@@ -408,9 +411,10 @@ impl MediaBudget {
             }
             MediaSource::Base64 { data, .. } => encoded_len(data),
             MediaSource::InlineBytes(bytes) => bytes.len(),
-            MediaSource::Url(_) | MediaSource::File(_) => return Ok(()),
+            MediaSource::Url(_) | MediaSource::File(_) => return Ok(None),
         };
-        self.charge(bytes).map_err(MediaConnectorError::InputBudgetExhausted)
+        self.charge(bytes).map_err(MediaConnectorError::InputBudgetExhausted)?;
+        Ok(Some(bytes))
     }
 
     fn observe(&self, event: HttpBodyEvent) -> std::result::Result<(), String> {
@@ -495,11 +499,12 @@ where
                     },
                     key,
                 )),
-                FetchPlan::Fetch(source, uuid_key) => {
+                FetchPlan::Fetch(source, uuid_key, inline_bytes) => {
                     let raw = fetch(source).await?;
                     let key =
                         uuid_key.unwrap_or_else(|| format!("content:{}", hash(&raw.bytes, &cfg)));
-                    Ok((RawMediaInput::Fetched(raw, cfg), key))
+                    let encoded_bytes = inline_bytes.unwrap_or(raw.bytes.len());
+                    Ok((RawMediaInput::Fetched(raw, cfg, encoded_bytes), key))
                 }
             }
         }
@@ -660,19 +665,24 @@ mod tests {
                 video_fetch_timeout_secs: 30,
             })
         };
+        let frames = "data:video/jpeg;base64,YQ==,YWI=,YWJj";
+        let cold = AsyncMultiModalTracker::new(Arc::clone(&tracker.connector))
+            .fetch_all(vec![part(frames)], Some(budget(6).limits), |_, _| None)
+            .await
+            .unwrap();
+        let RawMediaInput::Fetched(_, _, size) = cold.videos[0].0 else {
+            panic!("expected a cold video")
+        };
+        assert_eq!(size, 6);
         let plans = |bytes| {
             tracker.plan_parts(
-                vec![
-                    part("data:video/jpeg;base64,YQ==,YWI=,YWJj"),
-                    part(""),
-                    part("https://example.org/clip"),
-                ],
-                |_, _| Some(3),
+                vec![part(frames), part(""), part("https://example.org/clip")],
+                |_, _| Some(size),
                 Some(&budget(bytes)),
             )
         };
-        assert!(plans(9).is_ok());
-        assert!(plans(8).is_err());
+        assert!(plans(12).is_ok());
+        assert!(plans(11).is_err());
     }
 
     #[test]

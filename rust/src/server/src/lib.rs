@@ -273,6 +273,15 @@ async fn build_state(
             .with_default_mm_lora_modalities(
                 engine_core.default_mm_loras.keys().copied().collect(),
             );
+        // SHM already records its lookups. An inline LRU has no SHM sender.
+        if config.processor_lru_bytes.is_some() && state.chat.mm_processor_cache().is_none() {
+            let client = state.engine_core_client();
+            if let [index] = client.engine_indices().as_slice() {
+                state
+                    .chat
+                    .set_inline_lru_metrics(METRICS.mm_cache.resolve(client.model_name(), *index));
+            }
+        }
     }
     let state = Arc::new(state);
 

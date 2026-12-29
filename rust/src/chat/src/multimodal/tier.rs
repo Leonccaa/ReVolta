@@ -19,6 +19,7 @@ struct Entry {
 
 #[derive(Default)]
 pub(crate) struct State {
+    pub(crate) metrics: Option<vllm_metrics::MmCacheHandles>,
     capacity: usize,
     used: usize,
     tick: u64,
@@ -89,6 +90,7 @@ impl MmCachePins {
         let mut state = self.lru.as_ref().map(|l| l.lock().unwrap());
         if let Some(c) = state.as_deref_mut() {
             *c = State {
+                metrics: c.metrics.take(),
                 capacity: c.capacity,
                 generation: c.generation + 1,
                 ..Default::default()
@@ -97,6 +99,8 @@ impl MmCachePins {
             // after all requests that already resolved it are done.
             if let Some(cache) = &self.cache {
                 cache.reset_metrics();
+            } else if let Some(metrics) = &c.metrics {
+                metrics.reset_recent();
             }
         } else if let Some(cache) = &self.cache {
             cache.clear();
@@ -229,6 +233,10 @@ impl MmCachePins {
     pub fn record_lookups(&self, n: usize, h: usize) {
         if let Some(pins) = &self.pins {
             pins.record_lookups(n, h)
+        } else if let Some(lru) = &self.lru
+            && let Some(metrics) = &lru.lock().unwrap().metrics
+        {
+            metrics.record(n as u64, h as u64);
         }
     }
 }

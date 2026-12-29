@@ -287,6 +287,26 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn inline_lru_reset_clears_recent_rate_but_keeps_counters() {
+        let metrics = vllm_metrics::Metrics::new();
+        let history = super::super::tier::history(16);
+        history.lock().unwrap().metrics = Some(metrics.mm_cache.resolve("model", 0));
+        let recent = metrics.mm_cache.recent.get_or_create_owned(&vllm_metrics::EngineLabels {
+            model_name: "model".to_string(),
+            engine: 0,
+        });
+        let rate = || vllm_metrics::CachingMetrics::hit_rate_percent([&recent]);
+        let request = || MmCachePins::new(None, Some(history.clone())).unwrap();
+        request().record_lookups(2, 1);
+        assert_eq!(rate(), Some(50.0));
+        request().clear();
+        assert_eq!(rate(), None);
+        request().record_lookups(1, 0);
+        assert_eq!(rate(), Some(0.0));
+        assert_eq!(mm_cache_counts(&metrics), (3, 1));
+    }
+
+    #[test]
     fn lru_reset_keeps_the_handle_valid_through_the_last_sample() {
         use vllm_engine_core_client::protocol::multimodal::{
             MmFeatureSpec, MmModality, PlaceholderRange,

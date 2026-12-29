@@ -556,6 +556,13 @@ impl ChatLlm {
         self
     }
 
+    /// Only generation contributes to the engine's cache statistics.
+    pub fn set_inline_lru_metrics(&self, metrics: vllm_metrics::MmCacheHandles) {
+        if let Some(history) = &self.processor.processor_history {
+            history.lock().unwrap().metrics = Some(metrics);
+        }
+    }
+
     /// Invalidate both generation and render-only processor entries.
     pub fn clear_mm_cache(&self) {
         if let Some(p) = self.mm_cache_pins() {

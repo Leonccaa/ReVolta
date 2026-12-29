@@ -8,6 +8,7 @@ import json
 import logging
 import os
 import shlex
+import shutil
 import signal
 import sys
 import tempfile
@@ -15,6 +16,7 @@ from contextlib import suppress
 
 import regex as re
 
+from vllm import envs
 from vllm.entrypoints.cli.types import CLISubcommand
 
 logger = logging.getLogger(__name__)
@@ -115,8 +117,63 @@ def _backend_args(encoder_args: str, engine_args: str) -> tuple[list[str], list[
     return encoder_tokens, engine_tokens
 
 
+def _router_command(args: argparse.Namespace, rust: bool) -> list[str]:
+    bind = ["--host", args.host, "--port", str(args.port)]
+    encoder = f"http://127.0.0.1:{args.encoder_port}"
+    engine = f"http://127.0.0.1:{args.engine_port}"
+    if rust:
+        router = shutil.which("vllm-router")
+        if not router:
+            raise ValueError("Rust serve-epd requires vllm-router on PATH")
+        return [
+            router,
+            *bind,
+            "--worker-urls",
+            engine,
+            "--epd-config",
+            json.dumps({"encoder_urls": [encoder]}),
+            "--policy",
+            "random",
+            "--prometheus-host",
+            "127.0.0.1",
+            "--prometheus-port",
+            str(args.router_metrics_port),
+            "--worker-startup-timeout-secs",
+            str(envs.VLLM_ENGINE_READY_TIMEOUT_S),
+            "--worker-startup-check-interval",
+            "1",
+        ]
+    return [
+        sys.executable,
+        "-m",
+        "vllm.entrypoints.cli.main",
+        "epd-proxy",
+        *bind,
+        "--encode-servers-urls",
+        encoder,
+        "--decode-servers-urls",
+        engine,
+    ]
+
+
+async def _wait_for_encoder(port: int, waiters: list[asyncio.Future]) -> None:
+    # The HTTP router checks its inference workers but not the EPD encoder.
+    import httpx
+
+    async with httpx.AsyncClient(timeout=1, trust_env=False) as client:
+        while not any(task.done() for task in waiters):
+            with suppress(httpx.TransportError):
+                response = await client.get(f"http://127.0.0.1:{port}/health")
+                if response.status_code == 200:
+                    return
+            await asyncio.wait(
+                waiters, timeout=0.5, return_when=asyncio.FIRST_COMPLETED
+            )
+
+
 async def run(args: argparse.Namespace) -> int:
     encoder_args, engine_args = _backend_args(args.encoder_args, args.engine_args)
+    rust = envs.VLLM_USE_RUST_FRONTEND is True
     dtype = args.dtype
     if args.encoder_device == "cpu" and dtype == "auto":
         import torch
@@ -173,24 +230,12 @@ async def run(args: argparse.Namespace) -> int:
                 "--port",
                 str(args.engine_port),
             ],
-            "proxy": [
-                sys.executable,
-                "-m",
-                "vllm.entrypoints.cli.main",
-                "epd-proxy",
-                "--host",
-                args.host,
-                "--port",
-                str(args.port),
-                "--encode-servers-urls",
-                f"http://127.0.0.1:{args.encoder_port}",
-                "--decode-servers-urls",
-                f"http://127.0.0.1:{args.engine_port}",
-            ],
+            "proxy": _router_command(args, rust),
         }
         processes = []
         loop = asyncio.get_running_loop()
         stopped = loop.create_future()
+        waiters: list[asyncio.Future] = [stopped]
 
         def stop():
             if not stopped.done():
@@ -201,18 +246,29 @@ async def run(args: argparse.Namespace) -> int:
 
         try:
             for name, command in commands.items():
+                if rust and name == "proxy":
+                    try:
+                        await asyncio.wait_for(
+                            _wait_for_encoder(args.encoder_port, waiters),
+                            envs.VLLM_ENGINE_READY_TIMEOUT_S,
+                        )
+                    except TimeoutError:
+                        logger.error("Timed out waiting for the EPD encoder")
+                        return 1
+                    if any(task.done() for task in waiters):
+                        break
                 env = os.environ.copy()
                 if name == "encoder":
-                    # Only the inference server supports the Rust frontend.
-                    env["VLLM_USE_RUST_FRONTEND"] = "0"
+                    if not rust:
+                        env["VLLM_USE_RUST_FRONTEND"] = "0"
                     if args.encoder_device:
                         env["VLLM_TARGET_DEVICE"] = args.encoder_device
                 process = await asyncio.create_subprocess_exec(
                     *command, env=env, start_new_session=True
                 )
                 processes.append(process)
-            waiters = [asyncio.create_task(process.wait()) for process in processes]
-            await asyncio.wait([*waiters, stopped], return_when=asyncio.FIRST_COMPLETED)
+                waiters.append(asyncio.create_task(process.wait()))
+            await asyncio.wait(waiters, return_when=asyncio.FIRST_COMPLETED)
         finally:
             for process in processes:
                 with suppress(ProcessLookupError):
@@ -254,6 +310,12 @@ class ServeEPDSubcommand(CLISubcommand):
         parser.add_argument("--port", type=int, default=8000, help="Proxy port")
         parser.add_argument("--encoder-port", type=int, default=8001)
         parser.add_argument("--engine-port", type=int, default=8002)
+        parser.add_argument(
+            "--router-metrics-port",
+            type=int,
+            default=29000,
+            help="Loopback metrics port for the Rust EPD router",
+        )
         parser.add_argument("--encoder-device", choices=("cpu",))
         parser.add_argument(
             "--dtype",

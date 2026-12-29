@@ -131,6 +131,8 @@ In 0.2.0 with Transformers 5.x, every Qwen3-VL video request failed with HTTP 40
 
 These server environment variables bound the media in one request. Set a variable to zero to disable that ceiling. Requests cannot raise them.
 
+With [disaggregated encoding](encoder-disaggregation.md), the byte limits apply to each request **received by the encoder**. The Router can batch images and send each video separately. A chat request can therefore exceed the combined input or decode budget even when each encoder request fits. Use a single frontend with local encoding if you need one byte budget across the entire chat request.
+
 | Variable | Default | Scope |
 | --- | ---: | --- |
 | `VLLM_MAX_MEDIA_DOWNLOAD_SIZE_MB` | 256 MiB | One remote response, including decompressed HTTP content and cached response bytes |

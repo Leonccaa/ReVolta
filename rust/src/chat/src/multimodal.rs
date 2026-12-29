@@ -1124,7 +1124,8 @@ pub(crate) async fn finalize_rendered_prompt(
     allow_missing_mm_embeddings: bool,
     mm_cache: Option<&MmCachePins>,
 ) -> Result<(Prompt, Option<MmFeatures>)> {
-    let (media_parts, references) = extract_media_parts(request, rendered.media_order.as_deref())?;
+    let (media_parts, mut references) =
+        extract_media_parts(request, rendered.media_order.as_deref())?;
     if media_parts.is_empty() && references.is_empty() {
         return Ok((rendered.prompt, None));
     }
@@ -1142,7 +1143,7 @@ pub(crate) async fn finalize_rendered_prompt(
     };
     // An evicted encoder result leaves a raw item with an empty metadata
     // report. A local content hash cannot recover the producer's key.
-    // Fail before streaming so the EPD proxy can re-encode and retry.
+    // Fail before streaming so callers receive an explicit error.
     if allow_missing_mm_embeddings && !media_parts.is_empty() && metadata::missing_report(request) {
         bail_multimodal!("external encoder result unavailable");
     }
@@ -1152,6 +1153,7 @@ pub(crate) async fn finalize_rendered_prompt(
                 "metadata-only inputs require a consumer and cannot be mixed with raw media"
             );
         }
+        metadata::bind_encoder_keys(request, &mut references, rendered.media_order.as_deref())?;
         let features = info.prepare_references(references, &mut prompt_token_ids, max_model_len)?;
         return Ok((Prompt::TokenIds(prompt_token_ids), Some(features)));
     }

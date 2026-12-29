@@ -7,9 +7,9 @@
 //! `transformers_utils/processors/hy_v4.py` (the `fps` branch; the mutually
 //! exclusive `num_frames` branch is not ported — serving samples by rate).
 
-use super::{Hy4VLSpec, round_half_to_even};
+use super::round_half_to_even;
 use crate::multimodal::registry::VideoPolicy;
-use llm_multimodal::{FrameSampling, PreProcessorConfig, VideoClip, VideoSamplingInfo};
+use llm_multimodal::{FrameSampling, PreProcessorConfig, VideoClip};
 use vllm_engine_core_client::protocol::dtype::TensorDtype;
 use vllm_engine_core_client::protocol::multimodal::{
     MmField, MmFieldElem, MmFlatField, MmKwargValue, MmKwargsItem, MmSlice, SliceSpec,
@@ -56,17 +56,8 @@ fn resample(clip: &mut VideoClip, config: &PreProcessorConfig) {
     sampling.frame_indices = picks;
 }
 
-fn write_sampling(
-    sampling: &VideoSamplingInfo,
-    config: &PreProcessorConfig,
-    data: &mut MmKwargsItem,
-) {
-    // Keep the same source times as the prompt, without the pixel dtype cast.
-    if let Some(times) =
-        Hy4VLSpec::sampled_frame_seconds(sampling, config.temporal_patch_size.unwrap_or(1))
-    {
-        data.insert("video_timestamps".into(), timestamps(times));
-    }
+fn write_sampling(times: Vec<f64>, data: &mut MmKwargsItem) {
+    data.insert("video_timestamps".into(), timestamps(times));
 }
 
 pub(super) fn timestamps(times: Vec<f64>) -> MmFieldElem {
@@ -137,7 +128,7 @@ mod tests {
     #[test]
     fn midpoint_selection_applies_only_to_complete_clips() {
         use image::{DynamicImage, Rgb, RgbImage};
-        use llm_multimodal::VideoSource;
+        use llm_multimodal::{VideoSamplingInfo, VideoSource};
         use serde_json::json;
 
         let config =

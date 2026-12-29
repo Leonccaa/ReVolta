@@ -14,7 +14,7 @@ pub(super) fn video_policy(config: &PreProcessorConfig) -> VideoPolicy {
     VideoPolicy {
         sampling: max_frames.map(|max_frames| FrameSampling::UpTo { max_frames }),
         resample: max_frames.map(|_| resample as fn(&mut VideoClip, &PreProcessorConfig)),
-        write_sampling: None,
+        write_sampling: Some(write_sampling),
         // The checkpoint computes its resize grid from complete temporal
         // groups, including when the loader uses the upstream frame count.
         pad_before_resize: true,
@@ -56,6 +56,17 @@ fn resample(clip: &mut VideoClip, _: &PreProcessorConfig) {
     sampling.frame_indices = indices;
 }
 
+fn write_sampling(times: Vec<f64>, data: &mut super::super::MmKwargsItem) {
+    use vllm_engine_core_client::protocol::dtype::TensorDtype;
+    use vllm_engine_core_client::protocol::tensor::WireTensor;
+    let n = times.len();
+    let bytes = times.into_iter().flat_map(f64::to_ne_bytes).collect();
+    data.insert(
+        "timestamps".to_owned(),
+        super::super::metadata::batched(WireTensor::from_raw(TensorDtype::F64, vec![n], bytes)),
+    );
+}
+
 /// Qwen-VL EPD carries one patch grid and, for a video, the actual
 /// timestamps of the merged groups. No frame sampling is needed here.
 pub(super) fn prepare_reference(
@@ -69,7 +80,6 @@ pub(super) fn prepare_reference(
 )> {
     use llm_multimodal::{Modality, PromptReplacement, TokenId};
     use serde::Deserialize;
-    use vllm_engine_core_client::protocol::dtype::TensorDtype;
     use vllm_engine_core_client::protocol::multimodal::MmKwargsItem;
     use vllm_engine_core_client::protocol::tensor::WireTensor;
 
@@ -147,11 +157,7 @@ pub(super) fn prepare_reference(
                 bail_invalid_preprocessed_multimodal!("video placeholders exceed max_model_len");
             }
         }
-        let bytes = times.into_iter().flat_map(f64::to_ne_bytes).collect();
-        data.insert(
-            "timestamps".to_owned(),
-            batched(WireTensor::from_raw(TensorDtype::F64, vec![t], bytes)),
-        );
+        write_sampling(times, &mut data);
         PromptReplacement::sequence(Modality::Video, &placeholder.token, tokens)
     } else {
         PromptReplacement::sequence(Modality::Image, &placeholder.token, vec![pad; count])

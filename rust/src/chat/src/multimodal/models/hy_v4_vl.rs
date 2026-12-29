@@ -583,21 +583,35 @@ impl ModelProcessorSpec for Hy4VLSpec {
         preprocessed: &PreprocessedEncoderInputs,
         modality: Modality,
         media: &[MediaItemInfo],
-        _preprocessor_config: &PreProcessorConfig,
+        preprocessor_config: &PreProcessorConfig,
     ) -> RegistryResult<Vec<PromptReplacement>> {
         if modality != Modality::Video {
             return self.prompt_replacements_for(metadata, preprocessed, modality);
         }
-        let temporal = Self::temporal_patch_size(metadata) as usize;
-        let seconds: Vec<Option<Vec<f64>>> = media
-            .iter()
-            .map(|item| {
-                item.video_sampling
-                    .as_ref()
-                    .and_then(|sampling| Self::sampled_frame_seconds(sampling, temporal))
-            })
-            .collect();
+        let seconds = self
+            .video_timestamps(metadata, preprocessed, media, preprocessor_config)?
+            .unwrap_or_default();
         self.video_replacements(metadata, preprocessed, &seconds)
+    }
+
+    fn video_timestamps(
+        &self,
+        metadata: &ModelMetadata,
+        _preprocessed: &PreprocessedEncoderInputs,
+        media: &[MediaItemInfo],
+        _preprocessor_config: &PreProcessorConfig,
+    ) -> RegistryResult<Option<Vec<Option<Vec<f64>>>>> {
+        let temporal = Self::temporal_patch_size(metadata) as usize;
+        Ok(Some(
+            media
+                .iter()
+                .map(|item| {
+                    item.video_sampling
+                        .as_ref()
+                        .and_then(|sampling| Self::sampled_frame_seconds(sampling, temporal))
+                })
+                .collect(),
+        ))
     }
 
     /// Mirrors `mm_preprocess._get_mm_fields_config`: patch rows are flat over

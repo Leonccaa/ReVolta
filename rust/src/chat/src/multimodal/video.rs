@@ -184,11 +184,26 @@ impl MultimodalModelInfo {
                 clip_replacements.len()
             );
         }
+        // Use the same processor timestamps as the prompt, including the
+        // final partial group. The encoder publishes these for the consumer.
+        let stamps = if let Some(write) = support.spec.video_policy.write_sampling {
+            support
+                .spec
+                .raw
+                .video_timestamps(
+                    &self.context.metadata(),
+                    &preprocessed,
+                    &media,
+                    &support.config,
+                )?
+                .and_then(|mut clips| clips.pop().flatten())
+                .map(|times| (write, times))
+        } else {
+            None
+        };
         let mut item = build_video_item(support, preprocessed, mm_hash, model_dtype)?;
-        if let (Some(write), Some(sampling)) =
-            (support.spec.video_policy.write_sampling, &clip.sampling)
-        {
-            write(sampling, &support.config, &mut item.data);
+        if let Some((write, times)) = stamps {
+            write(times, &mut item.data);
         }
         Ok((clip_replacements.pop().unwrap(), item))
     }

@@ -206,6 +206,35 @@ def test_image_service_accepts_external_consumer(image_service, connector):
     assert selection.select_frontend(args) is not None
 
 
+def test_rust_encoder_uses_shared_storage_and_the_model_limits(
+    image_service, monkeypatch
+):
+    from vllm.config.ec_transfer import ECTransferConfig
+    from vllm.config.multimodal import MultiModalConfig
+
+    args, model = image_service
+    args.ec_transfer_config = ECTransferConfig(
+        ec_connector="ECExampleConnector", ec_role="ec_producer"
+    )
+    with pytest.raises(ValueError, match="external encoder"):
+        selection.select_frontend(args)
+    args.mm_encoder_only = True
+    args.limit_mm_per_prompt = {"video": 0}
+    model.multimodal_config = MultiModalConfig(
+        limit_per_prompt=args.limit_mm_per_prompt
+    )
+    monkeypatch.setenv("VLLM_MAX_MEDIA_REQUEST_ITEMS", "0")
+    frontend = selection.select_frontend(args)
+    assert frontend is not None
+    assert json.loads(frontend.args_json)["limit_mm_per_prompt"] == {
+        "image": 128,
+        "video": 0,
+    }
+    args.ec_transfer_config.ec_connector = "ECCPUConnector"
+    with pytest.raises(ValueError, match="external encoder"):
+        selection.select_frontend(args)
+
+
 def test_image_service_passes_resolved_limits(image_service, monkeypatch):
     args, _ = image_service
     monkeypatch.setenv("VLLM_MEDIA_URL_ALLOW_REDIRECTS", "0")

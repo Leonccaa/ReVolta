@@ -495,7 +495,7 @@ def test_video_service_resolves_media_options(
     assert payload["video_loader_backend"] == "opencv_dynamic"
 
 
-@pytest.mark.parametrize("case", ["decoder", "frames", "fps", "resize"])
+@pytest.mark.parametrize("case", ["decoder", "frames", "fps", "resize", "max_frames"])
 def test_video_service_rejects_unsupported_settings(image_service, monkeypatch, case):
     args, model = image_service
     mm = model.multimodal_config
@@ -507,6 +507,8 @@ def test_video_service_rejects_unsupported_settings(image_service, monkeypatch, 
         mm.media_io_kwargs = {"video": {"num_frames": 65}}
     elif case == "fps":
         mm.media_io_kwargs = {"video": {"fps": 3}}
+    elif case == "max_frames":
+        args.mm_processor_kwargs = {"videos_kwargs": {"max_frames": 32}}
     elif case == "resize":
         args.mm_processor_kwargs = {"videos_kwargs": {"min_pixels": 1024}}
     with pytest.raises(ValueError):
@@ -524,8 +526,19 @@ def test_hy4_video_service_uses_processor_limits(image_service, monkeypatch):
     payload = json.loads(frontend.args_json)
     assert payload["mm_processor_kwargs"] == {
         "images_kwargs": {"max_pixels": 1048576},
-        "videos_kwargs": {"max_pixels": 12582912, "num_frames": 16},
+        "videos_kwargs": {"max_pixels": 12582912, "max_frames": 16, "num_frames": 16},
     }
     mm.media_io_kwargs = {"video": {"num_frames": 17}}
     with pytest.raises(ValueError, match="at most 16 frames"):
+        selection.select_frontend(args)
+
+    args.mm_processor_kwargs = {"videos_kwargs": {"max_frames": 32}}
+    for io, count in (({}, 16), ({"video": {"num_frames": 32}}, 32)):
+        mm.media_io_kwargs = io
+        frontend = selection.select_frontend(args)
+        assert frontend is not None
+        video = json.loads(frontend.args_json)["mm_processor_kwargs"]["videos_kwargs"]
+        assert video == {"max_pixels": 12582912, "max_frames": 32, "num_frames": count}
+    args.mm_processor_kwargs = {"videos_kwargs": {"max_frames": 0}}
+    with pytest.raises(ValueError, match="max_frames"):
         selection.select_frontend(args)

@@ -55,26 +55,40 @@ def rust_media_options(
     if videos:
         supported.add("videos_kwargs")
     if kwargs.keys() - supported:
-        raise ValueError("Rust media only supports the max_pixels processor option")
+        raise ValueError("Unsupported Rust media processor options")
 
-    def pixel_options(key: str, default: int) -> dict[str, int]:
+    def processor_options(
+        key: str, pixels: int, max_frames: int | None = None
+    ) -> dict[str, int]:
+        resolved = {"max_pixels": kwargs.get("max_pixels", pixels)}
+        if max_frames is not None:
+            resolved["max_frames"] = max_frames
         options = kwargs.get(key, {})
-        if not isinstance(options, dict) or options.keys() - {"max_pixels"}:
-            raise ValueError(f"Only max_pixels is supported in {key}")
-        pixels = options.get("max_pixels", kwargs.get("max_pixels", default))
-        if type(pixels) is not int or pixels <= 0:
-            raise ValueError("max_pixels must be a positive integer")
-        return {"max_pixels": pixels}
+        if not isinstance(options, dict) or options.keys() - resolved.keys():
+            raise ValueError(f"Unsupported Rust media options in {key}")
+        resolved.update(options)
+        for name, value in resolved.items():
+            if type(value) is not int or value <= 0:
+                raise ValueError(f"{name} must be a positive integer")
+        return resolved
 
     processor = {
-        "images_kwargs": pixel_options("images_kwargs", profile.RUST_IMAGE_MAX_PIXELS)
+        "images_kwargs": processor_options(
+            "images_kwargs", profile.RUST_IMAGE_MAX_PIXELS
+        )
     }
     if videos:
         if profile.RUST_VIDEO_MAX_PIXELS is None:
             raise ValueError("Rust video input is not enabled for this model")
-        maximum = profile.RUST_VIDEO_MAX_FRAMES
+        video = processor_options(
+            "videos_kwargs",
+            profile.RUST_VIDEO_MAX_PIXELS,
+            profile.RUST_VIDEO_MAX_FRAMES,
+        )
+        maximum = video.get("max_frames")
+        # Raising the processor limit alone must not change loader sampling.
         frames = io.get("video", {}).get(
-            "num_frames", profile.MM_VIDEO_NUM_FRAMES or maximum
+            "num_frames", profile.MM_VIDEO_NUM_FRAMES or profile.RUST_VIDEO_MAX_FRAMES
         )
         if type(frames) is not int or frames <= 0:
             raise ValueError("video num_frames must be a positive integer")
@@ -87,10 +101,8 @@ def rust_media_options(
         # The Rust dry-run probes the selected decoder and ffmpeg itself.
         if not shutil.which("ffprobe"):
             raise ValueError("Rust video requires ffmpeg and ffprobe on PATH")
-        processor["videos_kwargs"] = pixel_options(
-            "videos_kwargs", profile.RUST_VIDEO_MAX_PIXELS
-        )
-        processor["videos_kwargs"]["num_frames"] = frames
+        video["num_frames"] = frames
+        processor["videos_kwargs"] = video
 
     return {
         # Resolve the process-tree name before spawning EngineCore.

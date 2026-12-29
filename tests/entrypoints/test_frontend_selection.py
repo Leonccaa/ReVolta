@@ -216,6 +216,71 @@ def test_auto_local_media_uses_forced_payload(image_service, monkeypatch, cache,
     assert envs.VLLM_USE_RUST_FRONTEND is True
 
 
+def test_auto_epd_probes_both_roles(image_service, monkeypatch, tmp_path):
+    from vllm.entrypoints.cli import serve_epd
+
+    args = SimpleNamespace(
+        host="localhost",
+        port=8000,
+        encoder_port=8001,
+        engine_port=8002,
+        router_metrics_port=29000,
+        encoder_device="cpu",
+    )
+    monkeypatch.setenv("VLLM_USE_RUST_FRONTEND", "auto")
+    monkeypatch.delenv("ENCODER_MAX_BATCH_SIZE", raising=False)
+    monkeypatch.setenv("PATH", str(tmp_path))
+    calls = []
+    monkeypatch.setattr(selection, "check_rust_frontend", lambda *a: calls.append(a))
+
+    def backend(role):
+        config = {"ec_connector": "ECExampleConnector", "ec_role": role}
+        return [
+            "local-model",
+            "--ec-transfer-config",
+            json.dumps(config),
+            "--mm-processor-cache-type",
+            "shm",
+        ]
+
+    backends = {
+        "encoder": [*backend("ec_producer"), "--mm-encoder-only"],
+        "engine": [
+            *backend("ec_consumer"),
+            "-tp",
+            "4",
+            "-dcp",
+            "2",
+            "--reasoning-parser",
+            "qwen3",
+            "--enable-auto-tool-choice",
+            "--tool-call-parser",
+            "qwen3_coder",
+        ],
+    }
+    assert not serve_epd._use_rust(args, backends)
+    assert not calls
+    router = tmp_path / "vllm-router"
+    router.write_text("#!/bin/sh\necho --epd-config\n")
+    router.chmod(0o755)
+    assert serve_epd._use_rust(args, backends)
+    assert len(calls) == 2
+    with monkeypatch.context() as patch:
+        patch.setenv("ENCODER_MAX_BATCH_SIZE", "2")
+        assert not serve_epd._use_rust(args, backends)
+    for option in ("-tp", "-pp", "-pcp"):
+        parallel = [*backends["encoder"], option, "2"]
+        assert not serve_epd._use_rust(args, {**backends, "encoder": parallel})
+    backends["engine"].append("--sanitize-control-tokens")
+    assert not serve_epd._use_rust(args, backends)
+    assert len(calls) == 3
+    backends["engine"].pop()
+    backends["encoder"].extend(["--mm-processor-cache-type", "lru"])
+    assert not serve_epd._use_rust(args, backends)
+    assert len(calls) == 3
+    assert envs.VLLM_USE_RUST_FRONTEND is None
+
+
 @pytest.mark.parametrize("connector", ["ECCPUConnector", "ECExampleConnector"])
 def test_image_service_accepts_external_consumer(image_service, connector, monkeypatch):
     from vllm.config.ec_transfer import ECTransferConfig

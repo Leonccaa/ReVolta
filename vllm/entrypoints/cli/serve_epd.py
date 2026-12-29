@@ -10,6 +10,7 @@ import os
 import shlex
 import shutil
 import signal
+import subprocess
 import sys
 import tempfile
 from contextlib import suppress
@@ -156,6 +157,45 @@ def _router_command(args: argparse.Namespace, rust: bool) -> list[str]:
     ]
 
 
+def _use_rust(args: argparse.Namespace, backends: dict[str, list[str]]) -> bool:
+    """Choose the router and both frontends together, before any bind."""
+    forced = envs.VLLM_USE_RUST_FRONTEND
+    if forced is not None:
+        return forced
+
+    from vllm.entrypoints.cli.frontend_selection import probe_rust_frontend
+
+    try:
+        if args.encoder_device != "cpu":
+            raise ValueError("Auto requires a CPU encoder")
+        if int(os.getenv("ENCODER_MAX_BATCH_SIZE", "0")):
+            raise ValueError("Encoder batch splitting requires the Python proxy")
+        router = _router_command(args, True)
+        help_text = subprocess.run(
+            [router[0], "--help"], capture_output=True, timeout=10, check=True
+        ).stdout
+        if b"--epd-config" not in help_text:
+            raise ValueError("vllm-router lacks HTTP EPD support")
+        parser = _serve_parser()
+        for role, tokens in backends.items():
+            backend = parser.parse_args(tokens)
+            backend.model = backend.model_tag
+            if (
+                backend.headless
+                or backend.api_server_count == 0
+                or backend.language_model_only
+            ):
+                raise ValueError("Auto requires two multimodal HTTP servers")
+            if backend.mm_encoder_only != (role == "encoder"):
+                raise ValueError("Unexpected EPD backend role")
+            probe_rust_frontend(backend, automatic=True, epd=True)
+    except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as exc:
+        logger.warning("EPD frontend=python mode=auto reason=%s", exc)
+        return False
+    logger.info("EPD frontend=rust mode=auto")
+    return True
+
+
 async def _wait_for_encoder(port: int, waiters: list[asyncio.Future]) -> None:
     # The HTTP router checks its inference workers but not the EPD encoder.
     import httpx
@@ -173,7 +213,6 @@ async def _wait_for_encoder(port: int, waiters: list[asyncio.Future]) -> None:
 
 async def run(args: argparse.Namespace) -> int:
     encoder_args, engine_args = _backend_args(args.encoder_args, args.engine_args)
-    rust = envs.VLLM_USE_RUST_FRONTEND is True
     dtype = args.dtype
     if args.encoder_device == "cpu" and dtype == "auto":
         import torch
@@ -196,12 +235,8 @@ async def run(args: argparse.Namespace) -> int:
                 }
             )
 
-        commands = {
+        backends = {
             "encoder": [
-                sys.executable,
-                "-m",
-                "vllm.entrypoints.cli.main",
-                "serve",
                 args.model,
                 "--mm-encoder-only",
                 "--ec-transfer-config",
@@ -215,10 +250,6 @@ async def run(args: argparse.Namespace) -> int:
                 str(args.encoder_port),
             ],
             "engine": [
-                sys.executable,
-                "-m",
-                "vllm.entrypoints.cli.main",
-                "serve",
                 args.model,
                 "--ec-transfer-config",
                 ec_config("ec_consumer"),
@@ -230,8 +261,13 @@ async def run(args: argparse.Namespace) -> int:
                 "--port",
                 str(args.engine_port),
             ],
-            "proxy": _router_command(args, rust),
         }
+        rust = _use_rust(args, backends)
+        commands = {
+            role: [sys.executable, "-m", "vllm.entrypoints.cli.main", "serve", *tokens]
+            for role, tokens in backends.items()
+        }
+        commands["proxy"] = _router_command(args, rust)
         processes = []
         loop = asyncio.get_running_loop()
         stopped = loop.create_future()
@@ -258,9 +294,11 @@ async def run(args: argparse.Namespace) -> int:
                     if any(task.done() for task in waiters):
                         break
                 env = os.environ.copy()
+                env["VLLM_USE_RUST_FRONTEND"] = "1" if rust else "0"
                 if name == "encoder":
-                    if not rust:
-                        env["VLLM_USE_RUST_FRONTEND"] = "0"
+                    # The probe may have resolved a SHM name in the parent.
+                    # The encoder needs its own independent ring.
+                    env.pop("VLLM_OBJECT_STORAGE_SHM_BUFFER_NAME", None)
                     if args.encoder_device:
                         env["VLLM_TARGET_DEVICE"] = args.encoder_device
                 process = await asyncio.create_subprocess_exec(

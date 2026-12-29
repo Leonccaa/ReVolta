@@ -32,7 +32,9 @@ def _has_plugin(group: str) -> bool:
     )
 
 
-def _check_scope(args: argparse.Namespace, *, automatic: bool) -> ModelConfig | None:
+def _check_scope(
+    args: argparse.Namespace, *, automatic: bool, epd: bool
+) -> ModelConfig | None:
     if getattr(args, "grpc", False) or (args.api_server_count or 1) != 1:
         raise ValueError("Rust frontend requires a single HTTP API server")
     if (
@@ -52,22 +54,30 @@ def _check_scope(args: argparse.Namespace, *, automatic: bool) -> ModelConfig | 
     if not automatic:
         return None
     if not args.language_model_only:
-        if args.ec_transfer_config is not None or args.mm_encoder_only:
+        if not epd and (args.ec_transfer_config is not None or args.mm_encoder_only):
             raise ValueError("Auto requires local encoding")
         # Rust would silently replace the Python LRU with inline media,
         # losing UUID reuse even if the binary accepts the default size.
         if args.mm_processor_cache_type != "shm" and args.mm_processor_cache_gb != 0:
             raise ValueError("Auto requires SHM or a disabled media processor cache")
-    if args.tensor_parallel_size != 4 or args.decode_context_parallel_size != 2:
-        raise ValueError("Auto requires TP4 and DCP2")
-    if (
-        args.reasoning_parser != "qwen3"
-        or args.tool_call_parser != "qwen3_coder"
-        or not args.enable_auto_tool_choice
-    ):
-        raise ValueError(
-            "Auto requires Qwen3 reasoning and Qwen3 Coder auto tool choice"
-        )
+    if epd and args.mm_encoder_only:
+        if (
+            args.tensor_parallel_size != 1
+            or args.pipeline_parallel_size != 1
+            or args.prefill_context_parallel_size != 1
+        ):
+            raise ValueError("Auto requires a single CPU encoder")
+    else:
+        if args.tensor_parallel_size != 4 or args.decode_context_parallel_size != 2:
+            raise ValueError("Auto requires TP4 and DCP2")
+        if (
+            args.reasoning_parser != "qwen3"
+            or args.tool_call_parser != "qwen3_coder"
+            or not args.enable_auto_tool_choice
+        ):
+            raise ValueError(
+                "Auto requires Qwen3 reasoning and Qwen3 Coder auto tool choice"
+            )
     if _has_plugin(DEFAULT_PLUGINS_GROUP):
         raise ValueError("Auto excludes third-party general plugins")
     if any(key.startswith("SAGEMAKER_") for key in os.environ):
@@ -86,6 +96,27 @@ def _check_scope(args: argparse.Namespace, *, automatic: bool) -> ModelConfig | 
     return model
 
 
+def probe_rust_frontend(
+    args: argparse.Namespace, *, automatic: bool, epd: bool = False
+) -> RustFrontend:
+    """Validate a backend without changing the supervisor's frontend mode."""
+    binary = envs.VLLM_RUST_FRONTEND_PATH
+    if not binary:
+        raise FileNotFoundError("Rust frontend vllm-rs is not installed")
+    model = _check_scope(args, automatic=automatic, epd=epd)
+    media_options = None
+    if not args.language_model_only:
+        from vllm.entrypoints.cli.rust_multimodal import rust_media_options
+
+        if model is None:
+            model = AsyncEngineArgs.from_cli_args(args).create_model_config()
+        if model.is_multimodal_model:
+            media_options = rust_media_options(args, model)
+    payload = rust_frontend_args(args, media_options=media_options)
+    check_rust_frontend(binary, payload)
+    return RustFrontend(binary, payload)
+
+
 def select_frontend(args: argparse.Namespace) -> RustFrontend | None:
     """Choose once before binding HTTP or starting workers. Never replay a request."""
     forced = envs.VLLM_USE_RUST_FRONTEND
@@ -99,20 +130,7 @@ def select_frontend(args: argparse.Namespace) -> RustFrontend | None:
         return None
 
     try:
-        binary = envs.VLLM_RUST_FRONTEND_PATH
-        if not binary:
-            raise FileNotFoundError("Rust frontend vllm-rs is not installed")
-        model = _check_scope(args, automatic=forced is None)
-        media_options = None
-        if not args.language_model_only:
-            from vllm.entrypoints.cli.rust_multimodal import rust_media_options
-
-            if model is None:
-                model = AsyncEngineArgs.from_cli_args(args).create_model_config()
-            if model.is_multimodal_model:
-                media_options = rust_media_options(args, model)
-        payload = rust_frontend_args(args, media_options=media_options)
-        check_rust_frontend(binary, payload)
+        frontend = probe_rust_frontend(args, automatic=forced is None)
     except (OSError, RuntimeError, ValueError) as exc:
         if forced:
             raise
@@ -125,4 +143,4 @@ def select_frontend(args: argparse.Namespace) -> RustFrontend | None:
     logger.info(
         "Frontend selection: frontend=rust mode=%s", "forced" if forced else "auto"
     )
-    return RustFrontend(binary, payload)
+    return frontend

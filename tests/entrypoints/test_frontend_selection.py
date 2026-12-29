@@ -217,12 +217,13 @@ def test_auto_local_media_uses_forced_payload(image_service, monkeypatch, cache,
 
 
 @pytest.mark.parametrize("native", [True, False], ids=["qwen4", "hy4"])
-def test_auto_model_profiles(image_service, monkeypatch, native):
+@pytest.mark.parametrize("text_only", [False, True])
+def test_auto_model_profiles(image_service, monkeypatch, native, text_only):
     from vllm.revolta_profiles import Qwen4_35BA3BProfile
 
     args, model = image_service
     args.mm_processor_cache_gb = 0
-    model.multimodal_config.mm_processor_cache_gb = 0
+    args.language_model_only = text_only
     args.reasoning_parser = args.tool_call_parser = "qwen4" if native else "hy_v4"
     if native:
         args.decode_context_parallel_size = 1

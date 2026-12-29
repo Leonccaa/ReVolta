@@ -72,19 +72,17 @@ class Hy4FlashProfile(RevoltaModelProfile):
             or quant.get("group_size") != 32
         ):
             raise ValueError("Hy4 auto requires local Hy4-flash VL AWQ-g32 serving")
+        # Python's default string format joins text parts with newlines and
+        # can move interleaved media ahead of the text.
         if (
             args.decode_context_parallel_size != 4
             or args.reasoning_parser != "hy_v4"
             or args.tool_call_parser != "hy_v4"
-        ):
-            raise ValueError("Hy4 auto requires DCP4 and hy_v4 parsers")
-        # Python defaults to string content, which can reorder interleaved media.
-        if (
-            not args.language_model_only
-            and args.chat_template_content_format != "openai"
+            or args.chat_template_content_format != "openai"
         ):
             raise ValueError(
-                "Hy4 media auto requires --chat-template-content-format openai"
+                "Hy4 auto requires DCP4, hy_v4 parsers and "
+                "--chat-template-content-format openai"
             )
 
     @classmethod

@@ -219,7 +219,7 @@ Python remains the default. Set `VLLM_USE_RUST_FRONTEND=auto` to try Rust with t
 | --- | --- | --- | --- | --- |
 | Flash-Next NVFP4 | 2 | `qwen3` | `qwen3_coder` | Use the NVFP4 checkpoint with the [reference launch](getting-started.md). |
 | [Qwen4-35B-A3B FP8](qwen4-35b-a3b.md#launch) | 1 | `qwen4` | `qwen4` | Set `--tokenizer-mode qwen4` and point `--tokenizer` to the native tokenizer. |
-| [Hy4-flash VL AWQ-g32](hy4-flash.md) | 4 | `hy_v4` | `hy_v4` | For media, set `--chat-template-content-format openai` to preserve interleaved content order on both frontends. |
+| [Hy4-flash VL AWQ-g32](hy4-flash.md) | 4 | `hy_v4` | `hy_v4` | Set `--chat-template-content-format openai` even for text only. The default format can change how text parts are joined. |
 
 For local images and video, keep `--no-language-model-only` and add `--mm-processor-cache-type shm --mm-processor-cache-gb 1` or disable the processor cache with `--mm-processor-cache-gb 0`. The default LRU cache keeps Python so that UUID reuse still works. For text only, use `--language-model-only` and omit media options.
 

@@ -151,28 +151,19 @@ impl SingleWriterShmRingBuffer {
         self.data_buffer_end = 0;
     }
 
-    fn allocation_start(&self, size: usize) -> std::result::Result<usize, NotEnoughSpace> {
+    fn allocation_start(&self, size: usize) -> usize {
         let lap_start = self.data_buffer_end - self.data_buffer_end % self.data_buffer_size;
         // Start each chunk at an aligned position so its reader count can be
         // loaded atomically. Readers locate chunks by handle address and slice
         // them by the header size, so the padding is invisible to them.
         let position = (self.data_buffer_end % self.data_buffer_size).next_multiple_of(CHUNK_ALIGN);
         // reset to beginning if the buffer does not have enough contiguous space
-        let buffer_end_reset = if position + size > self.data_buffer_size {
+        if position + size > self.data_buffer_size {
             lap_start + self.data_buffer_size
         } else {
             // no reset needed
             lap_start + position
-        };
-
-        // check if we have enough space in the data buffer
-        // i.e. if the new end (self.data_buffer_end + size)
-        // exceeds the start of the data buffer
-        let occupied_size_new = buffer_end_reset + size - self.data_buffer_start;
-        if occupied_size_new > self.data_buffer_size {
-            return Err(NotEnoughSpace);
         }
-        Ok(buffer_end_reset)
     }
 
     /// Allocate a buffer of `MD_SIZE` + `size` bytes in the shared memory.
@@ -186,8 +177,10 @@ impl SingleWriterShmRingBuffer {
     ) -> std::result::Result<(usize, u32), NotEnoughSpace> {
         assert!(size > 0, "size must be greater than 0");
         let size = size + MD_SIZE; // add metadata size to the buffer size
-        let start = self.allocation_start(size)?;
-        if self.live_ids.len() == ID_MAX as usize {
+        let start = self.allocation_start(size);
+        if start + size > self.data_buffer_start + self.data_buffer_size
+            || self.live_ids.len() == ID_MAX as usize
+        {
             return Err(NotEnoughSpace);
         }
         while !self.live_ids.insert(self.monotonic_id_end) {
@@ -283,12 +276,14 @@ impl SingleWriterShmRingBuffer {
         payload: usize,
         pinned: usize,
     ) -> Vec<u32> {
-        let mut freed = self.free_buf(&can_free, Some(budget));
-        if pinned == self.metadata.len() || self.allocation_start(payload + MD_SIZE).is_ok() {
-            return freed;
+        if pinned == self.metadata.len() {
+            return Vec::new();
         }
-        let mut first = 1;
-        for (i, &(id, pos)) in self.metadata.iter().enumerate().skip(1) {
+        let size = payload + MD_SIZE;
+        let needed = (self.allocation_start(size) + size)
+            .saturating_sub(self.data_buffer_start + self.data_buffer_size);
+        let mut first = 0;
+        for (i, &(id, pos)) in self.metadata.iter().enumerate() {
             // Limit the search to the normal reclamation window, even when
             // live and free chunks alternate across a much larger ring.
             let distance =
@@ -300,6 +295,17 @@ impl SingleWriterShmRingBuffer {
                 first = i + 1;
                 continue;
             }
+            // Do not discard a short FIFO prefix if we need to move the
+            // cursor elsewhere. A smaller object can still use that prefix.
+            let next = self.metadata.get(i + 1).unwrap_or(&self.metadata[0]).1;
+            if first == 0 {
+                let advance =
+                    (next + self.data_buffer_size - self.data_buffer_start) % self.data_buffer_size;
+                if i + 1 == self.metadata.len() || advance >= needed {
+                    return self.free_buf(can_free, Some(budget));
+                }
+                continue;
+            }
             // A chunk must fit on one side of the physical wrap.
             if pos < self.metadata[first].1 {
                 first = i;
@@ -307,19 +313,19 @@ impl SingleWriterShmRingBuffer {
             let start = self.metadata[first].1;
             // Include unused space left by a smaller replacement. Never
             // join the physical tail to space at the start of the ring.
-            let next = self.metadata.get(i + 1).unwrap_or(&self.metadata[0]).1;
             let end = if next > pos {
                 next
             } else {
                 self.data_buffer_size
             };
-            if end - start >= payload + MD_SIZE {
+            if end - start >= size {
+                let mut freed = Vec::new();
                 self.metadata.rotate_left(first);
                 for (id, _) in self.metadata.drain(..=i - first) {
                     self.live_ids.remove(&id);
                     freed.push(id);
                 }
-                // The original blocked head is still live.
+                // At least one blocked chunk remains.
                 self.data_buffer_start = self.metadata[0].1;
                 self.data_buffer_end = start;
                 if start < self.data_buffer_start {
@@ -328,7 +334,7 @@ impl SingleWriterShmRingBuffer {
                 return freed;
             }
         }
-        freed
+        Vec::new()
     }
 
     /// Free buffers in FIFO order while `is_free_fn` accepts them, reclaiming

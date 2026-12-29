@@ -112,11 +112,11 @@ impl<Metadata> SingleWriterShmObjectStorage<Metadata> {
 
     /// Invalidate all keys, including handles pinned but not yet handed out.
     /// Keep the ring and handout counts until readers have finished copying.
-    /// Forget old IDs so their eviction cannot remove a new entry for the same key.
+    /// Keep pins until their owners release them, so a late untouch cannot
+    /// unpin a different chunk after ID wraparound.
     pub fn clear(&mut self) {
         self.key_index.clear();
         self.id_index.clear();
-        self.touched.clear();
     }
 
     /// Check if the object with the given key is cached.
@@ -186,7 +186,7 @@ impl<Metadata> SingleWriterShmObjectStorage<Metadata> {
 
     /// Release one `touch` of the item with monotonic id `id`.
     ///
-    /// A no-op if the item is not touched, e.g. after `clear`.
+    /// A no-op if the item is not touched.
     pub fn untouch(&mut self, id: u32) {
         if let Some(count) = self.touched.get_mut(&id) {
             *count -= 1;
@@ -570,9 +570,9 @@ mod tests {
     }
 
     #[test]
-    fn clear_empties_all_indices() {
-        let mut storage = create_storage(4096, 1024);
-        let (_, id) = storage.put("hash-a", &body(10), ()).unwrap();
+    fn clear_invalidates_keys_but_keeps_active_pins() {
+        let mut storage = create_storage(120, 128);
+        let (_, id) = storage.put("hash-a", &body(108), ()).unwrap();
         storage.touch("hash-a");
         storage.clear();
 
@@ -580,9 +580,29 @@ mod tests {
         assert_eq!(storage.cached_len(), 0);
         assert!(storage.writer_flag.is_empty());
         assert!(storage.id_index.is_empty());
-        assert!(storage.touched.is_empty());
-        // Releasing a touch taken before the clear is a no-op.
         storage.untouch(id);
+        assert_eq!(
+            storage.put("new", &body(108), ()),
+            Err(PutFailure::BufferFull)
+        );
+        storage.untouch(id);
+        storage.put("new", &body(108), ()).unwrap();
+    }
+
+    #[test]
+    fn bypass_preserves_a_short_prefix_for_the_next_put() {
+        let mut storage = create_storage(480, 240);
+        for (key, len) in [("a", 68), ("b", 108), ("c", 148), ("d", 108)] {
+            let (pos, id) = storage.put(key, &body(len), ()).unwrap();
+            storage.hand_out(id);
+            storage.set_reader_count(pos, 1);
+            storage.untouch(id);
+        }
+        storage.touch("b");
+        storage.touch("d");
+        assert_eq!(storage.put("e", &body(148), ()).unwrap().0 % 480, 200);
+        assert_eq!(storage.put("f", &body(68), ()).unwrap().0 % 480, 0);
+        assert!(["b", "d", "e"].iter().all(|k| storage.is_cached(k)));
     }
 
     #[test]

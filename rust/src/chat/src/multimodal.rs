@@ -89,6 +89,8 @@ pub struct MmCacheItem {
     pub replacement: Arc<PromptReplacement>,
     /// Writer-only source digest for the new-image limit.
     pub image_digest: Option<Arc<str>>,
+    /// Size of the source represented by a warm URL. Kept on the writer only.
+    pub encoded_bytes: usize,
 }
 
 /// What the writer keeps beside an item's SHM payload.
@@ -97,6 +99,7 @@ pub struct MmCacheLocal {
     replacement: Arc<PromptReplacement>,
     cpu_fields: MmKwargsItem,
     image_digest: Option<Arc<str>>,
+    encoded_bytes: usize,
 }
 
 impl MmCacheEntry for MmCacheItem {
@@ -109,6 +112,7 @@ impl From<MmCacheItem> for (MmKwargsItem, MmCacheLocal) {
             data,
             replacement,
             image_digest,
+            encoded_bytes,
         }: MmCacheItem,
     ) -> Self {
         let cpu_fields = data
@@ -122,6 +126,7 @@ impl From<MmCacheItem> for (MmKwargsItem, MmCacheLocal) {
                 replacement,
                 cpu_fields,
                 image_digest,
+                encoded_bytes,
             },
         )
     }
@@ -137,6 +142,7 @@ impl From<(MmKwargsItem, MmCacheLocal)> for MmCacheItem {
             data,
             replacement: local.replacement,
             image_digest: local.image_digest,
+            encoded_bytes: local.encoded_bytes,
         }
     }
 }
@@ -1813,15 +1819,13 @@ impl MultimodalModelInfo {
         }
         tracker
             .fetch_all(media_parts, self.media_limits, |modality, key| {
-                self.mm_cache_for(modality, mm_cache).is_some_and(|cache| {
-                    // Keep a warm UUID alive while fetching the other items.
-                    // A later fetch would miss the request's download budget.
-                    if self.media_limits.is_some() {
-                        cache.get_cached(key).is_some()
-                    } else {
-                        cache.is_cached(key)
-                    }
-                })
+                let cache = self.mm_cache_for(modality, mm_cache)?;
+                if self.media_limits.is_some() {
+                    // Pin the exact entry we charge while fetching the other items.
+                    cache.get_cached(key).map(|item| item.encoded_bytes)
+                } else {
+                    cache.is_cached(key).then_some(0)
+                }
             })
             .await
     }

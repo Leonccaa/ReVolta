@@ -235,7 +235,7 @@ The Rust HTTP body limit defaults to 32 MiB, including base64 overhead. Set `VLL
 
 Set `VLLM_MEDIA_URL_ALLOW_REDIRECTS=0` to read the original HTTP response without following its `Location` header. Both frontends follow redirects by default.
 
-For trusted clients, set `--allowed-local-media-path` to a directory to allow `file:` URLs for images and videos. File reads share the request byte budget with downloads and inline media. Supplying the file again with a warm UUID still counts its bytes. A UUID-only reference skips the read.
+For trusted clients, set `--allowed-local-media-path` to a directory to allow `file:` URLs for images and videos. File reads share the request byte budget with downloads and inline media. Supplying the file again with a warm UUID still counts its bytes. A UUID-only reference skips the read. The Rust connector also limits each file to 256 MiB by default, independently of the request budget.
 
 For `serve-epd`, include the directory in `--engine-args` and make it available to both services. The byte budget applies to each encoder request. Images sent together share one budget. The router sends each video separately.
 

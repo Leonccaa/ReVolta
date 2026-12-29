@@ -70,12 +70,17 @@ class Qwen38FlashNextProfile(RevoltaModelProfile):
     @classmethod
     def check_rust_auto(cls, model_config: Any, args: Namespace, *, epd: bool) -> None:
         quant = getattr(model_config.hf_config, "quantization_config", None) or {}
+        awq_g32 = (
+            quant.get("quant_method") == "awq"
+            and quant.get("bits") == 4
+            and quant.get("group_size") == 32
+        )
         if (
             model_config.hf_config.model_type != "qwen4_exp"
             or getattr(model_config.hf_text_config, "num_experts", None) != 512
-            or quant.get("quant_algo") != "NVFP4"
+            or (quant.get("quant_algo") != "NVFP4" and not awq_g32)
         ):
-            raise ValueError("Auto requires Flash-Next NVFP4")
+            raise ValueError("Auto requires Flash-Next AWQ-g32 or NVFP4")
         if epd and args.mm_encoder_only:
             return
         if (

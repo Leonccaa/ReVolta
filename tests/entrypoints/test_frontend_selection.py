@@ -209,6 +209,27 @@ def image_service(serve, monkeypatch):
     return args, model
 
 
+@pytest.mark.parametrize(
+    ("method", "bits", "group", "accepted"),
+    [
+        ("awq", 4, 32, True),
+        ("awq", 4, 128, False),
+        ("awq", 8, 32, False),
+        ("gptq", 4, 32, False),
+    ],
+)
+def test_flash_next_auto_awq(image_service, monkeypatch, method, bits, group, accepted):
+    args, model = image_service
+    args.mm_processor_cache_gb = 0
+    model.hf_config.quantization_config = {
+        "quant_method": method,
+        "bits": bits,
+        "group_size": group,
+    }
+    monkeypatch.setenv("VLLM_USE_RUST_FRONTEND", "auto")
+    assert (selection.select_frontend(args) is not None) is accepted
+
+
 @pytest.mark.parametrize(("cache", "size"), [("shm", 1), ("lru", 0)])
 def test_auto_local_media_uses_forced_payload(image_service, monkeypatch, cache, size):
     from vllm.config.multimodal import MultiModalConfig

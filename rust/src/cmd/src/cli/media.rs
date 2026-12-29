@@ -14,7 +14,7 @@ use clap::{Args, ValueEnum};
 use serde::Deserialize;
 use vllm_chat::multimodal::{MediaAccess, MediaLimits};
 
-use super::unsupported::{AtMost, Fixed, Noop, Unsupported};
+use super::unsupported::{AtMost, Noop, Unsupported};
 use super::{parse_int, parse_int_flag};
 
 /// Python's media settings, shared by the frontend and the render server,
@@ -70,16 +70,15 @@ pub struct MediaArgs {
     #[serde(default)]
     pub media_fetch_max_retries: Option<MediaFetchRetries>,
 
-    /// Whether media URL fetches follow redirects (on by default). The Rust
-    /// frontend always follows them, so only on is accepted.
+    /// Whether media URL fetches follow redirects (on by default).
     #[arg(
         long,
         hide = true,
         env = "VLLM_MEDIA_URL_ALLOW_REDIRECTS",
-        value_parser = parse_int_flag.try_map(Fixed::<true>::try_from)
+        value_parser = parse_int_flag
     )]
     #[serde(default)]
-    pub media_url_allow_redirects: Option<Fixed<true>>,
+    pub media_url_allow_redirects: Option<bool>,
 
     /// Per-prompt budget, in bytes, for the tensors a multimodal processor
     /// produces and its scratch space; zero or less disables it. The Rust
@@ -129,6 +128,7 @@ impl MediaArgs {
             media_limits: self.media_limits,
             allowed_domains: self.allowed_media_domains.clone(),
             allowed_local_media_path: self.allowed_local_media_path.clone(),
+            allow_redirects: self.media_url_allow_redirects,
             fetch_max_retries: self.media_fetch_max_retries.map_or(0, |retries| retries.0),
         }
     }

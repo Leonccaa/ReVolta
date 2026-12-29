@@ -96,7 +96,7 @@ impl MultimodalModelInfo {
         let mut connector = Arc::clone(&self.media_connector);
         if let Some(limits) = self.media_limits {
             for (input, _) in &mut plan.pending {
-                let RawMediaInput::Fetched(_, cfg) = input else {
+                let RawMediaInput::Fetched(_, cfg, _) = input else {
                     bail_mm_uuid_reference!(
                         "Video cache reset during request. Retry with video data."
                     );

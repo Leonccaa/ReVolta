@@ -28,6 +28,8 @@ pub enum RendererSelection {
     /// The built-in Hugging Face chat-template renderer, which is not a
     /// registry entry.
     Hf,
+    /// The managed HF renderer with mandatory control-token sanitization.
+    HfSanitized,
     /// Force one registered renderer by name.
     Explicit(String),
 }
@@ -35,6 +37,7 @@ pub enum RendererSelection {
 impl RendererSelection {
     pub const AUTO_LITERAL: &str = "auto";
     pub const HF_LITERAL: &str = "hf";
+    const HF_SANITIZED: &str = "hf_sanitized";
 }
 
 impl FromStr for RendererSelection {
@@ -46,6 +49,8 @@ impl FromStr for RendererSelection {
             Self::Auto
         } else if value.eq_ignore_ascii_case(Self::HF_LITERAL) {
             Self::Hf
+        } else if value.eq_ignore_ascii_case(Self::HF_SANITIZED) {
+            Self::HfSanitized
         } else {
             Self::Explicit(value.to_ascii_lowercase())
         })
@@ -57,6 +62,7 @@ impl fmt::Display for RendererSelection {
         match self {
             Self::Auto => f.write_str(Self::AUTO_LITERAL),
             Self::Hf => f.write_str(Self::HF_LITERAL),
+            Self::HfSanitized => f.write_str(Self::HF_SANITIZED),
             Self::Explicit(name) => f.write_str(name),
         }
     }
@@ -130,7 +136,7 @@ impl RendererRegistry {
                 Some(name) => name,
                 None => return Ok(None),
             },
-            RendererSelection::Hf => return Ok(None),
+            RendererSelection::Hf | RendererSelection::HfSanitized => return Ok(None),
             RendererSelection::Explicit(name) => match self.canonical_name(name) {
                 RendererSelection::HF_LITERAL => return Ok(None),
                 name => name,

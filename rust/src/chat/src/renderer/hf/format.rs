@@ -35,6 +35,7 @@ pub enum ChatTemplateContentFormat {
     /// Content is a simple string.
     #[default]
     String,
+    StringWithMediaPrefix,
     /// Content is a list of structured parts (OpenAI format).
     OpenAi,
 }
@@ -48,6 +49,8 @@ pub enum ChatTemplateContentFormatOption {
     Auto,
     /// Always flatten content into plain strings before rendering.
     String,
+    /// Python string mode without --interleave-mm-strings.
+    StringWithMediaPrefix,
     /// Always pass content through in OpenAI-compatible structured form.
     OpenAi,
 }
@@ -66,6 +69,8 @@ impl FromStr for ChatTemplateContentFormatOption {
             Ok(Self::Auto)
         } else if value.eq_ignore_ascii_case(Self::STRING_LITERAL) {
             Ok(Self::String)
+        } else if value == "string_with_media_prefix" {
+            Ok(Self::StringWithMediaPrefix)
         } else if value.eq_ignore_ascii_case(Self::OPENAI_LITERAL) {
             Ok(Self::OpenAi)
         } else {
@@ -84,6 +89,7 @@ impl fmt::Display for ChatTemplateContentFormatOption {
         match self {
             Self::Auto => f.write_str(Self::AUTO_LITERAL),
             Self::String => f.write_str(Self::STRING_LITERAL),
+            Self::StringWithMediaPrefix => f.write_str("string_with_media_prefix"),
             Self::OpenAi => f.write_str(Self::OPENAI_LITERAL),
         }
     }
@@ -385,7 +391,9 @@ pub(super) fn none_effort_fallback(
     content_format: ChatTemplateContentFormat,
 ) -> Option<&'static str> {
     let content = match content_format {
-        ChatTemplateContentFormat::String => TemplateContent::String(PROBE_USER.to_string()),
+        ChatTemplateContentFormat::String | ChatTemplateContentFormat::StringWithMediaPrefix => {
+            TemplateContent::String(PROBE_USER.to_string())
+        }
         ChatTemplateContentFormat::OpenAi => text_parts(&[PROBE_USER]),
     };
     let messages = [probe_message("user", content)];
@@ -581,6 +589,7 @@ mod tests {
     fn format_name(format: ChatTemplateContentFormat) -> &'static str {
         match format {
             ChatTemplateContentFormat::String => "string",
+            ChatTemplateContentFormat::StringWithMediaPrefix => "string_with_media_prefix",
             ChatTemplateContentFormat::OpenAi => "openai",
         }
     }

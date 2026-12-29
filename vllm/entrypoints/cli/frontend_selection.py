@@ -61,7 +61,11 @@ def _check_scope(
         if args.mm_processor_cache_type != "shm" and args.mm_processor_cache_gb != 0:
             raise ValueError("Auto requires SHM or a disabled media processor cache")
     if epd and args.mm_encoder_only:
-        if args.tensor_parallel_size != 1:
+        if (
+            args.tensor_parallel_size != 1
+            or args.pipeline_parallel_size != 1
+            or args.prefill_context_parallel_size != 1
+        ):
             raise ValueError("Auto requires a single CPU encoder")
     else:
         if args.tensor_parallel_size != 4 or args.decode_context_parallel_size != 2:

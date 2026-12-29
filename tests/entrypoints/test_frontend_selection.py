@@ -268,6 +268,9 @@ def test_auto_epd_probes_both_roles(image_service, monkeypatch, tmp_path):
     with monkeypatch.context() as patch:
         patch.setenv("ENCODER_MAX_BATCH_SIZE", "2")
         assert not serve_epd._use_rust(args, backends)
+    for option in ("-tp", "-pp", "-pcp"):
+        parallel = [*backends["encoder"], option, "2"]
+        assert not serve_epd._use_rust(args, {**backends, "encoder": parallel})
     backends["engine"].append("--sanitize-control-tokens")
     assert not serve_epd._use_rust(args, backends)
     assert len(calls) == 3

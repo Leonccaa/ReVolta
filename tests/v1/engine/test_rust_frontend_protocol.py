@@ -534,3 +534,43 @@ def test_rust_encoder_budget_checks_each_item_after_shm_read(monkeypatch):
     ]
     req, _ = EngineCore.preprocess_add_request(core, request)
     assert len(req.mm_features) == 2
+
+
+@pytest.mark.parametrize(
+    ("device", "encoder_only", "expected"),
+    [("cpu", True, "float32"), ("cpu", False, "float16"), ("cuda", True, "float16")],
+)
+def test_ready_pixel_dtype(device, encoder_only, expected):
+    from threading import Event
+    from types import SimpleNamespace
+    from unittest.mock import patch
+
+    import torch
+
+    from vllm.config import VllmConfig
+    from vllm.v1.engine.core import EngineCoreProc
+
+    core = object.__new__(EngineCoreProc)
+    config = core.vllm_config = VllmConfig()
+    config.device_config.device_type = device
+    config.model_config = SimpleNamespace(
+        dtype=torch.float16,
+        max_model_len=4096,
+        multimodal_config=SimpleNamespace(
+            mm_encoder_only=encoder_only, allow_missing_mm_embeddings=False
+        ),
+    )
+    core.engine_index = 0
+    core.tensor_ipc_receiver = core.frontend_stats_publish_address = None
+    core.lookup_stats = None
+
+    # Stop at the READY message, before entering the socket poll loop.
+    with (
+        patch(
+            "vllm.v1.engine.core.EngineCoreReadyResponse", side_effect=StopIteration
+        ) as ready,
+        pytest.raises(StopIteration),
+    ):
+        core.process_input_sockets([], None, b"0", Event())
+    assert ready.call_args.kwargs["dtype"] == expected
+    assert config.model_config.dtype == torch.float16

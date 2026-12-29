@@ -2385,7 +2385,13 @@ class EngineCoreProc(EngineCore):
                 max_model_len=self.vllm_config.model_config.max_model_len,
                 num_gpu_blocks=self.vllm_config.cache_config.num_gpu_blocks or 0,
                 dp_stats_address=self.frontend_stats_publish_address,
-                dtype=str(self.vllm_config.model_config.dtype).removeprefix("torch."),
+                # Match the Python processor and the FP32 CPU vision tower.
+                # The EC connector keeps the configured output dtype.
+                dtype=(
+                    "float32"
+                    if self.vllm_config.is_cpu_encoder_only
+                    else str(self.vllm_config.model_config.dtype).removeprefix("torch.")
+                ),
                 vllm_version=VLLM_VERSION,
                 lookup_stats_registration=(
                     self.lookup_stats.registration if self.lookup_stats else None

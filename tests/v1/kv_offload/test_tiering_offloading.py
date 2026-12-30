@@ -11,12 +11,24 @@ These tests verify:
 5. Eviction coordination between tiers
 """
 
+import mmap
+import time
 from collections.abc import Iterable
+from contextlib import ExitStack
+from dataclasses import replace
+from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 import pytest
 import torch
 
+from tests.v1.core.test_kv_allocation_regressions import _hybrid_offload_layout
+from tests.v1.kv_connector.unit.offloading_connector.test_zeroing_fence import (
+    _request,
+)
+from vllm.distributed.kv_transfer.kv_connector.v1.offloading.scheduler import (
+    OffloadingConnectorScheduler,
+)
 from vllm.v1.kv_offload.base import (
     OffloadKey,
     OffloadPolicy,
@@ -25,8 +37,10 @@ from vllm.v1.kv_offload.base import (
     make_offload_key,
 )
 from vllm.v1.kv_offload.tiering.example.manager import ExampleSecondaryTierManager
+from vllm.v1.kv_offload.tiering.fs.manager import FileSystemTierManager
 from vllm.v1.kv_offload.tiering.manager import (
     CPUPrimaryTierOffloadingManager,
+    TieringGroupedOffloadingManager,
     TieringOffloadingManager,
 )
 
@@ -509,6 +523,261 @@ class TestTieringOffloadingWithoutSecondaryTiers:
         manager.complete_store(blocks, _CTX, success=True)
 
         assert count_hits(manager, blocks) == 3
+
+
+def _make_fs_tier_offloading_spec():
+    vllm_config = MagicMock()
+    vllm_config.model_config.model = "test-hybrid-model"
+    vllm_config.cache_config.block_size = 16
+    vllm_config.cache_config.cache_dtype = "auto"
+    vllm_config.parallel_config.tensor_parallel_size = 1
+    vllm_config.parallel_config.pipeline_parallel_size = 1
+    vllm_config.parallel_config.prefill_context_parallel_size = 1
+    vllm_config.parallel_config.decode_context_parallel_size = 1
+    vllm_config.parallel_config.rank = 0
+
+    kv_cache_config = MagicMock()
+    kv_cache_config.kv_cache_groups = []
+
+    spec = MagicMock()
+    spec.vllm_config = vllm_config
+    spec.kv_cache_config = kv_cache_config
+    spec.block_size_factor = 1
+    spec.persistent_layout = None
+    return spec
+
+
+def _make_aligned_mmap_region(num_blocks: int, row_bytes: int = 4096):
+    backing = mmap.mmap(-1, num_blocks * row_bytes)
+    tensor = torch.frombuffer(backing, dtype=torch.uint8).reshape(num_blocks, row_bytes)
+    view = memoryview(tensor.numpy())
+    mock = MagicMock()
+    mock.create_kv_memoryview.return_value = view
+    mock._row_stride = row_bytes
+    return mock, backing
+
+
+def _drain_tiering_jobs(manager: TieringOffloadingManager, timeout_s: float = 5.0):
+    deadline = time.monotonic() + timeout_s
+    while manager._transfer_jobs or manager._pending_load_submissions:
+        assert time.monotonic() < deadline, "Timed out draining tiering jobs"
+        list(manager.take_events())
+        if manager._transfer_jobs:
+            time.sleep(0.01)
+
+
+def _persist_keys_to_fs(
+    manager: TieringOffloadingManager, keys: list[OffloadKey], ctx: ReqContext
+) -> None:
+    """Write blocks through primary -> fs tier in small chunks, then drain."""
+    chunk = max(1, manager.primary_tier._num_blocks // 2)
+    for start in range(0, len(keys), chunk):
+        batch = keys[start : start + chunk]
+        out = manager.prepare_store(batch, ctx)
+        assert out is not None
+        manager.complete_store(batch, ctx, success=True)
+        _drain_tiering_jobs(manager)
+
+
+def _dflash2_cold_request(manager: TieringOffloadingManager):
+    """A cold 9,985-token request on the DFlash2 layout, with the real scheduler.
+
+    The layout is the hybrid one of the allocation regression tests with its
+    state group split into four, as deployed: 1,664-token full-attention and
+    state pages, 832-token draft pages and a 4-page draft window.
+    """
+    _, template, page = _hybrid_offload_layout(drafter=True)
+    config = template.kv_cache_config
+    groups = config.kv_cache_groups
+    groups[1:2] = [replace(groups[1], layer_names=[f"state{i}"]) for i in range(1, 5)]
+    spec = SimpleNamespace(
+        kv_cache_config=config,
+        gpu_block_size=tuple(g.kv_cache_spec.block_size for g in groups),
+        block_size_factor=1,
+        hash_block_size=16,
+        offload_prompt_only=False,
+        get_manager=lambda: manager,
+        vllm_config=SimpleNamespace(
+            parallel_config=SimpleNamespace(world_size=4),
+            cache_config=SimpleNamespace(
+                prefix_cache_retention_interval=0, enable_prefix_caching=True
+            ),
+            speculative_config=SimpleNamespace(use_eagle_kv_cache=lambda: False),
+        ),
+    )
+    scheduler = OffloadingConnectorScheduler(spec)
+    request = _request("cold", list(range(6 * page + 1)))
+    scheduler.on_new_request(request)
+    status = scheduler._req_status[request.request_id]
+    status.update_offload_keys()
+    return scheduler, request, status, page
+
+
+@pytest.fixture
+def dflash2_fs_tiering(tmp_path):
+    """Build a CPU primary pool of the given size over the built-in fs tier."""
+    cleanup = ExitStack()
+
+    def build(slots: int):
+        region, backing = _make_aligned_mmap_region(num_blocks=slots)
+        primary = CPUPrimaryTierOffloadingManager(num_blocks=slots, mmap_region=region)
+        cleanup.callback(backing.close)
+        cleanup.callback(primary.get_kv_memoryview().release)
+        fs_tier = FileSystemTierManager(
+            offloading_spec=_make_fs_tier_offloading_spec(),
+            primary_kv_view=primary.get_kv_memoryview(),
+            tier_type="fs",
+            root_dir=str(tmp_path),
+            max_size_bytes=64 << 20,
+            min_free_bytes=0,
+            n_read_threads=1,
+            n_write_threads=1,
+        )
+        cleanup.callback(fs_tier.shutdown)
+        manager = TieringOffloadingManager(
+            primary_tier=primary, secondary_tiers=[fs_tier]
+        )
+        return manager, primary, fs_tier
+
+    with cleanup:
+        yield build
+
+
+def _num_queued_promotions(manager: TieringOffloadingManager) -> int:
+    return sum(
+        len(entry.keys)
+        for pending in manager._pending_load_submissions.values()
+        for entry in pending.values()
+    )
+
+
+class TestTieringSlidingWindowAndCancellation:
+    """Cold restores from the built-in fs tier with the DFlash2 shared pool."""
+
+    @pytest.mark.parametrize(
+        "slots, expected_tokens", [(14, 0), (15, 0), (16, 5 * 1664)]
+    )
+    def test_cold_restore_ends_with_a_small_shared_pool(
+        self, dflash2_fs_tiering, slots, expected_tokens
+    ):
+        """A cold restore ends in a hit or a miss, whatever the pool size.
+
+        The fs tier holds full-attention pages 1-6, draft pages 1-12 and the
+        four state groups at page 5 only. The usable prefix is 5 pages, and it
+        needs 5 full-attention pages, 4 draft pages and 4 states: 13 slots.
+
+        The first lookup asks for 14 blocks: it cannot know yet that the
+        states end the hit at page 5, so it takes page 6 and the draft window
+        below it. The second lookup needs the two draft pages below the new
+        boundary. With 16 slots both fit and the third lookup is a hit. With
+        14 or 15 slots they only fit by evicting a block this lookup already
+        counted, so the lookup must end in a miss (the request recomputes).
+        Evicting it instead makes the next lookup promote it again and evict
+        another one, and the request never leaves the waiting queue.
+
+        Each round is one engine step: a lookup, then the fs reads it queued.
+        """
+        manager, primary, _ = dflash2_fs_tiering(slots)
+        scheduler, request, status, page = _dflash2_cold_request(manager)
+        states = status.group_states
+        assert [len(g.offload_keys) for g in states] == [6, 6, 6, 6, 6, 12]
+        _persist_keys_to_fs(
+            manager,
+            states[0].offload_keys
+            + [g.offload_keys[4] for g in states[1:5]]
+            + states[5].offload_keys,
+            status.req_context,
+        )
+        primary.reset_cache()
+
+        results = []
+        for _ in range(6):
+            tokens, _ = scheduler.get_num_new_matched_tokens(request, 0)
+            results.append(tokens)
+            if len(results) == 1:
+                # Only the trailing draft window is promoted, not all 12 pages.
+                assert _num_queued_promotions(manager) == 6 + 4 + 4
+            if tokens is not None:
+                break
+            _drain_tiering_jobs(manager)
+
+        assert results[-1] == expected_tokens, results
+        assert len(results) <= 3, results
+        if expected_tokens == 0:
+            # The miss also dropped what its last lookup had queued.
+            assert _num_queued_promotions(manager) == 0
+
+    def test_missed_lookup_drops_its_queued_promotions(self, dflash2_fs_tiering):
+        """A lookup that ends in a miss leaves no promotion behind.
+
+        The fs tier holds the full-attention and draft pages but no state, so
+        the lookup queues 6 + 4 promotions and then misses on the first state
+        group. Those 10 blocks must not keep their primary slots, and
+        take_events() must not read them from the fs tier.
+        """
+        manager, primary, fs_tier = dflash2_fs_tiering(16)
+        scheduler, request, status, _ = _dflash2_cold_request(manager)
+        states = status.group_states
+        _persist_keys_to_fs(
+            manager,
+            states[0].offload_keys + states[5].offload_keys,
+            status.req_context,
+        )
+        primary.reset_cache()
+        fs_tier.submit_load = MagicMock(wraps=fs_tier.submit_load)
+        manager._initiate_promotion = MagicMock(wraps=manager._initiate_promotion)
+
+        assert scheduler.get_num_new_matched_tokens(request, 0) == (0, False)
+
+        assert manager._initiate_promotion.call_count == 6 + 4
+        assert primary._get_num_free_blocks() == 16
+        list(manager.take_events())
+        fs_tier.submit_load.assert_not_called()
+
+    def test_grouped_cancel_pending_promotions(self):
+        """TieringGroupedOffloadingManager forwards cancel_pending_promotions."""
+        region0 = _mock_mmap_region(4)
+        primary0 = CPUPrimaryTierOffloadingManager(num_blocks=4, mmap_region=region0)
+        tier0 = ExampleSecondaryTierManager(
+            offloading_spec=_MOCK_OFFLOADING_SPEC,
+            primary_kv_view=primary0.get_kv_memoryview(),
+            tier_type="example",
+        )
+        mgr0 = TieringOffloadingManager(primary_tier=primary0, secondary_tiers=[tier0])
+
+        region1 = _mock_mmap_region(4)
+        primary1 = CPUPrimaryTierOffloadingManager(num_blocks=4, mmap_region=region1)
+        tier1 = ExampleSecondaryTierManager(
+            offloading_spec=_MOCK_OFFLOADING_SPEC,
+            primary_kv_view=primary1.get_kv_memoryview(),
+            tier_type="example",
+        )
+        mgr1 = TieringOffloadingManager(primary_tier=primary1, secondary_tiers=[tier1])
+
+        grouped = TieringGroupedOffloadingManager(
+            managers={0: mgr0, 1: mgr1}, state_groups={1}
+        )
+
+        k0 = make_offload_key(b"0", 0)
+        k1 = make_offload_key(b"1", 1)
+        tier0.blocks[k0] = True
+        tier1.blocks[k1] = True
+
+        ctx = ReqContext(req_id="req-grouped")
+        assert grouped.lookup(k0, ctx) is None
+        assert grouped.lookup(k1, ctx) is None
+        assert primary0._get_num_free_blocks() == 3
+        assert primary1._get_num_free_blocks() == 3
+
+        grouped.cancel_pending_promotions(ctx)
+        assert primary0._get_num_free_blocks() == 4
+        assert primary1._get_num_free_blocks() == 4
+
+        tier0.submit_load = MagicMock(wraps=tier0.submit_load)
+        tier1.submit_load = MagicMock(wraps=tier1.submit_load)
+        list(grouped.take_events())
+        tier0.submit_load.assert_not_called()
+        tier1.submit_load.assert_not_called()
 
 
 if __name__ == "__main__":

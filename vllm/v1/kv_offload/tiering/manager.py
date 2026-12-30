@@ -171,6 +171,12 @@ class TieringOffloadingManager(OffloadingManager):
             SecondaryTierManager, dict[str, PendingPromotion]
         ] = {}
 
+        # Primary-tier blocks that lookup() reported ready to a request in the
+        # current step. The request has not pinned them yet (prepare_load()
+        # comes after its lookup), so a promotion for the same request must
+        # not evict them. Keyed by req_context.req_id; reset in take_events().
+        self._lookup_ready_keys: defaultdict[str, set[OffloadKey]] = defaultdict(set)
+
         # Gate for once-per-step execution of _maybe_process_finished_jobs().
         # Reset at the end of each step in take_events().
         self._processed_jobs_this_step: bool = False
@@ -288,13 +294,15 @@ class TieringOffloadingManager(OffloadingManager):
             True  — block is ready in the primary tier.
             None  — block found but not yet ready (primary in-flight,
                     promotion started, or a secondary tier is busy).
-            False — block not found in any tier, or primary is full
-                    and cannot accept a promotion.
+            False — block not found in any tier, or the primary tier cannot
+                    accept a promotion without evicting a block this request
+                    already found ready in the current step.
         """
         self._maybe_process_finished_jobs()
 
         primary_hit = self.primary_tier.lookup(key, req_context)
         if primary_hit is True:
+            self._lookup_ready_keys[req_context.req_id].add(key)
             return True
         if primary_hit is None:
             return None
@@ -334,17 +342,27 @@ class TieringOffloadingManager(OffloadingManager):
             req_context: Per-request context forwarded to primary.prepare_write().
 
         Returns:
-            True if promotion was initiated, False if primary tier is full.
+            True if promotion was initiated, False if the primary tier has no
+            slot for it.
         """
         # Allocate space in primary tier for promoted block.
         # Must happen immediately so primary.lookup() returns None (in-flight)
         # for this key on any subsequent lookup() call within the same step,
         # preventing duplicate promotion attempts.
-        primary_write_result = self.primary_tier.prepare_write([key], req_context)
+        #
+        # The blocks this request already found ready are part of the same
+        # hit. Evicting one to make room would undo the lookup that asked for
+        # this block: the request would defer, look up again, promote the
+        # evicted block back and evict another one, without ever finishing.
+        primary_write_result = self.primary_tier.prepare_write(
+            [key],
+            req_context,
+            protected=self._lookup_ready_keys.get(req_context.req_id, ()),
+        )
 
         if primary_write_result is None:
-            # Primary tier is full; caller should treat the block as unavailable
-            # rather than retrying indefinitely.
+            # No slot can be freed; caller should treat the block as
+            # unavailable rather than retrying indefinitely.
             return False
 
         store_spec = primary_write_result.store_spec
@@ -385,6 +403,21 @@ class TieringOffloadingManager(OffloadingManager):
                 tier.submit_load(job_metadata)
 
         self._pending_load_submissions.clear()
+
+    def cancel_pending_promotions(self, req_context: ReqContext) -> None:
+        """Drop the unsubmitted promotions queued for ``req_context`` this step.
+
+        Called when the request's lookup ends in a miss after some of its
+        blocks were already queued for promotion. Without it those blocks hold
+        primary-tier slots until take_events() reads them from the secondary
+        tier, for a hit that no longer exists.
+        """
+        ctx_id = req_context.req_id
+        self._lookup_ready_keys.pop(ctx_id, None)
+        for pending_by_ctx in self._pending_load_submissions.values():
+            entry = pending_by_ctx.pop(ctx_id, None)
+            if entry is not None:
+                self.primary_tier.complete_write(entry.keys, entry.req_context, False)
 
     def prepare_load(
         self, keys: Collection[OffloadKey], req_context: ReqContext
@@ -743,6 +776,7 @@ class TieringOffloadingManager(OffloadingManager):
 
         # Reset the per-step gate so next step's first call does real work.
         self._processed_jobs_this_step = False
+        self._lookup_ready_keys.clear()
 
         if self.events is not None:
             yield from self.events

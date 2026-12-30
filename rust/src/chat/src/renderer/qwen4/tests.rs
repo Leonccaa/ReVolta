@@ -463,3 +463,14 @@ fn tools_loaded_by_tool_search_are_not_listed_up_front() {
     "#]]
     .assert_eq(result);
 }
+
+#[test]
+fn openai_effort_aliases_render_like_native_levels() {
+    for (name, expected) in [("minimal", "low"), ("medium", "high"), ("max", "xhigh")] {
+        let mut request = crate::ChatRequest::for_test();
+        request.chat_options.reasoning_effort = Some(EffortValue::String(expected.to_string()));
+        let native = render(&request).0;
+        request.chat_options.reasoning_effort = Some(EffortValue::String(name.to_string()));
+        assert_eq!(render(&request).0, native);
+    }
+}

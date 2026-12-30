@@ -43,7 +43,8 @@ impl Qwen4Controls {
         // Qwen4's `off` disables thinking. Lower it to the shared `none` per source
         // before request precedence, or a deployment `off` would be inherited as an
         // enabled effort by a request that sets `thinking=true`.
-        let typed_effort = request.chat_options.reasoning_effort.as_ref().map(off_as_none);
+        let typed_effort =
+            request.chat_options.reasoning_effort.as_ref().map(normalize_typed_effort);
         let reasoning = ReasoningControl::from_kwargs(
             &kwargs_off_as_none(&request.chat_options.template_kwargs),
             typed_effort.as_ref(),
@@ -103,9 +104,18 @@ impl Qwen4Controls {
     }
 }
 
-fn off_as_none(effort: &EffortValue) -> EffortValue {
+fn normalize_typed_effort(effort: &EffortValue) -> EffortValue {
     match effort {
-        EffortValue::String(effort) if effort == "off" => EffortValue::String("none".to_string()),
+        EffortValue::String(name) => EffortValue::String(
+            match name.as_str() {
+                "off" => "none",
+                "minimal" => "low",
+                "medium" => "high",
+                "max" => "xhigh",
+                other => other,
+            }
+            .to_string(),
+        ),
         effort => effort.clone(),
     }
 }

@@ -86,6 +86,12 @@ For AWQ or NVFP4 weights with MTP or DFlash2, the profile also sets these schedu
 | `--prefill-pressure-token-budget` | integer tokens, ≥ 0 | `1024` with chunked prefill | `0` (off) | 0.1.0 | Caps the total prefill tokens in a step while decoding is runnable and at least `--prefill-pressure-threshold` prefills (default `1`) are running or waiting. Lower values protect decode latency; higher values finish long prompts sooner. |
 | `--mixed-prefill-step-latency-ms` | float ms, ≥ 0 | `0` | `250` | 0.1.0 | `0` disables adaptive step latency control and keeps the standard CUDA graph capture sizes. A positive target adapts the prefill budget to measured GPU step time. |
 
+### Batching after idle
+
+For short requests that arrive together, try `--idle-batch-wait-ms 6` with `--no-async-scheduling` and one data-parallel rank. The default is `0` (off). Both the Python and Rust API servers use the same engine option. With asynchronous scheduling or multiple data-parallel ranks it has no effect.
+
+After accepting the first request on an idle engine, the engine waits up to the configured number of milliseconds for more requests. The deadline stays fixed. Reaching `--max-num-seqs` or receiving a control message ends the wait early. Active decoding and pending lane work do not start a window. An isolated request can pay the full wait. Compare first-token latency and subsequent streaming gaps on your workload before enabling it.
+
 ### AWQ MTP4 wide verifier
 
 The profile turns on a wider MTP verifier for one qualified form. All of these must hold:

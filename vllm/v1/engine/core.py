@@ -1514,6 +1514,7 @@ class EngineCoreProc(EngineCore):
 
     _input_queue_cls: type[queue.Queue[tuple[EngineCoreRequestType, Any]]] = queue.Queue
     ENGINE_CORE_DEAD = b"ENGINE_CORE_DEAD"
+    _idle_batch_wait_s = 0.0
     _abort_requests_on_shutdown = False
     addresses: EngineZmqAddresses
 
@@ -1590,6 +1591,9 @@ class EngineCoreProc(EngineCore):
                 internal_dp_balancing,
             )
 
+            self._idle_batch_wait_s = (
+                vllm_config.scheduler_config.idle_batch_wait_ms / 1000
+            )
             self._lane_readers = self._start_lane_reports()
             # Background Threads and Queues for IO. These enable us to
             # overlap ZMQ socket IO with GPU since they release the GIL,
@@ -2015,6 +2019,9 @@ class EngineCoreProc(EngineCore):
         while self._handle_shutdown():
             # 1) Poll the input queue until there is work to do.
             self._process_input_queue()
+            # A shutdown wakeup may have interrupted first-batch collection.
+            if self.shutdown_state == EngineShutdownState.REQUESTED:
+                continue
             # 2) Step the engine core and return the outputs.
             self._process_engine_step()
 
@@ -2028,6 +2035,26 @@ class EngineCoreProc(EngineCore):
             and not self.batch_queue
             and self._lane_can_wait()
         )
+
+    def _collect_idle_batch(self) -> None:
+        # Use one deadline for the whole burst. Control messages, including
+        # aborts and shutdown wakeups, must interrupt the wait.
+        deadline = time.monotonic() + self._idle_batch_wait_s
+        limit = self.vllm_config.scheduler_config.max_num_seqs
+        while (
+            self.is_running()
+            and 0 < self.scheduler.get_num_unfinished_requests() < limit
+        ):
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            try:
+                kind, data = self.input_queue.get(timeout=remaining)
+            except queue.Empty:
+                break
+            self._handle_client_request(kind, data)
+            if kind is not EngineCoreRequestType.ADD:
+                break
 
     def _process_input_queue(self):
         """Exits when an engine step needs to be performed."""
@@ -2068,6 +2095,13 @@ class EngineCoreProc(EngineCore):
                         timeout = 1.0 if timeout is None else min(1.0, timeout)
                     req = self.input_queue.get(block=block, timeout=timeout)
                 self._handle_client_request(*req)
+                if (
+                    req[0] is EngineCoreRequestType.ADD
+                    and self._idle_batch_wait_s
+                    and block
+                    and not waiting_for_lane
+                ):
+                    self._collect_idle_batch()
                 del req  # else kept while the loop waits
                 get_watch_dog().feed()
             except queue.Empty:

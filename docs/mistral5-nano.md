@@ -1,6 +1,6 @@
 # Mistral 5 Nano 95B-A7B Preview
 
-Experimental support in ReVolta 0.3.4 targets [mistralai/NemoChonk-Nano-95B-A7B-Preview](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview/tree/001e8a39c5a0559a4da5683056bcc5547f0a2a18). Use the native checkpoint directory with `params.json`, `tekken.json`, the safetensors index and all four shards. Obtain the checkpoint separately under its own terms. Keep the routed experts in their original packed MXFP4 format. Use FP16 for dense and vision weights. The last vision MLP projects and sums across GPUs in FP32 to avoid overflow on images such as charts. The residual and normalization keep that precision until patch merging.
+Experimental support in ReVolta 0.4.0 targets [mistralai/NemoChonk-Nano-95B-A7B-Preview](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview/tree/001e8a39c5a0559a4da5683056bcc5547f0a2a18). Use the native checkpoint directory with `params.json`, `tekken.json`, the safetensors index and all four shards. Obtain the checkpoint separately under its own terms. Keep the routed experts in their original packed MXFP4 format. Use FP16 for dense and vision weights. The last vision MLP projects and sums across GPUs in FP32 to avoid overflow on images such as charts. The residual and normalization keep that precision until patch merging.
 
 The example uses four 32 GB V100 GPUs, Model Runner V2, INT8 KV, one MTP draft token and up to two images per prompt. It enables the prefill lane and aligned prefix caching with GPU-resident history. The example allows 8,192 tokens including output. See [capacity and speed](#capacity-and-speed) for longer contexts and the Host KV option.
 
@@ -13,7 +13,7 @@ docker run --rm --gpus all --shm-size 16g -p 127.0.0.1:8000:8000 \
   -v "${MODEL_DIR:?}:/model:ro" \
   -e VLLM_USE_V2_MODEL_RUNNER=1 \
   -e VLLM_SM70_MTP4_SHARED_GDN_METADATA=0 -e VLLM_SM70_MTP4_FUSED_GDN_METADATA=0 \
-  ghcr.io/leonccaa/revolta:0.3.4 /model --served-model-name mistral5-nano \
+  ghcr.io/leonccaa/revolta:0.4.0 /model --served-model-name mistral5-nano \
   --tokenizer-mode mistral --config-format mistral --load-format mistral \
   --tensor-parallel-size 4 --dtype half --kv-cache-dtype int8 \
   --speculative-config '{"method":"mtp","num_speculative_tokens":1}' \
@@ -45,7 +45,7 @@ With the native preview checkpoint, four 32 GB PCIe V100s, TP4, INT8 KV, one MTP
 
 These are text measurements from the 0.3.4 development cycle before the vision fix. The cold batch retrieved a different six-digit value from each document. The two timed follow-ups per configuration shared 64,768 prompt tokens per request, changed the instruction and generated 192 or 256 tokens per request. Throughput covers the interval when all eight streams were generating. Cold prefill can dominate total latency.
 
-Cancelling a long prefill can leave the lane working and KV memory occupied until the job settles. Monitor KV occupancy even after the waiting queue empties. Follow [#803](https://github.com/Leonccaa/ReVolta/issues/803).
+When a client cancels a long prefill, the workers stop at the next synchronization point. Allow time for the current work to finish before expecting KV memory to be available again.
 
 ## Configuration boundaries
 

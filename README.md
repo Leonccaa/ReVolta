@@ -12,11 +12,13 @@ ReVolta runs large language models on servers with four or more V100 32 GB GPUs 
 - Docker with GPU support, or Python 3.12 with glibc 2.34 or newer.
 - About 142 GB of disk for the default checkpoint.
 
-## What is new in 0.3.4
+## What is new in 0.4.0
 
-**[ReVolta 0.3.4](https://github.com/Leonccaa/ReVolta/releases/tag/v0.3.4)** adds experimental text and image inference for [Mistral 5 Nano 95B-A7B Preview](https://github.com/Leonccaa/ReVolta/blob/main/docs/mistral5-nano.md) on four V100 32 GB GPUs. Use the native MXFP4 checkpoint with INT8 KV, multi-token prediction and prefix caching. The release image includes the SM70 extension. Wheel users can build it separately.
+**[ReVolta 0.4.0](https://github.com/Leonccaa/ReVolta/releases/tag/v0.4.0)** adds an optional Rust API server for text, images and video. Python remains the default. Set `VLLM_USE_RUST_FRONTEND=auto` to try Rust on [supported configurations](https://github.com/Leonccaa/ReVolta/blob/main/docs/configuration.md#api-server). Check the startup log for `frontend=rust` or the reason Python was selected. Restart with `VLLM_USE_RUST_FRONTEND=0` to return to Python.
 
-Start with GPU-resident KV for speed. Active Host KV makes room for more long prompts and costs throughput when several requests decode together. The Nano guide includes both configurations and the limits of the measurements.
+[Mistral 5 Nano](https://github.com/Leonccaa/ReVolta/blob/main/docs/mistral5-nano.md) can keep frequently used Host KV rows on the GPU. Long prefills now respond to cancellation at synchronization points.
+
+**Upgrading from 0.3.4** with [a separate encoder](https://github.com/Leonccaa/ReVolta/blob/main/docs/encoder-disaggregation.md) and shared storage requires upgrading both services together and starting with an empty cache directory. For two Rust frontends on the same host, install the official vLLM Router separately.
 
 **Upgrading from 0.3.3** leaves the launch defaults for existing models unchanged.
 
@@ -73,9 +75,9 @@ The PLE tables stay in host memory by default. Quality is measured against each 
 1. Pull the image, or install the package (the Python import and the CLI stay `vllm`):
 
    ```bash
-   docker pull ghcr.io/leonccaa/revolta:0.3.4
+   docker pull ghcr.io/leonccaa/revolta:0.4.0
    # or, in a Python 3.12 virtual environment:
-   pip install revolta==0.3.4   # the first start also needs the CUDA 12.8 Toolkit (nvcc)
+   pip install revolta==0.4.0   # the first start also needs the CUDA 12.8 Toolkit (nvcc)
    ```
 
 2. Download the checkpoint and make its 512K views with [step 2 of Getting started](https://github.com/Leonccaa/ReVolta/blob/main/docs/getting-started.md#2-download-the-checkpoint-and-make-512k-views).
@@ -116,7 +118,7 @@ The complete list and the test boundaries are in [Support and known limits](http
 
 ReVolta focuses on dependable daily service on V100. Releases check output correctness, long-context retrieval, concurrent use, cache recovery and speed on the reference machine.
 
-After 0.3.4, work continues on faster decoding with several concurrent requests, wider testing of the prefill lane and further tuning for NVLink systems. Longer-term work includes lower host-memory use and fewer runtime dependencies. There are no release dates.
+After 0.4.0, work continues on faster decoding with several concurrent requests, wider testing of the prefill lane and further tuning for NVLink systems. Longer-term work includes lower host-memory use and fewer runtime dependencies. There are no release dates.
 
 ## Getting help
 

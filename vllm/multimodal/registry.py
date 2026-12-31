@@ -7,6 +7,7 @@ from dataclasses import dataclass
 from multiprocessing.synchronize import Lock as LockType
 from typing import TYPE_CHECKING, Generic, Literal, Protocol, TypeVar, cast
 
+from vllm import envs
 from vllm.inputs import MultiModalInput
 from vllm.logger import init_logger
 from vllm.tokenizers import TokenizerLike, cached_tokenizer_from_config
@@ -27,6 +28,7 @@ from .processing import (
     InputProcessingContext,
     TimingContext,
 )
+from .rust_shm import RustShmReceiver
 
 if TYPE_CHECKING:
     from vllm.config import ModelConfig, ObservabilityConfig, VllmConfig
@@ -322,9 +324,14 @@ class MultiModalRegistry:
     def engine_receiver_cache_from_config(
         self,
         vllm_config: "VllmConfig",
-    ) -> BaseMultiModalReceiverCache | None:
-        """Return a `BaseMultiModalReceiverCache` for the engine process."""
+    ) -> BaseMultiModalReceiverCache | RustShmReceiver | None:
+        """Return the receiver for the engine process."""
         cache_type = self._get_cache_type(vllm_config)
+        if envs.VLLM_USE_RUST_FRONTEND:
+            # Rust owns the history. The reader attaches lazily on the first handle.
+            if cache_type in ("shm", "lru"):
+                return RustShmReceiver(envs.VLLM_OBJECT_STORAGE_SHM_BUFFER_NAME)
+            return None
         if cache_type in (None, "processor_only", "shm"):
             return None
         elif cache_type == "lru":

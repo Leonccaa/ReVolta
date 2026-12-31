@@ -51,6 +51,7 @@ def test_mxfp8_e8m0_reference_and_invalid():
 def test_sm70_mxfp8_converts_and_discards_scales():
     method = modelopt.ModelOptMxFp8SM70LinearMethod()
     layer = torch.nn.Module()
+    layer.params_dtype = torch.float16
     import vllm.model_executor.parameter as parameters
 
     with (
@@ -85,6 +86,7 @@ def test_mixed_dispatch_mxfp8_and_nvfp4():
 
     layer = LinearBase.__new__(LinearBase)
     torch.nn.Module.__init__(layer)
+    layer.params_dtype = torch.float16
     with patch.object(sm70_tm, "is_exact_sm70_cuda_platform", return_value=True):
         assert isinstance(
             cfg.get_quant_method(layer, "q"), modelopt.ModelOptMxFp8SM70LinearMethod

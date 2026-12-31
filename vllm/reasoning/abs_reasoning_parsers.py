@@ -227,9 +227,9 @@ class ReasoningParser:
     ) -> str | None:
         """
         Instance method that is implemented for preparing the structured tag
-        Otherwise, None is returned
+        Otherwise, the original tag is returned
         """
-        return None
+        return original_tag
 
 
 class ReasoningParserManager:

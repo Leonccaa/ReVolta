@@ -6,6 +6,7 @@ Takes the shared Qwen QSA tables in qwen_qsa.py; the AWQ QPN tables below
 are Flash-Next's alone. Measurement notes sit next to each value.
 """
 
+from argparse import Namespace
 from typing import TYPE_CHECKING, Any
 
 from vllm.logger import init_logger
@@ -13,6 +14,7 @@ from vllm.revolta_profiles import qwen_qsa
 from vllm.revolta_profiles.base import (
     RevoltaModelProfile,
     RevoltaProfileContext,
+    is_awq_g32,
 )
 
 if TYPE_CHECKING:
@@ -58,10 +60,31 @@ class Qwen38FlashNextProfile(RevoltaModelProfile):
     # pairs frames), each about 0.5 MP by the video pixel default (see the
     # ProcessingInfo): a video still takes at most about 2,048 tokens.
     MM_VIDEO_NUM_FRAMES = 8
+    RUST_HF_SANITIZE = True
+    RUST_IMAGE_MAX_PIXELS = qwen_qsa.IMAGE_MAX_PIXELS
+    RUST_VIDEO_MAX_PIXELS = qwen_qsa.VIDEO_MAX_PIXELS
     # Multimodal encoder outputs are cached in an ECCPUConnector host region.
     EC_CPU_CACHE_DEFAULT = True
     # Dynamic DFlash2 schedule with seven drafts.
     DFLASH2_K7_SCHEDULE = [(1, 3, 7), (4, 4, 3), (5, 8, 4)]
+
+    @classmethod
+    def check_rust_auto(cls, model_config: Any, args: Namespace, *, epd: bool) -> None:
+        quant = model_config.model_arch_config.quantization_config or {}
+        if (
+            model_config.hf_config.model_type != "qwen4_exp"
+            or getattr(model_config.hf_text_config, "num_experts", None) != 512
+            or (quant.get("quant_algo") != "NVFP4" and not is_awq_g32(model_config))
+        ):
+            raise ValueError("Auto requires Flash-Next AWQ-g32 or NVFP4")
+        if epd and args.mm_encoder_only:
+            return
+        if (
+            args.decode_context_parallel_size != 2
+            or args.reasoning_parser != "qwen3"
+            or args.tool_call_parser != "qwen3_coder"
+        ):
+            raise ValueError("Flash-Next auto requires DCP2 and Qwen3/Coder parsers")
 
     @classmethod
     def prefill_lane_defaults(cls, ctx: RevoltaProfileContext) -> dict[str, Any]:
@@ -69,12 +92,7 @@ class Qwen38FlashNextProfile(RevoltaModelProfile):
         # V100 (cuobjdump of csrc): the cooperative HC kernels (MTP draft HC at
         # 10 rows: 160 CTAs, 8 per SM; M = 1 up/mix push: 160 CTAs, 8 per SM)
         # take 20 SMs; the NVLink HC LL up kernels take at most 13.
-        # Restricted-tier chunks of 8192 tokens (planned as five 1632-token
-        # state blocks), as on Qwen4-35B. Against three (4896), on four PCIe V100s
-        # (TP4/DCP2 host KV, MTP, two long prefills and four decodes): long
-        # prefill 13% faster, a third fewer collectives per job, the worst
-        # request's time per output token 16% lower but the median 6%
-        # (1.5 ms) higher, memory the same.
+        # The PCIe twin limits depend on the resolved KV dtype (below).
         return {
             "enabled": True,
             "main_coresident_sms": 20,
@@ -94,7 +112,11 @@ class Qwen38FlashNextProfile(RevoltaModelProfile):
             # profile.
             "main_step_tokens": 1632 + 16 * 8,
             "min_prompt_tokens": 2 * 1632,
-            # Four PCIe V100s, TP4/DCP2 host KV with MTP, max_num_seqs 16: the
+            # Chunks of one and two state blocks run the sequence-parallel
+            # view too, as the larger ones do (else the plain model).
+            "hc_sp_min_tokens": 1632,
+            # Four PCIe V100s, TP4/DCP2 host KV with MTP, 8192-token
+            # limits and max_num_seqs 16: the
             # twin runner (and its 756 MiB reserve) takes 0.89 GiB of KV cache
             # per GPU. An idle 32K prompt reached its first token 8.8% sooner
             # and a 124K prompt beside fifteen requests about 14% sooner, with
@@ -103,6 +125,7 @@ class Qwen38FlashNextProfile(RevoltaModelProfile):
             # same, while the median gap between streamed MTP steps rose by
             # 10-16% and the largest gap fell.
             "twin_pipeline": True,
+            "compact_buffers": ctx.interconnect_mode == "pex_p2p",
         }
 
     @classmethod
@@ -320,12 +343,37 @@ class Qwen38FlashNextProfile(RevoltaModelProfile):
     def apply_late_defaults(
         cls, vllm_config: "VllmConfig", topology_mode: "InterconnectMode | None"
     ) -> bool:
-        """The AWQ MTP4 wide verifier, once the KV connector is known."""
+        """Finalize the lane after PLE placement, then check the AWQ MTP4 verifier."""
         from vllm import revolta_profile
+        from vllm.model_executor.layers.ple_offload_layer import ple_offload_enabled
+        from vllm.v1.lane import twin_kv_off_reason
 
         model = vllm_config.model_config
         spec = vllm_config.speculative_config
         parallel = vllm_config.parallel_config
+        # Resolve after QSA has selected its KV dtype. On four PCIe V100s
+        # (TP4/DCP2, MTP5) these are three INT8 or six FP16 state blocks.
+        # Lower both tiers: the full tier sizes the shared buffers.
+        lane = vllm_config.prefill_lane_config
+        cache = vllm_config.cache_config
+        if (
+            parallel.sm70_tp4_pcie
+            and lane.enabled
+            and lane.twin_pipeline
+            and lane.comm_backend == "peer_copy"
+            and not lane.main_reserved_sms
+            and not lane.cuda_graphs
+            and twin_kv_off_reason(vllm_config) is None
+            and not (
+                getattr(model.hf_text_config, "ple_layer_ids", None)
+                and ple_offload_enabled(vllm_config)
+            )
+        ):
+            # Unquantized "auto" uses the model's FP16 dtype.
+            size = {"int8": 4896, "float16": 4992, "auto": 4992}.get(cache.cache_dtype)
+            if size is not None:
+                lane.set_default_chunk_limits(size)
+
         if (
             topology_mode != "pex_p2p"
             or spec is None

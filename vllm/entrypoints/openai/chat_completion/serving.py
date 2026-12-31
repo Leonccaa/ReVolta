@@ -381,7 +381,9 @@ class OpenAIServingChat(OpenAIServing):
                     trace_headers=trace_headers,
                 )
             else:
-                if not request.include_reasoning:
+                # include_reasoning only filters the response: the model still
+                # reasons, so the grammar has to wait for the end of it.
+                if request._grammar_covers_reasoning:
                     reasoning_ended = True
                 elif request._grammar_from_tool_parser:
                     # The Mistral grammar already includes an optional
@@ -822,6 +824,17 @@ class OpenAIServingChat(OpenAIServing):
                     if generated_ids_per_choice is not None:
                         generated_ids_per_choice[i].extend(output.token_ids)
 
+                    # Keep parsing through the boundary, but do not expose
+                    # hidden reasoning in SSE. Token metadata is handled below.
+                    if (
+                        not request.include_reasoning
+                        and delta_message is not None
+                        and delta_message.reasoning is not None
+                    ):
+                        delta_message.reasoning = None
+                        if not delta_message.content and not delta_message.tool_calls:
+                            delta_message = None
+
                     # if the message delta is None (e.g. because it was a
                     # "control token" for tool calls or the parser otherwise
                     # wasn't ready to send a token, then
@@ -972,8 +985,10 @@ class OpenAIServingChat(OpenAIServing):
                         # "tool_calls" for "auto" or "required" tool calls,
                         # and "stop" for named tool calls.
                         if output.finish_reason == "stop" and (
-                            auto_tools_called
-                            or (tools_streamed[i] and not tool_choice_function_name)
+                            (
+                                (auto_tools_called or tools_streamed[i])
+                                and not tool_choice_function_name
+                            )
                             or (self.use_harmony and harmony_tools_streamed[i])
                         ):
                             finish_reason_ = "tool_calls"

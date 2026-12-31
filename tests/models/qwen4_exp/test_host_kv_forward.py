@@ -27,7 +27,7 @@ import torch
 
 from vllm.models.qwen4_exp.nvidia.host_kv import LayerScales
 from vllm.models.qwen4_exp.nvidia.host_kv.attention import SparseAttentionPlan
-from vllm.models.qwen4_exp.nvidia.host_kv.history import (
+from vllm.v1.kv_offload.host.device.history import (
     HostHistoryShape,
     HostHistoryStore,
 )
@@ -323,8 +323,8 @@ def test_h4_reads_the_hot_pool(monkeypatch, heads, rows, draft, dcp, uses_h4):
 
 def test_h4_host_decode_over_row_limit_uses_sparse(monkeypatch):
     from vllm.models.qwen4_exp.nvidia import qsa
-    from vllm.models.qwen4_exp.nvidia.host_kv import history
     from vllm.models.qwen4_exp.nvidia.ops import qsa as ops
+    from vllm.v1.kv_offload.host.device import history
 
     rows = qsa.QSA_GPU_HISTORY_MAX_ROWS + 1
     arms = Arms(e4m3=False, topk=8, rows_per_pass=4, heads=4, dim=256)
@@ -352,6 +352,27 @@ def test_h4_host_decode_over_row_limit_uses_sparse(monkeypatch):
         arms.layer, arms.host, queries, meta, torch.empty_like(queries), req, lengths
     )
     assert seen == [rows]
+
+
+def test_route_probe_observes_both_forward_paths(monkeypatch):
+    from tools.long_context_kv_ab import QSARouteProbe
+    from vllm.models.qwen4_exp.nvidia.ops import qsa as ops
+    from vllm.v1.kv_offload.host.device import history
+
+    arms = Arms(e4m3=False, topk=8, rows_per_pass=2)
+    arms.store.shape = replace(arms.store.shape, prefill_gather="passes")
+    probe = QSARouteProbe()
+    monkeypatch.setattr(
+        ops,
+        "qsa_sparse_paged_attention",
+        probe.attention(ops.qsa_sparse_paged_attention),
+    )
+    monkeypatch.setattr(history, "for_each_pass", probe.passes(history.for_each_pass))
+    arms.write(0, [0, 1, 2])
+    arms.step([(0, 0), (0, 1), (0, 2)])
+    assert probe.stats["host_steps"] == 1
+    assert probe.stats["host_max_passes"] == 2
+    assert probe.stats["attention_calls"] == 3  # One GPU call and two host passes.
 
 
 def _trace(arms):

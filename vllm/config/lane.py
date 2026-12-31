@@ -38,8 +38,11 @@ _BUILTIN_DEFAULTS = {
     "graph_sm_tiers": [],
     "peer_copy_staging_mib": 64,
     "twin_pipeline": False,
+    "compact_buffers": False,
     # None: half the text-only start-up activation peak per SM tier.
     "twin_reserve_mib": None,
+    # The main path's (vllm.v1.worker.gpu.model_runner.HC_SP_MIN_TOKENS).
+    "hc_sp_min_tokens": 4096,
 }
 
 
@@ -215,6 +218,13 @@ class PrefillLaneConfig:
     profile's value, else half the text-only start-up activation peak per SM
     tier (each tier's stream keeps its own pool)."""
 
+    hc_sp_min_tokens: int | None = Field(default=None, ge=MIN_LANE_CHUNK_TOKENS)
+    """Fewest tokens a lane chunk runs the HC sequence-parallel view with,
+    where the lane runs without CUDA graphs (smaller chunks run the plain
+    model); with ``cuda_graphs`` the full tier runs every chunk in the view.
+    Only for models with that view (``enable_hc_sp``). None takes the model
+    profile's value, else 4096 (HC_SP_MIN_TOKENS)."""
+
     cuda_graphs: bool | None = None
     """Capture the full-GPU tier's chunks as CUDA graphs, one per stretch between
     two collectives (the collectives stay eager, so the lane still waits for its
@@ -362,6 +372,21 @@ class PrefillLaneConfig:
     needs more at startup, it is disabled on every rank and the log gives
     the measured amount to set here."""
 
+    mtp_tail: bool = False
+    """Under decode pressure, let the lane finish one more full state block
+    of a text prompt after keeping the MTP replay checkpoint. Requires
+    synchronous scheduling, aligned state caching and Active Host KV.
+    Off by default. A separate lane job can delay the prompt's first token."""
+
+    compact_buffers: bool | None = None
+    """Use a compact lane directory and share DCP and MTP scratch space.
+    On by default for Flash-Next NVFP4 on four peer-connected PCIe V100s
+    with staged Host KV, hot-slot lending, DCP2 all-to-all and eager twin
+    execution. Use equal chunk limits on the two tiers (INT8: 3264, 4896,
+    6528 or 8192; FP16: 4160 or 4992). The directory and scratch space
+    have separate runtime checks. The post-KV reserve check counts the
+    twin view with either layout. Restart to change the layout."""
+
     def given_limits(self) -> dict[str, int]:
         """The step and chunk limits set by the user."""
         from vllm.revolta_profile import _profile_filled
@@ -372,6 +397,14 @@ class PrefillLaneConfig:
             for n in names
             if (v := getattr(self, n)) is not None and not _profile_filled(self, n, v)
         }
+
+    def set_default_chunk_limits(self, tokens: int) -> None:
+        """Refine both tiers together, keeping any user-defined split."""
+        if {"chunk_tokens", "chunk_tokens_full"}.intersection(self.given_limits()):
+            return
+        self.chunk_tokens = self.chunk_tokens_full = tokens
+        # The engine handshake resolves the profile again.
+        self._profile_values.update(chunk_tokens=tokens, chunk_tokens_full=tokens)
 
     def check_given_limits(
         self, given: dict[str, int], max_num_batched_tokens: int

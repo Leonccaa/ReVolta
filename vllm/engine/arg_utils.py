@@ -569,6 +569,7 @@ class EngineArgs:
     max_num_partial_prefills: int = SchedulerConfig.max_num_partial_prefills
     max_long_partial_prefills: int = SchedulerConfig.max_long_partial_prefills
     long_prefill_token_threshold: int | None = None
+    idle_batch_wait_ms: float = SchedulerConfig.idle_batch_wait_ms
     mixed_prefill_step_latency_ms: float | None = None
     long_prefill_token_threshold_adaptive: bool = (
         SchedulerConfig.long_prefill_token_threshold_adaptive
@@ -784,6 +785,9 @@ class EngineArgs:
     ) = None
 
     def __post_init__(self):
+        # The frontend probe and engine startup share the same CLI namespace.
+        if self.speculative_config is not None:
+            self.speculative_config = self.speculative_config.copy()
         # Resolve CLI aliases before method-dependent defaults inspect the config.
         for flag, key, value in (
             ("--spec-method", "method", self.spec_method),
@@ -1531,6 +1535,9 @@ class EngineArgs:
         scheduler_group.add_argument(
             "--prefill-pressure-threshold",
             **scheduler_kwargs["prefill_pressure_threshold"],
+        )
+        scheduler_group.add_argument(
+            "--idle-batch-wait-ms", **scheduler_kwargs["idle_batch_wait_ms"]
         )
         # multi-step scheduling has been removed; corresponding arguments
         scheduler_group.add_argument(
@@ -2494,6 +2501,7 @@ class EngineArgs:
             max_num_partial_prefills=self.max_num_partial_prefills,
             max_long_partial_prefills=self.max_long_partial_prefills,
             long_prefill_token_threshold=self.long_prefill_token_threshold,
+            idle_batch_wait_ms=self.idle_batch_wait_ms,
             mixed_prefill_step_latency_ms=self.mixed_prefill_step_latency_ms,
             long_prefill_token_threshold_adaptive=(
                 self.long_prefill_token_threshold_adaptive

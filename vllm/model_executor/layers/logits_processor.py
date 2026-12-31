@@ -417,6 +417,8 @@ class LogitsProcessor(PluggableLayer):
 
     def _gather_logits(self, logits: torch.Tensor) -> torch.Tensor:
         """gather/all-gather the logits tensor across model parallel group."""
+        # A kernel that pads its output rows returns a sliced view.
+        logits = logits.contiguous()
         if self.use_all_gather:
             # Gather is not supported for some devices such as TPUs.
             # Use all-gather instead.

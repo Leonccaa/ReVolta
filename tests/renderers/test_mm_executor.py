@@ -40,6 +40,11 @@ def test_mm_preprocessing_does_not_block_tokenization_and_keeps_cache_order():
             None,
         )
     renderer.mm_processor = SimpleNamespace(cache=cache)
+    renderer._readonly_mm_processor = SimpleNamespace(
+        cache=SimpleNamespace(
+            clear_cache=lambda: events.append(("clear_readonly", None))
+        )
+    )
 
     async def run():
         processing = renderer._process_multimodal_async()
@@ -58,7 +63,12 @@ def test_mm_preprocessing_does_not_block_tokenization_and_keeps_cache_order():
             await processing
             await invalidate
             await clear
-        assert events == [("process", None), ("invalidate", "A"), ("clear", None)]
+        assert events == [
+            ("process", None),
+            ("invalidate", "A"),
+            ("clear", None),
+            ("clear_readonly", None),
+        ]
 
     try:
         asyncio.run(run())

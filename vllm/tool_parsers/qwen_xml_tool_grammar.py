@@ -129,6 +129,44 @@ def has_qwen_xml_tool_json_union(
     return False
 
 
+def compile_error(tag_json: str) -> Exception | None:
+    try:
+        Grammar.from_structural_tag(tag_json)
+    except Exception as exc:
+        return exc
+    return None
+
+
+def prepare_forced_xml(tag_json: str, logger: Logger) -> str:
+    """Apply the Python forced-call schema policy to Rust Chat's XML tags."""
+    from vllm.tool_parsers.utils import resolve_parameters
+
+    tag = json.loads(tag_json)
+    # A reasoning parser can prefix the visible tool format with a sequence.
+    calls = tag["format"]
+    if calls["type"] == "sequence":
+        calls = calls["elements"][-1]
+    for call in calls.get("tags", [calls]):
+        content = call.get("content", {})
+        for part in content.get("elements", []):
+            if part.get("style") != "qwen_xml" or not isinstance(
+                part.get("json_schema"), dict
+            ):
+                continue
+            part["json_schema"] = resolve_parameters(part["json_schema"])
+            # Probe just this schema. Rust names the outer marker tokens,
+            # which Grammar.from_structural_tag cannot resolve without a vocab.
+            if error := compile_error(
+                json.dumps({"type": "structural_tag", "format": part})
+            ):
+                logger.warning(
+                    "Relaxing incompatible XML tool schema (%s).",
+                    error,
+                )
+                part["json_schema"] = True
+    return json.dumps(tag)
+
+
 def adjust_qwen_xml_tool_request(
     request: ChatCompletionRequest | ResponsesRequest,
     logger: Logger,
@@ -188,25 +226,18 @@ def adjust_qwen_xml_tool_request(
             union = SequenceFormat(elements=[prefix, union])
         return json.dumps(StructuralTag(format=union).model_dump())
 
-    def compiles(tag_json):
-        try:
-            Grammar.from_structural_tag(tag_json)
-        except Exception as exc:
-            return exc
-        return True
-
     # Self-validate: the union compiles every tool's parameters through the
     # qwen_xml converter, which today's "auto" path never does. A schema
     # feature xgrammar cannot express (e.g. regex lookahead) would raise and,
     # under backend="auto", fall back to the guidance backend which crashes
     # on v2 structural tags. Degrade gracefully instead of erroring.
     tag_json = build_tag_json(request.tools)
-    outcome = compiles(tag_json)
-    if outcome is not True:
+    error = compile_error(tag_json)
+    if error is not None:
         logger.warning(
             "Qwen3XMLToolParser: tool schemas are not xgrammar-compatible "
             "(%s); retrying with unconstrained tool arguments.",
-            outcome,
+            error,
         )
         # Relax every tool's parameters to unconstrained. Not lossy vs. the
         # status quo: today's "auto" path does not constrain tool arguments
@@ -215,12 +246,12 @@ def adjust_qwen_xml_tool_request(
         for tool in relaxed_tools:
             tool.function.parameters = None
         tag_json = build_tag_json(relaxed_tools)
-        outcome = compiles(tag_json)
-        if outcome is not True:
+        error = compile_error(tag_json)
+        if error is not None:
             logger.warning(
                 "Qwen3XMLToolParser: structural tag still uncompilable (%s); "
                 "falling back to default tool calling.",
-                outcome,
+                error,
             )
             return None
 

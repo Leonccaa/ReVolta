@@ -1,12 +1,13 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""CPU replay: an implicit <tool_call> reasoning end under a JSON grammar.
+"""CPU replay: an implicit <tool_call> reasoning end under a grammar.
 
 With thinking enabled, a Qwen3 model may open <tool_call> before closing
 </think>. The structured-output manager then ends reasoning at that token and
-applies the tool_choice="required" (or named) JSON grammar to the tokens after
-it, so the output is ``reasoning<tool_call>[...]``. The marker must not be
-part of the JSON content handed to the tool-call parsing.
+applies the tool_choice="required" (or named) grammar to the tokens after it,
+so the output is ``reasoning<tool_call>[...]`` for a JSON grammar and
+``reasoning<tool_call><tool_call>...`` for the native one of qwen3_coder. The
+first marker must not be part of the content handed to the tool-call parsing.
 """
 
 import asyncio
@@ -34,13 +35,18 @@ from vllm.tool_parsers.qwen3coder_tool_parser import Qwen3CoderToolParser
 from vllm.tool_parsers.qwen3xml_tool_parser import Qwen3XMLToolParser
 
 REASONING = "Call f.\n"
-GRAMMAR_OUTPUT = {
-    "required": '[{"name": "f", "parameters": {"x": "v"}}]',
-    "named": '{"x": "v"}',
-}
 XML_CALL = (
     "<tool_call>\n<function=f>\n<parameter=x>\nv\n</parameter>\n</function>\n"
     "</tool_call>"
+)
+FORCED = pytest.mark.parametrize(
+    "parser_cls, choice, output",
+    [
+        (Qwen3XMLToolParser, "required", '[{"name": "f", "parameters": {"x": "v"}}]'),
+        (Qwen3XMLToolParser, "named", '{"x": "v"}'),
+        (Qwen3CoderToolParser, "required", XML_CALL),
+        (Qwen3CoderToolParser, "named", XML_CALL),
+    ],
 )
 
 
@@ -55,17 +61,20 @@ def wrapped_parser(monkeypatch):
     monkeypatch.setattr(_WrappedParser, "reasoning_parser_cls", Qwen3ReasoningParser)
 
 
-def _tool_request(tok, choice, stream):
+def _tool_request(tok, choice, stream, parser_cls=Qwen3CoderToolParser):
     tool_choice = (
         {"type": "function", "function": {"name": "f"}} if choice == "named" else choice
     )
     request = _request(stream=stream, tool_choice=tool_choice)
     # Install the same grammar the server does before generation.
-    request = Qwen3CoderToolParser(tok, request.tools).adjust_request(request)
-    if choice in GRAMMAR_OUTPUT:
-        assert request.structured_outputs.json is not None
+    request = parser_cls(tok, request.tools).adjust_request(request)
+    params = request.structured_outputs
+    if choice == "auto":
+        assert params is None
+    elif parser_cls is Qwen3XMLToolParser:
+        assert params.json is not None
     else:
-        assert request.structured_outputs is None
+        assert params.structural_tag is not None
     return request
 
 
@@ -110,21 +119,29 @@ def _streamed(tok, request, text, chunk):
     return _choices(chunks)[0]
 
 
-@pytest.mark.parametrize("choice", ["required", "named"])
-def test_full_json_tool_call_after_implicit_end(tok, choice):
-    text = REASONING + "<tool_call>" + GRAMMAR_OUTPUT[choice]
-    message_choice, calls = _full(tok, _tool_request(tok, choice, False), text)
+@FORCED
+def test_full_tool_call_after_implicit_end(
+    tok, monkeypatch, parser_cls, choice, output
+):
+    monkeypatch.setattr(_WrappedParser, "tool_parser_cls", parser_cls)
+    text = REASONING + "<tool_call>" + output
+    request = _tool_request(tok, choice, False, parser_cls)
+    message_choice, calls = _full(tok, request, text)
     assert calls == [("f", {"x": "v"})]
     assert message_choice.message.reasoning == REASONING
     expected = "tool_calls" if choice == "required" else "stop"
     assert message_choice.finish_reason == expected
 
 
-@pytest.mark.parametrize("choice", ["required", "named"])
+@FORCED
 @pytest.mark.parametrize("chunk", [1, 3, 5])
-def test_stream_json_tool_call_after_implicit_end(tok, choice, chunk):
-    text = REASONING + "<tool_call>" + GRAMMAR_OUTPUT[choice]
-    choices = _streamed(tok, _tool_request(tok, choice, True), text, chunk)
+def test_stream_tool_call_after_implicit_end(
+    tok, monkeypatch, parser_cls, choice, output, chunk
+):
+    monkeypatch.setattr(_WrappedParser, "tool_parser_cls", parser_cls)
+    text = REASONING + "<tool_call>" + output
+    request = _tool_request(tok, choice, True, parser_cls)
+    choices = _streamed(tok, request, text, chunk)
     names, arguments = _tool_calls(choices)
     assert names == ["f"]
     assert arguments == {"x": "v"}
@@ -132,12 +149,14 @@ def test_stream_json_tool_call_after_implicit_end(tok, choice, chunk):
     assert _text(choices, "content") == ""
 
 
-@pytest.mark.parametrize("choice", ["required", "named"])
-def test_explicit_end_is_unchanged(tok, choice):
-    text = REASONING + "</think>" + GRAMMAR_OUTPUT[choice]
-    _, calls = _full(tok, _tool_request(tok, choice, False), text)
+@FORCED
+def test_explicit_end_is_unchanged(tok, monkeypatch, parser_cls, choice, output):
+    monkeypatch.setattr(_WrappedParser, "tool_parser_cls", parser_cls)
+    text = REASONING + "</think>" + output
+    _, calls = _full(tok, _tool_request(tok, choice, False, parser_cls), text)
     assert calls == [("f", {"x": "v"})]
-    choices = _streamed(tok, _tool_request(tok, choice, True), text, 1)
+    request = _tool_request(tok, choice, True, parser_cls)
+    choices = _streamed(tok, request, text, 1)
     assert _tool_calls(choices) == (["f"], {"x": "v"})
 
 
@@ -155,18 +174,19 @@ def test_auto_keeps_marker_for_xml_tool_parser(tok, stream):
         assert calls == [("f", {"x": "v"})]
 
 
-def test_parser_split_depends_only_on_json_constraint(tok):
+@FORCED
+def test_parser_split_depends_only_on_the_constraint(tok, parser_cls, choice, output):
     parser = Qwen3ReasoningParser(tok)
-    text = REASONING + "<tool_call>" + GRAMMAR_OUTPUT["required"]
+    text = REASONING + "<tool_call>" + output
     ids = tok.encode(text, add_special_tokens=False)
-    constrained = _tool_request(tok, "required", False)
+    constrained = _tool_request(tok, choice, False, parser_cls)
     free = _tool_request(tok, "auto", False)
     for split in (
         lambda request: parser.extract_reasoning(text, request),
         lambda request: parser.extract_reasoning_with_token_ids(text, ids, request),
     ):
-        assert split(constrained) == (REASONING, GRAMMAR_OUTPUT["required"])
-        assert split(free) == (REASONING, "<tool_call>" + GRAMMAR_OUTPUT["required"])
+        assert split(constrained) == (REASONING, output)
+        assert split(free) == (REASONING, "<tool_call>" + output)
 
 
 @pytest.mark.parametrize("parser_cls", [Qwen3CoderToolParser, Qwen3XMLToolParser])

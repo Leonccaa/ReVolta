@@ -74,6 +74,7 @@ from vllm.v1.kv_cache_interface import (
     MambaSpec,
     UniformTypeKVCacheSpecs,
 )
+from vllm.v1.kv_offload.host.device import execution as host_execution
 from vllm.v1.lane.scope import scoped_max_tokens
 from vllm.v1.outputs import (
     DraftTokenIds,
@@ -155,7 +156,7 @@ from vllm.v1.worker.utils import KVBlockZeroer, clear_layer_kv_caches
 if TYPE_CHECKING:
     from collections.abc import Callable
 
-    from vllm.models.qwen4_exp.nvidia.host_kv.history import HostHistoryStore
+    from vllm.v1.kv_offload.host.device.history import HostHistoryStore
     from vllm.v1.lane.jobs import LaneJob
 
 from vllm.v1.worker.workspace import lock_workspace
@@ -222,6 +223,10 @@ class GPUModelRunner(LoRAModelRunnerMixin):
     # None from construction: shutdown reads it even when startup failed
     # before the KV cache was initialized.
     host_history: "HostHistoryStore | None" = None
+    # Nano keeps its GPU index pages and the scheduler's identity page map.
+    # Only its K/V payload uses the fixed hot pool, without shared-region roles.
+    nano_hot: "HostHistoryStore | None" = None
+    _shutdown_host_unmaps: "list[Callable[[], None]] | None" = None
     # Set by the worker while it runs a prefill lane: queues the step's lane
     # jobs after the step head below (host KV bindings, roles, zeroing).
     submit_lane_jobs: "Callable[[list[LaneJob]], None] | None" = None
@@ -842,11 +847,15 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             kernel_block_sizes,
             self.vllm_config,
         )
+        from vllm.v1.core.mistral5_kv import nano_host_kv
+
+        if nano_host_kv(self.vllm_config):
+            self._bind_nano_history()
         self.host_history = None
         if getattr(self.kv_cache_config, "host_kv_layers", None):
-            # Long-context mode with the main QSA K/V in host memory: one page
-            # per history block ID, bound to the QSA layers before any capture.
-            from vllm.models.qwen4_exp.nvidia.host_kv.engine import (
+            # Long-context mode with main K/V in host memory: one page
+            # per history block ID, bound to attention layers before capture.
+            from vllm.v1.kv_offload.host.device.engine import (
                 build_host_history_store,
             )
 
@@ -868,6 +877,26 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 )
                 self.block_tables.cpu_mirrors[self._host_write_group] = {}
         self.kv_connector = get_kv_connector(self.vllm_config, kv_caches_dict)
+
+    def _bind_nano_history(self) -> None:
+        group = self.kv_cache_config.kv_cache_groups[0]
+        context = self.compilation_config.static_forward_context
+        layers = {name: context[name] for name in group.layer_names}
+        if self.vllm_config.kernel_config.long_context_kv.hot_pool_gib is None:
+            for layer in layers.values():
+                layer.bind_host_kv()
+            return
+
+        from vllm.model_executor.models.mistral5_paged import bind_hot_pool
+        from vllm.v1.core.mistral5_kv import nano_hot_shape
+
+        shape = nano_hot_shape(
+            self.kv_cache_config.num_blocks,
+            group.kv_cache_spec.block_size,
+            len(layers),
+            self.scheduler_config.max_num_seqs,
+        )
+        self.nano_hot = bind_hot_pool(layers, shape)
 
     def _init_kv_zero_meta(self) -> None:
         """Precompute metadata used to clear newly allocated cache blocks."""
@@ -893,82 +922,21 @@ class GPUModelRunner(LoRAModelRunnerMixin):
 
     def _set_host_write_plan(self, input_batch, cg_mode) -> None:
         store = getattr(self, "host_history", None)
-        if store is None or not store.shape.staged_writethrough:
-            return
-        store.write_plan = None
-        store.write_plan_kind = "none"
-        store.write_plan_all_prefill = False
-        if cg_mode != CUDAGraphMode.NONE or not input_batch.is_prefilling_np.any():
-            return
-        store.prepare_prefill_write(
-            self.block_tables.cpu_mirrors[self._host_write_group],
-            input_batch.idx_mapping_np,
-            input_batch.num_scheduled_tokens,
-            input_batch.num_computed_prefill_tokens_np,
-            input_batch.is_prefilling_np,
-            input_batch.num_tokens_after_padding,
-            *self.block_tables.group_cp(self._host_write_group),
-            self.block_tables.cp_interleave,
-        )
+        if store is not None and store.shape.staged_writethrough:
+            host_execution.plan_writes(
+                store,
+                input_batch,
+                eager=cg_mode == CUDAGraphMode.NONE,
+                tables=self.block_tables,
+                group=self._host_write_group,
+            )
 
     def _set_host_kv_plan(self, scheduler_output, input_batch) -> None:
-        """shared hot region: this rank's mixed-step pass intervals from scheduler
-        metadata.
-
-        Every rank has the same batch order, U_step and (rows, G_q), so the
-        intervals match across ranks; no device value is read."""
         store = getattr(self, "host_history", None)
-        host_step = getattr(scheduler_output, "host_kv", None)
-        if store is None or host_step is None or not host_step.requests:
-            if store is not None:
-                store.set_step_plan(None, None)
-            return
-        from vllm.models.qwen4_exp.nvidia.host_kv.planning import plan_step_passes
-
-        s = store.shape
-        rows = [host_step.requests[req_id][0] for req_id in input_batch.req_ids]
-        # Hy4 (one-plane MLA rows) keeps the single-pass graph path only where
-        # its attention decodes: every request has 1 or decode_rows rows and
-        # none prefills. Any other short step plans its passes.
-        hy4_planned = s.planes == 1 and (
-            len(set(rows)) > 1
-            or rows[0] not in (1, s.decode_rows)
-            or bool(input_batch.is_prefilling_np.any())
-        )
-        if max(rows, default=0) <= s.decode_rows and not hy4_planned:
-            store.set_step_plan(host_step.hot_slots or None, None)
-            return
-        if s.prefill_gather == "union":
-            # selection-union gather: the union path plans its own windows from (rows,
-            # G_q,
-            # class) and U_step, identically on every rank.
-            from vllm.models.qwen4_exp.nvidia.host_kv.history import UnionStepInfo
-
-            batch = [host_step.requests[req_id] for req_id in input_batch.req_ids]
-            store.set_step_plan(
-                host_step.hot_slots or None,
-                None,
-                UnionStepInfo(
-                    capacity=host_step.hot_slots or store.available_slots,
-                    rows_by_req=tuple(rows),
-                    groups=tuple(groups for _, groups, _ in batch),
-                    decode=tuple(kind == 0 for _, _, kind in batch),
-                ),
+        if store is not None:
+            host_execution.plan_main(
+                store, getattr(scheduler_output, "host_kv", None), input_batch
             )
-            return
-        store.set_step_plan(
-            host_step.hot_slots or None,
-            plan_step_passes(
-                input_batch.req_ids,
-                input_batch.num_tokens,
-                host_step.requests,
-                host_step.hot_slots or store.available_slots,
-                s.read_rows,
-                row_groups=s.row_groups,
-                tail_groups=s.tail_groups,
-                single_request_fast=s.staged_writethrough,
-            ),
-        )
 
     def _zero_block_ids(self, block_ids: list[int]) -> None:
         """Clear cache blocks before their first use after allocation."""
@@ -978,6 +946,10 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         host_history = getattr(self, "host_history", None)
         if host_history is not None:
             host_history.begin_blocks(block_ids)
+        if self.nano_hot is not None:
+            # Includes new lane pages before the lane-ready event. Reused
+            # prefix pages are absent, so their resident rows survive.
+            self.nano_hot.begin_blocks(block_ids)
 
     def _warmup_dflash2_grouped_metadata(self) -> None:
         """Warm grouped speculative metadata kernels outside the CUDA graph.
@@ -1347,8 +1319,17 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         self.reset_encoder_cache()
         gc.collect()
 
+    @torch.inference_mode()
     def post_kv_cache_wake_up(self) -> None:
         self.block_tables.init_block_table_layout_tensors()
+        store = self.nano_hot
+        if store is not None:
+            # CuMem drops KV contents. Restore the identity map in place for
+            # captured graphs before the first post-wake write or gather.
+            torch.arange(store.shape.num_blocks, out=store.page_of, device=store.device)
+            store.wanted_count.zero_()
+            store.generation.zero_()
+            store.reset_hot_state()
 
     def reset_mm_cache(self) -> None:
         if self.encoder_cache is not None:
@@ -2152,31 +2133,13 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             host_step = getattr(scheduler_output, "host_kv", None)
             if host_step is not None:
                 assert self.host_history is not None
-                if not getattr(self, "_host_history_live", False):
-                    # Profiling, warmup and capture ran dummy batches over the
-                    # shared index pages: start serving from the scheduler's
-                    # initial roles (every non-null ID DONATED, no binding).
-                    if self.host_history.shape.slots_per_block:
-                        self.host_history.reset_hot_state()
-                    self._host_history_live = True
-                self.host_history.bind_pages(host_step.bindings)
-                # shared hot region step head: donate, claim, then zero/begin new IDs
-                # below. host_hot_mode=shared: the lend role must stay in this
-                # call, before submit_lane_jobs below. LaneRuntime.submit
-                # records each job's ready event after that call and the lane
-                # waits on it before the job's first forward, so the lane never
-                # sees its IDs while they are still in the main partition.
-                self.host_history.apply_roles(
-                    host_step.donate,
-                    host_step.claim,
-                    lend=host_step.lend,
-                    unlend=host_step.unlend,
+                # Apply roles before zeroing IDs and recording lane ready events.
+                host_execution.begin_step(
+                    self.host_history,
+                    host_step,
+                    first=not getattr(self, "_host_history_live", False),
                 )
-                if self.host_history.shared and envs.VLLM_SM70_HOST_KV_SHARED_CHECK:
-                    self.host_history.check_shared_invariants()
-                self.host_history.set_step_plan(
-                    getattr(host_step, "hot_slots", 0) or None, None
-                )
+                self._host_history_live = True
             if scheduler_output.new_block_ids_to_zero:
                 self._zero_block_ids(scheduler_output.new_block_ids_to_zero)
             if scheduler_output.lane_jobs:
@@ -2280,7 +2243,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             host_history = getattr(self, "host_history", None)
             if host_history is not None:
                 host_history.set_step_plan(None, None)
-                host_history.write_plan = None
+                host_execution.clear_write_plan(host_history)
             input_batch = InputBatch.make_dummy(
                 batch_desc.num_reqs or num_reqs,
                 batch_desc.num_tokens,
@@ -2683,15 +2646,8 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 if pre_hc_hidden_states is not None:
                     spec_hidden_states = pre_hc_hidden_states[: hidden_states.shape[0]]  # type: ignore[union-attr]
             store = getattr(self, "host_history", None)
-            if store is not None and any(
-                "mtp" in name.split(".") for name in store.layer_index
-            ):
-                # An MTP draft layer in the host store writes its own rows:
-                # the target's staged prefill write plan does not describe
-                # the draft's recursive positions.
-                store.write_plan = None
-                store.write_plan_kind = "none"
-                store.write_plan_all_prefill = False
+            if store is not None:
+                host_execution.prepare_draft(store)
             mtp_draft_start = self._sm70_v2_mtp_profile_start(mtp_profile_ctx)
             update_tail = getattr(self.speculator, "update_draft_vocab_tail", None)
             if update_tail is not None:
@@ -2936,10 +2892,17 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             self.kv_caches.clear()
         if self.host_history is not None:
             with shutdown_step("runner.host-history"):
-                attempt(self.host_history.close)
+                attempt(
+                    functools.partial(
+                        self.host_history.close, after_peers=self._shutdown_host_unmaps
+                    )
+                )
             with shutdown_step("runner.host-kv"):
                 attempt(self.kv_connector.close_host_kv)
         self.host_history = None
+        if self.nano_hot is not None:
+            attempt(self.nano_hot.close)
+            self.nano_hot = None
         if hasattr(self, "attn_groups"):
             self.attn_groups.clear()
         if hasattr(self, "kv_cache_config"):

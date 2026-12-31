@@ -19,6 +19,10 @@ class MistralCommonImageProcessor:
     def __init__(self, mm_encoder: ImageEncoder) -> None:
         self.mm_encoder = mm_encoder
 
+    def fetch_images(self, images: ImageInput) -> ImageInput:
+        # ReVolta already resolved image URLs before calling ProcessorMixin.
+        return images
+
     def __call__(
         self,
         images: ImageInput,

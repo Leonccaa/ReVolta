@@ -52,8 +52,8 @@ def test_hot_q16_dispatch(monkeypatch, case):
     from types import SimpleNamespace as NS
 
     from vllm.models.qwen4_exp.nvidia import qsa
-    from vllm.models.qwen4_exp.nvidia.host_kv import history
     from vllm.models.qwen4_exp.nvidia.ops import qsa as ops
+    from vllm.v1.kv_offload.host.device import history
 
     n = 17 if case != "short" else 7
     q = torch.ones((n, 4, 256), dtype=torch.float16)

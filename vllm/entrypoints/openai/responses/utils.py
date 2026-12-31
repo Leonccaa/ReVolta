@@ -22,7 +22,10 @@ from openai.types.responses.response_reasoning_item import ResponseReasoningItem
 from openai.types.responses.tool import Tool
 
 from vllm import envs
-from vllm.entrypoints.openai.chat_completion.protocol import ChatCompletionMessageParam
+from vllm.entrypoints.openai.chat_completion.protocol import (
+    ChatCompletionMessageParam,
+    ChatCompletionToolsParam,
+)
 from vllm.entrypoints.openai.responses.protocol import ResponseInputOutputItem
 from vllm.logger import init_logger
 
@@ -288,20 +291,24 @@ def convert_tool_responses_to_completions_format(tool: dict) -> dict:
     into:
         {"type": "function", "function": {...}}
     """
-    return {
-        "type": "function",
-        "function": tool,
-    }
+    if tool["type"] == "function":
+        function = {k: v for k, v in tool.items() if k != "type"}
+        return ChatCompletionToolsParam.model_validate(
+            {"function": function}
+        ).model_dump()
+    return {"type": "function", "function": tool}
 
 
 def construct_tool_dicts(
-    tools: list[Tool], tool_choice: ToolChoice
+    tools: list[Tool],
+    tool_choice: ToolChoice,
+    exclude_tools_when_tool_choice_none: bool = False,
 ) -> list[dict[str, Any]] | None:
-    if not tools or (tool_choice == "none"):
-        tool_dicts = None
-    else:
-        tool_dicts = [
-            convert_tool_responses_to_completions_format(tool.model_dump())
-            for tool in tools
-        ]
-    return tool_dicts
+    if not tools or (tool_choice == "none" and exclude_tools_when_tool_choice_none):
+        return None
+    return [
+        convert_tool_responses_to_completions_format(
+            tool.model_dump(exclude_none=tool.type == "function")
+        )
+        for tool in tools
+    ]

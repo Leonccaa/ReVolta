@@ -33,6 +33,7 @@ from typing import TYPE_CHECKING, NoReturn
 from vllm.logger import init_logger
 from vllm.v1.core.sched.output import NewRequestData
 from vllm.v1.kv_cache_interface import MambaSpec
+from vllm.v1.kv_offload.host import policy as host_policy
 from vllm.v1.lane import (
     lane_takes_multimodal,
     lane_unsupported_reason,
@@ -185,6 +186,18 @@ class PrefillLaneScheduler:
         self.mamba_align = mamba_align
         self.mamba_state_block_size = mamba_state_block_size
         self.use_eagle = use_eagle
+        # Don't use a separately limited lane slot for optional tail work.
+        self.mtp_tail = (
+            self.config.mtp_tail
+            and mamba_align
+            and use_eagle
+            and host_pool is not None
+            and self.max_jobs == max_num_seqs
+            and not vllm_config.scheduler_config.async_scheduling
+            and vllm_config.speculative_config is not None
+            and vllm_config.speculative_config.method == "mtp"
+        )
+        self.decode_pressure = False
         # Whether a job also reads the input at its end, for the drafter's
         # lookahead (set at start-up from the workers' drafter).
         self.reads_end_input = True
@@ -247,6 +260,32 @@ class PrefillLaneScheduler:
             end = min(end, checkpoint)
         return end
 
+    def _one_more_page(self, request: Request, position: int) -> bool:
+        """Keep the MTP resend checkpoint, then finish a page as a new job."""
+        return (
+            self.decode_pressure
+            and not request.mm_features
+            and request.num_tokens == request.num_prompt_tokens
+            and request.num_tokens - position > self.mamba_state_block_size
+        )
+
+    def finishing_prefix(self, request: Request, hash_size: int) -> bool:
+        """A full prefix that is still one MTP checkpoint short of a hit."""
+        for state in self.jobs.values():
+            if state.aborted or state.resume is not None:
+                continue
+            end = state.job.end
+            if end <= self.lane_end(state.request) or end >= request.num_tokens:
+                continue
+            # The prefix hash includes the salt. Look up only complete pages.
+            n, rem = divmod(end, hash_size)
+            other = state.request.block_hashes
+            if rem or n > min(len(request.block_hashes), len(other)):
+                continue
+            if request.block_hashes[n - 1] == other[n - 1]:
+                return True
+        return False
+
     def admit(self, request: Request, num_computed_tokens: int) -> int | None:
         """The lane's end for a plain WAITING request, or one back from a
         lane job (``returned``: from its end on); LANE_WAIT to keep it
@@ -267,7 +306,14 @@ class PrefillLaneScheduler:
         to_encode = _to_encode(request, num_computed_tokens) if self.multimodal else []
         encodes = bool(to_encode)
         end = self.lane_end(request)
-        if not encodes and end - num_computed_tokens < self.min_prompt_tokens:
+        tail = (
+            num_computed_tokens == end
+            and request.request_id in self.returned
+            and self._one_more_page(request, end)
+        )
+        if tail:
+            end += self.mamba_state_block_size
+        elif not encodes and end - num_computed_tokens < self.min_prompt_tokens:
             return None
         # Not supported in the lane yet: multimodal inputs without the
         # multimodal lane, prompt embeddings, pooling, prompt logprobs.
@@ -314,6 +360,8 @@ class PrefillLaneScheduler:
         ):
             return self._main_path(request, "no chunk plan")
         if self._full(encodes):
+            if tail:
+                return None
             # Long prompts always take the lane: one waits for a lane slot
             # beside the queue (deferred), so later requests are still
             # admitted while it waits; it keeps its place for the next step.
@@ -330,15 +378,10 @@ class PrefillLaneScheduler:
         if self.host_pool is not None:
             num_blocks = self._hot_blocks(request, end)
             if num_blocks is None:
-                # The hot region cannot lend what the job needs now. Long
-                # prompts wait at the head of the queue for running lane
-                # jobs to return their IDs. While only the main path runs,
-                # later requests can pass and keep taking the freed slots,
-                # so bound that wait per request.
-                # With neither, waiting frees nothing (cached IDs may keep
-                # the region short), so it takes the main path; start-up
-                # checked that an idle region lends one row's working set
-                # beside a max_model_len request's own blocks.
+                if tail:
+                    return None
+                # Wait at the head only while lane jobs can return IDs.
+                # Otherwise bound deferrals before falling back to main.
                 if any(not state.settled for state in self.jobs.values()):
                     return LANE_WAIT
                 if (
@@ -499,73 +542,25 @@ class PrefillLaneScheduler:
         return self.ec_connector.build_lane_meta(request, start, end, handover)
 
     def _hot_blocks(self, request: Request, end: int) -> int | None:
-        """Shared-region IDs to lend a job ending at ``end``: enough for all
-        its local groups (its whole history) when the region has them to
-        spare (``host_spare``: after the request's own allocation and
-        commit). While other jobs hold IDs, None unless it has them all:
-        jobs sharing the region with less than their history thrash it, as
-        each chunk reads the whole history. With no job holding IDs, what
-        the region has; None when that cannot hold one row's working set."""
-        from vllm.models.qwen4_exp.nvidia.host_kv.planning import history_groups
-
         pool, geo = self.host_pool, self.host_geometry
         assert pool is not None and geo is not None and self.host_spare is not None
-        k = pool.slots_per_block
-        groups = history_groups(
-            end, geo.dcp_world_size, geo.dcp_interleave, geo.hot_group_tokens
+        spare = self.host_spare(request)
+        own = (
+            self.host_need(request)
+            if pool.shared_hot and self.host_need is not None
+            else 0
         )
-        history = -(-groups // k)
-        num_blocks = min(self.host_spare(request), history)
-        working_set = min(groups, geo.hot_row_groups + geo.hot_tail_groups)
-        lent = pool.num_lane_lent()
-        if pool.shared_hot:
-            # All lane jobs together hold at most their share of the region.
-            # Each job's borrowed slots are its partition (another job's go
-            # back to the main path when that job settles).
-            # The share is of the region once the request's own blocks
-            # (allocated after admission) have left it.
-            share = self.config.host_hot_lane_share
-            own = self.host_need(request) if self.host_need is not None else 0
-            cap = int(share * max(0, pool.num_donated() + lent - own))
-            num_blocks = min(num_blocks, max(0, cap - lent))
-        if lent and num_blocks < history:
-            return None
-        if num_blocks * k < working_set:
-            return None
-        return num_blocks
+        return host_policy.lane_blocks(
+            pool, geo, end, spare, self.config.host_hot_lane_share, own
+        )
 
     def hot_region_too_small(self, own: int, floor: int) -> str | None:
-        """With host KV, at start-up: why the hot region cannot lend even an
-        idle lane one row's working set beside a max_model_len request's own
-        blocks (such long prompts would take the main path), else None.
-        Shorter prompts do not take the lane. ``own`` is the history and ring
-        IDs such a request allocates, ``floor`` the hot floor in IDs once it
-        has committed (as ``Scheduler._lane_hot_spare`` counts them)."""
         pool, geo = self.host_pool, self.host_geometry
         if pool is None:
             return None
         assert geo is not None
-        k = pool.slots_per_block
-        floor = max(floor, pool.floor_blocks())
-        lendable = pool.num_donated() - floor - own
-        what = (
-            f"{pool.num_donated()} DONATED history IDs less the hot floor "
-            f"{floor} and a max_model_len request's {own}"
-        )
-        if pool.shared_hot:
-            share = self.config.host_hot_lane_share
-            cap = int(share * max(0, pool.num_donated() - own))
-            if cap < lendable:
-                lendable = cap
-                what = f"host_hot_lane_share={share} of the region, {cap} IDs"
-        working_set = geo.hot_row_groups + geo.hot_tail_groups
-        if lendable * k >= working_set:
-            return None
-        return (
-            f"the host KV hot region can lend the lane {lendable * k} hot "
-            f"slots ({what}, {k} slots each), fewer than one row's working "
-            f"set of {working_set} (hot_row_groups {geo.hot_row_groups} + "
-            f"hot_tail_groups {geo.hot_tail_groups})"
+        return host_policy.lane_shortage(
+            pool, geo, own, floor, self.config.host_hot_lane_share
         )
 
     def withdraw(self) -> None:
@@ -697,7 +692,9 @@ class PrefillLaneScheduler:
         if state.resume is None:
             kv_cache_manager.cache_blocks(request, state.job.end)
             request.num_computed_tokens = state.job.end
-            if state.job.end < self.lane_end(request):
+            if state.job.end < self.lane_end(request) or self._one_more_page(
+                request, state.job.end
+            ):
                 self.returned.add(request.request_id)
             if self.host_pool is not None:
                 # Every rank wrote the job's pages: other requests hit them
@@ -752,8 +749,17 @@ class PrefillLaneScheduler:
             state.decode_time / state.decode_steps * 1000 if state.decode_steps else 0
         )
         stats.finished += 1
-        stats.lane_tokens += num_tokens
         stats.lane_time += duration
+        if state.aborted:
+            # The ranks finished using the job's blocks, but may have
+            # written only part of the span. Do not credit all its tokens.
+            logger.info(
+                "Prefill lane job %d: aborted, all ranks reported %.2f s after issue.",
+                state.job.job_id,
+                duration,
+            )
+            return
+        stats.lane_tokens += num_tokens
         logger.info(
             "Prefill lane job %d: %d tokens in %.2f s (%.0f tok/s); "
             "%d main-path steps meanwhile, %.1f ms/step. Totals: jobs=%d "

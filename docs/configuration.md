@@ -12,7 +12,7 @@ Terms used in the tables:
 
 <a id="settings-used-by-the-reference-deployment"></a>
 
-The engine turns on the ReVolta profile when all of these hold: every visible GPU is SM70 (V100), `--tensor-parallel-size 4` (Qwen4-35B-A3B also 2 and 1), the model has QSA selector metadata (Qwen3.8 Flash-Next or Hy4-flash) and `--dtype half`. Hy4-flash gets its own, smaller set of values; see [Hy4-flash](hy4-flash.md#default-configuration). The profile then sets tuned kernel switches and serving defaults for that server. A value you set yourself, as an environment variable or a launch option, always takes precedence.
+The engine turns on the ReVolta profile when all of these hold: every visible GPU is SM70 (V100), `--tensor-parallel-size 4` (Qwen4-35B-A3B and Muse Glimmer also 2 and 1), the model has QSA selector metadata (Qwen3.8 Flash-Next or Hy4-flash) or is Muse Glimmer, and `--dtype half`. Hy4-flash and Muse Glimmer get their own, smaller sets of values; see [Hy4-flash](hy4-flash.md#default-configuration) and [Muse Glimmer 1.5](muse-glimmer.md#launch). The profile then sets tuned kernel switches and serving defaults for that server. A value you set yourself, as an environment variable or a launch option, always takes precedence.
 
 To check it, look for `ReVolta profile {"enabled": true, ...}` in the startup log. The line lists the audited settings with their values and sources (`profile`, `environment` or `upstream_default`); not every setting the profile applies is in that list.
 
@@ -85,6 +85,12 @@ For AWQ or NVFP4 weights with MTP or DFlash2, the profile also sets these schedu
 | --- | --- | ---: | ---: | --- | --- |
 | `--prefill-pressure-token-budget` | integer tokens, ≥ 0 | `1024` with chunked prefill | `0` (off) | 0.1.0 | Caps the total prefill tokens in a step while decoding is runnable and at least `--prefill-pressure-threshold` prefills (default `1`) are running or waiting. Lower values protect decode latency; higher values finish long prompts sooner. |
 | `--mixed-prefill-step-latency-ms` | float ms, ≥ 0 | `0` | `250` | 0.1.0 | `0` disables adaptive step latency control and keeps the standard CUDA graph capture sizes. A positive target adapts the prefill budget to measured GPU step time. |
+
+### Batching after idle
+
+For short requests that arrive together, try `--idle-batch-wait-ms 6` with `--no-async-scheduling` and one data-parallel rank. The default is `0` (off). Both the Python and Rust API servers use the same engine option. With asynchronous scheduling or multiple data-parallel ranks it has no effect.
+
+After accepting the first request on an idle engine, the engine waits up to the configured number of milliseconds for more requests. The deadline stays fixed. Reaching `--max-num-seqs` or receiving a control message ends the wait early. Active decoding and pending lane work do not start a window. An isolated request can pay the full wait. Compare first-token latency and subsequent streaming gaps on your workload before enabling it.
 
 ### AWQ MTP4 wide verifier
 
@@ -192,6 +198,7 @@ Model Runner V2 cannot measure CUDA graph memory before it sizes the KV cache, s
 | DFlash2, AWQ | Planar | 1000 MiB (1150 MiB with a positive `--mixed-prefill-step-latency-ms`) |
 | DFlash2, NVFP4 or FP8 | Planar | 1024 MiB (FP8 takes the NVFP4 value; not measured with FP8) |
 | DFlash2 | Scalar E4M3 or FP16 | 1200 MiB |
+| DFlash2, Muse Glimmer | Any | 1200 MiB |
 
 With DFlash2 the profile also turns off the single-request verifier tail graphs. An explicit `VLLM_V2_CUDAGRAPH_MEM_MIB` takes precedence.
 
@@ -212,6 +219,36 @@ Image resizing, video frames and per-request media budgets are in [Multimodal in
 
 ### API server
 
+Python remains the default. Set `VLLM_USE_RUST_FRONTEND=auto` to try Rust with the configurations below. Use a single local engine and HTTP server with `--enable-auto-tool-choice`. Check the startup log for `frontend=rust` or the Python fallback reason.
+
+| Local model | TP | DCP | Reasoning parser | Tool call parser | Additional settings |
+| --- | --- | --- | --- | --- | --- |
+| Flash-Next AWQ-g32 or NVFP4 | 4 | 2 | `qwen3` | `qwen3_coder` | Use the [reference launch](getting-started.md) with the cache settings below. |
+| [Qwen4-35B-A3B](qwen4-35b-a3b.md#launch) | FP8 2 or 4, NVFP4 1, 2 or 4 | 1 | `qwen4` | `qwen4` | Set `--tokenizer-mode qwen4` and point `--tokenizer` to the native tokenizer. |
+| [Hy4-flash VL AWQ-g32](hy4-flash.md) | 4 | 4 | `hy_v4` | `hy_v4` | The built-in template uses Python string formatting. Use `--chat-template-content-format openai` to preserve interleaved media and text. |
+
+For local images and video, keep `--no-language-model-only`. You can leave the default LRU cache enabled, select `--mm-processor-cache-type shm` or disable the cache with `--mm-processor-cache-gb 0`. If the installed Rust binary cannot honor the requested cache, `auto` keeps Python. For text only, use `--language-model-only` and omit media options.
+
+With `auto`, standalone `vllm serve` keeps Python for external encoding. For [same-host `serve-epd`](encoder-disaggregation.md#same-host-one-command), use the inference settings above with a single CPU encoder and the official vLLM Router. The launcher selects both frontends and the router together. A failed startup probe selects Python before workers start.
+
+To require Rust for local Flash-Next image input, set `VLLM_USE_RUST_FRONTEND=1`, keep `--no-language-model-only` and pass `--limit-mm-per-prompt '{"image":16,"video":0}'`. Use the Rust executable from the same build. The launcher passes the image count and pixel limit from the model profile or your overrides. Use `--mm-processor-kwargs` to set `min_pixels` and `max_pixels` for both modalities or under `images_kwargs` and `videos_kwargs` separately. The aliases `size.shortest_edge` and `size.longest_edge` also specify pixel counts. The launcher applies the [same precedence as Python](multimodal.md#how-settings-are-merged). On Hy4-flash, the video processor uses only the upper pixel bound when resizing. Rust processes images individually and checks the request's encoded and decoded byte budgets. The engine can still reuse encoded embeddings.
+
+For image and video chat, install `ffmpeg` and `ffprobe` on `PATH` and set `--limit-mm-per-prompt '{"image":16,"video":1}'`. On CUDA, Flash-Next, Qwen4-35B-A3B and Hy4-flash default to one video per prompt on both frontends. To allow two clips, set `--limit-mm-per-prompt '{"image":16,"video":2}'`. Frame and pixel settings apply to each clip. Images and videos share the request's item, encoded byte and decode budgets. Raising the count can increase host memory and encoder work. The default frame limit is eight for the two Qwen models and sixteen for Hy4-flash. On Hy4-flash, to sample up to 32 frames, set both `--media-io-kwargs '{"video":{"num_frames":32}}'` and `--mm-processor-kwargs '{"videos_kwargs":{"max_frames":32}}'`. Raising the processor limit alone keeps the loader at 16 frames. The loader count must fit both the processor limit and `VLLM_MAX_VIDEO_FRAMES` when enabled. Set `videos_kwargs.max_pixels` under `--mm-processor-kwargs` for a separate video limit. For [a separate vision encoder](encoder-disaggregation.md#same-host-one-command), the Rust inference server uses the encoder's grid and timestamps to build the prompt.
+
+The supervised Rust frontend honors the default `lru` policy. Use `--mm-processor-cache-gb` to set the processed input budget or set it to zero to disable reuse. Regular generation and render-only requests (including tokenization) keep independent histories, each with that budget. Beam search bypasses the processor cache, so include the media with each beam search request. A UUID can be reused without the media while its entry is resident. Without a UUID, the frontend reads the media to identify it. Resetting the multimodal cache clears both histories. Keep each UUID bound to one immutable input. When a batch exceeds capacity, the entries retained can differ between frontends because they compute different content hashes for inputs without UUIDs.
+
+When enough space is available in `/dev/shm` at startup, the frontend can send LRU entries to the local engine by shared memory. If space is limited, it keeps the LRU and sends tensors inline. To select FIFO shared memory caching explicitly, use `--mm-processor-cache-type shm --mm-processor-cache-gb 1`. Reserve room for the buffer alongside other engine allocations. Items larger than `--mm-shm-cache-max-object-size-mb` (default 128 MiB) or unable to fit in the ring travel inline. EngineCore copies shared features before scheduling. These copies and in-flight requests use additional host memory. The engine manages its encoder cache separately.
+
+The Rust HTTP body limit defaults to 32 MiB, including base64 overhead. Set `VLLM_HTTP_MAX_REQUEST_BODY_SIZE` in bytes for larger inline requests. The media budgets still apply after parsing the request. Downloads and inline images share a request byte budget. Remote images count the body bytes read on every attempt, including interrupted transfers. The per-response limit resets on retry. Each attempt uses `VLLM_IMAGE_FETCH_TIMEOUT` (default 5 seconds). All attempts and backoff for one URL share a deadline of twice that value. A single image must fit the engine's encoder budget, even with chunked prefill.
+
+Set `VLLM_MEDIA_URL_ALLOW_REDIRECTS=0` to read the original HTTP response without following its `Location` header. Both frontends follow redirects by default.
+
+For trusted clients, set `--allowed-local-media-path` to a directory to allow `file:` URLs for images and videos. File reads share the request byte budget with downloads and inline media. Supplying the file again with a warm UUID still counts its bytes. A UUID-only reference skips the read. The Rust connector also limits each file to 256 MiB by default, independently of the request budget.
+
+For `serve-epd`, include the directory in `--engine-args` and make it available to both services. The byte budget applies to each encoder request. Images sent together share one budget. The router sends each video separately.
+
+Use Python for raw embedding tensors, media I/O options other than `video.num_frames`, per-request processor overrides, stored Responses, Responses output log probabilities or the dashboard. The startup probe cannot inspect future requests. To switch back, restart with `VLLM_USE_RUST_FRONTEND=0`. See [build and selection modes](../BUILDING.md#testing-the-optional-rust-frontend).
+
 | Option | Type | Default | Since | Status | Effect and trade-offs |
 | --- | --- | --- | --- | --- | --- |
 | `--enable-dashboard` | boolean | `false` | 0.2.0 | optional | Serves the built-in aggregate metrics page at `/dashboard/`. Off by default. Calculations run in the browser; the data routes follow the API key. See [Dashboard](dashboard.md). |
@@ -219,9 +256,26 @@ Image resizing, video frames and per-request media budgets are in [Multimodal in
 | `--sse-keep-alive-interval` | integer seconds, ≥ 0 | `0` (off) | 0.1.2 | stable | Sends an SSE comment line (`: keep-alive`) after this many idle seconds on streaming responses, so proxies with read timeouts keep the connection open during queueing and prefill. The reference launch uses `15`. |
 | `--sanitize-control-tokens` | boolean | `false` | 0.2.0 | stable | See [Chat control tokens](#chat-control-tokens-and-the-reasoning-end-of-turn-mask). |
 
+### Forced tool calls
+
+`tool_choice` set to `required` or to a named function is enforced while the model generates, on Chat Completions and Responses, streaming and not. `auto` and `none` are not affected.
+
+| `--tool-call-parser` | How a forced call is written |
+| --- | --- |
+| `glm47`, `hy_v4`, `muse_glimmer`, `qwen3_coder`, `qwen4` | In the model's own call format |
+| `glm45` | Not enforced: the model can answer in text or call another function |
+
+- The function name is always one the request allows. A named choice, or `parallel_tool_calls: false`, gives exactly one call.
+- `qwen3_coder` and `qwen4` follow the parameter schema. If xgrammar cannot compile the schema of a tool, the server logs a warning and leaves the arguments of that tool free.
+- `glm47`, `hy_v4` and `muse_glimmer` fix the parameter names, their order, the required ones, `enum` and number or boolean values. Strings, arrays and objects are free text. A schema that uses `anyOf` or similar at its top level leaves the parameter names free as well. If it allows additional properties, their names are not checked against the declared ones. Validate the arguments before you use them.
+- A call that `max_tokens` cuts off is incomplete.
+- The rules apply after the reasoning, also with `enable_in_reasoning`. `glm47` and `hy_v4` return no call if the model writes one inside its reasoning and then ends the turn. `muse_glimmer` constrains the reasoning as well: it allows one reasoning message and one short message to the user, which is returned as `content`, before the calls.
+- `muse_glimmer` does not constrain a request that continues the last assistant message.
+- These parsers need the `xgrammar` backend. Start the server with `--structured-outputs-config '{"backend": "xgrammar"}'`: with `auto`, a first request that falls back to another backend makes later forced calls fail.
+
 ### Chat control tokens and the reasoning end-of-turn mask
 
-`--sanitize-control-tokens` (boolean, default `false`, deployment scope) encodes control tokens that appear inside chat messages, tool results or documents as plain text: the special tokens and the added tokens the chat template uses. Only the chat template can then emit them, so a user cannot inject a control token by writing it literally. It applies to the Hugging Face chat template path. A tokenizer that does not forward the option, for example the Mistral tokenizer, ignores it. The setting cannot be turned off per request. Because sanitizing happens while the rendered chat template is tokenized, a request with multimodal input and the `string` chat template content format is rejected with a validation error. See [#157](https://github.com/Leonccaa/ReVolta/issues/157).
+`--sanitize-control-tokens` (boolean, default `false`, deployment scope) encodes selected control tokens in chat messages, tool results and documents as plain text. This covers special tokens and the added tokens listed in the tokenizer’s `chat_control_tokens`. Without that list, only added tokens written literally in the template are selected alongside special tokens. A template can construct other tokens dynamically. For example, Hy4-flash builds `<think:opensource>` and `<tool_call:opensource>` this way, so both HF frontends can still encode those spellings as single tokens. On Python it applies to the Hugging Face chat template path. A tokenizer that does not forward the option, for example the Mistral tokenizer, ignores it. The setting cannot be turned off per request. For Flash-Next and Hy4-flash the managed Rust frontend supports the flag with the Hugging Face renderer (tokenizer mode `auto` or `hf`). An older Rust binary fails the startup probe so automatic selection keeps Python. For multimodal requests with the flag enabled, set `--chat-template-content-format openai`. Both Hugging Face renderers reject media in `string` format because the placeholders would be treated as client text. This includes the default Hy4-flash format. The native `--tokenizer-mode qwen4` renderer always encodes client text separately from template controls. See [#157](https://github.com/Leonccaa/ReVolta/issues/157).
 
 `VLLM_QWEN_REASONING_EOS_MASK` (boolean, default `1`, deployment scope, since 0.2.0) suppresses the model's end-of-turn token while a request is still inside its reasoning block. It stops a Qwen chat model that writes the end-of-turn marker in its reasoning from ending the turn with reasoning only and no answer. On by default since 0.2.1; set `0` to disable it. It acts only when the request asks for reasoning content, uses the Qwen3 reasoning parser with thinking enabled, runs on Model Runner V2 and has a prompt that already contains an unclosed thinking start tag. A request that restricts sampling to an explicit `allowed_token_ids` list is not masked, because the mask could otherwise leave no selectable token. A template that lets the model write the thinking start tag itself is not masked at the start of the request. See [#157](https://github.com/Leonccaa/ReVolta/issues/157).
 
@@ -232,11 +286,15 @@ Image resizing, video frames and per-request media budgets are in [Multimodal in
 - To try six-way split-K on the Qwen4 GDN and QSA input projections, set both `sm70_qwen4_qpn8_projections` and `sm70_qwen4_qpn8_split_k` to `true` in `--kernel-config`. Both default to `false`. Split-K applies to 33–40 decode rows on four fully NVLink-connected V100s (TP4), with input width 2048 and output width 3072 or 3200. Other batch sizes and PCIe systems keep the existing projection path.
 - With 49–64 target rows (16 requests with three drafts each), the native H12 paged reader and the GDN input projection now serve up to 64 rows instead of 48 ([#411](https://github.com/Leonccaa/ReVolta/pull/411), [#412](https://github.com/Leonccaa/ReVolta/pull/412)). `VLLM_SM70_NVFP4_RAW_GROUPED_M48_V154` is on by default and, for NVFP4 deployments that meet its admission conditions, applies from 41 to 64 rows ([#413](https://github.com/Leonccaa/ReVolta/pull/413)). AWQ is not affected by it.
 
+### Prefix-cache hashing in Rust (research)
+
+`REVOLTA_RESEARCH_PREFIX_HASH_RUST=1` (default `0`, experimental) computes the prefix-cache block hashes of plain-text requests in the optional `vllm._prefix_hash` extension instead of Python. It applies only with `--prefix-caching-hash-algo sha256` (the default). The hashes are byte-identical, so cache hits, KV events and the Host KV SSD page identity do not change. Requests with images, LoRA, a cache salt or prompt embeds, and token IDs that are not plain integers in the 32-bit range keep the Python hasher. Startup compares the extension with Python on fixed inputs. A missing extension or a failed comparison logs a warning and keeps Python hashing. The startup log states which hasher is active. The extension is built from `rust/prefix-hash` (see its README); a build without Rust omits it.
+
 ### Shutdown and diagnostics
 
 | Option | Type | Default | Since | Status | Effect and trade-offs |
 | --- | --- | --- | --- | --- | --- |
-| `--shutdown-timeout` | integer seconds, ≥ 0 | `0` | upstream | stable | With `0`, a stop aborts in-flight requests immediately and skips the host KV SSD final flush. A positive value lets in-flight requests run for up to that many seconds (with host KV, that value minus 5 s), then aborts the rest. The host KV SSD tier uses the rest of that window for a best-effort final flush. Pages that were not written are misses on the next start. The reference launch uses `30`. |
+| `--shutdown-timeout` | integer seconds, ≥ 0 | `0` | upstream | stable | With `0`, a stop aborts in-flight requests immediately and skips the host KV SSD final flush. A positive value lets in-flight requests run for up to that many seconds (with host KV, that value minus 5 s), then aborts the rest, which end with `finish_reason: "abort"`. The host KV SSD tier uses the rest of that window for a best-effort final flush. Pages that were not written are misses on the next start. The reference launch uses `30`. |
 | `--shutdown-engine-grace` | float seconds, ≥ 0 | `5.0` | 0.3.0 | stable | Extra time for the local EngineCore to finish cleanup and report retirement during a normal shutdown. Adds to the outer engine manager's remaining request-drain budget. Use `0` to disable the extra wait. |
 | `--shutdown-reap-timeout` | float seconds, ≥ 0 | `--shutdown-timeout` | 0.2.0 | stable | Extra wait for processes to exit after a worker or the local engine core reports that it has retired. Capped by `--shutdown-timeout`; `0` disables the wait. It does not change request draining or SSD flush deadlines. Missing reports still lead to signal escalation. |
 | `--watchdog-config` | JSON | watchdog off | 0.1.4 | stable | Stack-dump watchdog (#33). Fields: `dump_dir` (empty default disables it), `timeout` (seconds without progress, default `300`, greater than 0) and `check_interval` (seconds between checks, default `10`). |

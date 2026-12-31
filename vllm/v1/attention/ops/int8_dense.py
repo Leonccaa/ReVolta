@@ -2,12 +2,15 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Explicit late-scale planar INT8 dense fallback for Flash-V100 draft KV."""
 
+from itertools import pairwise
+
 import torch
 
 from vllm.models.qwen4_exp.nvidia.ops.qsa_int8 import triton_attention
 from vllm.triton_utils import tl, triton
 from vllm.v1.attention.kv_cache_view import KVCacheView
 from vllm.v1.attention.kv_codecs import INT8
+from vllm.v1.attention.ops.native_d128 import prefill_d128
 
 
 @triton.jit
@@ -33,7 +36,6 @@ def forward_int8_dense(
         or impl.alibi_slopes is not None
         or impl.logits_soft_cap
         or impl.sinks is not None
-        or impl.sliding_window != (-1, -1)
         or output_scale is not None
         or output_block_scale is not None
     ):
@@ -64,13 +66,38 @@ def forward_int8_dense(
     )
     # The dense specialization does not dereference this placeholder.
     dummy_indices = requests[:, None]
+    window = impl._flash_v100_window_size(metadata.causal)
     # Bound FP32 partials during long draft prefill; no full-cache Half bridge.
     splits = min(32, max(1, triton.cdiv(metadata.max_seq_len, 32)))
     rows_per_chunk = max(
         1, (64 * 1024**2) // (splits * query.shape[1] * query.shape[2] * 4)
     )
-    for start in range(0, rows, rows_per_chunk):
-        end = min(rows, start + rows_per_chunk)
+    # The native kernel takes the requests it can; the rows between go below.
+    rest, done = [], 0
+    if metadata.causal and impl.head_size == 128:
+        offsets = metadata.query_start_loc_cpu.tolist()
+        for i, (first, last) in enumerate(pairwise(offsets)):
+            native = prefill_d128(
+                query[first:last],
+                view.key,
+                view.value,
+                metadata,
+                i,
+                window=window,
+                scale=impl.scale,
+                k_scales=view.key_scale,
+                v_scales=view.value_scale,
+            )
+            if native is not None:
+                output[first:last] = native
+                rest.append((done, first))
+                done = last
+    rest.append((done, rows))
+    for start, end in (
+        (start, min(last, start + rows_per_chunk))
+        for first, last in rest
+        for start in range(first, last, rows_per_chunk)
+    ):
         triton_attention(
             query[start:end],
             view.key,
@@ -87,6 +114,7 @@ def forward_int8_dense(
             max_seq_len=metadata.max_seq_len,
             causal=metadata.causal,
             softmax_scale=impl.scale,
+            window=window,
         )
     return output
 

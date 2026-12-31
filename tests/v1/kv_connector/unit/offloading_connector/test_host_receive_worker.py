@@ -19,14 +19,14 @@ from vllm.distributed.kv_transfer.kv_connector.v1.offloading.common import (
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading.worker import (
     OffloadingConnectorWorker,
 )
-from vllm.models.qwen4_exp.nvidia.host_kv.history import (
-    HostHistoryShape,
-    HostHistoryStore,
-)
 from vllm.v1.attention.kv_cache_view import pack_page_payload
 from vllm.v1.kv_offload.base import GPULoadStoreSpec
 from vllm.v1.kv_offload.cpu.common import CPULoadStoreSpec
 from vllm.v1.kv_offload.host import worker as receive_worker
+from vllm.v1.kv_offload.host.device.history import (
+    HostHistoryShape,
+    HostHistoryStore,
+)
 from vllm.v1.kv_offload.host.page_table import PageHandle, SealTicket
 from vllm.v1.kv_offload.host.receive import (
     HostReceiveSpec,

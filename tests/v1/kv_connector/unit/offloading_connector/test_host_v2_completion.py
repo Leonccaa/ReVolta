@@ -339,6 +339,7 @@ def test_mtp_seal_follows_the_draft_and_reports_with_the_next_receipt(monkeypatc
         and any(k.arg == "after_draft" for k in n.keywords)
     ]
     assert len(draft_seal) == 1
+    assert lines("prepare_draft")[-1] < lines("propose")[-1]
     assert lines("propose")[-1] < draft_seal[0] < lines("post_forward")[-1]
 
     events: list[str] = []
@@ -453,30 +454,23 @@ def test_mtp_step_without_its_draft_seal_reports_compute_failure(monkeypatch):
 
 
 def test_draft_host_layer_does_not_reuse_the_target_write_plan():
-    from vllm.v1.worker.gpu.model_runner import GPUModelRunner
+    from vllm.v1.kv_offload.host.device.execution import prepare_draft
 
-    # A draft layer in the host store writes the draft's own positions; the
-    # staged write plan of the target's prefill rows is cleared before the
-    # proposal (the recursive steps would otherwise copy to the target's rows).
-    source = textwrap.dedent(inspect.getsource(GPUModelRunner.sample_tokens))
-    tree = ast.parse(source)
-    clears = [
-        n.lineno
-        for n in ast.walk(tree)
-        if isinstance(n, ast.Assign)
-        and any(
-            isinstance(t, ast.Attribute) and t.attr == "write_plan" for t in n.targets
-        )
-    ]
-    proposals = [
-        n.lineno
-        for n in ast.walk(tree)
-        if isinstance(n, ast.Call)
-        and isinstance(n.func, ast.Attribute)
-        and n.func.attr == "propose"
-    ]
-    assert len(clears) == 1 and len(proposals) == 1
-    assert clears[0] < proposals[0]
+    plan = object()
+    store = SimpleNamespace(
+        layer_index={"model.layers.0.attn": 0},
+        write_plan=plan,
+        write_plan_kind="runs",
+        write_plan_all_prefill=True,
+    )
+    # A GPU-only draft does not write into the target's host store.
+    prepare_draft(store)
+    assert store.write_plan is plan
+    store.layer_index["model.mtp.layers.0.attn"] = 1
+    prepare_draft(store)
+    assert store.write_plan is None
+    assert store.write_plan_kind == "none"
+    assert not store.write_plan_all_prefill
 
 
 def test_page_of_a_cancelled_request_waits_for_its_host_draft(monkeypatch):

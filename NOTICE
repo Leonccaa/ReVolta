@@ -231,6 +231,25 @@ Included components
     License: Apache-2.0 (the fork's repository license, checked
     2026-10-19); text: LICENSE.
 
+14. Mistral 5 Nano and optional SM70 kernels
+    Architecture reference for vllm/model_executor/models/mistral5_*.py:
+    https://github.com/mistral/Mistral5-NemoChonk-Preview at
+    16916ca8d880553d3fa46e40715654c1b6d2f2c3 (Apache-2.0, see LICENSE).
+    csrc/mistral5_sm70/ provides bindings to separately built 1CatRT
+    attention, GDP and MXFP4 MoE kernels, vision attention, prefill
+    attention at head size 128 and NVFP4 expert prefill, Copyright (c)
+    2025-2026 1CatAI and contributors. A build step applies
+    prefill_d128_pages.patch and nvfp4_turbomind.patch to copies of the last
+    two (MITNC-1.0 as well).
+    Source: https://github.com/1CatAI/1CatRT at
+    008994d2ff25cc0134afeb4c6f8beeb722221082.
+    License: MITNC-1.0 (LicenseRef-MITNC-1.0), LICENSES/1catrt-mitnc.txt.
+    It is not Apache-2.0: Section 2 (NO CLAUDE EXCLUSION) also applies to
+    the built _mistral5_sm70 and _onecat_sm70 modules and must stay with
+    every copy of them.
+    Portions under Apache-2.0 and MIT are listed in
+    LICENSES/1catrt-notices.txt. The checkpoint is separate.
+
 Retained but not built for the SM70 (7.0) release
 -------------------------------------------------
 

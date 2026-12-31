@@ -192,3 +192,41 @@ def test_twin_scope_borrows_the_lenders_buffers_not_its_state(tp_groups):
     lane.freeze()
     with pytest.raises(RuntimeError, match="no reserved buffer 'new'"):
         run(twin, lambda: ls.scoped_buffer(owner, "new", persistent))
+
+
+def test_twin_scratch_shares_storage_only_between_phases(tp_groups):
+    from vllm.v1.lane import overlay
+
+    lane = ls.RunnerScope(name="prefill", max_tokens=8)
+    twin = ls.RunnerScope(name="twin", max_tokens=8, lender=lane)
+    owners = {
+        "qsa_dcp_local_indices": torch.zeros(2, 16, dtype=torch.int32),
+        "qsa_dcp_partial_output": torch.zeros(2, 15, dtype=torch.float16),
+        "qsa_dcp_partial_lse": torch.zeros(2, 1),
+        "mtp_hidden": torch.zeros(2, 64, dtype=torch.float16),
+    }
+    with ls.lane_scope(lane, workspace_manager=_lane_ws()):
+        hidden = overlay.bind(lane, owners)
+    # Each DCP view starts on a 512 B boundary. The hidden view reuses
+    # the first 1024 B, including alignment padding between DCP views.
+    assert lane.reserved_bytes() == 1536
+    topk = torch.zeros(2, 16, dtype=torch.int32)
+    for seat in lane, twin:
+        with ls.lane_scope(seat, workspace_manager=_lane_ws()):
+            indices, partial, lse, draft = (
+                ls.scoped_buffer(t, name, t, per_token=True)
+                for name, t in owners.items()
+            )
+            assert draft is hidden
+            assert [
+                b.data_ptr() - draft.data_ptr() for b in (indices, partial, lse)
+            ] == [0, 512, 1024]
+            # Top-k survives the handoff and must remain seat-private.
+            picks = ls.scoped_buffer(
+                topk, "qsa_topk", topk, per_token=True, across_collectives=True
+            )
+            picks.fill_(1 if seat is lane else 2)
+            draft.zero_()
+    assert lane.reserved_bytes() == 2048 and twin.reserved_bytes() == 512
+    assert lane.buffers[id(topk), "qsa_topk"].eq(1).all()
+    assert picks.eq(2).all() and topk.eq(0).all()

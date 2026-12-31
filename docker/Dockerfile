@@ -294,10 +294,20 @@ ENV CARGO_BUILD_JOBS=4
 # Build the release binary. Cache cargo registry/git and target/, but copy the
 # binary out of the target/ cache mount so it persists into the image layer
 # for later COPY --from=rust-build.
+ARG SETUPTOOLS_SCM_PRETEND_VERSION
 RUN --mount=type=cache,target=/root/.cargo/registry \
     --mount=type=cache,target=/root/.cargo/git \
     --mount=type=cache,target=/workspace/rust/target \
-    VLLM_RS_TARGET_PATH=/workspace/vllm-rs bash build_rust.sh
+    VLLM_RS_TARGET_PATH=/workspace/vllm-rs bash build_rust.sh && \
+    strip --strip-unneeded /workspace/vllm-rs
+
+# Prefix-cache hash extension `vllm._prefix_hash` (standalone crate with its
+# own lock file; abi3, so no Python is needed in this stage).
+RUN --mount=type=cache,target=/root/.cargo/registry \
+    --mount=type=cache,target=/root/.cargo/git \
+    --mount=type=cache,target=/workspace/rust/prefix-hash/target \
+    PYO3_NO_PYTHON=1 PREFIX_HASH_TARGET_PATH=/workspace/_prefix_hash.abi3.so \
+    bash rust/prefix-hash/build.sh
 #################### RUST BUILD IMAGE ####################
 
 #################### CSRC BUILD IMAGE ####################
@@ -516,6 +526,8 @@ COPY . .
 # Drop the pre-built rust frontend binary into the source tree. setup.py
 # detects it and ships it as-is, skipping the local cargo build.
 COPY --from=rust-build /workspace/vllm-rs vllm/vllm-rs
+# Same for the optional prefix-hash extension (REVOLTA_RESEARCH_PREFIX_HASH_RUST).
+COPY --from=rust-build /workspace/_prefix_hash.abi3.so vllm/_prefix_hash.abi3.so
 
 ARG GIT_REPO_CHECK=0
 RUN --mount=type=bind,source=.git,target=.git \

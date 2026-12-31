@@ -924,6 +924,41 @@ def _qwen_gdn_run_recurrent_core(
     return core_attn_out
 
 
+def _qwen_gdn_run_core_attention(
+    self: "QwenGatedDeltaNetAttention",
+    mixed_qkv: torch.Tensor,
+    b: torch.Tensor,
+    a: torch.Tensor,
+    z: torch.Tensor,
+    core_attn_out: torch.Tensor,
+    conv_state_cache: torch.Tensor,
+    ssm_state_cache: torch.Tensor,
+    layer_name: LayerNameType,
+) -> torch.Tensor:
+    """Run the recurrent core, normed if the output projection skips the norm."""
+    if self._sm70_fused_verify_norm:
+        return torch.ops.vllm.qwen_gdn_attention_core_fused_norm(
+            mixed_qkv,
+            b,
+            a,
+            z,
+            core_attn_out,
+            conv_state_cache,
+            ssm_state_cache,
+            layer_name,
+        )
+    return _qwen_gdn_run_recurrent_core(
+        self,
+        mixed_qkv=mixed_qkv,
+        b=b,
+        a=a,
+        core_attn_out=core_attn_out,
+        layer_name=layer_name,
+        conv_state_cache=conv_state_cache,
+        ssm_state_cache=ssm_state_cache,
+    )
+
+
 def _qwen_gdn_metadata_tensors(
     layer_name: LayerNameType,
     device: torch.device,
@@ -2713,6 +2748,11 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
                     2 * vllm_config.scheduler_config.max_num_seqs * seq,
                     dtype=torch.float32,
                 )
+                # The kernel counts finished heads in a fixed 4096-entry table.
+                self._sm70_fused_verify_norm = (
+                    vllm_config.scheduler_config.max_num_seqs * v_heads <= 4096
+                    and self._supports_sm70_fused_verify_norm()
+                )
             else:
                 self._init_spec_state_replay(vllm_config)
         elif is_sm70:
@@ -4431,28 +4471,17 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
             layer_name,
             core_attn_out,
         )
-        if self._sm70_fused_verify_norm:
-            core_attn_out = torch.ops.vllm.qwen_gdn_attention_core_fused_norm(
-                mixed_qkv,
-                b,
-                a,
-                z,
-                core_attn_out,
-                conv_state_cache,
-                ssm_state_cache,
-                layer_name,
-            )
-        else:
-            core_attn_out = _qwen_gdn_run_recurrent_core(
-                self,
-                mixed_qkv=mixed_qkv,
-                b=b,
-                a=a,
-                core_attn_out=core_attn_out,
-                layer_name=layer_name,
-                conv_state_cache=conv_state_cache,
-                ssm_state_cache=ssm_state_cache,
-            )
+        core_attn_out = _qwen_gdn_run_core_attention(
+            self,
+            mixed_qkv,
+            b,
+            a,
+            z,
+            core_attn_out,
+            conv_state_cache,
+            ssm_state_cache,
+            layer_name,
+        )
 
         # ============================================================
         # Part 3: Output Projection
@@ -5386,7 +5415,7 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
         )
 
     _native_spec_replay: SpecReplayState | None = None
-    # Native MTP verifier with the gated RMSNorm epilogue: the recurrent core
+    # Native verifier with the gated RMSNorm epilogue: the recurrent core
     # returns normed rows for every batch (see qwen_gdn_attention_core_fused_norm).
     _sm70_fused_verify_norm = False
     _sm70_direct_verify_norm = False
@@ -5411,8 +5440,9 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
         rmap: torch.Tensor,
         ckt: torch.Tensor | None = None,
         cks: torch.Tensor | None = None,
+        z: torch.Tensor | None = None,
     ) -> None:
-        ops.sm70_gdn_verify_out(
+        args = (
             qkv,
             a,
             b,
@@ -5435,6 +5465,10 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
             ckt,
             cks,
         )
+        if z is None:
+            ops.sm70_gdn_verify_out(*args)
+        else:
+            ops.sm70_gdn_verify_gated_norm_out(*args, z, *self._sm70_fused_norm_args())
 
     def commit_deferred_replay(
         self,
@@ -5666,12 +5700,13 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
             None,
             None,
             z,
-            self.norm.weight,
-            # A negative epsilon selects the sigmoid gate in the kernel.
-            -float(self.norm.eps)
-            if self.norm.activation == "sigmoid"
-            else float(self.norm.eps),
+            *self._sm70_fused_norm_args(),
         )
+
+    def _sm70_fused_norm_args(self) -> tuple[torch.Tensor, float]:
+        # A negative epsilon selects the sigmoid gate in the kernel.
+        eps = float(self.norm.eps)
+        return self.norm.weight, -eps if self.norm.activation == "sigmoid" else eps
 
     def _forward_sm70_direct_verify_norm(
         self,
@@ -6557,6 +6592,12 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
                     if spec_rows_are_batch
                     else core_attn_out.new_empty((tokens, *core_attn_out.shape[1:]))
                 )
+                # Beside other requests, the wrapper norms the merged rows.
+                fused_z = (
+                    scoped_get(self, "_sm70_fused_norm_z")
+                    if spec_rows_are_batch
+                    else None
+                )
                 self._deferred_replay_out(
                     mixed_qkv_spec,
                     a_spec,
@@ -6569,7 +6610,9 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
                     replay.spec_map[:rows],
                     replay.spec_ckpt_token[:rows],
                     scoped_get(self, "_native_checkpoint_slots")[:rows],
+                    fused_z,
                 )
+                scoped_set(self, "_sm70_norm_fused_done", fused_z is not None)
                 core_attn_out_spec = spec_out.unsqueeze(0)
                 last_recurrent_state = ssm_state
                 _log_runtime_route_once("SM70 native next-round GDN verifier hit.")
@@ -7308,7 +7351,7 @@ def qwen_gdn_attention_core_fused_norm(
 ) -> torch.Tensor:
     """Recurrent core followed by the gated RMSNorm, in place.
 
-    The native MTP verifier applies the norm in its epilogue; other batches
+    The native verifier applies the norm in its epilogue; other batches
     (prefill, warmup, other verifiers) take the projection's norm here.
     """
     layer_name = _resolve_layer_name(layer_name)

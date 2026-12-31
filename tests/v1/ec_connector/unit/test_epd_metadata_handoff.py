@@ -386,11 +386,8 @@ def test_one_item_without_metadata_stays_media(model_path):
 
 
 def test_unreported_metadata_keeps_encoder_keys(model_path, tmp_path):
-    """A hit in the encoder's --mm-processor-cache-type shm cache leaves the
-    items without their grid, so the encoder reports no metadata. The proxy
-    then sends the original media of the whole modality, and the decoder
-    derives the encoder's keys from the same media and finds its embeddings
-    in the shared directory."""
+    """With no metadata, the proxy forwards the original media. The Python
+    decoder can still derive the encoder's keys and load the embeddings."""
     from unittest.mock import Mock
 
     import torch
@@ -413,10 +410,8 @@ def test_unreported_metadata_keeps_encoder_keys(model_path, tmp_path):
             role=ECConnectorRole.WORKER if producer else ECConnectorRole.SCHEDULER,
         )
 
-    class ShmCacheHit(_EncoderSession):
-        # A real shm cache hit needs a separate encoder process; this stub
-        # publishes the embeddings and reports nothing, as the encoder does
-        # on such a hit.
+    class UnreportedMetadata(_EncoderSession):
+        # Publish the embeddings without reporting their metadata.
         def post(self, url, *, data, headers):
             super().post(url, data=data, headers=headers)
             for mm_hash in self.hashes:
@@ -426,7 +421,7 @@ def test_unreported_metadata_keeps_encoder_keys(model_path, tmp_path):
     publisher = connector(True)
     reader = connector(False)
     request = _request(with_video=True)
-    session = ShmCacheHit(_model_config(model_path, consumer=False))
+    session = UnreportedMetadata(_model_config(model_path, consumer=False))
     _, _, _, rewritten = _handoff(model_path, request, session)
     assert rewritten["messages"] == request["messages"]
 

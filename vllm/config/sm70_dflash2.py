@@ -206,6 +206,12 @@ class Sm70DFlash2Config:
         self.qualified = qualified
         self.resolved = True
 
+    def fill_unset(self, field: str, value: bool) -> None:
+        """Set a model default; configuration and the legacy alias win."""
+        name = next(k for k, v in SM70_DFLASH2_LEGACY_FIELDS.items() if v == field)
+        if getattr(self, field) is None and name not in os.environ:
+            setattr(self, field, value)
+
     def graph_options(self) -> dict[str, bool | None]:
         options = {
             field: getattr(self, field) for field in SM70_DFLASH2_LEGACY_FIELDS.values()

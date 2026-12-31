@@ -63,7 +63,12 @@ from vllm.v1.core.sched.request_queue import (
 )
 from vllm.v1.core.sched.utils import check_stop, remove_all
 from vllm.v1.core.value_arbiter import BusyTime
-from vllm.v1.engine import EngineCoreEventType, EngineCoreOutput, EngineCoreOutputs
+from vllm.v1.engine import (
+    EngineCoreEventType,
+    EngineCoreOutput,
+    EngineCoreOutputs,
+    RequestError,
+)
 from vllm.v1.kv_cache_interface import (
     CircularBufferSpec,
     CrossAttentionSpec,
@@ -71,6 +76,8 @@ from vllm.v1.kv_cache_interface import (
     KVCacheConfig,
     MambaSpec,
 )
+from vllm.v1.kv_offload.host import policy as host_policy
+from vllm.v1.kv_offload.host import step as host_step
 from vllm.v1.lane import lane_encodes_for_main
 from vllm.v1.lane.jobs import LaneReport
 from vllm.v1.metrics.perf import ModelMetrics, PerfStats
@@ -277,7 +284,7 @@ class Scheduler(SchedulerInterface):
 
         # Grammar compilation and runtime failures to finish as per-request
         # errors in update_from_output, after consuming in-flight model output.
-        self.grammar_compile_error_reqs: set[str] = set()
+        self.grammar_compile_error_reqs: dict[str, RequestError | None] = {}
         # Requests failed because an item would be encoded here with no input.
         self.missing_encoder_input_reqs: set[str] = set()
         self._ec_metadata_resolver: PlaceholderMetadataResolver | None = None
@@ -300,6 +307,7 @@ class Scheduler(SchedulerInterface):
                 "multimodal interface with at most one modality."
             )
 
+        self.mm_encoder_budget = mm_budget.get_encoder_budget() if mm_budget else 0
         self.max_num_encoder_input_tokens = (
             mm_budget.encoder_compute_budget if mm_budget else 0
         )
@@ -629,6 +637,15 @@ class Scheduler(SchedulerInterface):
             - request.num_output_placeholders,
         )
 
+    def _spec_successor_tokens(self, request: Request) -> int:
+        # Prefill samples a token. If that finishes the turn, only prefill's
+        # own lookahead needs room, even while the lane is still working.
+        return (
+            1 + self.num_spec_tokens
+            if self._remaining_output_tokens(request) > 1
+            else 0
+        )
+
     def _num_new_tokens_with_spec(self, request: Request) -> int:
         num_new_tokens = (
             request.num_tokens_with_spec
@@ -849,35 +866,39 @@ class Scheduler(SchedulerInterface):
         num_scheduled_tokens: dict[str, int] = {}
         token_budget = self.max_num_scheduled_tokens
         prefill_token_budget = self._get_prefill_pressure_token_budget()
+        if self.lane is not None and self.lane.mtp_tail:
+            self.lane.decode_pressure = prefill_token_budget is not None
         if self._pause_state == PauseState.PAUSED_ALL:
             # Do not schedule any requests when paused.
             token_budget = 0
 
-        # Preserve decode capacity even if a running partial prefill precedes a
-        # resident in FCFS order. Replay after preemption counts as prefill too.
-        prefill_remaining = {
-            r.request_id: max(
-                0, max(r.num_prompt_tokens, r.num_tokens - 1) - r.num_computed_tokens
-            )
-            for r in self.running
-        }
-        resident_tokens = {
-            r.request_id: max(0, self._num_new_tokens_with_spec(r))
-            for r in self.running
-            if prefill_remaining[r.request_id] == 0
-            and r.num_output_tokens > 0
-            and self.current_step >= r.next_decode_eligible_step
-        }
-        resident_tokens = {rid: n for rid, n in resident_tokens.items() if n > 0}
         control_mixed_prefill = (
             self.mixed_prefill_enabled
-            and bool(resident_tokens)
             and self.scheduler_config.mixed_prefill_step_latency_ms > 0
             and self.scheduler_config.enable_chunked_prefill
             and not self.scheduler_config.disable_chunked_mm_input
             and self.parallel_config.pipeline_parallel_size == 1
             and not self.is_encoder_decoder
         )
+        prefill_remaining: dict[str, int] = {}
+        resident_tokens: dict[str, int] = {}
+        if control_mixed_prefill:
+            # Preserve decode capacity even if a running partial prefill precedes a
+            # resident in FCFS order. Replay after preemption counts as prefill too.
+            for r in self.running:
+                prefill_left = (
+                    max(r.num_prompt_tokens, r.num_tokens - 1) - r.num_computed_tokens
+                )
+                prefill_remaining[r.request_id] = max(0, prefill_left)
+                if (
+                    prefill_left <= 0
+                    and r.num_output_tokens > 0
+                    and self.current_step >= r.next_decode_eligible_step
+                ):
+                    tokens = self._num_new_tokens_with_spec(r)
+                    if tokens > 0:
+                        resident_tokens[r.request_id] = tokens
+            control_mixed_prefill = bool(resident_tokens)
 
         def limit_prefill(req_id: str, tokens: int) -> int:
             if not control_mixed_prefill or prefill_remaining.get(req_id, 0) <= 0:
@@ -1297,6 +1318,22 @@ class Scheduler(SchedulerInterface):
 
                 # Get already-cached tokens.
                 if request.num_computed_tokens == 0:
+                    # A resend during the tail would miss the MTP checkpoint
+                    # and start from zero. Defer just this lookup, before
+                    # recording any cache metrics. Never assume a hit.
+                    if (
+                        self.lane is not None
+                        and self.lane.mtp_tail
+                        and self.kv_cache_manager.enable_caching
+                        and request.status == RequestStatus.WAITING
+                        and not request.skip_reading_prefix_cache
+                        and self.lane.finishing_prefix(
+                            request, self.kv_cache_manager.hash_block_size
+                        )
+                    ):
+                        request_queue.pop_request()
+                        step_skipped_waiting.prepend_request(request)
+                        continue
                     if self.store_metrics is not None:
                         self.store_metrics.begin_lookup(request)
                     elif self.log_stats:
@@ -1547,12 +1584,15 @@ class Scheduler(SchedulerInterface):
                             step_skipped_waiting.prepend_request(request)
                             continue
                     assert num_new_tokens > 0
-                    prefill_remaining[request.request_id] = max(
-                        0,
-                        max(request.num_prompt_tokens, request.num_tokens - 1)
-                        - num_computed_tokens,
-                    )
-                    num_new_tokens = limit_prefill(request.request_id, num_new_tokens)
+                    if control_mixed_prefill:
+                        prefill_remaining[request.request_id] = max(
+                            0,
+                            max(request.num_prompt_tokens, request.num_tokens - 1)
+                            - num_computed_tokens,
+                        )
+                        num_new_tokens = limit_prefill(
+                            request.request_id, num_new_tokens
+                        )
                     if num_new_tokens == 0:
                         self._store_retry(request, "budget", scheduled_timestamp)
                         break
@@ -1623,7 +1663,13 @@ class Scheduler(SchedulerInterface):
                         sum(self._request_remaining_blocks(r) for r in others)
                         + self._spec_decode_step_blocks
                     )
-                    if self.kv_cache_manager.admission_ledger is not None:
+                    # Separate pools must reserve by group even without a
+                    # hot-pool ledger. A fixed extra history page can block
+                    # the only request when its last page has enough slack.
+                    if (
+                        self.kv_cache_manager.admission_ledger is not None
+                        or self.kv_cache_config.block_segments is not None
+                    ):
                         managers = (
                             self.kv_cache_manager.coordinator.single_type_managers
                         )
@@ -1638,14 +1684,7 @@ class Scheduler(SchedulerInterface):
                             # Ask the allocator for the successor's net demand.
                             # A full-ISL reservation, block slack or allocated
                             # lookahead may already cover the entire margin.
-                            # Prefill samples one token. If that ends this turn,
-                            # no speculative decode step will ever execute. Its
-                            # own lookahead still needs room to finish prefill.
-                            spec_successor_tokens = (
-                                1 + self.num_spec_tokens
-                                if self._remaining_output_tokens(request) > 1
-                                else 0
-                            )
+                            spec_successor_tokens = self._spec_successor_tokens(request)
                             num_tokens_to_reserve = min(
                                 request.num_tokens
                                 + spec_successor_tokens
@@ -1934,10 +1973,20 @@ class Scheduler(SchedulerInterface):
             num_spec_tokens_to_schedule = self.dynamic_sd_lookup[
                 len(num_scheduled_tokens)
             ]
-        if self._adaptive_mtp_depths and len(num_scheduled_tokens) == 1:
-            req_id = next(iter(num_scheduled_tokens))
-            depth = self._adaptive_mtp_depths.get(req_id)
-            if req_id in resident_tokens and depth is not None:
+        if (
+            self._adaptive_mtp_depths
+            and len(num_scheduled_tokens) == 1
+            and scheduled_running_reqs
+        ):
+            # Only a scheduled resident can use adaptive depth. Its computed
+            # count still excludes this step, so replay is easy to distinguish.
+            req = scheduled_running_reqs[0]
+            depth = self._adaptive_mtp_depths.get(req.request_id)
+            if (
+                depth is not None
+                and req.num_output_tokens > 0
+                and req.num_computed_tokens >= req.num_tokens - 1
+            ):
                 # The current target inputs already contain the previous proposal.
                 num_spec_tokens_to_schedule = min(
                     num_spec_tokens_to_schedule, depth.depth
@@ -2003,6 +2052,16 @@ class Scheduler(SchedulerInterface):
         )
         if self.lane is not None:
             scheduler_output.lane_jobs = self.lane.take_jobs()
+            # Publish a snapshot, including on a finish-only step. Keep the
+            # abort visible until every rank has reported the job.
+            if self.lane.jobs:
+                scheduler_output.aborted_lane_job_ids = tuple(
+                    jid
+                    for jid, state in self.lane.jobs.items()
+                    # Encoder loads and saves were reserved at dispatch.
+                    # Let those jobs deliver all their transfer receipts.
+                    if state.aborted and state.job.ec_metadata is None
+                )
             # The worker samples main_load on submission, including zero. A
             # step that schedules none of the running requests (one still
             # in flight, say) leaves them load: the lane's tier follows the
@@ -2019,50 +2078,13 @@ class Scheduler(SchedulerInterface):
             scheduler_output.kv_connector_metadata = meta
 
         if host_pool is not None:
-            from vllm.distributed.kv_transfer.kv_connector.v1.offloading.common import (
-                OffloadingConnectorMetadata,
-            )
-            from vllm.v1.kv_offload.base import GPULoadStoreSpec
-            from vllm.v1.kv_offload.host.page_table import HostKVStep
-            from vllm.v1.kv_offload.host.receive import HostReceiveSpec
-
-            tickets = host_pool.finish_schedule(num_scheduled_tokens)
-            metadata = scheduler_output.kv_connector_metadata
-            if isinstance(metadata, OffloadingConnectorMetadata):
-                for job_id, job in (metadata.load_jobs | metadata.store_jobs).items():
-                    source, target = job.transfer_spec
-                    if isinstance(source, HostReceiveSpec):
-                        # ReceiveTxn owns physical handles and rank retirement.
-                        continue
-                    gpu = source if isinstance(source, GPULoadStoreSpec) else target
-                    assert isinstance(gpu, GPULoadStoreSpec)
-                    group_id = host_pool.host_group_id
-                    start = sum(gpu.group_sizes[:group_id])
-                    end = start + gpu.group_sizes[group_id]
-                    if end > start:
-                        host_pool.track_job(job_id, gpu.block_ids[start:end].tolist())
-            arbiter_epoch = self._value_arbiter_step()
-            # Roles after job tracking: an ID with an in-flight transfer is
-            # held, never donated to the hot region this step.
-            roles = host_pool.finish_roles()
-            scheduler_output.host_kv = HostKVStep(
+            host_step.publish(
+                host_pool,
                 self.current_step,
-                list(host_pool.binding_updates.items()),
-                tickets,
-                donate=roles.donate,
-                claim=roles.claim,
-                lend=roles.lend,
-                unlend=roles.unlend,
-                hot_slots=roles.hot_slots,
-                floor_slots=roles.floor_slots,
-                requests=self._host_kv_batch(num_scheduled_tokens)
-                if host_pool.elastic
-                else {},
-                arbiter_epoch=arbiter_epoch,
-            )
-            host_pool.binding_updates.clear()
-            scheduler_output.new_block_ids_to_zero = host_pool.filter_zero_ids(
-                scheduler_output.new_block_ids_to_zero
+                scheduler_output,
+                self._value_arbiter_step,
+                self.kv_cache_manager.admission_ledger,
+                self.requests,
             )
 
         self._pending_preempted_req_ids = set()
@@ -2157,28 +2179,11 @@ class Scheduler(SchedulerInterface):
             or not ledger.plan.value_shadow
         ):
             return
-        from vllm.v1.core.value_arbiter import ArbiterConfig, ValueArbiter
-
-        settings = self.vllm_config.kernel_config.long_context_kv
-        config = ArbiterConfig.from_settings(
-            settings.value_arbitration, settings.value_arbiter_settings
+        self.value_arbiter = host_policy.bind_arbiter(
+            pool, ledger.plan.geometry, self.vllm_config.kernel_config.long_context_kv
         )
-        if not config.enabled:
+        if self.value_arbiter is None:
             return
-        geo = ledger.plan.geometry
-        layers = max(geo.hot_layers, 1)
-        arbiter = ValueArbiter(
-            config,
-            pool,
-            default_target=pool.index_cache_target,
-            slot_bytes=geo.hot_slot_bytes // layers,
-            index_block_bytes=geo.index_bytes_per_block,
-            num_ranks=pool.host_pages.num_workers,
-            hot_layers=layers,
-            forced_counts=lambda: pool.stats,
-        )
-        self.value_arbiter = arbiter
-        pool.value_observer = arbiter.on_index_evicted
         scheduler = getattr(self.connector, "connector_scheduler", None)
         if scheduler is not None:
             scheduler.value_restore_hook = self._value_restore
@@ -2191,16 +2196,7 @@ class Scheduler(SchedulerInterface):
         arbiter = getattr(self, "value_arbiter", None)
         if txn.cancelled or pool is None or arbiter is None:
             return
-        hashes = []
-        for entry in txn.new_loads:
-            try:
-                page = pool.host_pages.get(entry.handle)
-            except ValueError:
-                continue
-            if page.key is not None:
-                hashes.append(page.key)
-        if hashes:
-            arbiter.on_index_restored(hashes)
+        host_step.restore(pool, arbiter, txn)
 
     def _value_arbiter_step(self) -> int | None:
         """Per host-KV step, before the roles are finished: register the
@@ -2224,27 +2220,6 @@ class Scheduler(SchedulerInterface):
             completed_step=self.host_history_pool.host_pages.watermark,
         )
         return epoch
-
-    def _host_kv_batch(
-        self, num_scheduled_tokens: dict[str, int]
-    ) -> dict[str, tuple[int, int, int]]:
-        """shared hot region planner inputs: rows, G_q at the length after this step and
-        the
-        decode/prefill class. Runs before the computed-token update."""
-        from vllm.models.qwen4_exp.nvidia.host_kv.planning import history_groups
-
-        ledger = self.kv_cache_manager.admission_ledger
-        assert ledger is not None
-        geo = ledger.plan.geometry
-        dcp, interleave = geo.dcp_world_size, geo.dcp_interleave
-        out = {}
-        for req_id, rows in num_scheduled_tokens.items():
-            request = self.requests[req_id]
-            length = min(request.num_computed_tokens + rows, geo.max_model_len)
-            groups = history_groups(length, dcp, interleave, geo.hot_group_tokens)
-            kind = 0 if rows <= geo.decode_rows_per_request else 1
-            out[req_id] = (rows, groups, kind)
-        return out
 
     def _build_kv_connector_meta(
         self, connector: KVConnectorBase_V1, scheduler_output: SchedulerOutput
@@ -2303,19 +2278,8 @@ class Scheduler(SchedulerInterface):
             r is not beside for r in self.running
         ):
             return False
-        for peer in reversed(list(self.requests.values())):
-            if (
-                peer is request
-                or peer.status
-                not in (
-                    RequestStatus.WAITING,
-                    RequestStatus.PREEMPTED,
-                    RequestStatus.WAITING_FOR_STREAMING_REQ,
-                )
-                or peer.num_computed_tokens == 0
-                or peer.num_in_flight_tokens != 0
-                or (peer in self._inflight_prefills and not holders)
-            ):
+        for peer in host_policy.idle_victims(request, self.requests):
+            if peer in self._inflight_prefills and not holders:
                 continue
             self._preempt_request(peer, timestamp, enqueue=False)
             logger.debug(
@@ -2339,19 +2303,7 @@ class Scheduler(SchedulerInterface):
         if ledger.blocking_domain(request, empty_demand) != HOT:
             return False
         reclaimed = 0
-        for peer in reversed(list(self.requests.values())):
-            if (
-                peer is request
-                or peer.status
-                not in (
-                    RequestStatus.WAITING,
-                    RequestStatus.PREEMPTED,
-                    RequestStatus.WAITING_FOR_STREAMING_REQ,
-                )
-                or peer.num_computed_tokens == 0
-                or peer.num_in_flight_tokens != 0
-            ):
-                continue
+        for peer in host_policy.idle_victims(request, self.requests):
             self._preempt_request(peer, timestamp, enqueue=False)
             reclaimed += 1
             if ledger.blocking_domain(request, empty_demand) != HOT:
@@ -2385,7 +2337,9 @@ class Scheduler(SchedulerInterface):
                 RequestStatus.PREEMPTED,
                 RequestStatus.WAITING_FOR_STREAMING_REQ,
             )
-            assert request.num_in_flight_tokens == 0
+            # A continuing input stream can still have discarded frames
+            # from the stopped turn. Their outputs are ignored on arrival.
+            assert request.num_in_flight_tokens == request.num_stale_in_flight_tokens
         self._pending_preempted_req_ids.add(request.request_id)
         offload = getattr(self.connector, "connector_scheduler", None)
         preempt_unified = getattr(offload, "preempt_unified_request", None)
@@ -2501,6 +2455,16 @@ class Scheduler(SchedulerInterface):
             session.num_prompt_tokens : num_computed_tokens
         ]
         del session._all_token_ids[num_computed_tokens:]
+        # A shifted draft row can include the discarded token in the
+        # preceding block's key. Rehash it with the new input as well.
+        shifted = (
+            self.use_eagle
+            and self.vllm_config.model_config.hf_config.model_type == "mistral5_nano"
+        )
+        kept_hash_tokens = max(0, num_computed_tokens - int(shifted))
+        del session.block_hashes[
+            kept_hash_tokens // self.kv_cache_manager.hash_block_size :
+        ]
         session._output_token_ids.clear()
         assert session.prompt_token_ids is not None
         # Extend prompt with kept output tokens.
@@ -2524,6 +2488,11 @@ class Scheduler(SchedulerInterface):
         if session.status == RequestStatus.WAITING_FOR_STREAMING_REQ:
             self.num_waiting_for_streaming_input -= 1
         session.status = RequestStatus.WAITING
+        if shifted and session.num_computed_tokens:
+            # The last draft row embeds the discarded sample. Re-enter
+            # through prefix lookup to restore both history and GDP from
+            # a safe checkpoint, including when the row is mid-page.
+            self._preempt_request(session, time.monotonic(), enqueue=False)
 
         if self.log_stats:
             session.record_event(EngineCoreEventType.QUEUED)
@@ -2889,6 +2858,7 @@ class Scheduler(SchedulerInterface):
             perf_stats = self.perf_metrics.get_step_perf_stats_per_gpu(scheduler_output)
 
         outputs: dict[int, list[EngineCoreOutput]] = defaultdict(list)
+        logprob_rows: dict[int, list[tuple[int, int, int]]] = defaultdict(list)
         spec_decoding_stats: SpecDecodingStats | None = None
         kv_connector_stats = self._collect_kv_connector_stats(kv_connector_output)
 
@@ -2956,7 +2926,7 @@ class Scheduler(SchedulerInterface):
             ):
                 # Matcher failure during mask fill/draft validation. The model
                 # step is complete, so blocks can now be safely released below.
-                self.grammar_compile_error_reqs.add(req_id)
+                self.grammar_compile_error_reqs[req_id] = None
                 continue
 
             req_index = model_runner_output.req_id_to_index[req_id]
@@ -2997,7 +2967,6 @@ class Scheduler(SchedulerInterface):
                 self._free_encoder_inputs(request)
 
             stopped = False
-            new_logprobs = None
             new_token_ids = generated_token_ids
             pooler_output = pooler_outputs[req_index] if pooler_outputs else None
             kv_transfer_params = None
@@ -3109,6 +3078,15 @@ class Scheduler(SchedulerInterface):
                         # Normal decode / re-prefill: token(s) at the END.
                         routed_experts = routing_data[end - len(new_token_ids) : end]
 
+            # Streaming resumption can change sampling params on stop.
+            num_logprob_positions = None
+            if (
+                logprobs is not None
+                and request.sampling_params is not None
+                and request.sampling_params.num_logprobs is not None
+            ):
+                num_logprob_positions = len(new_token_ids)
+
             finish_reason = None
             if stopped:
                 # Capture finish_reason BEFORE _handle_stopped_request, which may
@@ -3147,14 +3125,6 @@ class Scheduler(SchedulerInterface):
                     self._adaptive_mtp_cap,
                 )
 
-            # Extract sample logprobs if needed.
-            if (
-                request.sampling_params is not None
-                and request.sampling_params.num_logprobs is not None
-                and logprobs
-            ):
-                new_logprobs = logprobs.slice_request(req_index, len(new_token_ids))
-
             if num_nans_in_logits is not None and req_id in num_nans_in_logits:
                 request.num_nans_in_logits = num_nans_in_logits[req_id]
 
@@ -3167,13 +3137,16 @@ class Scheduler(SchedulerInterface):
                 or ec_transfer_params
                 or stopped
             ):
-                # Add EngineCoreOutput for this Request.
-                outputs[request.client_index].append(
+                client_outputs = outputs[request.client_index]
+                if num_logprob_positions is not None:
+                    logprob_rows[request.client_index].append(
+                        (len(client_outputs), req_index, num_logprob_positions)
+                    )
+                client_outputs.append(
                     EngineCoreOutput(
                         request_id=req_id,
                         new_token_ids=new_token_ids,
                         finish_reason=finish_reason,
-                        new_logprobs=new_logprobs,
                         new_prompt_logprobs_tensors=prompt_logprobs_tensors,
                         pooling_output=pooler_output,
                         stop_reason=request.stop_reason,
@@ -3195,8 +3168,9 @@ class Scheduler(SchedulerInterface):
             self.running = remove_all(self.running, stopped_running_reqs)
         # Stopped preempted requests were dequeued above (rare case).
 
-        error_req_ids = set(self.grammar_compile_error_reqs)
-        self.grammar_compile_error_reqs.clear()
+        grammar_errors = self.grammar_compile_error_reqs
+        self.grammar_compile_error_reqs = {}
+        error_req_ids = set(grammar_errors)
         encoder_error_req_ids = self.missing_encoder_input_reqs
         self.missing_encoder_input_reqs = set()
         if failed_kv_load_req_ids and not self.recompute_kv_load_failures:
@@ -3217,6 +3191,7 @@ class Scheduler(SchedulerInterface):
                         request_id=request.request_id,
                         new_token_ids=[],
                         finish_reason=request.get_finished_reason(),
+                        error=grammar_errors.get(request.request_id),
                         stop_reason=(
                             "Required multimodal encoder embeddings are unavailable."
                             if self.vllm_config.is_ec_consumer_only
@@ -3249,6 +3224,11 @@ class Scheduler(SchedulerInterface):
             client_index: EngineCoreOutputs(outputs=outs)
             for client_index, outs in outputs.items()
         }
+
+        for client_index, rows in logprob_rows.items():
+            assert logprobs is not None
+            batch = engine_core_outputs[client_index]
+            batch.packed_logprobs = logprobs.gather_requests(rows, len(batch.outputs))
 
         finished_req_ids = self.finished_req_ids_dict
         if finished_req_ids:
@@ -3374,6 +3354,24 @@ class Scheduler(SchedulerInterface):
         # Append generated tokens and check for stop. Note that if
         # a request is still being prefilled, we expect the model runner
         # to return empty token ids for the request.
+        # Append a whole accepted run when no prefix can trigger check_stop.
+        # Use its live stop IDs, which can change after SamplingParams init.
+        n = len(new_token_ids)
+        if (
+            n > 1
+            and (params := request.sampling_params) is not None
+            and params.repetition_detection is None
+            and request.num_tokens + n < self.max_model_len
+            and request.num_output_tokens + n < request.max_tokens
+            and params.eos_token_id not in new_token_ids
+            and (
+                not params.stop_token_ids
+                or set(new_token_ids).isdisjoint(params.stop_token_ids)
+            )
+        ):
+            request.append_output_token_ids(new_token_ids)
+            return new_token_ids, False
+
         stopped = False
         for num_new, output_token_id in enumerate(new_token_ids, 1):
             request.append_output_token_ids(output_token_id)
@@ -3444,7 +3442,7 @@ class Scheduler(SchedulerInterface):
         try:
             metadata = request.structured_output_request
             if metadata is not None and isinstance(metadata.grammar, Exception):
-                self.grammar_compile_error_reqs.add(request.request_id)
+                self.grammar_compile_error_reqs[request.request_id] = None
                 return []
             if self.structured_output_manager.should_advance(request):
                 assert metadata is not None
@@ -3472,7 +3470,7 @@ class Scheduler(SchedulerInterface):
             if request.structured_output_request is None:
                 raise
             StructuredOutputManager.handle_runtime_error(request, exc)
-            self.grammar_compile_error_reqs.add(request.request_id)
+            self.grammar_compile_error_reqs[request.request_id] = None
             return []
         return spec_token_ids
 
@@ -3814,6 +3812,10 @@ class Scheduler(SchedulerInterface):
         )
         return num_waiting + len(self.running)
 
+    def has_request(self, request_id: str) -> bool:
+        """Include open streaming sessions waiting for another input."""
+        return request_id in self.requests
+
     def has_requests(self) -> bool:
         if self.lane is None or self._pause_state == PauseState.UNPAUSED:
             return super().has_requests()
@@ -4110,6 +4112,8 @@ class Scheduler(SchedulerInterface):
             return None
         if spec_decoding_stats is None:
             spec_decoding_stats = SpecDecodingStats.new(self.num_spec_tokens)
+        # The target runs all scheduled positions, including padded ones.
+        num_verified_tokens = num_draft_tokens
         if num_invalid_spec_tokens:
             num_draft_tokens -= num_invalid_spec_tokens.get(request.request_id, 0)
         # Evaluate the mask against the request's current sampling params
@@ -4119,6 +4123,7 @@ class Scheduler(SchedulerInterface):
         # classified per round.
         spec_decoding_stats.observe_draft(
             num_draft_tokens=num_draft_tokens,
+            num_verified_tokens=num_verified_tokens,
             num_accepted_tokens=num_accepted_tokens,
             hard_constrained=has_hard_token_mask(
                 request.sampling_params, len(request.output_token_ids)
@@ -4127,47 +4132,14 @@ class Scheduler(SchedulerInterface):
         return spec_decoding_stats
 
     def update_host_kv_output(self, output: KVConnectorOutput | None) -> None:
-        from vllm.distributed.kv_transfer.kv_connector.v1.offloading.common import (
-            OffloadingWorkerMetadata,
-        )
-
         pool = self.host_history_pool
         assert pool is not None
-        meta = output.kv_connector_worker_meta if output is not None else None
-        if not isinstance(meta, OffloadingWorkerMetadata):
-            raise RuntimeError("Host KV step is missing its worker receipts")
-        for ticket, (completed, failed, compute_failed) in meta.seal_results.items():
-            try:
-                page = pool.host_pages.get(ticket.handle)
-            except ValueError:
-                continue
-            if page.ticket != ticket:
-                continue
-            if ticket in meta.seal_bytes:
-                pool.host_pages.seal_result(
-                    ticket,
-                    completed,
-                    failed,
-                    compute_failed,
-                    dma_bytes=meta.seal_bytes[ticket],
-                )
-            else:
-                pool.host_pages.seal_result(ticket, completed, failed, compute_failed)
-            if compute_failed and pool.hgen[ticket.hid] == ticket.hgen:
-                pool.evict_blocks({ticket.hid})
-                if pool.blocks[ticket.hid].ref_cnt == 0:
-                    pool.unbind(ticket.hid)
-        pool.complete_jobs(meta.completed_jobs)
-        metrics = getattr(self, "store_metrics", None)
-        if metrics is not None:
-            metrics.worker_hot(meta.hot_metrics)
-        for step, ranks in meta.completed_steps.items():
-            pool.host_pages.complete_step(step, ranks)
-        arbiter = getattr(self, "value_arbiter", None)
-        if arbiter is not None:
-            all_ranks = pool.host_pages.all_ranks
-            for step, (ranks, values) in meta.value_counters.items():
-                arbiter.add_rank_counters(step, ranks, values, all_ranks)
+        host_step.retire(
+            pool,
+            output,
+            getattr(self, "store_metrics", None),
+            getattr(self, "value_arbiter", None),
+        )
 
     def shutdown(self, deadline: float | None = None) -> None:
         ssd = getattr(self, "host_kv_ssd", None)
@@ -4207,10 +4179,21 @@ class Scheduler(SchedulerInterface):
                     getattr(self.host_region, "mmap_path", "?"),
                 )
                 raise TimeoutError("Host KV SSD shutdown quarantined; retaining region")
-            else:
-                self.host_region.cleanup()
-            self.host_region = None
+            # IO has stopped. Unmap now, but keep the fd so the last worker
+            # to unmap never has to reclaim the backing pages.
+            self.host_region.unmap()
         self.host_kv_ssd = None
+
+    def release_host_region(self) -> None:
+        """Close the scheduler's last reference to the Host KV region.
+
+        The name was removed at startup, so the last process to release the
+        region frees all of its pages synchronously. Call this only after the
+        workers have retired, so this work stays out of their shutdown.
+        """
+        if self.host_region is not None:
+            self.host_region.cleanup()
+            self.host_region = None
 
     ########################################################################
     # KV Connector Related Methods
@@ -4268,7 +4251,9 @@ class Scheduler(SchedulerInterface):
         num_tokens = full_num_tokens
         if self.num_spec_tokens:
             num_tokens = min(
-                num_tokens + 1 + self.num_spec_tokens + self.num_lookahead_tokens,
+                num_tokens
+                + self._spec_successor_tokens(request)
+                + self.num_lookahead_tokens,
                 self.max_model_len,
             )
         return self.kv_cache_manager.coordinator.get_num_blocks_to_allocate_per_group(
@@ -4303,56 +4288,24 @@ class Scheduler(SchedulerInterface):
         )
 
     def _lane_hot_start_up_need(self) -> tuple[int, int]:
-        """The history IDs a max_model_len request allocates (its history and
-        ring blocks, as the capacity plan counts them) and the hot floor in
-        IDs once it has committed, for the lane's start-up check."""
         pool = self.host_history_pool
         ledger = self.kv_cache_manager.admission_ledger
         assert pool is not None and ledger is not None
-        plan = ledger.plan
-        geo = plan.geometry
-        max_len = geo.max_model_len
-        own = geo.history_blocks(max_len) + geo.ring_blocks_per_request
-        floor = pool.floor_blocks(
-            plan.hot_floor_groups(geo.hot_reserve_groups(max_len))
-        )
-        return own, floor
+        return host_policy.lane_startup_need(pool, ledger)
 
     def _lane_hot_spare(self, request: Request) -> int:
-        """DONATED history IDs above the floor that a lane job for
-        ``request`` may borrow and still leave the history pool room for the
-        request's blocks, the admitted prefills' and the floor after the
-        request's commit (``LongContextAdmissionLedger.blocking_domain``)."""
         pool = self.host_history_pool
         ledger = self.kv_cache_manager.admission_ledger
         assert pool is not None and ledger is not None
-        need = sum(
-            self._lane_hot_need(r)
-            for r in self._inflight_prefills | {request}
-            if not r.is_finished()
-        )
-        floor = max(
-            pool.floor_blocks(),
-            pool.floor_blocks(
-                ledger.plan.hot_floor_groups(ledger.hot_used_after(request))
-            ),
-        )
-        return min(
-            pool.num_donated() - pool.floor_blocks(),
-            pool.raw_free_blocks() - floor - need,
+        return host_policy.lane_spare(
+            pool, ledger, request, self._inflight_prefills, self._lane_hot_need
         )
 
     def _host_committed_reserve(self) -> int:
-        """R_host: fresh private pages the admitted in-flight prefills and
-        parked loads still need for their host-group blocks (ring IDs own no
-        page). Background SSD writes must leave them free."""
         pool = self.host_history_pool
         assert pool is not None
-        group_id = pool.host_group_id
-        return sum(
-            self._request_remaining_blocks_per_group(request)[group_id]
-            for request in self._inflight_prefills
-            if not request.is_finished()
+        return host_policy.committed_reserve(
+            pool, self._inflight_prefills, self._request_remaining_blocks_per_group
         )
 
     def _inflight_prefill_reserved_blocks(self) -> int:
@@ -4424,7 +4377,10 @@ class Scheduler(SchedulerInterface):
             if not structured_output_req or structured_output_req.grammar is None:
                 return False
             if isinstance(structured_output_req.grammar, Exception):
-                self.grammar_compile_error_reqs.add(request.request_id)
+                self.grammar_compile_error_reqs[request.request_id] = RequestError(
+                    "validation_error",
+                    "Could not compile the structured output grammar.",
+                )
                 return False
             request.status = RequestStatus.WAITING
             return True

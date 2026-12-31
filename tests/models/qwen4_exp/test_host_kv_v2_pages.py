@@ -3,6 +3,7 @@
 """Real shared host rows, alias strides, indirection, null and logical seals."""
 
 import os
+from collections.abc import Callable
 from contextlib import nullcontext
 from pathlib import Path
 from types import SimpleNamespace
@@ -12,14 +13,15 @@ import numpy as np
 import pytest
 import torch
 
-from vllm.models.qwen4_exp.nvidia.host_kv.history import (
+from vllm.triton_utils import HAS_TRITON
+from vllm.utils import host_memory
+from vllm.v1.attention.kv_cache_view import pack_page_payload
+from vllm.v1.kv_offload.host.device.history import (
+    HostHistoryRunnerView,
     HostHistoryShape,
     HostHistoryStore,
     HostKVResourceError,
 )
-from vllm.triton_utils import HAS_TRITON
-from vllm.utils import host_memory
-from vllm.v1.attention.kv_cache_view import pack_page_payload
 from vllm.v1.kv_offload.host.page_table import PageHandle, SealTicket
 from vllm.v1.kv_offload.host.region import HostRegionLayout, HostRegionOwner
 
@@ -40,7 +42,7 @@ requires_cpu_history = pytest.mark.skipif(
 def test_constructor_failure_closes_local_mapping_but_owner_unlinks(
     monkeypatch, failure
 ):
-    from vllm.models.qwen4_exp.nvidia.host_kv import history
+    from vllm.v1.kv_offload.host.device import history
 
     shape = HostHistoryShape(
         num_blocks=4,
@@ -113,6 +115,57 @@ def test_constructor_failure_closes_local_mapping_but_owner_unlinks(
             region.cleanup()
         owner.cleanup()
     assert not Path(owner.mmap_path).exists()
+
+
+@requires_cpu_history
+@pytest.mark.parametrize("active_rows", [None, 9])
+@pytest.mark.parametrize("defer", [False, True])
+def test_close_releases_both_lane_views_before_unmapping(active_rows, defer):
+    shape = HostHistoryShape(
+        num_blocks=8,
+        kernel_blocks_per_block=1,
+        kernel_block_tokens=16,
+        num_layers=1,
+        kv_heads=1,
+        head_dim=256,
+        dtype=torch.int8,
+        layout_cache_dtype="int8",
+        hot_slots=56,
+        slots_per_block=7,
+        max_requests=1,
+        selection_width=4,
+        max_write_rows=4,
+        row_groups=2,
+        staged_writethrough=True,
+    )
+    layout = HostRegionLayout(uuid4().hex, 8, 1, shape.page_bytes, (32,))
+    owner = HostRegionOwner(layout)
+    try:
+        store = HostHistoryStore(
+            shape,
+            ["l"],
+            device="cpu",
+            region_layout=layout,
+            hot_views=[torch.zeros(shape.hot_shape(), dtype=shape.dtype)],
+        )
+        pending: list[Callable[[], None]] = []
+        try:
+            assert store.region is not None
+            mapping = store.region.mmap_obj
+            store.lane_view = HostHistoryRunnerView(store, 4, active_rows=active_rows)
+            # Keep the twin alive so cyclic GC cannot mask a missed release.
+            twin = store.lane_view.twin(store)
+            assert twin.layers[0].host_view.data_ptr() == store.host.data_ptr()
+        finally:
+            store.close(after_peers=pending if defer else None)
+        assert mapping is not None
+        if defer:
+            assert not mapping.closed and not twin.layers
+            (unmap,) = pending
+            unmap()
+        assert mapping.closed
+    finally:
+        owner.cleanup()
 
 
 @requires_cpu_history

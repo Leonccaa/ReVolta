@@ -8,8 +8,6 @@ import os
 import pytest
 import torch
 
-from vllm.models.qwen4_exp.nvidia.host_kv.history import HostHistoryStore
-from vllm.models.qwen4_exp.nvidia.host_kv.shadow import EPOCH_MOD, HotShadowTable
 from vllm.v1.core.value_arbiter import (
     HOT_CLAIM_EVICTED,
     HOT_FORCED_RECENT,
@@ -18,6 +16,8 @@ from vllm.v1.core.value_arbiter import (
     HOT_REFETCH,
     HotShadowRef,
 )
+from vllm.v1.kv_offload.host.device.history import HostHistoryStore
+from vllm.v1.kv_offload.host.device.shadow import EPOCH_MOD, HotShadowTable
 
 from .test_host_kv_history import Engine, _interpreter_boolean_comparison, _shape
 

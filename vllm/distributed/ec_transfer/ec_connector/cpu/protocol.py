@@ -16,8 +16,9 @@ import msgspec
 
 # EC handoff protocol version. It is the version factor of
 # compute_ec_compatibility_hash for both ECExampleConnector and ECCPUConnector,
-# so an encoder and a decoder interoperate exactly when it matches, whatever
-# their vLLM versions. Bump it with any change to how the two sides understand
+# which must agree on the protocol regardless of their vLLM versions.
+# ECExampleConnector peers must also use the same directory layout.
+# Bump it with any change to how the two sides understand
 # a published embedding or its handoff: the wire format; the rows' content
 # (e.g. how DeepStack levels are concatenated, dtype conversion such as a CPU
 # encoder computing in F32 before casting to the declared dtype); the row
@@ -93,8 +94,8 @@ def compute_ec_compatibility_hash(
     ECExampleConnector keeps its files under it.
 
     The vLLM version is deliberately not a factor (unlike upstream's CPU
-    connector), so a decoder can be upgraded alone; EC_CONNECTOR_VERSION
-    carries every change the two sides must agree on (see its bump rule).
+    connector). EC_CONNECTOR_VERSION tracks the handoff protocol. The shared
+    directory layout is versioned separately by ECExampleConnector.
     """
     factors = json.dumps(
         [connector_version, model, dtype, block_size_bytes],

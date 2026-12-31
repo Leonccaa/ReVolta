@@ -324,6 +324,138 @@ class TestValidateGeneratorInput:
 
         return instance
 
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "finish", ["length", "stop", "error", "bad-grammar", "bad-event"]
+    )
+    async def test_stream_terminal(self, serving_responses_instance, finish):
+        from openai.types.responses import ResponseStreamEvent
+        from pydantic import TypeAdapter
+
+        serving = serving_responses_instance
+        serving.parser = None
+        context = SimpleContext()
+
+        async def results():
+            if finish == "bad-event":
+                TypeAdapter(ResponseStreamEvent).validate_python({})
+            if finish == "bad-grammar":
+                raise ValueError("invalid grammar")
+            output = CompletionOutput(
+                index=0,
+                text="ok",
+                token_ids=[1],
+                cumulative_logprob=None,
+                logprobs=None,
+                finish_reason=finish,
+            )
+            context.append_output(
+                RequestOutput(
+                    request_id="req",
+                    prompt="hi",
+                    prompt_token_ids=[2],
+                    prompt_logprobs=None,
+                    outputs=[output],
+                    finished=True,
+                )
+            )
+            yield context
+
+        stream = serving.responses_stream_generator(
+            request=ResponsesRequest(input="hi", store=False, stream=True),
+            sampling_params=SamplingParams(max_tokens=1),
+            result_generator=results(),
+            context=context,
+            model_name="model",
+            tokenizer=MagicMock(),
+            request_metadata=RequestResponseMetadata(request_id="req"),
+        )
+        events = [event async for event in stream]
+        assert [event.sequence_number for event in events] == list(range(len(events)))
+        last = events[-1]
+        if finish in ("error", "bad-grammar", "bad-event"):
+            assert last.type == "error"
+            assert last.code == ("400" if finish == "bad-grammar" else "500")
+        else:
+            status = "incomplete" if finish == "length" else "completed"
+            assert last.type == "response." + status
+            assert last.response.status == status
+            assert events[-2].item == last.response.output[0]
+            assert events[-2].item.status == status
+        adapter = TypeAdapter(ResponseStreamEvent)
+        for event in events:
+            adapter.validate_json(event.model_dump_json(by_alias=True))
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "chunks",
+        [
+            [([9008, 248, 222], "🚀")],
+            [([9008], ""), ([248], ""), ([222], "🚀")],
+            [([9008], ""), ([248], ""), ([222], "🚀"), ([248046], "")],
+            [([32], ""), ([417], "A"), ([351], " B"), ([248046], " C")],
+        ],
+    )
+    async def test_stream_buffered_logprobs(self, serving_responses_instance, chunks):
+        from vllm.logprobs import Logprob
+
+        serving = serving_responses_instance
+        serving.parser = None
+        request = ResponsesRequest(
+            input="hi",
+            store=False,
+            stream=True,
+            include=["message.output_text.logprobs"],
+            top_logprobs=1,
+        )
+        context = SimpleContext()
+        tokenizer = MagicMock(eos_token_id=248046)
+        finish = "stop" if chunks[-1][0][-1] == tokenizer.eos_token_id else "length"
+
+        async def results():
+            count = 0
+            for i, (ids, text) in enumerate(chunks):
+                rows = []
+                for token_id in ids:
+                    count += 1
+                    rows.append(
+                        {
+                            token_id: Logprob(
+                                logprob=-count / 10, rank=1, decoded_token="x"
+                            )
+                        }
+                    )
+                last = i == len(chunks) - 1
+                output = CompletionOutput(
+                    0, text, ids, None, rows, finish_reason=finish if last else None
+                )
+                context.append_output(
+                    RequestOutput("req", "hi", [1], None, [output], last)
+                )
+                yield context
+
+        stream = serving.responses_stream_generator(
+            request,
+            request.to_sampling_params(8, {}),
+            results(),
+            context,
+            "model",
+            tokenizer,
+            RequestResponseMetadata(request_id="req"),
+        )
+        events = [event async for event in stream]
+        deltas = [
+            lp
+            for e in events
+            if e.type == "response.output_text.delta"
+            for lp in e.logprobs
+        ]
+        done = next(e for e in events if e.type == "response.output_text.done")
+        part = events[-1].response.output[0].content[0]
+        assert part.text == done.text == "".join(text for _, text in chunks)
+        for rows in (deltas, done.logprobs, part.logprobs):
+            assert [lp.logprob for lp in rows] == [-0.1, -0.2, -0.3]
+
     def test_validate_generator_input(self, serving_responses_instance):
         """Test _validate_generator_input with valid prompt length"""
         # Create an engine prompt with valid length (less than max_model_len)
@@ -349,7 +481,10 @@ class TestValidateGeneratorInput:
 
 
 @pytest.mark.asyncio
-async def test_reasoning_tokens_counted_for_text_reasoning_model(monkeypatch):
+@pytest.mark.parametrize("include_reasoning", [True, False])
+async def test_reasoning_tokens_counted_for_text_reasoning_model(
+    monkeypatch, include_reasoning
+):
     """Ensure reasoning_tokens usage is derived from thinking token spans."""
 
     class FakeTokenizer:
@@ -358,6 +493,10 @@ async def test_reasoning_tokens_counted_for_text_reasoning_model(monkeypatch):
 
         def get_vocab(self):
             return self._vocab
+
+        def decode(self, ids, **kwargs):
+            tokens = {v: k for k, v in self._vocab.items()}
+            return "".join(tokens[i] for i in ids)
 
     # Force non-harmony, SimpleContext path
     monkeypatch.setattr(envs, "VLLM_USE_EXPERIMENTAL_PARSER_CONTEXT", False)
@@ -388,7 +527,7 @@ async def test_reasoning_tokens_counted_for_text_reasoning_model(monkeypatch):
 
     # Build a SimpleContext with thinking tokens in the output.
     context = SimpleContext()
-    token_ids = [1, 10, 2, 20]  # <think> 10 </think> 20 -> reasoning token count = 1
+    token_ids = [1, 3, 2, 4]  # <think> reason </think> final
     completion = CompletionOutput(
         index=0,
         text="<think>reason</think>final",
@@ -412,7 +551,13 @@ async def test_reasoning_tokens_counted_for_text_reasoning_model(monkeypatch):
     async def dummy_result_generator():
         yield None
 
-    request = ResponsesRequest(input="hi", tools=[], stream=False)
+    request = ResponsesRequest(
+        input="hi",
+        tools=[],
+        stream=False,
+        include_reasoning=include_reasoning,
+        enable_response_messages=True,
+    )
     sampling_params = SamplingParams(max_tokens=16)
     metadata = RequestResponseMetadata(request_id="req")
 
@@ -427,6 +572,12 @@ async def test_reasoning_tokens_counted_for_text_reasoning_model(monkeypatch):
     )
 
     assert response.usage.output_tokens_details.reasoning_tokens == 1
+    assert (
+        any(item.type == "reasoning" for item in response.output) is include_reasoning
+    )
+    assert response.output[-1].content[0].text == "final"
+    if not include_reasoning:
+        assert response.output_messages is None
 
 
 class TestExtractAllowedToolsFromMcpRequests:
@@ -727,8 +878,9 @@ class TestStreamingReasoningToContentTransition:
     reasoning and content simultaneously."""
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("include_reasoning", [True, False])
     async def test_mixed_delta_reasoning_and_content_emits_reasoning_delta(
-        self, monkeypatch
+        self, monkeypatch, include_reasoning
     ):
         """When the reasoning parser produces a delta with both reasoning
         and content set (e.g. reasoning end and content start in the same
@@ -757,7 +909,9 @@ class TestStreamingReasoningToContentTransition:
             for ctx in contexts:
                 yield ctx
 
-        request = ResponsesRequest(input="hi", tools=[], stream=True)
+        request = ResponsesRequest(
+            input="hi", tools=[], stream=True, include_reasoning=include_reasoning
+        )
         sampling_params = SamplingParams(max_tokens=64)
         metadata = RequestResponseMetadata(request_id="req")
         _identity_increment._counter = 0  # type: ignore
@@ -775,6 +929,18 @@ class TestStreamingReasoningToContentTransition:
             _increment_sequence_number_and_return=_identity_increment,
         ):
             events.append(event)
+
+        if not include_reasoning:
+            assert [
+                event.item.type
+                for event in events
+                if isinstance(event, ResponseOutputItemDoneEvent)
+            ] == ["message"]
+            assert not any("reasoning" in event.type for event in events)
+            assert [
+                e.delta for e in events if isinstance(e, ResponseTextDeltaEvent)
+            ] == ["hello", " world"]
+            return
 
         # The first reasoning delta should be emitted
         reasoning_deltas = [

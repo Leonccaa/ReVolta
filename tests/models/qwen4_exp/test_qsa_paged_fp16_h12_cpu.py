@@ -15,11 +15,11 @@ from vllm.config.kernel import LongContextKVConfig
 from vllm.forward_context import get_forward_context, set_forward_context
 from vllm.models.qwen4_exp.common.kv_policy import resolve_qsa_auto_cache_dtype
 from vllm.models.qwen4_exp.nvidia import qsa
-from vllm.models.qwen4_exp.nvidia.host_kv import history
 from vllm.models.qwen4_exp.nvidia.ops import qsa as qsa_ops
 from vllm.models.qwen4_exp.nvidia.ops import qsa_dcp, qsa_paged_fp16_h12
 from vllm.v1.attention.kv_cache_view import KVCacheView, bind_planar_kv_cache
 from vllm.v1.attention.kv_codecs import FP16, INT8
+from vllm.v1.kv_offload.host.device import history
 from vllm.v1.worker import workspace
 from vllm.v1.worker.gpu import cudagraph_utils
 

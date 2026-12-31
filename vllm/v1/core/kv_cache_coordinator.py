@@ -883,6 +883,11 @@ class HybridKVCacheCoordinator(KVCacheCoordinator):
         # aligned region, SWA groups may only consult a subset of blocks per
         # ``lcm_block_size``-segment so the unused blocks also stay out of the
         # prefix-cache hash map.
+        # Shifted draft KV may still be waiting for the successor token of
+        # the last complete block. Publish it once its key is available.
+        num_computed_tokens = min(
+            num_computed_tokens, len(request.block_hashes) * self.hash_block_size
+        )
         aligned_num_computed_tokens = (
             num_computed_tokens // self.lcm_block_size * self.lcm_block_size
         )

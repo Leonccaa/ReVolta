@@ -9,7 +9,7 @@ import threading
 import time
 from collections import defaultdict, deque
 from collections.abc import Callable, Generator, Sequence
-from concurrent.futures import Future
+from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager
 from enum import IntEnum
 from functools import partial
@@ -32,6 +32,7 @@ from vllm.distributed.ec_transfer.ec_connector.encoder_output_width import (
     measure_encoder_output_widths,
 )
 from vllm.envs import enable_envs_cache
+from vllm.exceptions import VLLMValidationError
 from vllm.logger import init_logger
 from vllm.logging_utils.dump_input import dump_engine_exception
 from vllm.lora.request import LoRARequest
@@ -73,6 +74,7 @@ from vllm.v1.engine import (
     PauseMode,
     ReconfigureDistributedRequest,
     ReconfigureRankType,
+    RequestError,
     UtilityOutput,
     UtilityResult,
 )
@@ -211,12 +213,12 @@ class EngineCore:
                 block_size=scheduler_block_size,
                 hash_block_size=hash_block_size,
             )
-            lane_states: list[tuple[bool, int | None]] = (
+            lane_states: list[tuple[bool, int | None, bool]] = (
                 self.collective_rpc("prefill_lane_running")
                 if getattr(self.scheduler, "lane", None) is not None
                 else []
             )
-            if lane_states and not all(running for running, _ in lane_states):
+            if lane_states and not all(running for running, _, _ in lane_states):
                 # A worker found the lane unsupported or over its memory budget.
                 cast(Any, self.scheduler).lane = None
             elif (
@@ -345,7 +347,12 @@ class EngineCore:
             )
 
             self.request_block_hasher = get_request_block_hasher(
-                hash_block_size, caching_hash_fn
+                hash_block_size,
+                caching_hash_fn,
+                include_next_token=(
+                    vllm_config.speculative_config is not None
+                    and vllm_config.model_config.hf_config.model_type == "mistral5_nano"
+                ),
             )
 
         self.step_fn = (
@@ -403,9 +410,13 @@ class EngineCore:
         on explicitly, the lane makes start-up fail there instead."""
         lane = vllm_config.prefill_lane_config
         if lane.enabled:
-            running, steps = zip(
+            running, steps, twins = zip(
                 *self.model_executor.collective_rpc("prefill_lane_running")
             )
+            if not all(twins):
+                # The requested twin may have fallen back to a single runner.
+                # All workers must use the same host history layout.
+                lane.compact_buffers = False
             if not all(running):
                 # A worker found the lane unsupported: plan the KV cache (host
                 # KV's lane view included) without it.
@@ -1105,6 +1116,13 @@ class EngineCore:
             )
             self.model_executor.shutdown()
 
+    def _release_host_region(self) -> None:
+        """Release the Host KV region after worker retirement."""
+        scheduler = cast(Any, self.scheduler)
+        if getattr(scheduler, "host_region", None) is not None:
+            with _shutdown_step("host-kv-release"):
+                scheduler.release_host_region()
+
     def _shutdown_resources(self):
         if getattr(self, "_host_kv_shutdown_complete", False):
             return
@@ -1152,6 +1170,10 @@ class EngineCore:
             finally:
                 if self.model_executor:
                     self._shutdown_model_executor()
+            # An exiting process releases the region after its retirement
+            # receipt, inside its reap budget. See _shutdown_for_process_exit().
+            if not getattr(self, "_exiting_process", False):
+                self._release_host_region()
             if self.scheduler and deadline is None:
                 with _shutdown_step("scheduler-shutdown"):
                     self.scheduler.shutdown()
@@ -1263,6 +1285,7 @@ class EngineCore:
         self,
         reset_running_requests: bool = True,
         reset_connector: bool = True,
+        reset_mm_cache: bool = True,
     ) -> None:
         # reset_connector=True so external connectors clear alongside
         # local caches, matching the pause_generation(clear_cache=True)
@@ -1271,7 +1294,8 @@ class EngineCore:
             reset_running_requests=reset_running_requests,
             reset_connector=reset_connector,
         )
-        self.reset_mm_cache()
+        if reset_mm_cache:
+            self.reset_mm_cache()
         self.reset_encoder_cache()
 
     def pause_scheduler(
@@ -1419,12 +1443,46 @@ class EngineCore:
         # Note on thread safety: no race condition.
         # `mm_receiver_cache` is reset at the end of LLMEngine init,
         # and will only be accessed in the input processing thread afterwards.
+        # Account for every Rust SHM handout before admission can reject a
+        # request. An aborted request may never reach any encoder worker.
         if self.mm_receiver_cache is not None and request.mm_features:
             request.mm_features = self.mm_receiver_cache.get_and_update_features(
                 request.mm_features
             )
 
+        # Rust bypasses InputProcessor. A single oversize item cannot be
+        # split across encoder steps, even when chunked prefill is enabled.
+        if request.mm_features and envs.VLLM_USE_RUST_FRONTEND:
+            budget = self.scheduler.mm_encoder_budget
+            if budget is not None:
+                for feature in request.mm_features:
+                    size = feature.mm_position.get_num_embeds()
+                    if size > budget:
+                        raise VLLMValidationError(
+                            f"{feature.modality} item with {size} embedding tokens "
+                            f"exceeds the encoder budget {budget}. Reduce the input "
+                            "size or increase --max-num-batched-tokens and "
+                            "--encoder-cache-size."
+                        )
+
         req = Request.from_engine_core_request(request, self.request_block_hasher)
+        params = req.sampling_params
+        # Parallel sampling prefixes each internal ID with the sample index.
+        if envs.VLLM_USE_RUST_FRONTEND and params and params.extra_args:
+            external_id = request.external_req_id or request.request_id
+            if (
+                external_id.startswith("chatcmpl-")
+                and params.extra_args.pop("_revolta_chat_reasoning", None) is True
+            ):
+                self.structured_output_manager.apply_chat_reasoning_mask(
+                    req, request.reasoning_parser_kwargs
+                )
+            if (
+                external_id.startswith(("chatcmpl-", "resp_"))
+                and params.extra_args.pop("_revolta_forced_tools", None) is True
+                and req.structured_output_request is not None
+            ):
+                req.structured_output_request.forced_tools = True
         if req.use_structured_output:
             # Note on thread safety: no race condition.
             # `grammar_init` is only invoked in input processing thread. For
@@ -1456,6 +1514,7 @@ class EngineCoreProc(EngineCore):
 
     _input_queue_cls: type[queue.Queue[tuple[EngineCoreRequestType, Any]]] = queue.Queue
     ENGINE_CORE_DEAD = b"ENGINE_CORE_DEAD"
+    _idle_batch_wait_s = 0.0
     _abort_requests_on_shutdown = False
     addresses: EngineZmqAddresses
 
@@ -1482,6 +1541,7 @@ class EngineCoreProc(EngineCore):
         identity = self.engine_index.to_bytes(length=2, byteorder="little")
         self.engines_running = False
         self.shutdown_state = EngineShutdownState.RUNNING
+        self.reject_new_requests = False
 
         # Receiver for tensor IPC
         self.tensor_ipc_receiver: TensorIpcReceiver | None = None
@@ -1531,6 +1591,9 @@ class EngineCoreProc(EngineCore):
                 internal_dp_balancing,
             )
 
+            self._idle_batch_wait_s = (
+                vllm_config.scheduler_config.idle_batch_wait_ms / 1000
+            )
             self._lane_readers = self._start_lane_reports()
             # Background Threads and Queues for IO. These enable us to
             # overlap ZMQ socket IO with GPU since they release the GIL,
@@ -1872,13 +1935,27 @@ class EngineCoreProc(EngineCore):
         executor = self.model_executor
         # Retired workers cannot issue new IO. Persist and release engine
         # resources before spending the kernel-exit budget.
+        self._exiting_process = True
         if isinstance(executor, MultiprocExecutor):
             executor._defer_worker_reap = True
         self.shutdown()
-        if getattr(self, "_resources_shutdown_complete", False):
+        complete = getattr(self, "_resources_shutdown_complete", False)
+        if complete:
             notify_process_retired(retirement_pipe)
         if isinstance(executor, MultiprocExecutor):
+            # Retired workers have already unmapped their views. Reclaim
+            # the backing while polling their exits, so the two waits do
+            # not add up inside the core's own reap deadline.
+            if complete and getattr(self.scheduler, "host_region", None) is not None:
+                with ThreadPoolExecutor(max_workers=1) as pool:
+                    release = pool.submit(self._release_host_region)
+                    executor.reap_workers()
+                    release.result()
+                return
             executor.reap_workers()
+        if complete:
+            # After this process's receipt, inside its reap budget.
+            self._release_host_region()
 
     def _start_lane_reports(self) -> list[Connection]:
         """Route local workers' completions through the engine input queue."""
@@ -1909,6 +1986,24 @@ class EngineCoreProc(EngineCore):
     def _init_data_parallel(self, vllm_config: VllmConfig):
         pass
 
+    def check_health_generate(self) -> str:
+        """Answer the frontend readiness RPC between steps."""
+        if self.is_sleeping():
+            return "sleeping"
+        if self.has_work():
+            return "busy"
+        # Dummy batches can evict LoRA adapters and require coordinated DP.
+        config = self.vllm_config
+        if (
+            config.lora_config is not None
+            or config.parallel_config.data_parallel_size > 1
+        ):
+            raise RuntimeError("Idle forward probe requires DP=1 without LoRA")
+        errors = self.model_executor.collective_rpc("probe_forward")
+        if any(errors):
+            raise RuntimeError("Forward probe failed")
+        return "ok"
+
     def has_work(self) -> bool:
         """Returns true if the engine should be stepped."""
         return (
@@ -1924,6 +2019,9 @@ class EngineCoreProc(EngineCore):
         while self._handle_shutdown():
             # 1) Poll the input queue until there is work to do.
             self._process_input_queue()
+            # A shutdown wakeup may have interrupted first-batch collection.
+            if self.shutdown_state == EngineShutdownState.REQUESTED:
+                continue
             # 2) Step the engine core and return the outputs.
             self._process_engine_step()
 
@@ -1937,6 +2035,26 @@ class EngineCoreProc(EngineCore):
             and not self.batch_queue
             and self._lane_can_wait()
         )
+
+    def _collect_idle_batch(self) -> None:
+        # Use one deadline for the whole burst. Control messages, including
+        # aborts and shutdown wakeups, must interrupt the wait.
+        deadline = time.monotonic() + self._idle_batch_wait_s
+        limit = self.vllm_config.scheduler_config.max_num_seqs
+        while (
+            self.is_running()
+            and 0 < self.scheduler.get_num_unfinished_requests() < limit
+        ):
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            try:
+                kind, data = self.input_queue.get(timeout=remaining)
+            except queue.Empty:
+                break
+            self._handle_client_request(kind, data)
+            if kind is not EngineCoreRequestType.ADD:
+                break
 
     def _process_input_queue(self):
         """Exits when an engine step needs to be performed."""
@@ -1977,6 +2095,13 @@ class EngineCoreProc(EngineCore):
                         timeout = 1.0 if timeout is None else min(1.0, timeout)
                     req = self.input_queue.get(block=block, timeout=timeout)
                 self._handle_client_request(*req)
+                if (
+                    req[0] is EngineCoreRequestType.ADD
+                    and self._idle_batch_wait_s
+                    and block
+                    and not waiting_for_lane
+                ):
+                    self._collect_idle_batch()
                 del req  # else kept while the loop waits
                 get_watch_dog().feed()
             except queue.Empty:
@@ -2068,17 +2193,36 @@ class EngineCoreProc(EngineCore):
 
             self.shutdown_state = EngineShutdownState.SHUTTING_DOWN
 
-        deadline = self.shutdown_deadline()
-        if (
-            getattr(self.scheduler, "host_history_pool", None) is not None
-            and deadline is not None
-            and time.monotonic() >= deadline
-        ):
-            if self.vllm_config.shutdown_timeout:
-                logger.error(
-                    "Host KV request-drain budget exhausted; entering shutdown"
+        if getattr(self.scheduler, "host_history_pool", None) is not None:
+            deadline = self.shutdown_deadline()
+            if deadline is not None and time.monotonic() >= deadline:
+                if self.vllm_config.shutdown_timeout:
+                    logger.error(
+                        "Host KV request-drain budget exhausted; entering shutdown"
+                    )
+                    # The engine does not step again, so only tell the clients:
+                    # shutdown() still drains this scheduler's Host KV state.
+                    self._send_abort_outputs(
+                        [
+                            request
+                            for request in cast(Any, self.scheduler).requests.values()
+                            if not request.is_finished()
+                        ]
+                    )
+                return False
+        else:
+            requested_at = self._shutdown_requested_at
+            assert requested_at is not None
+            if time.monotonic() >= requested_at + self.vllm_config.shutdown_timeout:
+                aborted_reqs = self.scheduler.finish_requests(
+                    None, RequestStatus.FINISHED_ABORTED
                 )
-            return False
+                if aborted_reqs:
+                    logger.info(
+                        "Request-drain deadline reached, aborting %d requests",
+                        len(aborted_reqs),
+                    )
+                    self._send_abort_outputs(aborted_reqs)
 
         # Exit when no work remaining
         if not self.has_work():
@@ -2100,6 +2244,24 @@ class EngineCoreProc(EngineCore):
         elif request_type == EngineCoreRequestType.ADD:
             req, request_wave = request
             if self._reject_add_in_shutdown(req):
+                return
+            # A user pause rejects new work, but existing streaming inputs
+            # must still drain and connector cleanup must still run.
+            if (
+                self.reject_new_requests
+                and not req.abort_immediately
+                and not self.scheduler.has_request(req.request_id)
+            ):
+                self._send_finish_outputs_to_client(
+                    [req.request_id],
+                    req.client_index,
+                    FinishReason.ERROR,
+                    RequestError(
+                        "engine_paused",
+                        "Generation is paused. Please retry after it resumes.",
+                        retryable=True,
+                    ),
+                )
                 return
             self.add_request(req, request_wave)
         elif request_type == EngineCoreRequestType.ABORT:
@@ -2237,14 +2399,39 @@ class EngineCoreProc(EngineCore):
 
             # Register sockets with poller.
             poller = zmq.Poller()
+            parallel = self.vllm_config.parallel_config
+            scheduler = self.vllm_config.scheduler_config
+            lora = self.vllm_config.lora_config
+            mm_config = self.vllm_config.model_config.multimodal_config
             ready_response = EngineCoreReadyResponse(
+                block_size=self.vllm_config.cache_config.block_size,
+                world_size=parallel.world_size,
+                data_parallel_size=parallel.data_parallel_size,
+                tensor_parallel_size=parallel.tensor_parallel_size,
+                pipeline_parallel_size=parallel.pipeline_parallel_size,
+                decode_context_parallel_size=parallel.decode_context_parallel_size,
+                data_parallel_rank=self.engine_index,
+                max_num_seqs=scheduler.max_num_seqs,
+                max_num_batched_tokens=scheduler.max_num_batched_tokens,
+                instance_id=self.vllm_config.instance_id,
+                supports_lora=lora is not None,
+                max_loras=lora.max_loras if lora is not None else 0,
                 max_model_len=self.vllm_config.model_config.max_model_len,
                 num_gpu_blocks=self.vllm_config.cache_config.num_gpu_blocks or 0,
                 dp_stats_address=self.frontend_stats_publish_address,
-                dtype=str(self.vllm_config.model_config.dtype).removeprefix("torch."),
+                # Match the Python processor and the FP32 CPU vision tower.
+                # The EC connector keeps the configured output dtype.
+                dtype=(
+                    "float32"
+                    if self.vllm_config.is_cpu_encoder_only
+                    else str(self.vllm_config.model_config.dtype).removeprefix("torch.")
+                ),
                 vllm_version=VLLM_VERSION,
                 lookup_stats_registration=(
                     self.lookup_stats.registration if self.lookup_stats else None
+                ),
+                allow_missing_mm_embeddings=(
+                    mm_config is not None and mm_config.allow_missing_mm_embeddings
                 ),
             )
             ready_payload = msgspec.msgpack.encode(ready_response)
@@ -2311,6 +2498,14 @@ class EngineCoreProc(EngineCore):
             req: EngineCoreRequest = add_request_decoder.decode(data_frames)
             try:
                 request = self.preprocess_add_request(req)
+            except VLLMValidationError as e:
+                self._send_finish_outputs_to_client(
+                    [req.request_id],
+                    req.client_index,
+                    FinishReason.ERROR,
+                    RequestError("validation_error", str(e)),
+                )
+                return
             except MultiModalCacheMissError as e:
                 self._handle_mm_cache_miss(req, e)
                 return
@@ -2440,8 +2635,24 @@ class EngineCoreProc(EngineCore):
         )
         self._send_error_outputs_to_client([request.request_id], request.client_index)
 
-    def pause_scheduler(
+    def pause_generation(
         self, mode: PauseMode = "abort", clear_cache: bool = True
+    ) -> Future | None:
+        """v0.36 user pause. Internal pauses still queue new requests."""
+        future = self.pause_scheduler(mode, clear_cache, reset_mm_cache=mode != "keep")
+        self.reject_new_requests = mode != "keep"
+        return future
+
+    def resume_scheduler(self) -> None:
+        super().resume_scheduler()
+        self.reject_new_requests = False
+
+    def pause_scheduler(
+        self,
+        mode: PauseMode = "abort",
+        clear_cache: bool = True,
+        *,
+        reset_mm_cache: bool = True,
     ) -> Future | None:
         """Pause generation; behavior depends on mode.
 
@@ -2463,7 +2674,7 @@ class EngineCoreProc(EngineCore):
         def engine_idle_callback(engine: "EngineCoreProc", future: Future[Any]) -> None:
             try:
                 if clear_cache:
-                    engine._reset_caches()
+                    engine._reset_caches(reset_mm_cache=reset_mm_cache)
             except Exception as error:
                 future.set_exception(error)
             else:
@@ -2480,7 +2691,7 @@ class EngineCoreProc(EngineCore):
 
         if self._pause_complete():
             if clear_cache:
-                self._reset_caches()
+                self._reset_caches(reset_mm_cache=reset_mm_cache)
             return None
 
         future = Future[Any]()
@@ -2495,13 +2706,17 @@ class EngineCoreProc(EngineCore):
         return not self.has_work()
 
     def _send_finish_outputs_to_client(
-        self, req_ids: list[str], client_index: int, finish_reason: FinishReason
+        self,
+        req_ids: list[str],
+        client_index: int,
+        finish_reason: FinishReason,
+        error: RequestError | None = None,
     ) -> None:
         outputs = [
-            EngineCoreOutput(req_id, [], finish_reason=finish_reason)
+            EngineCoreOutput(req_id, [], finish_reason=finish_reason, error=error)
             for req_id in req_ids
         ]
-        eco = EngineCoreOutputs(finished_requests=req_ids, outputs=outputs)
+        eco = EngineCoreOutputs(finished_requests=set(req_ids), outputs=outputs)
         self.output_queue.put_nowait((client_index, eco))
 
     def _send_abort_outputs_to_client(

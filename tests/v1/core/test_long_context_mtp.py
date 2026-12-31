@@ -276,7 +276,7 @@ def test_planar_mtp_main_carries_scales_in_existing_component(placement):
 def test_planar_mtp_host_binds_every_rank_at_512k(index_int8):
     if os.environ.get("TRITON_INTERPRET") != "1":
         pytest.skip("The CPU host store needs TRITON_INTERPRET=1")
-    from vllm.models.qwen4_exp.nvidia.host_kv.history import (
+    from vllm.v1.kv_offload.host.device.history import (
         HostHistoryShape,
         HostHistoryStore,
     )
@@ -511,7 +511,7 @@ def test_gpu_placement_charges_the_draft_to_history():
 def test_sharded_draft_layer_gets_its_own_hot_slot_index_tensor():
     import torch
 
-    from vllm.models.qwen4_exp.nvidia.host_kv.engine import shared_index_tensors
+    from vllm.v1.kv_offload.host.device.engine import shared_index_tensors
 
     _, cfg = build(
         settings(draft_main_placement="host"),

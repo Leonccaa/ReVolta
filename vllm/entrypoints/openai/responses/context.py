@@ -10,6 +10,7 @@ from contextlib import AsyncExitStack
 from dataclasses import replace
 from typing import TYPE_CHECKING, Any, Final, Union
 
+from openai.types.responses import ResponseOutputItem
 from openai.types.responses.response_function_tool_call_output_item import (
     ResponseFunctionToolCallOutputItem,
 )
@@ -168,6 +169,7 @@ class SimpleContext(ConversationContext):
         self.last_output = None
 
         # Accumulated final output for streaming mode
+        self.streamed_output_items: list[ResponseOutputItem] | None = None
         self._accumulated_text: str = ""
         self._accumulated_token_ids: list[int] = []
         self._accumulated_logprobs: list = []

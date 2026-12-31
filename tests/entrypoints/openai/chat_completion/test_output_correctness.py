@@ -22,6 +22,7 @@ from vllm.outputs import CompletionOutput, RequestOutput
 from vllm.parser.abstract_parser import _WrappedParser
 from vllm.reasoning.qwen3_reasoning_parser import Qwen3ReasoningParser
 from vllm.tool_parsers.qwen3coder_tool_parser import Qwen3CoderToolParser
+from vllm.tool_parsers.qwen3xml_tool_parser import Qwen3XMLToolParser
 from vllm.v1.engine import EngineCoreOutput, EngineCoreRequest, FinishReason
 from vllm.v1.engine.output_processor import OutputProcessor, RequestOutputCollector
 from vllm.v1.engine.parallel_sampling import ParentRequest
@@ -143,18 +144,31 @@ def _stream(
 
 
 @pytest.mark.parametrize("stream", [False, True])
-@pytest.mark.parametrize("choice", ["auto", "required", "named"])
+@pytest.mark.parametrize(
+    "parser_cls, choice",
+    [
+        (Qwen3CoderToolParser, "auto"),
+        (Qwen3CoderToolParser, "required"),
+        (Qwen3CoderToolParser, "named"),
+        (Qwen3XMLToolParser, "required"),
+        (Qwen3XMLToolParser, "named"),
+    ],
+)
 @pytest.mark.parametrize("finish", ["stop", "length", "repetition"])
-def test_tool_finish_reason_preserves_truncation(stream, choice, finish, monkeypatch):
-    # Exercise the real qwen3_coder parser and the required/named bypasses.
-    monkeypatch.setattr(_WrappedParser, "tool_parser_cls", Qwen3CoderToolParser)
+def test_tool_finish_reason_preserves_truncation(
+    stream, parser_cls, choice, finish, monkeypatch
+):
+    # Exercise the real qwen3_coder parser and the required/named JSON bypasses.
+    monkeypatch.setattr(_WrappedParser, "tool_parser_cls", parser_cls)
     monkeypatch.setattr(_WrappedParser, "reasoning_parser_cls", None)
     serving = _serving(_WrappedParser)
+    serving.tool_parser = parser_cls
     tool_choice = (
         {"type": "function", "function": {"name": "f"}} if choice == "named" else choice
     )
     request = _request(stream=stream, tool_choice=tool_choice)
-    if choice == "auto":
+    native = parser_cls is Qwen3CoderToolParser
+    if native:
         text = "<tool_call>\n<function=f>\n<parameter=x>value"
         if finish == "stop":
             text += "</parameter>\n</function>\n</tool_call>"
@@ -166,7 +180,7 @@ def test_tool_finish_reason_preserves_truncation(stream, choice, finish, monkeyp
         text = '{"x":"value' + ('"}' if finish == "stop" else "")
     output = _output(text, [30, 31], finish)
     if stream:
-        if choice == "auto":
+        if native:
             pieces = ["<tool_call>\n", "<function=f>\n", "<parameter=x>value"]
             if finish == "stop":
                 pieces.append("</parameter>\n</function>\n</tool_call>")
@@ -203,7 +217,7 @@ def test_tool_finish_reason_preserves_truncation(stream, choice, finish, monkeyp
                 RequestResponseMetadata(request_id="test"),
             )
         )
-        if choice != "required" or finish == "stop":
+        if native or choice != "required" or finish == "stop":
             assert response.choices[0].message.tool_calls
         actual = response.choices[0].finish_reason
     expected = "tool_calls" if finish == "stop" and choice != "named" else finish
@@ -357,23 +371,25 @@ def _engine_outputs(request, tokenizer, prompt, completions):
     outputs = []
     step = 0
     while processor.has_unfinished_requests():
-        processor.process_outputs(
-            [
-                EngineCoreOutput(
-                    request_id=request_id,
-                    new_token_ids=[ids[step]],
-                    new_logprobs=None
-                    if params.logprobs is None
-                    else LogprobsLists(
-                        np.array([[ids[step]]]), np.array([[-0.5]]), np.array([1])
-                    ),
-                    # The last token hits max_tokens unless a stop string matched.
-                    finish_reason=FinishReason.LENGTH if step == len(ids) - 1 else None,
-                )
-                for request_id, ids in sampled.items()
-                if request_id in processor.request_states
-            ]
-        )
+        batch = [
+            EngineCoreOutput(
+                request_id=request_id,
+                new_token_ids=[ids[step]],
+                finish_reason=FinishReason.LENGTH if step == len(ids) - 1 else None,
+            )
+            for request_id, ids in sampled.items()
+            if request_id in processor.request_states
+        ]
+        packed = None
+        if params.logprobs is not None:
+            n = len(batch)
+            packed = LogprobsLists(
+                np.array([o.new_token_ids for o in batch]),
+                np.full((n, 1), -0.5),
+                np.ones(n, dtype=int),
+                list(range(n)),
+            )
+        processor.process_outputs(batch, packed_logprobs=packed)
         outputs.append(queue.get_nowait())
         step += 1
     return outputs
@@ -564,7 +580,9 @@ def test_split_character_logprobs_are_preserved(
     choices = _assert_empty_steps_keep_logprobs(
         chunks, outputs, sampled, ["length"], return_token_ids
     )
-    assert _text(choices[0], "reasoning") == ("想🙂" if thinking else "")
+    assert _text(choices[0], "reasoning") == (
+        "想🙂" if thinking and include_reasoning else ""
+    )
     assert _text(choices[0], "content") == ("\n\n好😀" if thinking else "好😀")
 
 
@@ -623,7 +641,9 @@ def test_stop_string_lookback_logprobs_are_preserved(
     held_back = len(_STOP) - 1
     assert [step.outputs[0].text for step in outputs[:held_back]] == [""] * held_back
     assert _text(choices[0], "content") == ("\n\n" if thinking else "") + "answer "
-    assert _text(choices[0], "reasoning") == ("planning" if thinking else "")
+    assert _text(choices[0], "reasoning") == (
+        "planning" if thinking and include_reasoning else ""
+    )
 
 
 @pytest.mark.parametrize("stop", [None, [_STOP]])

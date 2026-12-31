@@ -232,7 +232,7 @@ class Sm70NvFp4Config:
     dense_qpn2: bool = True
     """Allow native QPN2 with FP16 dense prefill on supported Turing workers."""
     qpn2: bool | None = None
-    """Enable QPN2 small-M kernels; auto follows the qualified draft workload."""
+    """Enable QPN2 small-M kernels; auto follows the qualified workload."""
     prefill: bool | None = None
     """Enable the existing bounded QPN2 prefill dispatcher."""
     shared_weight: bool | None = None
@@ -240,7 +240,7 @@ class Sm70NvFp4Config:
     shared_scales: bool | None = None
     """Allow compact scales when batch layouts and native ABI permit them."""
     prefill_min_m: int | None = None
-    """User override for the retained prefill threshold, normally 1024 rows."""
+    """User override for the prefill threshold, normally 256 rows."""
     qualified: bool = Field(default=False, init=False)
     """Whether the draft/state contract has passed the retained quality gate."""
     resolved: bool = Field(default=False, init=False)
@@ -626,7 +626,8 @@ class LongContextKVConfig:
     either minimum; static host allocation allocates a static pool. A minimum that
     cannot coexist
     with the active working set is a startup error. The host pool must still
-    be sized explicitly."""
+    be sized explicitly. Nano uses an explicit "auto" for a fixed pool of
+    8,192 slots per sequence per layer. Omission keeps direct host reads."""
     hot_pool_ratio: float | None = Field(default=None, gt=0, le=1)
     """Guaranteed minimum hot slots, using the existing conversion from a
     fraction of the host history pool's rank-local tokens. Mutually exclusive

@@ -3555,6 +3555,103 @@ def test_qwen4_35b_mtp_prefill_graph_sizes_through_the_engine_config(
         assert wanted <= set(rounded.cudagraph_capture_sizes)
 
 
+@pytest.mark.skip_global_cleanup
+@pytest.mark.parametrize(
+    ("options", "expected", "chunks"),
+    [
+        ({}, True, (7504, 7504)),
+        (
+            {"chunk_tokens": 7504, "chunk_tokens_full": 7504, "twin_pipeline": True},
+            True,
+            (7504, 7504),
+        ),
+        ({"weights": "fp8"}, False, (8192, 8192)),
+        ({"dtype": "nvfp4"}, False, (8192, 8192)),
+        ({"main_reserved_sms": 2}, False, (8192, 8192)),
+        ({"fixed": 2**30}, False, (8192, 8192)),
+        ({"dcp": 2}, False, (8192, 8192)),
+        ({"topology": "nvlink"}, False, (8192, 8192)),
+        ({"async": False}, False, (8192, 8192)),
+        ({"twin_pipeline": False}, False, (8192, 8192)),
+        ({"twin_pipeline": True}, True, (7504, 7504)),
+        ({"chunk_tokens": 5360}, True, (5360, 8192)),
+        ({"chunk_tokens_full": 8192}, True, (8192, 8192)),
+        ({"sm_tiers": [40]}, False, (8192, 8192)),
+        ({"cuda_graphs": True}, False, (8192, 8192)),
+        ({"comm_backend": "nccl"}, False, (8192, 8192)),
+        ({"pcie": False}, False, (8192, 8192)),
+        ({"dtype": "float16"}, False, (8192, 8192)),
+        ({"drafts": 4}, False, (8192, 8192)),
+    ],
+)
+def test_qwen4_35b_pcie_twin_defaults(
+    profile, monkeypatch, tmp_path, sm70_serving_resolution, options, expected, chunks
+):
+    from vllm.config.parallel import ParallelConfig
+    from vllm.platforms import current_platform
+    from vllm.v1.lane import prefill_lane_chunk_limits
+
+    opts = options.copy()
+    confirmed = opts.pop("pcie", True)
+    topology = opts.pop("topology", "pex_p2p")
+    monkeypatch.setattr(ParallelConfig, "_sm70_tp4_selection", (topology, confirmed))
+    monkeypatch.setattr(current_platform, "use_custom_allreduce", lambda: True)
+    monkeypatch.setattr(current_platform, "device_count", lambda: 4)
+    monkeypatch.setattr(
+        current_platform,
+        "is_device_capability",
+        lambda capability, device_id=0: capability == (7, 0),
+    )
+    dtype = opts.pop("dtype", "int8")
+    drafts = opts.pop("drafts", 3)
+    weights = opts.pop("weights", "modelopt_fp4")
+    fixed = opts.pop("fixed", None)
+    args, context = hybrid_serving_args(
+        profile,
+        monkeypatch,
+        tmp_path,
+        "mtp",
+        [
+            "--kv-cache-dtype",
+            dtype,
+            "--max-num-seqs",
+            "8",
+            "--max-num-batched-tokens",
+            "8192",
+            "--enable-prefix-caching",
+            "--decode-context-parallel-size",
+            str(opts.pop("dcp", 1)),
+            "--async-scheduling"
+            if opts.pop("async", True)
+            else "--no-async-scheduling",
+        ]
+        + (["--kv-cache-memory-bytes", str(fixed)] if fixed else [])
+        + (["--prefill-lane-config", json.dumps(opts)] if opts else []),
+        {
+            "num_speculative_tokens": drafts,
+            "num_speculative_tokens_per_batch_size": [[1, 1, 3], [2, 4, 2], [5, 8, 1]],
+        },
+    )
+    target = args.create_model_config()
+    target.model_arch_config.architectures = ["Qwen4MoeForConditionalGeneration"]
+    target.quantization = weights
+    target.hf_config.quantization_config = (
+        {"quant_method": "modelopt", "quant_algo": "NVFP4", "group_size": 16}
+        if weights == "modelopt_fp4"
+        else {"quant_method": "fp8", "activation_scheme": "dynamic"}
+    )
+    target.hf_text_config.update(dict(Qwen4_35BA3BProfile.GDN_SHAPE))
+    cfg = args.create_engine_config(usage_context=context)
+    lane = cfg.prefill_lane_config
+    assert lane.enabled
+    assert lane.twin_pipeline is expected
+    assert prefill_lane_chunk_limits(cfg) == chunks
+    assert (lane.main_step_tokens, lane.min_prompt_tokens) == (1200, 2144)
+    assert lane.given_limits() == {
+        k: v for k, v in opts.items() if k.startswith("chunk_tokens")
+    }
+
+
 def test_qwen4_35b_admits_tp1_with_the_tp4_defaults():
     nvfp4 = _qwen4_35b("modelopt_fp4")
     assert Qwen4_35BA3BProfile.admits_parallel(1, 1)
@@ -3672,11 +3769,143 @@ def test_lane_main_coresident_sms(profile_name, expected, tp, reserve, mode):
     }
     if profile_name == "flash_next":
         lane["twin_pipeline"] = True
+        lane["compact_buffers"] = mode == "pex_p2p"
+        lane["hc_sp_min_tokens"] = 1632
     if profile_name == "qwen4":
         lane["peer_copy_staging_mib"] = 32
         # Graphs remove kernel launches, which the lane waits on over NVLink.
         lane["cuda_graphs"] = mode == "nvlink"
     assert profile[profile_name].prefill_lane_defaults(ctx) == lane
+
+
+@pytest.mark.parametrize(
+    "policy,switch,fail,confirmed",
+    [
+        ("auto", "auto", False, True),
+        ("auto", "auto", True, False),
+        ("pex", "auto", False, False),
+        ("auto", "1", False, False),
+    ],
+)
+def test_lane_pcie_requires_a_successful_probe(
+    monkeypatch, policy, switch, fail, confirmed
+):
+    from vllm import revolta_profile as profile
+    from vllm.config.parallel import ParallelConfig
+
+    parallel = object.__new__(ParallelConfig)
+    parallel.tensor_parallel_size = 4
+    parallel.disable_custom_all_reduce = False
+    monkeypatch.setenv("VLLM_SM70_INTERCONNECT", policy)
+    monkeypatch.setattr(profile.envs, "VLLM_SM70_PCIE_SWITCH_CUSTOM_AR", switch)
+    monkeypatch.setattr(profile, "local_tp4_device_ids", lambda _: (0, 1, 2, 3))
+    probe = Mock(return_value=SimpleNamespace(mode="pex_p2p"))
+    if fail:
+        probe.side_effect = RuntimeError("ambiguous device order")
+    monkeypatch.setattr(profile, "_select_sm70_interconnect", probe)
+    assert parallel.sm70_tp4_topology == "pex_p2p"
+    assert parallel.sm70_tp4_pcie is confirmed
+    assert probe.call_count == int(policy == "auto")
+
+
+@pytest.mark.parametrize(
+    "mode,dtype,options,expected",
+    [
+        ("pex_p2p", "int8", {}, (4896, 4896)),
+        ("pex_p2p", "int8", {"ple": True}, (8192, None)),
+        ("pex_p2p", "float16", {"cascade": True}, (8192, None)),
+        ("pex_p2p", "int8", {"topology": None}, (8192, None)),
+        ("pex_p2p", "float16", {"topology": None}, (8192, None)),
+        ("pex_p2p", "float16", {}, (4992, 4992)),
+        ("pex_p2p", "auto", {}, (4992, 4992)),
+        ("pex_p2p", "int8", {"hot_mode": "shared"}, (8192, None)),
+        ("pex_p2p", "float16", {"hot_override": "shared"}, (8192, None)),
+        ("pex_p2p", "int8", {"replica_debug": True}, (8192, None)),
+        ("pex_p2p", "int8", {"kv_cache_memory_bytes": 2**30}, (8192, None)),
+        ("pex_p2p", "int8", {"main_reserved_sms": 2}, (8192, None)),
+        (
+            "pex_p2p",
+            "int8",
+            {"comm_backend": "nccl", "main_reserved_sms": 0},
+            (8192, None),
+        ),
+        ("pex_p2p", "nvfp4", {}, (8192, None)),
+        ("nvlink", "int8", {}, (8192, None)),
+        ("no_p2p", "int8", {}, (8192, None)),
+        ("pex_p2p", "int8", {"enabled": False}, (8192, None)),
+        ("pex_p2p", "int8", {"twin_pipeline": False}, (8192, None)),
+        ("pex_p2p", "int8", {"cuda_graphs": True}, (8192, None)),
+        ("pex_p2p", "int8", {"chunk_tokens": 3264}, (3264, None)),
+        ("pex_p2p", "int8", {"chunk_tokens_full": 8192}, (8192, 8192)),
+        (
+            "pex_p2p",
+            "float16",
+            {"chunk_tokens": 4160, "chunk_tokens_full": 4160},
+            (4160, 4160),
+        ),
+    ],
+)
+def test_flash_next_twin_chunks(monkeypatch, mode, dtype, options, expected):
+    import vllm.envs as envs
+    from vllm.config.lane import PrefillLaneConfig
+    from vllm.models.qwen4_exp.common.kv_policy import resolve_qsa_auto_cache_dtype
+    from vllm.revolta_profiles import RevoltaProfileContext
+    from vllm.v1.lane import prefill_lane_chunk_limits
+
+    cls = qwen38_flash_next()
+    monkeypatch.setattr(cls, "apply_env_defaults", Mock())
+    ctx = RevoltaProfileContext(True, True, mode, True, 4)
+    options = options.copy()
+    topology = options.pop("topology", mode)
+    offload = options.pop("ple", False)
+    cascade = options.pop("cascade", False)
+    hot = options.pop("hot_mode", "lend")
+    monkeypatch.setattr(
+        envs, "VLLM_SM70_HOST_KV_HOT_MODE", options.pop("hot_override", "")
+    )
+    monkeypatch.setattr(
+        envs, "VLLM_SM70_HOST_KV_COMPARE_REPLICAS", options.pop("replica_debug", False)
+    )
+    fixed = options.pop("kv_cache_memory_bytes", None)
+    lane = PrefillLaneConfig(**options)
+    config = SimpleNamespace(
+        prefill_lane_config=lane,
+        cache_config=SimpleNamespace(cache_dtype=dtype, kv_cache_memory_bytes=fixed),
+        kernel_config=SimpleNamespace(
+            long_context_kv=SimpleNamespace(enabled=True, host_hot_mode=hot),
+            qsa_auto_e4m3=False,
+        ),
+        parallel_config=SimpleNamespace(
+            tensor_parallel_size=4,
+            enable_expert_parallel=False,
+            enable_dbo=False,
+            sm70_tp4_pcie=topology == "pex_p2p",
+        ),
+        scheduler_config=SimpleNamespace(
+            max_num_batched_tokens=8192, mixed_prefill_step_latency_ms=0
+        ),
+        model_config=model(),
+        speculative_config=None,
+    )
+    if dtype == "auto":
+        assert not resolve_qsa_auto_cache_dtype(config)
+    config.model_config.hf_text_config.ple_layer_ids = [2]
+    given = lane.given_limits()
+    for _ in range(2):
+        lane.resolve(cls.prefill_lane_defaults(ctx))
+        cls.refine_resolved_config(config, ctx)
+        monkeypatch.setattr(envs, "VLLM_PLE_CPU_OFFLOAD", offload)
+        config.kernel_config.ple_disk_cascade_active = cascade
+        cls.apply_late_defaults(config, topology)
+        assert (lane.chunk_tokens, lane.chunk_tokens_full) == expected
+        assert lane.given_limits() == given
+        assert (lane.main_step_tokens, lane.min_prompt_tokens) == (1760, 3264)
+        assert lane.hc_sp_min_tokens == 1632
+        assert prefill_lane_chunk_limits(config) == (expected[0], expected[1] or 8192)
+    if not given:
+        config.scheduler_config.max_num_batched_tokens = 4096
+        lane.check_given_limits(lane.given_limits(), 4096)
+        assert prefill_lane_chunk_limits(config) == (4096, 4096)
 
 
 @pytest.mark.parametrize("mode", ["pex_p2p", "no_p2p", "nvlink"])
@@ -3695,6 +3924,17 @@ def test_lane_cuda_graphs_on_over_nvlink_unless_given(mode, given):
     lane = PrefillLaneConfig(cuda_graphs=given)
     lane.resolve(Qwen4_35BA3BProfile.prefill_lane_defaults(ctx))
     assert lane.cuda_graphs is (mode == "nvlink" if given is None else given)
+
+
+@pytest.mark.parametrize("given", [None, 4096])
+@pytest.mark.parametrize("profiled", [None, 1632])
+def test_lane_hc_sp_min_tokens_from_the_profile_unless_given(given, profiled):
+    from vllm.config.lane import PrefillLaneConfig
+
+    lane = PrefillLaneConfig(hc_sp_min_tokens=given)
+    lane.resolve({} if profiled is None else {"hc_sp_min_tokens": profiled})
+    expected = given or profiled or 4096
+    assert lane.hc_sp_min_tokens == expected
 
 
 @pytest.mark.parametrize("given", [None, False, True])

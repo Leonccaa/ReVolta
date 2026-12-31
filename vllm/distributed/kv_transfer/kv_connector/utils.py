@@ -304,11 +304,12 @@ def yield_req_data(
 ) -> Iterator[tuple[str, tuple[list[int], ...] | None, bool]]:
     """
     Yields:
-        (req_id, new_block_id_groups, preempted)
+        (req_id, new_block_id_groups, full_table)
     """
-    # new requests
+    # A new request, including a streaming session keeping its KV from
+    # the previous turn, supplies a full table rather than a delta.
     for req_data in scheduler_output.scheduled_new_reqs:
-        yield req_data.req_id, req_data.block_ids, False
+        yield req_data.req_id, req_data.block_ids, req_data.block_ids is not None
 
     # cached requests
     cached_reqs = scheduler_output.scheduled_cached_reqs

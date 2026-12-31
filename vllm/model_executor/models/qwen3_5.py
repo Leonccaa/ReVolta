@@ -45,7 +45,7 @@ from vllm.model_executor.layers.logits_processor import LogitsProcessor
 from vllm.model_executor.layers.mamba.gdn.qwen_gdn_linear_attn import (
     QwenGatedDeltaNetAttention,
     _is_dflash2_spec_config,
-    _qwen_gdn_run_recurrent_core,
+    _qwen_gdn_run_core_attention,
     _resolve_qwen_gdn_kv_cache_args,
     _sm70_compile_graph_slice_dim,
     _sm70_dump_gdn_projection_tensor,
@@ -543,15 +543,16 @@ class Qwen3_5GatedDeltaNet(QwenGatedDeltaNetAttention):
             layer_name,
             core_attn_out,
         )
-        core_attn_out = _qwen_gdn_run_recurrent_core(
+        core_attn_out = _qwen_gdn_run_core_attention(
             self,
-            mixed_qkv=mixed_qkv,
-            b=b,
-            a=a,
-            core_attn_out=core_attn_out,
-            layer_name=layer_name,
-            conv_state_cache=conv_state_cache,
-            ssm_state_cache=ssm_state_cache,
+            mixed_qkv,
+            b,
+            a,
+            z,
+            core_attn_out,
+            conv_state_cache,
+            ssm_state_cache,
+            layer_name,
         )
         return self._output_projection(core_attn_out, z, output, num_tokens)
 

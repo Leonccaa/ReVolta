@@ -181,15 +181,15 @@ def test_stop_string_trims_speculative_overflow(
                 request_id=req.request_id,
                 new_token_ids=token_ids,
                 finish_reason=FinishReason.STOP if stop_terminated else None,
-                new_logprobs=LogprobsLists(
-                    np.array(token_ids).reshape(-1, 1),
-                    np.full((len(token_ids), 1), -0.5),
-                    np.ones(len(token_ids), dtype=int),
-                    None,
-                ),
                 routed_experts=np.array(token_ids).reshape(-1, 1, 1),
             )
-        ]
+        ],
+        packed_logprobs=LogprobsLists(
+            np.array(token_ids).reshape(-1, 1),
+            np.full((len(token_ids), 1), -0.5),
+            np.ones(len(token_ids), dtype=int),
+            [0],
+        ),
     )
     result = outputs.request_outputs[0].outputs[0]
 

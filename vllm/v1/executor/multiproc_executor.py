@@ -934,9 +934,13 @@ class WorkerProc:
             mq = getattr(self, name, None)
             if mq is not None and cleanup.run(name, mq.shutdown):
                 setattr(self, name, None)
+        # Unregistering a large shared host mapping can take seconds longer on
+        # one rank than another. Keep that skew out of the peer release barrier.
+        host_unmaps: list[Callable[[], None]] = []
         runner = getattr(self.worker, "model_runner", None)
         if runner is not None:
             runner._shutdown_gpu_retired = False
+            runner._shutdown_host_unmaps = host_unmaps
         retired = cleanup.run("runner", self.worker.shutdown)
         if not retired:
             retired = getattr(runner, "_shutdown_gpu_retired", False)
@@ -959,6 +963,10 @@ class WorkerProc:
             )
         cleanup.run("model_parallel", destroy_model_parallel)
         cleanup.run("distributed_environment", destroy_distributed_environment)
+        # Still part of worker shutdown, before the retirement receipt.
+        for unmap in host_unmaps:
+            cleanup.run("host_kv.unmap", unmap)
+        host_unmaps.clear()
         cleanup.finish()
 
     def monitor_death_pipe(self, death_pipe, shutdown_requested: threading.Event):

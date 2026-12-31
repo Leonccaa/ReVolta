@@ -7,6 +7,14 @@ from typing import Any
 
 import regex as re
 from openai.types.responses.function_tool import FunctionTool
+from xgrammar.structural_tag import (
+    ConstStringFormat,
+    JSONSchemaFormat,
+    SequenceFormat,
+    StructuralTag,
+    TagFormat,
+    TokenFormat,
+)
 
 from vllm.entrypoints.openai.chat_completion.protocol import (
     ChatCompletionRequest,
@@ -21,15 +29,18 @@ from vllm.entrypoints.openai.engine.protocol import (
     ToolCall,
 )
 from vllm.entrypoints.openai.responses.protocol import ResponsesRequest
-from vllm.envs import VLLM_ENFORCE_STRICT_TOOL_CALLING
 from vllm.logger import init_logger
 from vllm.tokenizers import TokenizerLike
 from vllm.tool_parsers.abstract_tool_parser import (
     Tool,
     ToolParser,
 )
-from vllm.tool_parsers.qwen_xml_tool_grammar import adjust_qwen_xml_tool_request
+from vllm.tool_parsers.qwen_xml_tool_grammar import (
+    adjust_qwen_xml_tool_request,
+    compile_error,
+)
 from vllm.tool_parsers.structural_tag_registry import (
+    build_forced_calls,
     get_enable_structured_outputs_in_reasoning,
     get_model_structural_tag,
 )
@@ -39,6 +50,7 @@ from vllm.tool_parsers.utils import (
     coerce_to_schema_type,
     extract_types_from_schema,
     find_tool_properties,
+    resolve_parameters,
 )
 
 logger = init_logger(__name__)
@@ -62,7 +74,7 @@ class _JSONObject(dict):
 
 
 class Qwen3CoderToolParser(ToolParser):
-    supports_required_and_named: bool = not VLLM_ENFORCE_STRICT_TOOL_CALLING
+    supports_required_and_named: bool = False
     _allow_bare_function = True
 
     def __init__(self, tokenizer: TokenizerLike, tools: list[Tool] | None = None):
@@ -1693,6 +1705,53 @@ class Qwen3CoderToolParser(ToolParser):
         if adjust_qwen_xml_tool_request(request, logger):
             return request
         return super().adjust_request(request)
+
+    def _forced_calls_tag(
+        self,
+        request: ChatCompletionRequest | ResponsesRequest,
+        tools: list[tuple[str, dict[str, Any] | None]],
+    ) -> StructuralTag:
+        # Qwen4 finds the calls by the IDs of these tokens.
+        start = TokenFormat(token=self.tool_call_start_token_id)
+        end = TokenFormat(token=self.tool_call_end_token_id)
+        calls = [
+            TagFormat(
+                begin=start,
+                content=SequenceFormat(
+                    elements=[
+                        ConstStringFormat(value=f"\n<function={name}>\n"),
+                        JSONSchemaFormat(
+                            json_schema=True if parameters is None else parameters,
+                            style="qwen_xml",
+                        ),
+                        ConstStringFormat(value="\n</function>\n"),
+                    ]
+                ),
+                end=end,
+            )
+            for name, parameters in tools
+        ]
+        return StructuralTag(format=build_forced_calls(request, calls, separator="\n"))
+
+    def get_forced_calls_tag(
+        self,
+        request: ChatCompletionRequest | ResponsesRequest,
+        tools: list[tuple[str, dict[str, Any]]],
+    ) -> StructuralTag:
+        allowed: list[tuple[str, dict[str, Any] | None]] = []
+        for name, parameters in tools:
+            # xgrammar ignores the keywords next to a reference.
+            parameters = resolve_parameters(parameters)
+            tag = self._forced_calls_tag(request, [(name, parameters)])
+            if error := compile_error(json.dumps(tag.model_dump())):
+                logger.warning(
+                    "The schema of tool %s is not xgrammar-compatible (%s); "
+                    "leaving its arguments unconstrained.",
+                    name,
+                    error,
+                )
+            allowed.append((name, None if error else parameters))
+        return self._forced_calls_tag(request, allowed)
 
     def get_structural_tag(self, request: ChatCompletionRequest):
         return get_model_structural_tag(

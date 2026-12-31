@@ -59,7 +59,13 @@ def _module(rel):
 
 def baseline_kernel(rel, name):
     """Load the original definition without executing its historical imports."""
-    ref = f"{BASELINE}:{rel}"
+    # The baseline predates the move into the shared device store.
+    source_path = (
+        "vllm/models/qwen4_exp/nvidia/host_kv/history_kernels.py"
+        if rel == MARKS
+        else rel
+    )
+    ref = f"{BASELINE}:{source_path}"
     source = subprocess.check_output(["git", "show", ref], cwd=ROOT, text=True)
     definition = next(
         node
@@ -88,7 +94,7 @@ def keys(kernel, build, counts=COUNTS):
 QSA = "vllm/models/qwen4_exp/nvidia/ops/qsa.py"
 SEGMENTS = "vllm/models/qwen4_exp/nvidia/ops/qsa_request_segments.py"
 NGRAM = "vllm/models/qwen4_exp/nvidia/sm70_ngram_input.py"
-MARKS = "vllm/models/qwen4_exp/nvidia/host_kv/history_kernels.py"
+MARKS = "vllm/v1/kv_offload/host/device/history_kernels.py"
 FLASH = "vllm/v1/attention/backends/flash_attn_v100.py"
 GDN = "vllm/v1/attention/backends/gdn_attn.py"
 LOGPROB = "vllm/v1/worker/gpu/sample/logprob.py"
@@ -356,6 +362,7 @@ def rejection_with_reasoning_mask(n):
 
 ROUTER = "vllm/model_executor/layers/fused_moe/router/fused_topk_router.py"
 CONV = "vllm/model_executor/layers/mamba/ops/causal_conv1d.py"
+PLE_NGRAM = "vllm/model_executor/kernels/ple/ngram.py"
 
 
 def conv_update_args(n):
@@ -497,6 +504,12 @@ CURRENT_CASES = CASES | {
         },
     ),
     (CONV, "_causal_conv1d_update_kernel"): conv_update_args,
+    # Small-batch PLE n-gram IDs: the request count of the step (#774). Only
+    # BLOCK_R, its power-of-two bucket, may select a variant.
+    (PLE_NGRAM, "_ngram_ids"): lambda n: (
+        (I32, I32, I32, I64, I64, I64, I64, n),
+        {"BLOCK_R": 64, "EOS": 248044},
+    ),
 }
 
 

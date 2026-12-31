@@ -130,3 +130,38 @@ def test_preexisting_quarantine_does_not_touch_gpu(runner):
     assert runner.cudagraph_manager is not None
     torch.accelerator.synchronize.assert_not_called()
     torch.accelerator.empty_cache.assert_not_called()
+
+
+@pytest.mark.parametrize("unmap_error", [False, True])
+def test_worker_unmaps_after_peers_before_return(monkeypatch, runner, unmap_error):
+    from vllm.v1.executor import multiproc_executor as mp
+
+    order = []
+
+    def unmap():
+        order.append("unmap")
+        if unmap_error:
+            raise RuntimeError("unmap failed")
+
+    def close(*, after_peers=None):
+        order.append("exports")
+        if after_peers is None:
+            unmap()
+        else:
+            after_peers.append(unmap)
+
+    runner.host_history.close = close
+    worker = mp.WorkerProc.__new__(mp.WorkerProc)
+    worker.rpc_broadcast_mq = worker.worker_response_mq = None
+    worker.worker = SimpleNamespace(model_runner=runner, shutdown=runner.shutdown)
+    monkeypatch.setattr(mp, "destroy_model_parallel", lambda: order.append("peers"))
+    monkeypatch.setattr(
+        mp, "destroy_distributed_environment", lambda: order.append("world")
+    )
+
+    if unmap_error:
+        with pytest.raises(ShutdownError, match="unmap failed"):
+            worker.shutdown()
+    else:
+        worker.shutdown()
+    assert order == ["exports", "peers", "world", "unmap"]

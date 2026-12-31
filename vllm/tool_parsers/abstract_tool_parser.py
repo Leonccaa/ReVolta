@@ -6,13 +6,14 @@ import json
 import os
 from collections.abc import Callable, Sequence
 from functools import cached_property
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING, Any, cast
 
 from openai.types.responses import (
     ResponseFormatTextJSONSchemaConfig,
     ResponseTextConfig,
 )
 from openai.types.responses.function_tool import FunctionTool
+from xgrammar import StructuralTag
 
 from vllm.entrypoints.openai.chat_completion.protocol import (
     ChatCompletionNamedToolChoiceParam,
@@ -32,6 +33,10 @@ from vllm.sampling_params import (
     StructuredOutputsParams,
 )
 from vllm.tokenizers import TokenizerLike
+from vllm.tool_parsers.structural_tag_registry import (
+    get_forced_tools,
+    is_forced_tool_choice,
+)
 from vllm.tool_parsers.utils import (
     EMPTY_TOOL_PARAMETERS,
     Tool,
@@ -63,7 +68,8 @@ class ToolParser:
     # their model's output format (e.g. GLM models that use XML).  When
     # False, the serving layer falls back to the tool_parser's
     # extract_tool_calls / extract_tool_calls_streaming methods for
-    # required/named tool_choice, treating them the same as "auto".
+    # required/named tool_choice, treating them the same as "auto". The
+    # output is then constrained by get_forced_calls_tag(), never to JSON.
     supports_required_and_named: bool = True
 
     def __init__(
@@ -101,6 +107,20 @@ class ToolParser:
         if not request.tools:
             return request
 
+        # A forced call in the model's own format needs a matching grammar.
+        if not self.supports_required_and_named and is_forced_tool_choice(
+            request.tool_choice
+        ):
+            tools = get_forced_tools(request)
+            tag = self.get_forced_calls_tag(request, tools) if tools else None
+            if tag is not None:
+                params = StructuredOutputsParams(
+                    structural_tag=json.dumps(tag.model_dump())
+                )
+                params._after_reasoning = not request._grammar_covers_reasoning
+                self._replace_answer_format(request, params)
+            return request
+
         # Step 1 (highest priority for ChatCompletionRequest): apply
         # vLLM-owned structural tag support for model-specific tool formats.
         if (
@@ -135,11 +155,7 @@ class ToolParser:
         if json_schema_from_tool == EMPTY_TOOL_PARAMETERS:
             # Constrain the complete arguments to {} even with a grammar
             # backend that permits arbitrary whitespace in JSON schemas.
-            request.structured_outputs = StructuredOutputsParams(regex=r"\{\}")
-            if isinstance(request, ChatCompletionRequest):
-                request.response_format = None
-            elif request.text is not None:
-                request.text = request.text.model_copy(update={"format": None})
+            self._replace_answer_format(request, StructuredOutputsParams(regex=r"\{\}"))
             return request
         # Set structured output params for tool calling
         if json_schema_from_tool is not None:
@@ -169,7 +185,26 @@ class ToolParser:
 
         return request
 
+    @staticmethod
+    def _replace_answer_format(
+        request: ChatCompletionRequest | ResponsesRequest,
+        params: StructuredOutputsParams,
+    ) -> None:
+        request.structured_outputs = params
+        if isinstance(request, ChatCompletionRequest):
+            request.response_format = None
+        elif request.text is not None:
+            request.text = request.text.model_copy(update={"format": None})
+
     def get_structural_tag(self, request: ChatCompletionRequest):
+        return None
+
+    def get_forced_calls_tag(
+        self,
+        request: ChatCompletionRequest | ResponsesRequest,
+        tools: list[tuple[str, dict[str, Any]]],
+    ) -> StructuralTag | None:
+        """Return the grammar for calls to ``tools`` in the model's own format."""
         return None
 
     def finish_streaming(self) -> DeltaMessage | None:

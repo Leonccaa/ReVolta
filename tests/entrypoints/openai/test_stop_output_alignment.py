@@ -59,13 +59,14 @@ def test_stop_aligns_api_tokens_logprobs_and_usage(api, stream):
             EngineCoreOutput(
                 request_id="test",
                 new_token_ids=ids,
-                new_logprobs=LogprobsLists(
-                    np.array(ids).reshape(-1, 1),
-                    np.full((5, 1), -0.5),
-                    np.ones(5, dtype=int),
-                ),
             )
-        ]
+        ],
+        packed_logprobs=LogprobsLists(
+            np.array(ids).reshape(-1, 1),
+            np.full((5, 1), -0.5),
+            np.ones(5, dtype=int),
+            [0],
+        ),
     ).request_outputs[0]
     # LogprobsProcessor intentionally had no tokenizer; supply decoded strings
     # here so the API layer cannot hide a surplus row behind token rendering.

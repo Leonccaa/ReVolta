@@ -132,6 +132,17 @@ def _reset(parser):
 
 
 class TestGlm47Streaming:
+    @pytest.mark.parametrize("newline", ["", "\n"])
+    def test_whole_call(self, glm47_tool_parser, mock_request, newline):
+        text = (
+            f"<tool_call>{newline}get_weather<arg_key>city</arg_key>"
+            "<arg_value>Rome</arg_value></tool_call>"
+        )
+        delta = glm47_tool_parser.extract_tool_calls_streaming(
+            "", text, text, [], [], [], mock_request
+        )
+        assert delta.tool_calls[0].function.name == "get_weather"
+
     def test_no_args(self, glm47_tool_parser, mock_request):
         _reset(glm47_tool_parser)
         chunks = ["<tool_call>", "get_current_date", "</tool_call>"]

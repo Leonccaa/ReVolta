@@ -8,6 +8,7 @@ import numpy.typing as npt
 import pytest
 
 from vllm.assets.base import get_vllm_public_assets
+from vllm.multimodal.parse import MultiModalDataParser, VideoProcessorItems
 from vllm.multimodal.video import (
     VIDEO_LOADER_REGISTRY,
     VideoLoader,
@@ -23,6 +24,18 @@ assert ASSETS_DIR.exists()
 NUM_FRAMES = 10
 FAKE_OUTPUT_1 = np.random.rand(NUM_FRAMES, 1280, 720, 3)
 FAKE_OUTPUT_2 = np.random.rand(NUM_FRAMES, 1280, 720, 3)
+
+
+def test_cached_video_keeps_its_place_and_metadata():
+    parser = MultiModalDataParser(video_needs_metadata=True)
+    frames = np.zeros((2, 4, 4, 3), dtype=np.uint8)
+    metadata = {"fps": 2}
+    items = parser.parse_mm_data({"video": [None, (frames, metadata)]})["video"]
+    assert isinstance(items, VideoProcessorItems)
+    assert len(items) == 2
+    assert items.get(0) is None
+    assert items.get(1)[0] is frames
+    assert items.metadata == [None, metadata]
 
 
 @VIDEO_LOADER_REGISTRY.register("test_video_loader_1")

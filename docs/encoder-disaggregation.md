@@ -8,7 +8,7 @@ Use it when:
 - **Image bursts should hold up text requests less.** The vision encoder runs in another process, so the GPU no longer stops decoding to encode an image; it still prefills the image tokens.
 - **Only a few images arrive.** A CPU encoder on the same host handles occasional images without using GPU memory, at the speeds listed [below](#how-fast-is-a-cpu-or-mac-encoder).
 
-It applies to Qwen3.8 Flash-Next and Hy4-flash. Text-only requests skip the encoder; the proxy adds one local hop to them (about 60–120 ms to the first token in our tests).
+It applies to Qwen3.8 Flash-Next, Qwen4-35B-A3B and Hy4-flash. Text-only requests skip the encoder. The extra hop through the Python proxy added about 60–120 ms to the first token in our tests.
 
 ## How a request flows
 
@@ -17,15 +17,19 @@ It applies to Qwen3.8 Flash-Next and Hy4-flash. Text-only requests skip the enco
 3. The encoder reports, for each item, the few numbers that size its place in the prompt: the patch grid, and for a video also its frame timestamps.
 4. The proxy replaces each image and video with a reference that carries only these numbers and sends the request to the inference server. The inference server builds the prompt from them and loads the stored embeddings, so it neither receives nor decodes, resizes or runs the vision encoder on the media.
 
-When the encoder reports nothing for an item, the proxy sends the original media of that whole modality instead, exactly as the encoder received it, and the inference server derives the same embedding key from it. This happens when the encoder's NIXL entry was evicted before the request finished, or when a hit in an encoder's `--mm-processor-cache-type shm` cache leaves the item without its grid. `vllm epd-proxy --no-rewrite` always sends the original media; use it for troubleshooting and comparisons.
+On encoder-only instances, the shared-memory processor cache keeps the model's placeholder fields alongside the handle. The scheduler can report the grid and timestamps on a cache hit while the pixels stay in shared memory.
 
-The encoder keys each embedding by the media it loaded and the request's processing options, or by the `uuid` the client gives the item (combined with the request's processing options, if any), and the proxy passes that key on with the reference. The same media therefore reuses its stored embedding across requests, while new content behind a URL, or other options such as the number of video frames, gets its own.
+The Rust consumer requires complete metadata. An explicit empty metadata report returns HTTP 500 before streaming starts. If an encoding disappears after streaming starts, check for an SSE `error` event even when the HTTP status is 200. The caller decides whether to retry. With the Python frontend, the Python proxy can forward the original media when metadata is missing, for example after a NIXL eviction. Use Python for this fallback and for comparisons with `vllm epd-proxy --no-rewrite`.
+
+The official Router uses the client's `uuid` as the media identity. If it is absent, the Router hashes the URL string, including the payload of a data URL. If you supply a UUID, change it when the content changes, even if the URL changes too. Without a UUID, use an immutable or versioned URL. Keep the Python deployment if you need to refresh a changing URL without versioning it. Send a nonempty URL even when supplying a UUID. The Python proxy can instead derive the key from the loaded media and processing options.
 
 An encoder on an NVIDIA GPU can also run the image and video transform on the GPU with `--mm-processor-device cuda` (with `serve-epd`: in `--encoder-args`). The default, `auto`, does so only when the encoder also uses `--mm-tensor-ipc torch_shm`, and otherwise keeps the transform on the CPU. The inference server refuses the option, since it shares its GPU with the language model.
 
-Both instances must run releases with the **same EC protocol version**, use the **same `--model` path string** and dtype, and apply the **same media processing options** (image size limit, video frames and so on). The protocol version, path and dtype form a compatibility fingerprint (with NIXL also the size of each transfer block), and the inference server rejects embeddings with another one, failing each image or video request. The same ReVolta version on both is recommended; the inference server can also be upgraded alone, and both need upgrading together when a release changes the protocol version or the media defaults (0.3.0 does; see [Known limits](#known-limits)). Unlike upstream vLLM, whose CPU connector fingerprint includes the full vLLM version, the fingerprint here leaves the release out. The media options are not part of the fingerprint: see [Known limits](#known-limits).
+Both instances must run releases with the **same EC protocol version**, use the **same `--model` path string** and dtype, and apply the **same media processing options** (image size limit, video frames and so on). The protocol version, path and dtype form a compatibility fingerprint (with NIXL also the size of each transfer block), and the inference server rejects embeddings with another one, failing each image or video request. Upgrade both instances together if the EC protocol, shared directory layout or media defaults change. Unlike upstream vLLM, whose CPU connector fingerprint includes the full vLLM version, the fingerprint here leaves the release out. The media options are not part of the fingerprint: see [Known limits](#known-limits).
 
-The proxy does not pass the client's `Authorization` header to the instances. Start them without `--api-key` and without `VLLM_API_KEY` in their environment, and protect the proxy's port instead.
+**Shared directory upgrade.** This release uses the `v2` layout with a digest of each complete encoder key as its directory name. Stop both instances, upgrade them together and point them at the same empty cache directory. The EC protocol version alone does not identify the directory layout. Old files are ignored because two different URL keys could previously refer to the same file. Expect a cold cache after the upgrade. This layout change does not affect NIXL.
+
+The Python proxy does not pass the client's `Authorization` header to the instances. Start them without `--api-key` and without `VLLM_API_KEY` in their environment, and protect the proxy's port instead.
 
 ## Same host: one command
 
@@ -48,11 +52,25 @@ vllm serve-epd /data/revolta/views/target-512k --encoder-device cpu --dtype half
   --engine-args='--config /data/revolta/engine.yaml'
 ```
 
+To use Rust, put the same ReVolta build of `vllm-rs` on both backends and install the official [vLLM Router](https://github.com/vllm-project/router/tree/6e43dd58e1a12ebe499f684b245a9eaffb5614c4) on `PATH`. For example, to build the tested router revision and run the local CPU encoder with the configuration above:
+
+```bash
+cargo install --locked --git https://github.com/vllm-project/router \
+  --rev 6e43dd58e1a12ebe499f684b245a9eaffb5614c4 --bin vllm-router vllm_router_rs
+VLLM_USE_RUST_FRONTEND=1 vllm serve-epd /data/models/model \
+  --encoder-device cpu --engine-args='--config /data/revolta/engine.yaml'
+```
+
+The launcher runs the official HTTP router, one Rust encoder frontend and one Rust inference frontend. Both use the shared directory connector. The launcher waits for encoder health before starting the Router, which checks the inference server. Each startup wait uses `VLLM_ENGINE_READY_TIMEOUT_S` (default 3600 seconds). Set `--router-metrics-port` to move the router's loopback metrics listener from port 29000. Install `ffmpeg` and `ffprobe` on both backends for video, or set `video` to `0` for image-only use. The Rust JPEG decoder uses `libturbojpeg.so.0` when available. Install it to match Pillow's JPEG pixels. Set `VLLM_USE_RUST_FRONTEND=0` to return to the default Python deployment.
+
+For automatic selection, set `VLLM_USE_RUST_FRONTEND=auto` and `--encoder-device cpu`. Pass the [model-specific inference settings](configuration.md#api-server) in `--engine-args`, including the native tokenizer for Qwen4-35B-A3B. Leave encoder TP, PP and PCP at 1. Let the launcher set `--ec-transfer-config` so that both services use the same directory. Each service has its own processor cache and can use the default LRU. The launcher checks the router for HTTP EPD support and probes both backends before starting them. A missing router, a nonzero `ENCODER_MAX_BATCH_SIZE` or an unsupported backend selects Python for the whole deployment. Look for `EPD frontend=rust` or `EPD frontend=python` in the startup log. With the official Router, use immutable URLs or change the UUID when media changes. Runtime errors do not switch frontends.
+
 - **Pass the inference server's options in `--engine-args`**, as a config file or as you would to `vllm serve`. Inside `--engine-args`, write JSON values in dotted form (`--limit-mm-per-prompt.image=16`), since the string is split like a shell command and loses its inner quotes. Media processing options set there, also inside the config file, (`--mm-processor-kwargs`, `--media-io-kwargs`, `--limit-mm-per-prompt`, `--trust-remote-code` and the other options that change how media are processed) are passed to the encoder automatically. Setting one of them to a non-default value in `--encoder-args` is a startup error, and so is `--model` in either argument: the model is the positional `MODEL`.
+- **Limit new images** with `--mm-max-new-images N` in `--engine-args`. The launcher forwards the limit to the encoder, which sees the original images. Keep `ENCODER_MAX_BATCH_SIZE=0` (the default) for a positive limit so all images count toward one request. An encoder-only setting in `--encoder-args` still applies per encoder batch.
 - **`--encoder-device cpu`** runs the encoder instance on the CPU; leave it out to run it on the GPU. With a CPU encoder, `--dtype auto` picks `bfloat16` when the GPU supports it and `half` otherwise (V100 uses `half`).
 - **Only the proxy listens on `--host` and `--port`.** The encoder and the inference server bind to loopback on `--encoder-port` (8001) and `--engine-port` (8002). The embeddings go through a temporary directory under `TMPDIR`.
-- **If any of the three processes exits, the launcher stops the other two** (SIGTERM, then SIGKILL after 30 seconds) and exits with status 1; after SIGTERM or SIGINT it exits with 0. It does not restart anything: run it under systemd, Docker or another supervisor.
-- **Other GET requests** that the proxy does not handle itself, such as `/version` and `/metrics`, are answered by the inference server.
+- **If any of the three processes exits, the launcher stops the other two** (SIGTERM, then SIGKILL after 105 seconds) and exits with status 1; after SIGTERM or SIGINT it exits with 0. Allow at least 120 seconds for the outer supervisor to stop the service when using large Host KV mappings. The launcher does not restart failed processes.
+- **Other GET requests** that the Python proxy does not handle itself, such as `/version` and `/metrics`, are answered by the inference server.
 
 ## Separate hosts
 
@@ -64,7 +82,7 @@ vllm serve-epd /data/revolta/views/target-512k --encoder-device cpu --dtype half
 
    Add `--video-pruning` if a Flash-Next encoder will run with `--video-pruning-rate` above 0; only the PyTorch backend supports that. Copy the directory to the encoder host and **serve it under the same path string** that the inference server uses as `--model` (here `/data/revolta/views/target-512k`), for example by mounting it at that path in a container.
 
-2. **Install on the encoder host.** On a host without an NVIDIA GPU, install `revolta-encoder`, the pure-Python package of the same release, preferably at the same version as `revolta` on the inference server (another release works if it has the same EC protocol version). On Linux, install the CPU build of PyTorch first so that pip does not fetch the CUDA build, then the package from PyPI:
+2. **Install on the encoder host.** On a host without an NVIDIA GPU, install `revolta-encoder`, the pure-Python package matching `revolta` on the inference server. On Linux, install the CPU build of PyTorch first so that pip does not fetch the CUDA build, then the package from PyPI:
 
    ```bash
    version=0.3.0   # the version of the inference server
@@ -215,7 +233,7 @@ Set the limit in the inference server's options, for example `--engine-args='--c
 
 ## Known limits
 
-- **Media options must match on both instances.** The embeddings are found by a key that includes the media and the request's own processing options, but not the server's defaults. `serve-epd` passes the inference server's options to the encoder. With metadata references the inference server sizes each item from the encoder's report. When the proxy sends the original media instead, instances started separately with different options can disagree: with the shared-directory connector, the inference server rejects an embedding whose row count does not match and fails that request with an error in its log; differences that keep the row count are not detected.
+- **Media options must match on both instances.** The key omits server defaults. Python includes request-specific processing options in the key. Rust chat rejects nonempty per-request media options. `serve-epd` passes the inference server's options to the encoder. With metadata references the inference server sizes each item from the encoder's report. When the proxy sends the original media instead, instances started separately with different options can disagree: with the shared-directory connector, the inference server rejects an embedding whose row count does not match and fails that request with an error in its log; differences that keep the row count are not detected.
 - **Media defaults changed in 0.3.0.** Flash-Next and Qwen4-35B-A3B now sample 8 video frames, resize a video to at most 4,194,304 pixels and pad an odd frame count before resizing, so the same video gives fewer rows than under 0.2.x. The embedding key does not include server defaults, so with the shared-directory connector an embedding stored by 0.2.x can be found again, and when its row count differs, that request keeps failing. Upgrade both instances together and start with an empty shared directory. Keeping the old frame count and pixel budget does not avoid this, because a video with an odd frame count is now resized differently. `serve-epd` creates a new directory at each start and is not affected.
 - **The shared directory must be writable by both instances.** An instance that cannot write it stops when it has to create an entry there, for example when it looks up an embedding that is missing.
 - **libmtmd does not support `--video-pruning-rate` above 0** for Flash-Next; the encoder refuses to start with it.

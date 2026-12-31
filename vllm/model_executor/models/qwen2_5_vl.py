@@ -105,6 +105,7 @@ from .qwen2_vl import Qwen2VLDummyInputsBuilder as Qwen2_5_VLDummyInputsBuilder
 from .qwen2_vl import (
     Qwen2VLMultiModalProcessor,
     Qwen2VLProcessingInfo,
+    _pad_cumulative_seqlens_buffer,
 )
 from .utils import (
     AutoWeightsLoader,
@@ -121,17 +122,6 @@ from .vision import (
 )
 
 logger = init_logger(__name__)
-
-
-def _pad_cumulative_seqlens_buffer(
-    dst: torch.Tensor,
-    src: torch.Tensor,
-) -> None:
-    n = src.shape[0]
-    dst.zero_()
-    dst[:n].copy_(src)
-    if n < dst.shape[0]:
-        dst[n:] = src[-1]
 
 
 def _pad_flashinfer_cu_seqlens_buffer(

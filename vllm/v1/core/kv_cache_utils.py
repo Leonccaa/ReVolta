@@ -4,7 +4,9 @@
 
 import bisect
 import copy
+import functools
 import hashlib
+import importlib
 import math
 import os
 from collections import defaultdict
@@ -16,8 +18,7 @@ from typing import TYPE_CHECKING, Any, NamedTuple, NewType, TypeAlias, cast, ove
 from vllm import envs
 from vllm.config import KVTransferConfig, VllmConfig
 from vllm.logger import init_logger
-from vllm.models.qwen4_exp.common.qsa_cache import is_mtp_draft_prefix
-from vllm.utils.hashing import sha256_cbor, xxhash_cbor
+from vllm.utils.hashing import sha256, sha256_cbor, xxhash_cbor
 from vllm.utils.math_utils import cdiv, round_up
 from vllm.utils.mem_utils import format_gib
 from vllm.utils.torch_utils import get_dtype_size
@@ -30,6 +31,8 @@ from vllm.v1.core.long_context_kv import STATE as LC_STATE
 from vllm.v1.core.long_context_kv import (
     LongContextCapacityPlan,
     LongContextGeometry,
+    compact_lane_plan,
+    lane_twin_scratch_bytes,
     plan_long_context_capacity,
     union_gather_bytes,
     validate_long_context_plan,
@@ -51,6 +54,7 @@ from vllm.v1.kv_cache_interface import (
     SlidingWindowMLASpec,
     SlidingWindowSpec,
     UniformTypeKVCacheSpecs,
+    is_mtp_draft_prefix,
 )
 from vllm.v1.request import Request
 from vllm.v1.utils import tensor_data
@@ -716,18 +720,26 @@ def resolve_kv_cache_block_sizes(
 def get_request_block_hasher(
     block_size: int,
     caching_hash_fn: Callable[[Any], bytes],
+    *,
+    include_next_token: bool = False,
 ) -> Callable[[Request], list[BlockHash]]:
+    """Hash newly complete blocks, including the successor for shifted draft KV.
+
+    The last draft row also embeds the next token (possibly an image row).
+    Hash one extra token in the first block. Each subsequent block inherits
+    that offset through the parent key, keeping the same block stride.
     """
-    Returns a function which computes the list of un-computed block hashes
-    of a request."""
+    offset = int(include_next_token)
 
     def request_block_hasher(request: Request) -> list[BlockHash]:
         start_token_idx = len(request.block_hashes) * block_size
+        end_token_idx = start_token_idx + block_size + offset
         num_tokens = request.num_tokens
 
-        if start_token_idx + block_size > num_tokens:
-            # Early stop when there no new full blocks created.
+        if end_token_idx > num_tokens:
             return []
+        if start_token_idx:
+            start_token_idx += offset
 
         curr_mm_idx = 0
         mm_features = request.mm_features
@@ -750,12 +762,7 @@ def get_request_block_hasher(
             request.block_hashes[-1] if request.block_hashes else None
         )
         new_block_hashes: list[BlockHash] = []
-        while True:
-            end_token_idx = start_token_idx + block_size
-            if end_token_idx > num_tokens:
-                # We only hash full blocks
-                break
-
+        while end_token_idx <= num_tokens:
             # MM and LoRA requests need extra keys for block-hash computation.
             extra_keys, curr_mm_idx = generate_block_hash_extra_keys(
                 request, start_token_idx, end_token_idx, curr_mm_idx
@@ -768,12 +775,119 @@ def get_request_block_hasher(
             )
 
             new_block_hashes.append(block_hash)
-            start_token_idx += block_size
+            start_token_idx = end_token_idx
+            end_token_idx += block_size
             prev_block_hash_value = block_hash
 
         return new_block_hashes
 
+    if not include_next_token and envs.REVOLTA_RESEARCH_PREFIX_HASH_RUST:
+        native = _get_native_request_block_hasher(
+            block_size, caching_hash_fn, request_block_hasher
+        )
+        if native is not None:
+            return native
     return request_block_hasher
+
+
+def _native_prefix_hash_mismatch(hash_blocks: Callable[..., Any]) -> str | None:
+    """Compare the extension with `hash_block_tokens` on fixed inputs: pickle
+    opcode widths, tuple lengths, digest chaining, and the
+    token types it must hand back to Python."""
+    parent = BlockHash(bytes(range(32)))
+    widths = [0, 1, 255, 256, 65535, 65536, 151645, 2**31 - 1, -1, -(2**31)]
+    for block_size, tokens in (
+        (1, widths),
+        (4, widths * 3),
+        (12, list(range(100, 160))),
+        (2, widths),
+        (3, widths * 2),
+    ):
+        end = len(tokens) - len(tokens) % block_size
+        expected: list[BlockHash] = []
+        prev = parent
+        for start in range(0, end, block_size):
+            prev = hash_block_tokens(sha256, prev, tokens[start : start + block_size])
+            expected.append(prev)
+        if hash_blocks(parent, tokens, 0, end, block_size) != expected:
+            return f"block_size={block_size}"
+    for token in (True, 2**31, -(2**31) - 1, 1.0):
+        if hash_blocks(parent, [token], 0, 1, 1) is not None:
+            return f"token {token!r} was not handed back"
+    return None
+
+
+@functools.cache
+def _load_native_prefix_hash() -> tuple[Callable[..., Any] | None, str | None]:
+    """Import and self-check the extension once per process. Returns
+    `(hash_blocks, None)`, or `(None, reason)` if it cannot be used."""
+    try:
+        _prefix_hash = importlib.import_module("vllm._prefix_hash")
+    except ImportError as e:
+        return None, f"extension unavailable ({e})"
+    mismatch = _native_prefix_hash_mismatch(_prefix_hash.hash_blocks)
+    if mismatch is not None:
+        return None, f"extension self-check failed at {mismatch}"
+    return _prefix_hash.hash_blocks, None
+
+
+def _get_native_request_block_hasher(
+    block_size: int,
+    caching_hash_fn: Callable[[Any], bytes],
+    python_hasher: Callable[[Request], list[BlockHash]],
+) -> Callable[[Request], list[BlockHash]] | None:
+    """Return a request block hasher backed by the vllm._prefix_hash Rust
+    extension, or None to keep `python_hasher`.
+
+    Only plain-text requests hashed with `sha256` go to Rust; the request
+    keeps owning `block_hashes`, and each call passes only the new full blocks
+    and their parent (the last hash or NONE_HASH). Everything else, including
+    tokens the pickle encoding of the extension does not cover, falls back to
+    `python_hasher`, so the hashes are byte-identical either way."""
+    reason: str | None
+    if caching_hash_fn is not sha256:
+        name = getattr(caching_hash_fn, "__name__", repr(caching_hash_fn))
+        loaded, reason = None, f"prefix caching hash {name} is not sha256"
+    else:
+        loaded, reason = _load_native_prefix_hash()
+    if loaded is None:
+        logger.warning_once(
+            "REVOLTA_RESEARCH_PREFIX_HASH_RUST: %s; using Python block hashing.",
+            reason,
+        )
+        return None
+    hash_blocks = loaded
+    logger.info_once(
+        "Prefix-cache block hashes use the Rust extension (sha256, block size %d).",
+        block_size,
+    )
+
+    def native_request_block_hasher(request: Request) -> list[BlockHash]:
+        token_ids = getattr(request, "_all_token_ids", None)
+        if (
+            type(token_ids) is not list
+            or request.mm_features
+            or request.lora_request
+            or request.cache_salt
+            or request.prompt_embeds is not None
+        ):
+            return python_hasher(request)
+        start_token_idx = len(request.block_hashes) * block_size
+        num_tokens = len(token_ids)
+        if start_token_idx + block_size > num_tokens:
+            return []
+        end_token_idx = num_tokens - num_tokens % block_size
+        prev_block_hash = request.block_hashes[-1] if request.block_hashes else None
+        # As hash_block_tokens: an empty or missing parent chains from NONE_HASH.
+        parent = prev_block_hash or NONE_HASH
+        new_block_hashes = hash_blocks(
+            parent, token_ids, start_token_idx, end_token_idx, block_size
+        )
+        if new_block_hashes is None:
+            return python_hasher(request)
+        return new_block_hashes
+
+    return native_request_block_hasher
 
 
 def _check_enough_kv_cache_memory(
@@ -3399,6 +3513,10 @@ def long_context_fixed_kv_grouped_plan_bytes(
         or settings.prefill_gather != "union"
     ):
         return 0
+    from vllm.v1.core.mistral5_kv import nano_host_kv
+
+    if nano_host_kv(vllm_config):
+        return 0
     geometry = get_long_context_geometry(
         vllm_config, get_kv_cache_groups(vllm_config, kv_cache_spec)
     )
@@ -3599,32 +3717,18 @@ def get_long_context_geometry(
     if compress_ratio <= 1:
         raise ValueError("long-context mode needs a compressed indexer cache.")
 
-    text_config = getattr(vllm_config.model_config, "hf_text_config", None)
+    from vllm.v1.kv_offload.host.device.layout import HotSlotLayout
+
     if is_mla:
-        # Hy4 selects group_topk compressed groups per row (the group holding
-        # the newest tokens included). A hot slot holds one rank's share of a
-        # group; a row's selection spans group_topk * ratio / dcp columns.
-        if compress_ratio % main_kv_dcp:
-            raise ValueError(
-                f"Hy4 long-context KV needs the compress ratio {compress_ratio} "
-                f"to be a multiple of the DCP size {main_kv_dcp}."
-            )
-        hy4_config = vllm_config.model_config.hf_text_config
-        group_topk = hy4_config.compressed_indexer_group_topk
-        hot_group_tokens = compress_ratio // main_kv_dcp
-        hot_row_groups = group_topk
-        hot_selection_width = group_topk * compress_ratio // main_kv_dcp
+        hot_layout = HotSlotLayout.mla(
+            compress_ratio,
+            vllm_config.model_config.hf_text_config.compressed_indexer_group_topk,
+            main_kv_dcp,
+        )
     else:
+        text_config = getattr(vllm_config.model_config, "hf_text_config", None)
         budget = int(getattr(text_config, "indexer_budget", None) or 2048)
-        if compress_ratio != 4 or budget % 4 or not 4 <= budget <= 2048:
-            raise ValueError(
-                "long-context hot slots require four-token QSA groups and "
-                "1..512 selections"
-            )
-        hot_group_tokens = compress_ratio
-        # Top-k compressed groups plus the group holding the uncompressed tail.
-        hot_row_groups = budget // compress_ratio + 1
-        hot_selection_width = None
+        hot_layout = HotSlotLayout.qsa(compress_ratio, budget)
     owned = {i for owner in layout.main_kv_owners for i in owner}
     owner_bytes = sum(
         layout.owner_page_size(i) for i in range(len(layout.main_kv_owners))
@@ -3686,9 +3790,7 @@ def get_long_context_geometry(
         state_sliding_groups=state_sliding_groups,
         ring_blocks_per_request=ring_blocks,
         max_model_len=vllm_config.model_config.max_model_len,
-        hot_group_tokens=hot_group_tokens,
-        hot_row_groups=hot_row_groups,
-        hot_selection_width=hot_selection_width,
+        hot_layout=hot_layout,
         decode_rows_per_request=1 + num_spec,
         group_domains=tuple(group_domains),
         dcp_world_size=main_kv_dcp,
@@ -3798,7 +3900,11 @@ def _plan_long_context_kv(
                 host_pool_tokens=None,
                 host_store_gib=legacy_bytes / (1 << 30),
             )
-    from vllm.v1.lane import prefill_lane_chunk_limits, prefill_lane_chunk_tokens
+    from vllm.v1.lane import (
+        compact_lane_buffers,
+        prefill_lane_chunk_limits,
+        prefill_lane_chunk_tokens,
+    )
 
     lane_config = vllm_config.prefill_lane_config
     lane_chunk_tokens = prefill_lane_chunk_tokens(vllm_config)
@@ -3824,6 +3930,17 @@ def _plan_long_context_kv(
         # not take what profiling left allocated.
         reader_reserved=not vllm_config.cache_config.kv_cache_memory_bytes,
     )
+    if plan.lane_view and compact_lane_buffers(vllm_config):
+        plan = compact_lane_plan(plan, lane_config.max_jobs or plan.max_num_seqs)
+        logger.info(
+            "Lane host directory: %s, rows=%d, jobs=%d, history IDs=%d "
+            "(including null), twin view %d bytes within the post-KV reserve.",
+            "compact" if plan.lane_active_rows else "dense",
+            plan.lane_active_rows or plan.gpu_history_blocks + 1,
+            plan.lane_active_jobs,
+            plan.gpu_history_blocks + 1,
+            lane_twin_scratch_bytes(plan),
+        )
     validate_long_context_plan(plan)
     return plan
 
@@ -4003,6 +4120,11 @@ def get_kv_cache_configs(
     Returns:
         The generated KVCacheConfigs for each worker.
     """
+
+    from vllm.v1.core.mistral5_kv import nano_host_kv, plan_nano_kv
+
+    if nano_host_kv(vllm_config):
+        return plan_nano_kv(vllm_config, kv_cache_specs, available_memory)
 
     # Merge the KV cache specs of all workers. Different PP stages may have
     # different layer names, and different TP ranks of the same PP stage should

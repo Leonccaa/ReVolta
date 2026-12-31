@@ -20,6 +20,7 @@ from vllm.distributed.device_communicators.shm_broadcast import (
     MessageQueue,
     SpinCondition,
 )
+from vllm.utils.network_utils import get_open_zmq_ipc_path
 from vllm.utils.process_reaping import ProcessRetirement
 from vllm.v1.executor import multiproc_executor as mp
 
@@ -72,7 +73,7 @@ def _io_child(ready, retirement, mode, events):
             if mode.startswith("death"):
                 self.context = zmq.Context()
                 condition = SpinCondition(
-                    True, self.context, "inproc://terminal-notify", busy_loop_s=0
+                    True, self.context, get_open_zmq_ipc_path(), busy_loop_s=0
                 )
                 self.rpc_broadcast_mq = MessageQueue.__new__(MessageQueue)
                 self.rpc_broadcast_mq._spin_condition = condition
@@ -243,7 +244,9 @@ def test_cancel_wakeup_is_nonblocking_and_survives_full_queue(monkeypatch):
 
     monkeypatch.setattr(shm_broadcast.logger, "debug", unexpected_log)
     context = zmq.Context()
-    condition = SpinCondition(True, context, "inproc://cancel-test", busy_loop_s=0)
+    # libzmq 4.3.5 can abort in term() when a CONFLATE socket is connected to an
+    # inproc address that nobody bound, so use an ipc address as MessageQueue does.
+    condition = SpinCondition(True, context, get_open_zmq_ipc_path(), busy_loop_s=0)
     try:
         # Exercise the real in-process socket, including saturation. A pending
         # cancellation remains readable when later NOBLOCK sends report EAGAIN.

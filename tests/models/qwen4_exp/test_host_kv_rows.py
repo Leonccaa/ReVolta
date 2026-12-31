@@ -7,7 +7,7 @@ import os
 import pytest
 import torch
 
-from vllm.models.qwen4_exp.nvidia.host_kv.history import (
+from vllm.v1.kv_offload.host.device.history import (
     HostHistoryShape,
     HostHistoryStore,
     for_each_slot_pass,

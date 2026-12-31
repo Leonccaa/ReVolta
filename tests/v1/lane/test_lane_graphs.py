@@ -203,7 +203,10 @@ def test_restricted_graph_has_a_distinct_key():
 def test_full_tier_forwards_take_the_sp_view_at_any_size():
     runner = object.__new__(PrefillLaneRunner)
     runner._hc_sp_enabled = True
-    assert runner.hc_sp_min_tokens == 4096
+    runner.vllm_config = SimpleNamespace(
+        prefill_lane_config=SimpleNamespace(hc_sp_min_tokens=1632)
+    )
+    assert runner.hc_sp_min_tokens == 1632
     runner.full_tier_mode = PW
     assert runner.hc_sp_min_tokens == MIN_LANE_CHUNK_TOKENS
     runner.full_tier_mode = NONE
@@ -292,7 +295,7 @@ def test_jobs_select_only_captured_tiers_and_sizes(monkeypatch, shared):
         graph_sizes=frozenset(full_tier_chunk_sizes(8192, lane.chunk_limit, 1072)),
         full_tier_mode=None,
         run_chunk=run_chunk,
-        enter_job=lambda job_id, hot_ids: None,
+        enter_job=lambda job_id, hot_ids, job=None: None,
         end_job=lambda job_id: None,
         hold_encoder_outputs=lambda job: None,
         load_encoder_outputs=lambda job_id, hi: None,

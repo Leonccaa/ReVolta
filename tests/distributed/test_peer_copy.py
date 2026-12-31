@@ -173,6 +173,13 @@ def _out_versions(comm: PeerCopyCommunicator, dtype: torch.dtype) -> None:
     for shape, dim in (((40, 6), 0), ((1, 40, 6), 1), ((40, 6), 1)):
         x = _payload(rank, shape, dtype).to(device)
         check(comm.all_gather_out, x, comm.all_gather(x, dim), dim)
+    # In place: this rank's rows are written first; the gather fills the rest
+    # and leaves them as they are.
+    x = _payload(rank, (40, 6), dtype).to(device)
+    out = torch.zeros((world * 40, 6), dtype=dtype, device=device)
+    out[rank * 40 : (rank + 1) * 40] = x
+    comm.all_gather_filled(out)
+    assert torch.equal(out, comm.all_gather(x, 0))
     for shape, dim in (
         ((world * 3, world * 5), 0),
         ((1, world * 3, 5), 1),
@@ -205,6 +212,37 @@ def test_collectives_match_direct_computation(
         pairwise_min_bytes=pairwise_min_bytes,
         capacity_bytes=capacity_bytes,
     )
+
+
+def _packed_partial_worker(comm: PeerCopyCommunicator) -> None:
+    # Exercise the device slot layout on CPU shared memory. A 64-byte slot
+    # holds two rows of 8 floats, so the final piece has a different stride.
+    comm._device_staging = True
+    rank = comm.rank
+    inputs = [_payload(r, (4, 19), torch.float32) for r in range(4)]
+    expected = _expected_sum(comm, inputs)[rank]
+    work = torch.full_like(inputs[rank], float("nan"))
+    for start in (0, 1):
+        if start:
+            comm.agree_max(0)  # switch the starting slot
+        before = int(comm._seq[rank])
+        if start:
+            out = torch.empty_like(expected)
+            comm.reduce_scatter_out(inputs[rank], out, 0, work=work)
+            assert work.isnan().all()
+        else:
+            out = comm.reduce_scatter(inputs[rank], 0).view(-1)
+        assert torch.equal(out, expected)
+        assert comm._seq[rank] == before + 6
+        packed = comm._slot(rank, start * comm.capacity, 6, torch.float32)
+        lower = rank & 2
+        partial = inputs[lower] + inputs[lower + 1]
+        assert torch.equal(packed.view(2, 3), partial[rank & 1 :: 2, -3:])
+    comm.destroy()
+
+
+def test_pairwise_reduce_scatter_publishes_both_partial_rows():
+    _run(_packed_partial_worker, 4, capacity_bytes=64, pairwise_min_bytes=0)
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
@@ -423,6 +461,7 @@ def test_refuses_graph_capture(monkeypatch: pytest.MonkeyPatch) -> None:
         lambda: PeerCopyCommunicator.all_to_all(group, x, x),
         lambda: PeerCopyCommunicator.all_reduce_out(group, x, x),
         lambda: PeerCopyCommunicator.all_gather_out(group, x, x, 0),
+        lambda: PeerCopyCommunicator.all_gather_filled(group, x),
         lambda: PeerCopyCommunicator.reduce_scatter_out(group, x, x, 0),
     ]
     for call in calls:

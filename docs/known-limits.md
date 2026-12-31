@@ -61,9 +61,15 @@ A community report ran FP4-Local with MTP, 4 drafts, and Host KV with INT8 and a
 
 Hy4-flash is supported from 0.2.1rc2 on four V100 GPUs (AWQ and NVFP4, text, image and video input); its status and limits are in [Hy4-flash](hy4-flash.md).
 
+Muse Glimmer 1.5 30B is supported from 0.3.3 on four V100 32 GB GPUs (NVFP4, text and image input, video off by default); its status and limits are in [Muse Glimmer 1.5](muse-glimmer.md).
+
 Qwen4-35B-A3B is experimental (from 0.2.2rc1); the validated configuration, its speed and its limits are in [Qwen4-35B-A3B](qwen4-35b-a3b.md). Host KV is supported for it with TP4 at DCP1 or DCP2 and runs, not optimized, with TP2; one 32 GB GPU (TP1) runs the NVFP4 checkpoint with Host KV or GPU KV ([One 32 GB card](qwen4-35b-a3b.md#one-32-gb-card-tp1)); the tested configurations are in [its Host KV section](qwen4-35b-a3b.md#host-kv).
 
+[Mistral 5 Nano 95B-A7B Preview](mistral5-nano.md) is experimental from 0.3.4 on four V100 32 GB GPUs. The release image includes the optional SM70 kernels.
+
 ## Known limits
+
+With eight concurrent requests mixing text, images and video, Qwen4-35B-A3B FP8 can omit an answer on either the Python or Rust frontend. See [#861](https://github.com/Leonccaa/ReVolta/issues/861).
 
 ### Output reproducibility
 
@@ -126,7 +132,7 @@ Release retrieval was tested at 211K tokens, and the production build retrieved 
 
 - **Request-level media options.** Non-empty request-level `mm_processor_kwargs` and `media_io_kwargs` are rejected with HTTP 400 by default. Enable `--trust-request-mm-kwargs` only for trusted API clients: their image settings can raise preprocessing resource use.
 - **Stop strings and thinking.** With thinking on, a `stop` string matches only after the reasoning ends, and the reasoning/content split uses the `</think>` token, not its spelling. A `stop` of `</think>` therefore does not end a request at the end of the reasoning. With thinking off, everything is content, also in non-streaming responses.
-- **Tool calls.** In `qwen3_coder` tool calls, a string argument that contains the literal text `</function>` is cut at that point. String arguments are streamed as they are generated. `$ref` parameters can be treated as strings, and a failed `required` parse can still report `finish_reason="tool_calls"`. Stop tokens inside JSON strings and very large parallel-call deltas remain problematic; strict native XML structural tags are not supported.
+- **Tool calls.** In `qwen3_coder` tool calls, a string argument that contains the literal text `</function>` is cut at that point, and a complete call written after it in the same string is read as another call. String arguments are streamed as they are generated. A failed `required` parse can still report `finish_reason="tool_calls"`. Stop tokens inside JSON strings and very large parallel-call deltas remain problematic. What `tool_choice` guarantees is described in [Forced tool calls](configuration.md#forced-tool-calls).
 - **Anthropic endpoint.** On `/v1/messages`, a response that `max_tokens` cuts inside a tool call streams the partial `tool_use` input, but a non-streaming response returns no `tool_use` block. `/v1/messages` and `/v1/messages/count_tokens` return HTTP 400 for a prompt longer than `--max-model-len` and HTTP 404 for an unknown model (#32); internal errors stay HTTP 500.
 - **Chat template.** The model's own chat template rejects a system message that is not the first message (`System message must be at the beginning.`). Agent stacks that send several system messages need to merge them.
 - **Image placeholder text.** Text that contains the literal image placeholder `<|image_pad|>` can take the place of a real image in the same request. Upstream vLLM and Hugging Face behave the same (vllm-project/vllm#57740), and ReVolta follows them. Remove such tokens from untrusted text.

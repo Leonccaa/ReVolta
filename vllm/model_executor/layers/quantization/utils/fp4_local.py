@@ -5,8 +5,10 @@
 import torch
 
 
-def dequantize_mxfp8_cpu(weight: torch.Tensor, scale: torch.Tensor) -> torch.Tensor:
-    """E4M3 weights times row-major E8M0 block32 scales, rounded once to FP16."""
+def dequantize_mxfp8_cpu(
+    weight: torch.Tensor, scale: torch.Tensor, dtype: torch.dtype = torch.float16
+) -> torch.Tensor:
+    """E4M3 weights times row-major E8M0 block32 scales, rounded once to dtype."""
     if (
         weight.dtype != torch.float8_e4m3fn
         or scale.dtype != torch.uint8
@@ -18,7 +20,7 @@ def dequantize_mxfp8_cpu(weight: torch.Tensor, scale: torch.Tensor) -> torch.Ten
     weight, scale = weight.cpu(), scale.cpu()
     if bool((scale == 255).any()):
         raise ValueError("MXFP8 E8M0 NaN scale")
-    result = torch.empty(weight.shape, dtype=torch.float16, device="cpu")
+    result = torch.empty(weight.shape, dtype=dtype, device="cpu")
     for start in range(0, weight.shape[0], 256):
         values = (
             weight[start : start + 256].float().reshape(-1, weight.shape[1] // 32, 32)
@@ -27,15 +29,18 @@ def dequantize_mxfp8_cpu(weight: torch.Tensor, scale: torch.Tensor) -> torch.Ten
         result[start : start + 256] = (
             torch.ldexp(values, exponents[..., None])
             .reshape(-1, weight.shape[1])
-            .half()
+            .to(dtype)
         )
     if not bool(torch.isfinite(result).all()):
-        raise ValueError("MXFP8 weights are not finite in FP16")
+        raise ValueError(f"MXFP8 weights are not finite in {dtype}")
     return result
 
 
 def dequantize_nvfp4_cpu(
-    weight: torch.Tensor, scale: torch.Tensor, global_scale: torch.Tensor
+    weight: torch.Tensor,
+    scale: torch.Tensor,
+    global_scale: torch.Tensor,
+    dtype: torch.dtype = torch.float16,
 ) -> torch.Tensor:
     """Independent W4A16 E2M1 x E4M3 block16 x FP32 multiplier reference."""
     if (
@@ -56,4 +61,4 @@ def dequantize_nvfp4_cpu(
         values
         * scale.cpu().float().repeat_interleave(16, -1)
         * global_scale.cpu().float().reshape(())
-    ).half()
+    ).to(dtype)

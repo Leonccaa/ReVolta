@@ -35,6 +35,9 @@ class PauseState(enum.IntEnum):
 
 
 class SchedulerInterface(ABC):
+    # Maximum embeddings for one input, independent of the current free space.
+    mm_encoder_budget: int | None = None
+
     @abstractmethod
     def __init__(
         self,
@@ -185,6 +188,10 @@ class SchedulerInterface(ABC):
 
     def get_ec_connector(self) -> "ECConnectorBase | None":
         return None
+
+    def has_request(self, request_id: str) -> bool:
+        """Include open streaming sessions waiting for another input."""
+        raise NotImplementedError
 
     def has_requests(self) -> bool:
         """Returns True if there are unfinished requests, or finished requests

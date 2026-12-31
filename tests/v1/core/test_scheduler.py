@@ -35,7 +35,11 @@ from vllm.multimodal.inputs import (
     MultiModalKwargsItem,
     PlaceholderRange,
 )
-from vllm.sampling_params import SamplingParams, StructuredOutputsParams
+from vllm.sampling_params import (
+    RepetitionDetectionParams,
+    SamplingParams,
+    StructuredOutputsParams,
+)
 from vllm.utils.hashing import sha256
 from vllm.v1.core.encoder_cache_manager import EncoderCacheManager
 from vllm.v1.core.kv_cache_manager import KVCacheManager
@@ -658,6 +662,55 @@ def test_long_prefill_threshold_floored_by_fair_share():
     assert output.num_scheduled_tokens[short_req.request_id] == 10
 
 
+@pytest.mark.parametrize("async_scheduling", [False, True])
+def test_batch_append_hashes_all_completed_blocks_once(monkeypatch, async_scheduling):
+    scheduler = create_scheduler(async_scheduling=async_scheduling)
+    req, reference = create_requests(2, num_tokens=3, block_size=4, same_prompt=True)
+    tokens = [10, 11, 12, 13, 14]
+    for token in tokens:
+        reference.append_output_token_ids(token)
+
+    if async_scheduling:
+        req.num_output_placeholders = len(tokens)
+    update = Mock(wraps=req.update_block_hashes)
+    monkeypatch.setattr(req, "update_block_hashes", update)
+    assert scheduler._update_request_with_output(req, tokens) == (tokens, False)
+    update.assert_called_once_with()
+    assert req.num_output_placeholders == 0
+    assert len(req.block_hashes) == 2
+    assert req.block_hashes == reference.block_hashes
+
+
+@pytest.mark.parametrize("async_scheduling", [False, True])
+@pytest.mark.parametrize(
+    "tokens,expected,status",
+    [
+        ([EOS_TOKEN_ID, 11, EOS_TOKEN_ID, 12], 3, RequestStatus.FINISHED_STOPPED),
+        ([10, 99, 12], 2, RequestStatus.FINISHED_STOPPED),
+        ([10, 11, 12, 13, 14], 4, RequestStatus.FINISHED_LENGTH_CAPPED),
+        ([10, 10, 11], 2, RequestStatus.FINISHED_REPETITION),
+    ],
+)
+def test_multi_token_stop(async_scheduling, tokens, expected, status):
+    scheduler = create_scheduler(async_scheduling=async_scheduling)
+    (req,) = create_requests(1, max_tokens=4)
+    params = req.sampling_params
+    assert params is not None
+    params.min_tokens = 2
+    params.stop_token_ids = [99]
+    if status == RequestStatus.FINISHED_REPETITION:
+        params.repetition_detection = RepetitionDetectionParams(
+            max_pattern_size=2, min_count=2
+        )
+    if async_scheduling:
+        req.num_output_placeholders = len(tokens)
+    kept, stopped = scheduler._update_request_with_output(req, tokens.copy())
+    assert stopped and req.status == status
+    assert kept == list(req.output_token_ids) == tokens[:expected]
+    if async_scheduling:
+        assert req.num_output_placeholders == len(tokens) - expected
+
+
 def test_stop_via_update_from_output():
     """Test stopping behavior through update_from_output"""
     scheduler = create_scheduler(num_speculative_tokens=1)
@@ -1230,6 +1283,13 @@ def test_schedule_spec_decoding_stats(spec_tokens, output_tokens, expected):
         assert stats.num_draft_tokens == expected[1]
         assert stats.num_accepted_tokens == expected[2]
         assert stats.num_accepted_tokens_per_pos == expected[3]
+        positions = [
+            sum(len(row) > i for row in spec_tokens)
+            for i in range(stats.num_spec_tokens)
+        ]
+        assert stats.num_verified_tokens == expected[1]
+        assert stats.num_verified_tokens_per_pos == positions
+        assert stats.num_draft_tokens_per_pos == positions
 
 
 def test_spec_decoding_stats_empty_output():
@@ -2903,6 +2963,9 @@ def test_grammar_compile_error_finishes_only_request(async_grammar: bool):
     assert output.request_id == request.request_id
     assert output.finish_reason == FinishReason.ERROR
     assert output.stop_reason is None
+    assert output.error is not None
+    assert output.error.code == "validation_error"
+    assert not scheduler.grammar_compile_error_reqs
 
     healthy_request = create_requests(num_requests=1, req_ids=["healthy-request"])[0]
     scheduler.add_request(healthy_request)

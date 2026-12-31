@@ -18,10 +18,10 @@ from unittest import mock
 import pytest
 import torch
 
-from vllm.models.qwen4_exp.nvidia.host_kv import history_kernels as hk
-from vllm.models.qwen4_exp.nvidia.host_kv import kernels
-from vllm.models.qwen4_exp.nvidia.host_kv.history import HostHistoryStore
 from vllm.triton_utils import tl, triton
+from vllm.v1.kv_offload.host.device import history_kernels as hk
+from vllm.v1.kv_offload.host.device import kernels
+from vllm.v1.kv_offload.host.device.history import HostHistoryStore
 
 from . import test_host_kv_shared_region as shared_region
 from .test_host_kv_forward import _cpu_kernels as _forward_cpu_kernels  # noqa: F401
@@ -596,11 +596,11 @@ def test_shared_lane_interleaves_and_hands_over(e4m3):
 def test_planar_cross_hit_migrates_payload_and_scales():
     """INT8 planar slots: a lane hit on main's resident copies the whole hot
     stride (payload and both scale planes) into the lane's own slot."""
-    from vllm.models.qwen4_exp.nvidia.host_kv.history import (
+    from vllm.v1.attention.kv_codecs import INT8 as codec
+    from vllm.v1.kv_offload.host.device.history import (
         HostHistoryRunnerView,
         hot_alias_view,
     )
-    from vllm.v1.attention.kv_codecs import INT8 as codec
 
     from .test_host_kv_history import _shape
 

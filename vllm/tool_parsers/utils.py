@@ -156,6 +156,161 @@ def _extract_tool_info(
         raise TypeError(f"Unsupported tool type: {type(tool)}")
 
 
+def _merge_schemas(
+    target: dict[str, Any], local: dict[str, Any], root: Any, hops: int
+) -> dict[str, Any]:
+    """Combine a referenced schema with the keywords next to the reference.
+
+    Intersect the constraints representable in the tool grammar. This is
+    not a general JSON Schema validator.
+    """
+    # XGrammar prioritizes unions over sibling constraints. Apply the
+    # selected type and its bounds *inside* every surviving branch.
+    if isinstance(local.get("type"), str):
+        for union in ("anyOf", "oneOf"):
+            branches = target.get(union)
+            if not branches or not all(
+                isinstance(b, dict) and isinstance(b.get("type"), str) for b in branches
+            ):
+                continue
+            selected = [
+                _merge_schemas(branch, local, root, hops)
+                for branch in branches
+                if branch["type"] == local["type"]
+                or {local["type"], branch["type"]} == {"number", "integer"}
+            ]
+            # Empty alternatives would make XGrammar reject the whole tool.
+            selected = [
+                b
+                for b in selected
+                if b.get("enum") != []
+                and b.get("minimum", -math.inf) <= b.get("maximum", math.inf)
+            ]
+            if not selected:
+                # Propagate the empty intersection so a parent union can
+                # discard this branch instead of restoring its original enum.
+                return {"enum": []}
+            rest = {k: v for k, v in target.items() if k != union}
+            if len(selected) == 1:
+                return _merge_schemas(rest, selected[0], root, hops)
+            # Retain root definitions and properties for the parser.
+            # Repeating a scalar type or enum outside the union overrides it.
+            target = {**rest, union: selected}
+            local = {k: v for k, v in local.items() if k not in ("type", "enum")}
+            break
+    merged = target | local
+    for key in target.keys() & local.keys():
+        ours, theirs = target[key], local[key]
+        if key == "properties" and ours and theirs:
+            properties = ours | theirs
+            for name in ours.keys() & theirs.keys():
+                a, b = ours[name], theirs[name]
+                if hops:
+                    a = resolve_refs(a, root, hops - 1)
+                    b = resolve_refs(b, root, hops - 1)
+                if isinstance(a, dict) and isinstance(b, dict):
+                    properties[name] = _merge_schemas(a, b, root, max(0, hops - 1))
+                elif a is False or b is False:
+                    properties[name] = False
+                elif b is True:
+                    properties[name] = a
+            merged[key] = properties
+        elif key in ("minimum", "exclusiveMinimum", "minLength", "minItems"):
+            merged[key] = max(ours, theirs)
+        elif key in ("maximum", "exclusiveMaximum", "maxLength", "maxItems"):
+            merged[key] = min(ours, theirs)
+        elif key == "pattern":
+            # XGrammar accepts a single pattern. Preserve the reference's
+            # constraint, as direct compilation of the reference does.
+            merged[key] = ours
+        elif key == "required" and ours and theirs:
+            merged[key] = [*ours, *(name for name in theirs if name not in ours)]
+        elif key in ("type", "enum"):
+            ours = ours if isinstance(ours, list) else [ours]
+            theirs = theirs if isinstance(theirs, list) else [theirs]
+            both = [value for value in ours if value in theirs]
+            # Integer is the intersection of number and integer.
+            if (
+                key == "type"
+                and "integer" not in both
+                and (
+                    ("number" in ours and "integer" in theirs)
+                    or ("integer" in ours and "number" in theirs)
+                )
+            ):
+                both.append("integer")
+            if key == "type":
+                both = both or ours
+            merged[key] = both[0] if key == "type" and len(both) == 1 else both
+    # After narrowing number to integer, XGrammar needs integral bounds.
+    if merged.get("type") == "integer":
+        if "minimum" in merged:
+            merged["minimum"] = math.ceil(merged["minimum"])
+        if "maximum" in merged:
+            merged["maximum"] = math.floor(merged["maximum"])
+    # XGrammar prioritizes an enum over both its type and its bounds.
+    if "enum" in merged:
+        kind = merged.get("type")
+        values = merged["enum"]
+        if kind in ("integer", "number"):
+            values = [
+                x
+                for x in values
+                if type(x) in (int, float) and (kind == "number" or int(x) == x)
+            ]
+        if "minimum" in merged or "maximum" in merged:
+            lo = merged.get("minimum", -math.inf)
+            hi = merged.get("maximum", math.inf)
+            values = [x for x in values if type(x) not in (int, float) or lo <= x <= hi]
+        merged["enum"] = values
+    return merged
+
+
+def resolve_refs(schema: Any, root: Any, hops: int = 8) -> Any:
+    """Replace the local references that decide the type of a parameter."""
+    if not isinstance(schema, dict):
+        return schema
+    if hops and str(schema.get("$ref")).startswith("#/"):
+        target = root
+        for key in schema["$ref"][2:].split("/"):
+            key = key.replace("~1", "/").replace("~0", "~")
+            target = target.get(key) if isinstance(target, dict) else None
+        if isinstance(target, dict):
+            local = {k: v for k, v in schema.items() if k != "$ref"}
+            # Match the local type only after resolving referenced alternatives.
+            target = resolve_refs(target, root, hops - 1)
+            if not local or not isinstance(target, dict):
+                return target
+            local = resolve_refs(local, root, hops - 1)
+            return _merge_schemas(target, local, root, hops - 1)
+        if target is not None:
+            return target
+    resolved = {
+        key: [resolve_refs(item, root, hops - 1) for item in value]
+        if hops and key in ("anyOf", "oneOf", "allOf")
+        else value
+        for key, value in schema.items()
+    }
+    # Pydantic v1 wraps a reference like this to add a description.
+    match resolved.get("allOf"):
+        case [dict(target)]:
+            local = {k: v for k, v in resolved.items() if k != "allOf"}
+            return _merge_schemas(target, local, root, hops)
+    return resolved
+
+
+def resolve_parameters(parameters: dict[str, Any] | None) -> dict[str, Any]:
+    """Replace the references of the parameters and of each property."""
+    resolved = resolve_refs(parameters or {}, parameters)
+    if not isinstance(resolved, dict):
+        return {}
+    if isinstance(properties := resolved.get("properties"), dict):
+        resolved["properties"] = {
+            key: resolve_refs(schema, parameters) for key, schema in properties.items()
+        }
+    return resolved
+
+
 def find_tool_properties(
     tools: list[Tool] | None,
     tool_name: str,
@@ -166,7 +321,7 @@ def find_tool_properties(
     for tool in tools:
         name, params = _extract_tool_info(tool)
         if name == tool_name:
-            return (params or {}).get("properties", {})
+            return resolve_parameters(params).get("properties") or {}
     return {}
 
 

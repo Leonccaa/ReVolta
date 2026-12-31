@@ -100,6 +100,7 @@ from vllm.multimodal import MULTIMODAL_REGISTRY
 from vllm.multimodal.inputs import MultiModalFeatureSpec
 from vllm.multimodal.parse import ImageSize
 from vllm.multimodal.pixel_limits import apply_default_max_pixels
+from vllm.revolta_profiles import qwen_qsa
 from vllm.sequence import IntermediateTensors
 from vllm.tokenizers.registry import cached_tokenizer_from_config
 from vllm.transformers_utils.configs.qwen4_exp import (
@@ -602,6 +603,9 @@ class Qwen4ExpDecoderLayer(nn.Module):
     ) -> tuple[torch.Tensor, torch.Tensor | HCTensorParallelPartial, torch.Tensor]:
         attn_hc = self.attn_hyper_connection
         hc_kwargs = {"hc_sp": True} if hc_sp else {}
+        # Under sequence parallelism the HC mixes return the block input
+        # all-gathered.
+        mix_kwargs = {"hc_sp": True, "gather": True} if hc_sp else {}
         peer_prefill = hc_sp and get_tp_hc_prefill_peer() is not None
         tap = aux_hidden_states is not None and self.aux_hidden_state_tap
         hc_ar = self._sm70_hc_ar and not hc_sp and use_sm70_decode_graph_semantics()
@@ -634,22 +638,18 @@ class Qwen4ExpDecoderLayer(nn.Module):
         # Fuse a pending combine with this HC module's mix when possible.
         if prev_block_output is not None and prev_injection is not None:
             hidden_states, block_input, injection = attn_hc.combine_and_mix(
-                hidden_states, prev_block_output, prev_injection, **hc_kwargs
+                hidden_states, prev_block_output, prev_injection, **mix_kwargs
             )
         else:
             hidden_states, block_input, injection = attn_hc.mix(
-                hidden_states, **hc_kwargs
+                hidden_states, **mix_kwargs
             )
         if tap:
             # combine_and_mix returns the materialized multi-stream state of the
             # previous layer; reading it adds no work to the target path.
             assert aux_hidden_states is not None
             if self.aux_hidden_state_block_input:
-                local = (
-                    sp_shard(block_input)
-                    if hc_sp and attn_hc._sm70_hc_prefill_gathers
-                    else block_input
-                )
+                local = sp_shard(block_input) if hc_sp else block_input
                 local_copy = (
                     torch.ops.vllm.sm70_clone_after_hc_ag(local)
                     if peer_prefill and attn_hc._sm70_hc_prefill_gathers
@@ -660,8 +660,6 @@ class Qwen4ExpDecoderLayer(nn.Module):
                 aux_hidden_states.append(hc_stream_mean(hidden_states, self.hc_count))
 
         if hc_sp:
-            if not attn_hc._sm70_hc_prefill_gathers:
-                block_input = sp_all_gather(block_input)
             block_input = block_input[: positions.shape[-1]]
 
         if row_indices is not None:
@@ -725,11 +723,9 @@ class Qwen4ExpDecoderLayer(nn.Module):
         elif self._sm70_hc_ll_attn_partial or attn_partial:
             pending_attn = HCTensorParallelPartial(attn_out)
         hidden_states, block_input, injection = mlp_hc.combine_and_mix(
-            hidden_states, pending_attn, injection, **hc_kwargs
+            hidden_states, pending_attn, injection, **mix_kwargs
         )
         if hc_sp:
-            if not mlp_hc._sm70_hc_prefill_gathers:
-                block_input = sp_all_gather(block_input)
             block_input = block_input[: positions.shape[-1]]
         if (
             peer_prefill
@@ -1982,12 +1978,12 @@ class Qwen4ExpForCausalLM(
 
 # Out-of-the-box image budget: 1024 x 1024 in area, against the checkpoint's
 # 16,777,216 pixels. An explicit max_pixels or size.longest_edge replaces it.
-DEFAULT_IMAGE_MAX_PIXELS = 1024 * 1024
+DEFAULT_IMAGE_MAX_PIXELS = qwen_qsa.IMAGE_MAX_PIXELS
 # Out-of-the-box video budget, all frames together: the profiles' 8 frames of
 # about 0.5 MP each (about 2,048 tokens), against the checkpoint's 25,165,824
 # pixels (12,288 tokens). It sizes the startup encoder profile, so it does not
 # apply when the operator turns video resizing off.
-DEFAULT_VIDEO_MAX_PIXELS = 4 * 1024 * 1024
+DEFAULT_VIDEO_MAX_PIXELS = qwen_qsa.VIDEO_MAX_PIXELS
 
 
 class _PadFirstVideoProcessor(Qwen3VLVideoProcessor):

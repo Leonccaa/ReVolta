@@ -26,6 +26,11 @@ if TYPE_CHECKING:
 
 logger = init_logger(__name__)
 
+
+def is_mtp_draft_prefix(prefix: str) -> bool:
+    return "mtp" in prefix.split(".")
+
+
 # 512 E4M3 bytes, four FP32 scales, and 64 two-byte RoPE values.
 FP8_DS_MLA_BYTES = 656
 
@@ -575,6 +580,8 @@ class SlidingWindowSpec(AttentionSpec):
 
     @property
     def real_page_size_bytes(self) -> int:
+        if self.kv_quant_mode in (KVQuantMode.INT8_PLANAR, KVQuantMode.FP8_E4M3_PLANAR):
+            return self.kv_page_layout.page_size_bytes
         # Mirror ``FullAttentionSpec.real_page_size_bytes`` for NVFP4 KV cache.
         if self.kv_quant_mode.is_nvfp4:
             last_dim = nvfp4_kv_cache_full_dim(

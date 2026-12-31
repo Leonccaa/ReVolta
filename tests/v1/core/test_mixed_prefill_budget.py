@@ -7,6 +7,7 @@ import pytest
 from vllm.v1.core.sched.mixed_prefill import MixedPrefillBudget
 from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.outputs import MixedPrefillTiming, ModelRunnerOutput
+from vllm.v1.spec_decode.dynamic.adaptive_mtp import AdaptiveMTPDepth
 from vllm.v1.worker.mixed_prefill import MixedPrefillTimer
 
 from .utils import create_requests, create_scheduler
@@ -154,6 +155,53 @@ def _resident(scheduler):
         ),
     )
     return req
+
+
+def test_disabled_budget_skips_resident_scan():
+    scheduler = create_scheduler(mixed_prefill_latency_ms=0, num_speculative_tokens=4)
+    scheduler.mixed_prefill_enabled = True
+    req = _resident(scheduler)
+    scheduler._adaptive_mtp_depths[req.request_id] = AdaptiveMTPDepth(2)
+    with patch.object(
+        scheduler,
+        "_num_new_tokens_with_spec",
+        wraps=scheduler._num_new_tokens_with_spec,
+    ) as count:
+        step = scheduler.schedule()
+    # Only the scheduling pass needs the token count.
+    count.assert_called_once_with(req)
+    assert step.num_spec_tokens_to_schedule == 2
+    assert step.num_scheduled_tokens == {req.request_id: 1}
+
+
+def test_replaying_outputs_does_not_use_resident_mtp_depth():
+    scheduler = create_scheduler(
+        mixed_prefill_latency_ms=0,
+        num_speculative_tokens=4,
+        max_num_batched_tokens=32,
+        max_model_len=128,
+        enable_prefix_caching=True,
+    )
+    req = _resident(scheduler)
+    req.append_output_token_ids([43, 44])
+    scheduler._adaptive_mtp_depths[req.request_id] = AdaptiveMTPDepth(2)
+    scheduler.reset_prefix_cache(reset_running_requests=True)
+
+    # Resume with the prompt, then replay the previous outputs in a running step.
+    first = scheduler.schedule()
+    assert first.num_scheduled_tokens == {req.request_id: 32}
+    assert first.num_spec_tokens_to_schedule == 4
+    scheduler.update_from_output(
+        first,
+        ModelRunnerOutput(
+            req_ids=[req.request_id],
+            req_id_to_index={req.request_id: 0},
+            sampled_token_ids=[[]],
+        ),
+    )
+    replay = scheduler.schedule()
+    assert replay.num_scheduled_tokens == {req.request_id: 3}
+    assert replay.num_spec_tokens_to_schedule == 4
 
 
 def test_concurrent_short_prompts_do_not_collapse_the_budget():

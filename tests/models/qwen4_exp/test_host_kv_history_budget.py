@@ -13,14 +13,6 @@ import torch
 from tests.v1.core.long_context_kv_utils import production_config, production_specs
 from tools import long_context_kv_ab as ab
 from vllm.config.kernel import LongContextKVConfig
-from vllm.models.qwen4_exp.nvidia.host_kv.budget import (
-    HISTORY_METADATA,
-    history_metadata_bytes,
-)
-from vllm.models.qwen4_exp.nvidia.host_kv.history import (
-    HostHistoryShape,
-    HostHistoryStore,
-)
 from vllm.v1.core.long_context_kv import (
     GiB,
     LongContextGeometry,
@@ -28,6 +20,15 @@ from vllm.v1.core.long_context_kv import (
     validate_long_context_plan,
 )
 from vllm.v1.kv_offload.cpu.shared_offload_region import SharedOffloadRegion
+from vllm.v1.kv_offload.host.device.budget import (
+    HISTORY_METADATA,
+    history_metadata_bytes,
+)
+from vllm.v1.kv_offload.host.device.history import (
+    HostHistoryShape,
+    HostHistoryStore,
+)
+from vllm.v1.kv_offload.host.device.layout import HotSlotLayout
 from vllm.v1.kv_offload.host.region import HostRegionLayout, host_region_layout
 
 pytestmark = pytest.mark.cpu_test
@@ -125,8 +126,7 @@ def _geometry(model, dcp, max_write_rows):
             state_blocks_per_request=8,
             ring_blocks_per_request=1,
             max_model_len=8192 if max_write_rows == 2048 else 4096,
-            hot_group_tokens=4,
-            hot_row_groups=513,
+            hot_layout=HotSlotLayout.qsa(4, 2048),
             decode_rows_per_request=1,
             group_domains=((1, 2), (1,), (0,), (0,), (0,), (0,)),
             dcp_world_size=dcp,
@@ -327,8 +327,8 @@ def test_auto_real_store_uses_all_remaining_bytes(
         prefill_staging_gib=0.125,
     )
     if model == "production":
-        from vllm.models.qwen4_exp.nvidia.host_kv.engine import build_host_history_store
         from vllm.v1.core.kv_cache_utils import get_kv_cache_configs
+        from vllm.v1.kv_offload.host.device.engine import build_host_history_store
 
         config = production_config(long_context=settings)
         config.instance_id = "cpu-budget-fixture"

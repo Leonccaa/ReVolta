@@ -463,8 +463,12 @@ def test_qsa_per_vector_requires_native_page4_abi(cache_dtype, monkeypatch):
     qsa.Qwen4ExpQSAFlashAttentionImpl()
 
 
+@pytest.mark.parametrize(
+    "window,causal",
+    [((-1, -1), True), ((-1, -1), False), ((20, 0), True), ((20, 20), False)],
+)
 @pytest.mark.parametrize("rows", [1, 5, 8, 17, 20, 40])
-def test_interpreted_dense_draft(rows):
+def test_interpreted_dense_draft(rows, window, causal):
     from vllm.v1.attention.backend import AttentionType
     from vllm.v1.attention.ops import int8_dense
 
@@ -480,7 +484,7 @@ def test_interpreted_dense_draft(rows):
         alibi_slopes=None,
         logits_soft_cap=0,
         sinks=None,
-        sliding_window=(-1, -1),
+        _flash_v100_window_size=lambda causal: window,
         head_size=256,
         scale=0.0625,
     )
@@ -488,7 +492,7 @@ def test_interpreted_dense_draft(rows):
         num_actual_tokens=rows,
         max_query_len=rows,
         max_seq_len=64,
-        causal=True,
+        causal=causal,
         query_start_loc=torch.tensor([0, rows], dtype=torch.int32),
         seq_lens=torch.tensor([64], dtype=torch.int32),
         block_table=torch.arange(153, dtype=torch.int32)[None, :],
@@ -498,9 +502,14 @@ def test_interpreted_dense_draft(rows):
     k = view.key[:4].reshape(64, 256).double() * 0.002
     v = view.value[:4].reshape(64, 256).double() * 0.007
     for row in range(rows):
-        length = 64 - rows + row + 1
-        scores = query[row].double() @ k[:length].T / 16
-        expected = torch.softmax(scores, -1) @ v[:length]
+        position = 64 - rows + row
+        left, right = window
+        first = max(position - left, 0) if left >= 0 else 0
+        last = position + 1 if causal else 64
+        if left >= 0:
+            last = min(last, position + right + 1)
+        scores = query[row].double() @ k[first:last].T / 16
+        expected = torch.softmax(scores, -1) @ v[first:last]
         torch.testing.assert_close(
             out[row].float(), expected.float(), atol=0.004, rtol=0.015
         )

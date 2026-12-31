@@ -13,7 +13,9 @@ frame timestamps). The proxy forwards the item to the inference server as an
 arrays, the encoder's key as its `uuid`, and the encoder's EC transfer
 parameters. When the encoder reports no metadata for an item, every item of
 that modality is forwarded as the original media, as the encoder received it,
-and the inference server derives the same key from it. `--no-rewrite`
+and the Python inference server derives the same key from it. See the
+[Rust consumer requirements](../../../docs/encoder-disaggregation.md#how-a-request-flows)
+for retries with empty metadata. With Python, `--no-rewrite`
 forwards the original media of every request, for troubleshooting and
 comparisons.
 Other GET requests that the proxy does not handle itself, such as `/version`
@@ -76,7 +78,9 @@ DeepStack features.
 NIXL transfer with `ECCPUConnector` is experimental.
 
 - Encoder and inference instances must use releases with the same EC
-  protocol version; the same ReVolta version is recommended. The fingerprint
+  protocol version. For shared directories both ends must also use the
+  [same layout](../../../docs/encoder-disaggregation.md#how-a-request-flows).
+  The fingerprint
   uses the protocol version instead of the full vLLM version that upstream's
   CPU connector uses. NIXL rejects incompatible fingerprints; the
   shared-directory connector reports an error for a missing or incompatible

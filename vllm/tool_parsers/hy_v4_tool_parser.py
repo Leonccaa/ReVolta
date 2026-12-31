@@ -11,12 +11,17 @@ from typing import Any, TypedDict
 from urllib.parse import unquote
 
 import regex as re
-from openai.types.responses import ToolChoiceFunction
 from openai.types.responses.function_tool import FunctionTool
+from xgrammar.structural_tag import (
+    ConstStringFormat,
+    SequenceFormat,
+    StructuralTag,
+    TagFormat,
+    TokenFormat,
+)
 
 from vllm.entrypoints.chat_utils import make_tool_call_id
 from vllm.entrypoints.openai.chat_completion.protocol import (
-    ChatCompletionNamedToolChoiceParam,
     ChatCompletionRequest,
     ChatCompletionToolsParam,
 )
@@ -32,7 +37,15 @@ from vllm.entrypoints.openai.responses.protocol import ResponsesRequest
 from vllm.logger import init_logger
 from vllm.tokenizers import TokenizerLike
 from vllm.tool_parsers.abstract_tool_parser import ToolParser
-from vllm.tool_parsers.utils import _extract_tool_info, partial_tag_overlap
+from vllm.tool_parsers.structural_tag_registry import (
+    build_forced_calls,
+    build_markup_arguments,
+)
+from vllm.tool_parsers.utils import (
+    _extract_tool_info,
+    partial_tag_overlap,
+    resolve_parameters,
+)
 
 logger = init_logger(__name__)
 
@@ -1127,7 +1140,7 @@ def _tools_to_plain(tools) -> list[ToolSchema] | None:
         return None
     # Chat Completions and Responses requests carry different tool types.
     return [
-        ToolSchema(name=name, parameters=parameters)
+        ToolSchema(name=name, parameters=resolve_parameters(parameters))
         for name, parameters in (
             _extract_tool_info(t)
             for t in tools
@@ -1160,24 +1173,45 @@ class HYV4ToolParser(ToolParser):
         self._extractor = build_tool_extractor(tokenizer, strict=True)
         self._mirror_state()
 
-    def adjust_request(
-        self, request: ChatCompletionRequest | ResponsesRequest
-    ) -> ChatCompletionRequest | ResponsesRequest:
-        """Skip JSON-schema guided decoding for required/named tool choice.
-
-        It would force a JSON array, which this parser cannot read back, so
-        the calls would be silently returned as content.
-        """
-        tool_choice = request.tool_choice
-        if request.tools and (
-            tool_choice == "required"
-            or isinstance(
-                tool_choice,
-                (ChatCompletionNamedToolChoiceParam, ToolChoiceFunction),
+    def get_forced_calls_tag(
+        self,
+        request: ChatCompletionRequest | ResponsesRequest,
+        tools: list[tuple[str, dict[str, Any]]],
+    ) -> StructuralTag:
+        extractor = self._extractor
+        calls = [
+            TagFormat(
+                begin=extractor.tool_call_start_token + name,
+                content=build_markup_arguments(
+                    parameters,
+                    begin=extractor.arg_key_start_token
+                    + "{}"
+                    + extractor.arg_key_end_token
+                    + extractor.arg_value_start_token,
+                    end=extractor.arg_value_end_token,
+                    excludes=[
+                        extractor.tool_calls_start_token,
+                        extractor.tool_calls_end_token,
+                        extractor.tool_call_start_token,
+                        extractor.tool_call_end_token,
+                        extractor.arg_key_start_token,
+                        extractor.arg_key_end_token,
+                        extractor.arg_value_start_token,
+                    ],
+                ),
+                end=extractor.tool_call_end_token,
             )
-        ):
-            return request
-        return super().adjust_request(request)
+            for name, parameters in tools
+        ]
+        block = SequenceFormat(
+            elements=[
+                # Streaming finds the calls by the ID of this token.
+                TokenFormat(token=extractor.tool_calls_start_token_id),
+                build_forced_calls(request, calls),
+                ConstStringFormat(value=extractor.tool_calls_end_token),
+            ]
+        )
+        return StructuralTag(format=block)
 
     def _mirror_state(self) -> None:
         # Alias the SAME list objects the extractor appends to, so the serving

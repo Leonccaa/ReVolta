@@ -31,6 +31,37 @@ def test_profiles_turn_the_lane_on_and_an_explicit_off_wins():
     assert config.enabled is False and config.multimodal is False
 
 
+@pytest.mark.parametrize(
+    "rust, enabled, multimodal, expected",
+    [
+        (False, True, True, "lru"),
+        (True, True, True, "shm"),
+        (False, False, True, "shm"),
+        (False, True, False, "shm"),
+    ],
+)
+def test_lane_processor_cache(monkeypatch, rust, enabled, multimodal, expected):
+    from vllm import envs
+    from vllm.config import VllmConfig
+    from vllm.config.multimodal import MultiModalConfig
+
+    monkeypatch.setattr(envs, "VLLM_USE_RUST_FRONTEND", rust)
+    mm = MultiModalConfig(
+        mm_processor_cache_type="shm", mm_shm_cache_max_object_size_mb=64
+    )
+    config = SimpleNamespace(
+        model_config=SimpleNamespace(multimodal_config=mm, hf_config=None),
+        prefill_lane_config=PrefillLaneConfig(enabled=enabled, multimodal=multimodal),
+        scheduler_config=SimpleNamespace(disable_chunked_mm_input=False),
+        ec_transfer_config=None,
+    )
+    VllmConfig._resolve_lane_mm_cache(config)
+    assert mm.mm_processor_cache_type == expected
+    assert mm.mm_shm_cache_max_object_size_mb == (
+        MultiModalConfig.mm_shm_cache_max_object_size_mb if expected == "lru" else 64
+    )
+
+
 @pytest.mark.parametrize("max_num_seqs, off", [(1, True), (2, False)])
 def test_lane_off_with_a_single_request_slot(monkeypatch, max_num_seqs, off):
     from vllm.v1 import lane
@@ -59,8 +90,8 @@ class _Executor:
         # What drop_prefill_lane returns: each rank's KV cache memory without
         # the lane, profiled again.
         self.without_lane = without_lane
-        # What prefill_lane_running returns: each rank's lane and main step.
-        self.running = [(r, step) for r in running]
+        # What prefill_lane_running returns: lane, main step and twin.
+        self.running = [(r, step, r) for r in running]
         self.calls: list[str] = []
 
     def collective_rpc(self, method):
@@ -203,6 +234,34 @@ def _check_explicit_lane_error(monkeypatch, fixed, expected, error):
     assert tries == [[9, 9]]
 
 
+@pytest.mark.parametrize("second_twin", [False, True])
+def test_directory_follows_the_effective_twin_on_every_worker(monkeypatch, second_twin):
+    from vllm.config.lane import PrefillLaneConfig
+    from vllm.v1.engine import core
+
+    config = SimpleNamespace(
+        prefill_lane_config=PrefillLaneConfig(
+            enabled=True, twin_pipeline=True, compact_buffers=True
+        ),
+        model_config=SimpleNamespace(max_model_len=1024),
+    )
+    engine = object.__new__(core.EngineCore)
+    executor = _Executor(None)
+    executor.running[1] = (True, 1760, second_twin)
+    engine.model_executor = executor
+
+    def plan(cfg, specs, available):
+        assert cfg.prefill_lane_config.enabled
+        assert cfg.prefill_lane_config.compact_buffers == second_twin
+        return ["kv"]
+
+    monkeypatch.setattr(core, "get_kv_cache_configs", plan)
+    assert engine._kv_cache_configs_without_lane_if_needed(
+        config, [None, None], [200, 200]
+    ) == ["kv"]
+    assert executor.calls == ["prefill_lane_running"]
+
+
 def test_lane_missing_on_a_worker_is_dropped_before_planning(monkeypatch):
     # The workers found the lane unsupported (no peer access; every rank
     # decides alike): the KV cache is planned without it from the start, host
@@ -258,6 +317,8 @@ def test_kv_replan_profiles_the_main_path_again_as_if_lane_off(
     )
 
     class Lane:
+        twin = None
+
         def shutdown(self):
             events.append("lane freed")
 

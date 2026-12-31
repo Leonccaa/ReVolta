@@ -43,3 +43,14 @@ def test_start_up_changes_keep_the_buffer_rows():
     config.compilation_config.max_cudagraph_capture_size = 16
     assert config.main_step_buffer_rows() == 1200
     assert config.scheduler_config.compute_hash() == key
+
+
+def test_lane_comm_backend_is_in_the_key():
+    # With peer-copy groups the HC gate mix gathers in place (an op the NCCL
+    # communicator cannot run): the two must not share compiled graphs.
+    keys = set()
+    for backend in ("peer_copy", "nccl"):
+        config = _config(True)
+        config.prefill_lane_config.comm_backend = backend
+        keys.add(config.compute_hash())
+    assert len(keys) == 2

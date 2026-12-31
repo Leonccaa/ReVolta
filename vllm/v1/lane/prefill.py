@@ -39,7 +39,7 @@ import time
 from collections.abc import Generator, Iterable, Sequence
 from concurrent.futures import Future
 from contextlib import nullcontext
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any, cast
 
 import torch
@@ -57,10 +57,13 @@ from vllm.v1.core.sched.output import (
 )
 from vllm.v1.kv_cache_interface import MambaSpec
 from vllm.v1.lane import (
+    compact_lane_buffers,
     lane_encodes_for_main,
     lane_takes_multimodal,
     lane_unsupported_reason,
+    overlay,
     prefill_lane_chunk_limits,
+    twin_kv_off_reason,
 )
 from vllm.v1.lane import pipeline as lane_pipeline
 from vllm.v1.lane.jobs import (
@@ -408,6 +411,7 @@ class _CommTimer:
     METHODS = (
         "all_reduce",
         "all_gather",
+        "all_gather_filled",
         "all_to_all",
         "reduce_scatter",
         "gather",
@@ -559,19 +563,7 @@ def _twin_off_reason(main: GPUModelRunner, graph_sizes: Sequence[int]) -> str | 
             )
     if getattr(main, "_ple_offload_connector", None) is not None:
         return "PLE offload has one lane channel"
-    if main.vllm_config.cache_config.kv_cache_memory_bytes:
-        return "a fixed KV cache size"
-    long_context = main.vllm_config.kernel_config.long_context_kv
-    if long_context.enabled:
-        import vllm.envs as envs
-
-        if envs.VLLM_SM70_HOST_KV_COMPARE_REPLICAS:
-            return "host KV replica debug"
-        hot_mode = envs.VLLM_SM70_HOST_KV_HOT_MODE or long_context.host_hot_mode
-        if hot_mode == "shared":
-            # The twin's host KV view follows the lane view's own hot map.
-            return "the shared host KV hot map"
-    return None
+    return twin_kv_off_reason(main.vllm_config)
 
 
 class PrefillLaneRunner(GPUModelRunner):
@@ -694,13 +686,14 @@ class PrefillLaneRunner(GPUModelRunner):
     @property
     def hc_sp_min_tokens(self) -> int | None:
         # The same threshold before and after the KV cache, whatever the
-        # main path captures. With graphs every full-tier chunk runs the
-        # sequence-parallel view, whose graphs they are.
+        # main path captures (prefill_lane_config.hc_sp_min_tokens). With
+        # graphs every full-tier chunk runs the sequence-parallel view, whose
+        # graphs they are.
         if not self._hc_sp_enabled:
             return None
         if self.full_tier_mode is not None:
             return MIN_LANE_CHUNK_TOKENS
-        return HC_SP_MIN_TOKENS
+        return self.vllm_config.prefill_lane_config.hc_sp_min_tokens
 
     def _prepare_forward_context(self, forward_context: ForwardContext) -> None:
         """Every lane forward is a prefill: the warm-ups, whose dummy batches
@@ -886,6 +879,10 @@ class PrefillLaneRunner(GPUModelRunner):
         even the smallest chunk uses the SP view.
         """
         if not profile:
+            view = self.host_history
+            if view is not None and view.active and self.twin_of is None:
+                table = self.block_tables.input_block_tables[self._host_write_group]
+                view.warmup_compact(table)  # type: ignore[attr-defined]
             # Prime the out-of-graph QSA kernels on each serving stream.
             # Dummy forwards keep the grouped reader and its indexer sizing.
             for layer in self.compilation_config.static_forward_context.values():
@@ -971,7 +968,9 @@ class PrefillLaneRunner(GPUModelRunner):
         after = torch.accelerator.memory_allocated(self.device)
         return torch.accelerator.max_memory_allocated(self.device) - after
 
-    def enter_job(self, job_id: int, hot_ids: Sequence[int]) -> None:
+    def enter_job(
+        self, job_id: int, hot_ids: Sequence[int], job: LaneJob | None = None
+    ) -> None:
         """Make job ``job_id``'s host-history state current, before each of
         its forwards (on that forward's stream). The lane takes turns between
         jobs: the job whose state is current is saved, and this one's is
@@ -983,7 +982,17 @@ class PrefillLaneRunner(GPUModelRunner):
             self._host_saved[self._host_job] = view.save_job()  # type: ignore[attr-defined]
         saved = self._host_saved.pop(job_id, None)
         if saved is None:
-            view.begin_job(hot_ids)  # type: ignore[attr-defined]
+            group = getattr(self, "_host_write_group", None)
+            if group is not None and view.active is not None:
+                assert job is not None
+                s = view.shape
+                span = (
+                    s.kernel_block_tokens * s.kernel_blocks_per_block * s.dcp_world_size
+                )
+                pages = job.new_req.block_ids[group]
+                view.begin_job(hot_ids, pages[: -(-job.end // span)])  # type: ignore[attr-defined]
+            else:
+                view.begin_job(hot_ids)  # type: ignore[attr-defined]
         else:
             view.restore_job(saved)  # type: ignore[attr-defined]
         self._host_job = job_id
@@ -995,27 +1004,10 @@ class PrefillLaneRunner(GPUModelRunner):
             self._host_job = None
 
     def _set_host_kv_plan(self, scheduler_output, input_batch) -> None:
-        """The chunk's passes over the job's hot slots, planned as the main
-        runner plans a scheduler step's."""
-        view = self.host_history
-        if view is None:
-            return
-        from vllm.models.qwen4_exp.nvidia.host_kv.planning import history_groups
-        from vllm.v1.kv_offload.host.page_table import HostKVStep
+        if self.host_history is not None:
+            from vllm.v1.kv_offload.host.device.execution import plan_lane
 
-        s = view.shape
-        # One prefill request; G_q as the scheduler counts it for a step.
-        rows = int(input_batch.num_scheduled_tokens[0])
-        hi = int(input_batch.num_computed_tokens_np[0]) + rows
-        groups = history_groups(hi, s.dcp_world_size, s.interleave, s.group_tokens)
-        scheduler_output.host_kv = HostKVStep(
-            0,
-            [],
-            [],
-            hot_slots=view.available_slots,  # type: ignore[attr-defined]
-            requests={input_batch.req_ids[0]: (rows, groups, 1)},
-        )
-        super()._set_host_kv_plan(scheduler_output, input_batch)
+            plan_lane(self.host_history, input_batch)
 
     def run_chunk(
         self, new_req: NewRequestData, lo: int, hi: int, fresh: bool = False
@@ -1363,9 +1355,18 @@ def lane_peak_with_encoder(
     return max(forward_peak, encoder_peak - encoder_outputs)
 
 
+@dataclass
+class _PipelineStop:
+    """First forward neither seat should start, and whether to retire the job."""
+
+    index: int
+    aborted: bool = False
+
+
 class PrefillLane:
     """The prefill lane of one worker: its thread, scope and runner."""
 
+    aborted_job_ids: tuple[int, ...] = ()
     _replica_hashes: dict[int, ReplicaWriteHashes]
     _replica_dropped: dict[int, int]
     # Encoder memory that coexists with a forward, absent from dummy chunks.
@@ -1439,6 +1440,17 @@ class PrefillLane:
 
             for group in tp_lane_groups():
                 group.emit_out_ops = True
+        twin_requested = main.vllm_config.prefill_lane_config.twin_pipeline
+        compact = compact_lane_buffers(main.vllm_config)
+        shared_hidden = None
+        if compact:
+            # Check on the lane's TP group before either runner binds the
+            # hidden view. Reuse the same admission result below.
+            twin_off = self.runtime.call(_twin_off_reason, main, graph_sizes)
+            if twin_off is None:
+                tensors = overlay.prepare(main, tuple(tier.sms for tier in tiers))
+                if tensors is not None:
+                    shared_hidden = self.runtime.call(overlay.bind, self.scope, tensors)
         self.runner: PrefillLaneRunner = self.runtime.call(
             PrefillLaneRunner, main, graph_sizes
         )
@@ -1476,10 +1488,11 @@ class PrefillLane:
             tier_peaks += self.runtime.call(self._warm_restricted_tiers, True)
             self.activation_peak = max(tier_peaks)
         # prefill_lane_config.twin_pipeline: a second runner and thread.
-        if main.vllm_config.prefill_lane_config.twin_pipeline:
-            reason = self.runtime.call(_twin_off_reason, main, graph_sizes)
-            if reason is not None:
-                logger.info("Prefill lane twin runner off: %s.", reason)
+        if twin_requested:
+            if not compact:
+                twin_off = self.runtime.call(_twin_off_reason, main, graph_sizes)
+            if twin_off is not None:
+                logger.info("Prefill lane twin runner off: %s.", twin_off)
             else:
                 # The twin borrows the lane runner's scoped buffers (but
                 # those kept across collectives) and its workspace.
@@ -1532,6 +1545,13 @@ class PrefillLane:
                     "cache (runner inputs and state).",
                     format_gib(twin_bytes),
                 )
+        if shared_hidden is not None:
+            assert self.twin_runner is not None
+            assert (
+                getattr(self.runner.speculator, "hidden_states", None)
+                is getattr(self.twin_runner.speculator, "hidden_states", None)
+                is shared_hidden
+            ), "both seats must bind the shared MTP hidden view"
         # The twin runs text-only jobs: its reserve leaves the encoder out.
         text_peak_mib = -(-self.activation_peak >> 20)
         if lane_takes_multimodal(main.vllm_config) and main.supports_mm_inputs:
@@ -2177,9 +2197,9 @@ class PrefillLane:
         try:
             runner.hold_encoder_outputs(job)
             while i < len(chunks):
-                # Tier 0 is the full tier, then the restricted tiers from the
-                # largest down: n requests on the main path take the n-th.
-                tier = self._tier(self._agree_max(self.main_load))
+                tier = self._agree_tier(job.job_id)
+                if tier is None:
+                    break
                 limit = self.full_chunk_limit if tier == 0 else self.chunk_limit
                 if twin is not None:
                     segment = self._pipeline_segment(chunks, i, limit)
@@ -2190,11 +2210,16 @@ class PrefillLane:
                             f"{self.tiers[tier].sms}-SM tier"
                         )
                         start = time.perf_counter()
-                        done = self._pipelined(job, chunks, segment, tier)
+                        stop = self._pipelined(job, chunks, segment, tier)
+                        done = stop.index
                         used[tier][1] += time.perf_counter() - start
                         used[tier][0] += done
                         piped += done
                         piped_stops += done < len(segment) - 1
+                        if stop.aborted:
+                            # Both seats have joined. Report now instead of
+                            # queueing another turn behind unrelated jobs.
+                            break
                         i = piped_end = segment[done]
                         if i < len(chunks):
                             where = f"after chunk {i} of {len(chunks)}"
@@ -2230,7 +2255,7 @@ class PrefillLane:
                         stream.wait_stream(self.scope.stream)
                     # After the job's ready event (its first forward), on
                     # this forward's stream.
-                    runner.enter_job(job.job_id, job.host_hot_ids)
+                    runner.enter_job(job.job_id, job.host_hot_ids, job)
                     lo = chunks[i][0]
                     if debug is not None:
                         debug.begin_step()
@@ -2333,7 +2358,7 @@ class PrefillLane:
             (
                 f", {piped} forwards pipelined with the twin runner"
                 + (
-                    f" ({piped_stops} stopped by a change of tier)"
+                    f" ({piped_stops} stopped by a tier change or cancellation)"
                     if piped_stops
                     else ""
                 )
@@ -2343,11 +2368,17 @@ class PrefillLane:
             self._comm_timer.take(piped) if self._comm_timer is not None else "",
         )
 
-    def _tier(self, load: int) -> int:
-        """The tier for the main path's load (agreed by the ranks): the full
-        tier without requests on the main path, then with n requests the
-        n-th restricted tier, or the smallest."""
-        return min(load, len(self.tiers) - 1)
+    def _agree_tier(self, job_id: int) -> int | None:
+        """Pick the next forward's tier, or stop if any rank saw an abort.
+
+        Tier zero is the full GPU, then n main requests use the nth
+        restricted tier, capped at the smallest. Vote one above that cap
+        for cancellation so it wins the existing MAX on every rank.
+        """
+        stop = len(self.tiers)
+        vote = stop if job_id in self.aborted_job_ids else min(self.main_load, stop - 1)
+        tier = self._agree_max(vote)
+        return None if tier == stop else tier
 
     def _pipeline_segment(
         self, chunks: list[tuple[int, int]], i: int, limit: int
@@ -2365,12 +2396,12 @@ class PrefillLane:
 
     def _pipelined(
         self, job: LaneJob, chunks: list[tuple[int, int]], ends: list[int], tier: int
-    ) -> int:
+    ) -> _PipelineStop:
         """prefill_lane_config.twin_pipeline: run the forwards of chunks
         [ends[k], ends[k + 1]) on ``tier``, the lane runner's and the twin's
         overlapping (vllm.v1.lane.pipeline). Before each later forward the
-        ranks agree on the main path's load: when it gives another tier, the
-        segment stops there. Returns the number of forwards run."""
+        ranks agree on the next tier. A change of tier ends the segment,
+        and cancellation also ends the job."""
         from vllm.distributed.parallel_state import get_tp_group, set_tp_lane_concurrent
 
         runner, twin, streams = self.runner, self.twin_runner, self.pipeline_streams
@@ -2386,13 +2417,13 @@ class PrefillLane:
                 # forward that is not pipelined.
                 if stream is not self.scope.stream:
                     stream.wait_stream(self.scope.stream)
-                runner.enter_job(job.job_id, job.host_hot_ids)
+                runner.enter_job(job.job_id, job.host_hot_ids, job)
             if runner.host_history is not None:
                 assert twin.host_history is not None
                 twin.host_history.follow(runner.host_history)  # type: ignore[attr-defined]
             baton = Baton(get_tp_group().device_communicator, stream, streams[tier])
             # The first forward the segment leaves to the caller.
-            stop = [len(spans)]
+            stop = _PipelineStop(len(spans))
             args = (baton, job, spans, stream, stop, tier)
             if self._comm_timer is not None:
                 self._comm_timer.paused = True
@@ -2441,7 +2472,7 @@ class PrefillLane:
                         sync_error,
                     )
             raise
-        done = stop[0]
+        done = stop.index
         # For the watchdog, as a forward.
         self._chunk_in_flight = (
             time.monotonic(),
@@ -2455,7 +2486,7 @@ class PrefillLane:
             stream.synchronize()
         finally:
             self._chunk_in_flight = None
-        return done
+        return stop
 
     def _pipeline_seat(
         self,
@@ -2465,11 +2496,11 @@ class PrefillLane:
         job: LaneJob,
         spans: list[tuple[int, int]],
         stream: torch.cuda.Stream,
-        stop: list[int],
+        stop: _PipelineStop,
         tier: int,
     ) -> None:
         """On either lane thread: its forwards of a pipelined segment (seat
-        0's the even ones) on ``stream``, each with the baton, up to ``stop[0]``.
+        0's the even ones) on ``stream``, each with the baton, up to ``stop.index``.
         Before each later forward, as the seat starts queuing it, the main
         path's load agreed with the other ranks (a ticketed round): when it
         gives a tier other than ``tier``, that forward becomes the stop of
@@ -2487,7 +2518,7 @@ class PrefillLane:
                     lo, hi = spans[n]
                     baton.acquire(n)
                     # The seat that stopped left: the baton came here.
-                    if n >= stop[0]:
+                    if n >= stop.index:
                         break
                     # The round's collectives count as the forward's.
                     setattr(
@@ -2498,9 +2529,10 @@ class PrefillLane:
                     try:
                         if n > 0:
                             with baton.round():
-                                load = self._agree_max(self.main_load)
-                            if self._tier(load) != tier:
-                                stop[0] = n
+                                next_tier = self._agree_tier(job.job_id)
+                            if next_tier != tier:
+                                stop.index = n
+                                stop.aborted = next_tier is None
                                 break
                         # The other runner may have run the forward before.
                         fresh = lo > job.new_req.num_computed_tokens
@@ -2585,7 +2617,8 @@ class PrefillLane:
     def _plan_restricted_graphs(
         self, selected: list[int] | None, sizes: Sequence[int]
     ) -> None:
-        # Match the eager view. Small restricted chunks use the plain model.
+        # From the main path's threshold; smaller restricted chunks run
+        # eager (in the view from the lane's hc_sp_min_tokens).
         self.restricted_graph_sizes = tuple(
             sorted(n for n in sizes if HC_SP_MIN_TOKENS <= n <= self.chunk_limit)
         )

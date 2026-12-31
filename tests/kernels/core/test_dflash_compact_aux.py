@@ -20,6 +20,7 @@ class Projection:
     def __init__(self, device, dtype):
         fc = torch.nn.Linear(160, 32, bias=False, device=device, dtype=dtype)
         fc.input_size = 160
+        fc.params_dtype = dtype
         self.model = SimpleNamespace(use_aux_hidden_state=True, fc=fc)
 
 

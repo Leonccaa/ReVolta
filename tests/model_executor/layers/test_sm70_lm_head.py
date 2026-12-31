@@ -202,3 +202,20 @@ def test_disabled_lm_head_routes_prepare_nothing(monkeypatch) -> None:
     assert not vocab_embedding.maybe_prepare_sm70_lm_head_top1(layer)
     assert not hasattr(layer, "_sm70_f16_raw_top1_ready")
     assert not hasattr(layer, "_sm70_f16_prepared")
+
+
+@pytest.mark.parametrize("use_all_gather", [True, False])
+def test_sharded_logits_are_contiguous_before_the_gather(monkeypatch, use_all_gather):
+    """A padded kernel returns a sliced view, which torch.distributed rejects."""
+    from vllm.model_executor.layers import logits_processor
+
+    name = "all_gather" if use_all_gather else "gather"
+    sent = []
+    monkeypatch.setattr(
+        logits_processor, f"tensor_model_parallel_{name}", lambda x: sent.append(x)
+    )
+    padded = torch.arange(24.0).view(3, 8)
+    processor = SimpleNamespace(use_all_gather=use_all_gather)
+    logits_processor.LogitsProcessor._gather_logits(processor, padded[:, :6])
+    assert sent[0].is_contiguous()
+    assert torch.equal(sent[0], padded[:, :6])

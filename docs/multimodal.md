@@ -82,7 +82,7 @@ Operator and request `mm_processor_kwargs` are merged as in upstream vLLM ([#563
 
 ## Item counts per request
 
-On CUDA and on a CPU encoder-only instance, Flash-Next and Qwen4-35B-A3B allow 128 images and Hy4-flash 16 images, each with 1 video, per request unless you set `--limit-mm-per-prompt` (see [above](#defaults-and-overrides)).
+On CUDA and on a CPU encoder-only instance, Flash-Next and Qwen4-35B-A3B allow 128 images and Hy4-flash 16 images, each with 1 video, and Muse Glimmer 16 images and no video, per request unless you set `--limit-mm-per-prompt` (see [above](#defaults-and-overrides)).
 
 The count is checked when the request arrives, and it is the loosest of the limits on a request with many images:
 
@@ -119,6 +119,8 @@ Small text can become blurry when a large image is reduced. Crop the relevant re
 
 ## Video frames
 
+The Python and Rust frontends accept pre-sampled frames as a single `video_url` with the form `data:video/jpeg;base64,<frame1>,<frame2>,...`. Encode each JPEG separately and use the same dimensions for every frame. The loader takes the first `num_frames` frames in order and defaults to one frame per second. All supplied frames count toward the encoded byte limit, including frames past the cutoff.
+
 Flash-Next and Qwen4-35B-A3B sample at most **8 frames** per video by default, and the video processor resizes all frames together to at most **4,194,304 pixels** (8 frames of about 724 × 724 in area). The vision encoder pairs consecutive frames, so 8 frames give 4 temporal positions; 4 frames gave only 2, too few to keep three scenes of a video apart. An 8-frame video takes at most about 2,048 visual tokens, which the startup profile assumes, so the per-step encoder budget stays at `--max-num-batched-tokens` (8,192 in the reference launch). A video with an odd frame count, a single frame included, gets its last frame repeated to an even count before resizing, so its frames are sized for the padded count and it stays within that estimate (except when the budget per frame is small and the video very wide or tall: each frame side is at least 32 pixels). The estimate uses the server's budget; a trusted request that raises the video budget is not covered by it. With video resizing off at server level (`do_resize: false`, flat or in `videos_kwargs`, which wins), a video is not resized at all; the startup estimate then uses an explicit video `max_pixels` or the checkpoint's 25,165,824 pixels (12,288 tokens), and does not cover every unresized video. Other models, Hy4-flash included, keep the video loader's 16 frames. The reference launch states the frame count with `--media-io-kwargs '{"video": {"num_frames": 8}}'`. To sample more frames, set a larger `num_frames` there (up to `VLLM_MAX_VIDEO_FRAMES`) and raise the video budget with it, for example `--mm-processor-kwargs '{"videos_kwargs": {"max_pixels": 8388608}}'` for 16 frames of 0.5 MP; otherwise the frames are made smaller to fit. An operator can also set `fps`; the loader then samples the smaller of `num_frames` and the frames that `fps` gives. When a trusted request overrides one of them, the other inherited field is cleared; a request that sets only `fps` therefore samples up to the loader's own 16 frames, not 8. `num_frames=-1` loads all frames only when that count fits the frame ceiling and the decode budget; this is checked before the frames are allocated.
 
 The frame ceiling (`VLLM_MAX_VIDEO_FRAMES`, default 64) and the decode budget apply after these settings are merged. Video backends that cannot account for frames before decoding are rejected while the decode budget is enabled.
@@ -128,6 +130,8 @@ In 0.2.0 with Transformers 5.x, every Qwen3-VL video request failed with HTTP 40
 ## Request budgets
 
 These server environment variables bound the media in one request. Set a variable to zero to disable that ceiling. Requests cannot raise them.
+
+With [disaggregated encoding](encoder-disaggregation.md), the byte limits apply to each request **received by the encoder**. The Router can batch images and send each video separately. A chat request can therefore exceed the combined input or decode budget even when each encoder request fits. Use a single frontend with local encoding if you need one byte budget across the entire chat request.
 
 | Variable | Default | Scope |
 | --- | ---: | --- |
@@ -142,7 +146,7 @@ These server environment variables bound the media in one request. Set a variabl
 - Images are charged at their original size, before resizing, so the default 512 MiB holds about 128 original images of 1 megapixel: a request with many large photos is refused before they are resized. The default decode budget fits 16 frames of 3840 × 2160 (530,841,600 B) or several 12-megapixel images. The budget is a request total: 16 images of the same size can each have at most 8,388,608 pixels (536,870,912 B / 16 / 4 B per pixel), while a single image may have up to the 16,777,216 pixels of `VLLM_MAX_IMAGE_PIXELS`; raise `VLLM_MAX_MEDIA_REQUEST_DECODE_BYTES` if your clients send many large photos.
 - The decode budget does not promise that a long source video fits the separate 256 MiB download limit.
 - An image whose pixels are decoded only when needed (PNG, JPEG, WebP and most formats) is not decoded when it hits the multimodal processor cache, so it adds nothing to the decode budget. Formats that Pillow decodes while opening the file, such as ICO, are still decoded and charged on every request. Plain requests key an image by its encoded bytes. An image sent with an explicit UUID is keyed by that UUID: on a hit it is not decoded, and the caller guarantees that the same UUID always means the same content.
-- Repeated URLs and media download cache hits are still charged to the item and encoded-byte budgets. Failed attempts keep their charges for the current request; a new request starts with a fresh budget.
+- Repeated URLs and media download cache hits are still charged to the item and encoded-byte budgets. On a warm UUID, Rust counts the original encoded size for a nonempty HTTP URL without downloading the media again. A UUID alone costs no encoded bytes. Change the UUID when the content changes. Failed attempts keep their charges for the current request; a new request starts with a fresh budget.
 - Size errors are validation failures: the server returns HTTP 400 and the client should not retry unchanged.
 
 ## Per-request overrides
@@ -272,6 +276,20 @@ rounds convolution inputs to FP16, and Hy4-Flash VL uses tanh GELU.
 Bad outputs are not published, and the consumer fails the request.
 After an item is rejected, requests with the same cache key keep failing until
 the encoder evicts it from its cache or the encoder is restarted.
+
+## Faster vision encoding on V100
+
+The optional `_onecat_sm70` module replaces PyTorch's attention in the vision encoders of Qwen3.8, Qwen4, Hy4-Flash VL, Mistral 5 Nano and other models with FP16 attention heads of 64, 72, 80, 96 or 128 channels. Muse Glimmer encodes images in FP32 and does not use it. It needs no setting once installed. It is built together with the Nano extension: [Build the optional extension from source](mistral5-nano.md#build-the-optional-extension-from-source).
+
+On one 16 GB V100 with random inputs and four attention heads of 72 channels (Qwen), one layer's attention took:
+
+| Images in the batch | Before | After |
+| --- | ---: | ---: |
+| One of 1,024 patches | 0.21 ms | 0.08 ms |
+| One of 4,096 patches | 1.17 ms | 0.51 ms |
+| Four of 2,048 patches | 1.36 ms | 0.52 ms |
+
+The error against an FP32 reference is about the same as before. The rest of the encoder is unchanged, so a whole image gains less.
 
 ## See also
 

@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 from collections.abc import Mapping, Set
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any, Literal
 
 import pytest
@@ -190,6 +190,14 @@ class _HfExamplesInfo:
             else:
                 pytest.skip(msg)
 
+
+_MISTRAL5_NANO = _HfExamplesInfo(
+    "mistralai/NemoChonk-Nano-95B-A7B-Preview",
+    tokenizer_mode="mistral",
+    enforce_eager=True,
+    enable_prefix_caching=False,
+    max_model_len=8192,
+)
 
 _TEXT_GENERATION_EXAMPLE_MODELS = {
     # [Decoder-only]
@@ -435,6 +443,7 @@ _TEXT_GENERATION_EXAMPLE_MODELS = {
     ),
     "Ministral3ForCausalLM": _HfExamplesInfo("mistralai/Ministral-3-3B-Instruct-2512"),
     "MistralForCausalLM": _HfExamplesInfo("mistralai/Mistral-7B-Instruct-v0.1"),
+    "Mistral5NanoForCausalLM": _MISTRAL5_NANO,
     "MistralLarge3ForCausalLM": _HfExamplesInfo(
         "mistralai/Mistral-Large-3-675B-Instruct-2512-NVFP4"
     ),
@@ -1277,6 +1286,7 @@ _MULTIMODAL_EXAMPLE_MODELS = {
     "Phi4MMForCausalLM": _HfExamplesInfo(
         "microsoft/Phi-4-multimodal-instruct", trust_remote_code=True
     ),
+    "Mistral5NanoForConditionalGeneration": _MISTRAL5_NANO,
     "PixtralForConditionalGeneration": _HfExamplesInfo(
         "mistralai/Pixtral-12B-2409",
         extras={
@@ -1622,6 +1632,11 @@ _SPECULATIVE_DECODING_EXAMPLE_MODELS = {
         trust_remote_code=True,
         speculative_model="XiaomiMiMo/MiMo-V2.5-Omni",
         is_available_online=False,
+    ),
+    "Mistral5NanoMTP": replace(
+        _MISTRAL5_NANO,
+        speculative_model=_MISTRAL5_NANO.default,
+        speculative_method="mtp",
     ),
     "NemotronHMTPModel": _HfExamplesInfo(
         "nvidia/Nemotron-Super-Placeholder",

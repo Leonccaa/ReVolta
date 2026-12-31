@@ -56,6 +56,8 @@ from .ops.hc import (
     hc_combine,
     hc_combine_norm,
     hc_gate_mix,
+    hc_gate_mix_all_gather,
+    hc_gate_mix_gathers_in_place,
     hc_silu,
 )
 from .sm70_fp16_hc import (
@@ -72,6 +74,13 @@ from .sm70_hcx import INJ
 from .sm70_hcx import MAX_ROWS as HCX_MAX_ROWS
 
 logger = init_logger(__name__)
+
+
+def _gathered(
+    projected: tuple[torch.Tensor, torch.Tensor | None], gather: bool
+) -> tuple[torch.Tensor, torch.Tensor | None]:
+    block, injection = projected
+    return (sp_all_gather(block) if gather else block), injection
 
 
 class HCTensorParallelPartial(NamedTuple):
@@ -320,9 +329,22 @@ class GatedResidual(nn.Module):
             for layer in (down, up)
         )
 
+    def _gate_mix(
+        self, xn: torch.Tensor, gate: torch.Tensor, gather: bool
+    ) -> torch.Tensor:
+        if not gather:
+            return hc_gate_mix(xn, gate, self.hc_count)
+        if hc_gate_mix_gathers_in_place():
+            # The gate mix writes this rank's rows of the gathered result.
+            return hc_gate_mix_all_gather(xn, gate, self.hc_count)
+        return sp_all_gather(hc_gate_mix(xn, gate, self.hc_count))
+
     def _project(
-        self, xn: torch.Tensor, *, hc_sp: bool = False
+        self, xn: torch.Tensor, *, hc_sp: bool = False, gather: bool = False
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
+        """The block input and injection of ``xn``. ``gather`` (sequence
+        parallel only): the block input all-gathered across the TP group, as
+        the ``_sm70_hc_prefill_gathers`` path always returns it."""
         if self.use_combine:
             if hc_sp and self._sm70_hc_prefill_gathers:
                 down = self.input_mix_weight_down_block_inject
@@ -348,7 +370,7 @@ class GatedResidual(nn.Module):
                 allow_tp_ll=not hc_sp,
             )
             if fused_fp16 is not None:
-                return fused_fp16
+                return _gathered(fused_fp16, gather)
 
             fused = maybe_apply_fused_hc(
                 self.input_mix_weight_down_block_inject,
@@ -356,7 +378,7 @@ class GatedResidual(nn.Module):
                 xn,
             )
             if fused is not None:
-                return fused
+                return _gathered(fused, gather)
 
             fixed = maybe_apply_sm70_hc_prefill_down(
                 self.input_mix_weight_down_block_inject, xn
@@ -364,7 +386,7 @@ class GatedResidual(nn.Module):
             if fixed is not None:
                 lora, injection = fixed
                 gate = self.input_mix_weight_up(lora)
-                return hc_gate_mix(xn, gate, self.hc_count), injection
+                return self._gate_mix(xn, gate, gather), injection
 
             split_sizes = [self.lora_rank, self.hc_count, self.pad_size]
             down_and_injection = self.input_mix_weight_down_block_inject(xn)
@@ -384,10 +406,10 @@ class GatedResidual(nn.Module):
 
         lora = hc_silu(lora, self.hc_count)
         gate = self.input_mix_weight_up(lora)
-        return hc_gate_mix(xn, gate, self.hc_count), injection
+        return self._gate_mix(xn, gate, gather), injection
 
     def mix(
-        self, hidden_states: torch.Tensor, *, hc_sp: bool = False
+        self, hidden_states: torch.Tensor, *, hc_sp: bool = False, gather: bool = False
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
         xn = grouped_gemma_rmsnorm(
             hidden_states,
@@ -397,7 +419,7 @@ class GatedResidual(nn.Module):
         )
 
         block_input, injection = (
-            self._project(xn, hc_sp=True) if hc_sp else self._project(xn)
+            self._project(xn, hc_sp=True, gather=gather) if hc_sp else self._project(xn)
         )
 
         return hidden_states, block_input, injection
@@ -409,12 +431,13 @@ class GatedResidual(nn.Module):
         prev_injection: torch.Tensor,
         *,
         hc_sp: bool = False,
+        gather: bool = False,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
         """Consume a pending combine, then prepare the next block input.
 
         ``hidden_states`` is the multi-stream state from before the pending
         block's mix. Its combine with ``block_output`` is fused with this
-        module's input RMSNorm.
+        module's input RMSNorm. ``gather``: see ``_project``.
         """
         if hc_sp and isinstance(prev_block_output, HCTensorParallelPartial):
             hidden_states, xn = torch.ops.vllm.qwen4exp_sm70_hc_prefill_combine_norm(
@@ -460,7 +483,7 @@ class GatedResidual(nn.Module):
             )
 
         block_input, injection = (
-            self._project(xn, hc_sp=True) if hc_sp else self._project(xn)
+            self._project(xn, hc_sp=True, gather=gather) if hc_sp else self._project(xn)
         )
 
         return hidden_states, block_input, injection

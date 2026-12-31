@@ -533,8 +533,11 @@ def _shutdown_with(env, plan=None, deadline=None):
     class Region:
         mmap_path = "/dev/shm/fake"
 
+        def unmap(self):
+            calls.append(("unmap", any(p.io for p in env.table.pages)))
+
         def cleanup(self):
-            calls.append(any(p.io for p in env.table.pages))
+            calls.append(("release", any(p.io for p in env.table.pages)))
 
     fake = SimpleNamespace(
         host_kv_ssd=env.ssd,
@@ -546,10 +549,11 @@ def _shutdown_with(env, plan=None, deadline=None):
         host_history_pool=SimpleNamespace(host_pages=env.table),
     )
     Scheduler.shutdown(fake, deadline=deadline)
+    Scheduler.release_host_region(fake)
     return calls
 
 
-def test_scheduler_unlinks_only_after_every_io_owner_retired(tmp_path, envs, gate):
+def test_scheduler_shutdown_returns_after_every_io_owner_retired(tmp_path, envs, gate):
     env = envs(tmp_path / "ssd", write_delay_s=300)
     first = env.publish(1)
     env.publish(2)
@@ -559,7 +563,7 @@ def test_scheduler_unlinks_only_after_every_io_owner_retired(tmp_path, envs, gat
     env.ssd.step()
     threading.Timer(0.3, gate.release.set).start()
     calls = _shutdown_with(env)
-    assert calls == [False]  # cleanup ran once, with no IO owner left
+    assert calls == [("unmap", False), ("release", False)]
     assert all(env.table.is_persisted(env.table.get(h)) for h in (first,))
 
 

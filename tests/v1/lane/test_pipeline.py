@@ -202,7 +202,10 @@ def test_peer_copy_collectives_take_tickets(monkeypatch, fake_cuda):
     assert lp.current_baton(comm) is None
 
 
-@pytest.mark.parametrize("world, pairwise", [(2, True), (4, True), (4, False)])
+@pytest.mark.parametrize(
+    "world, pairwise, device_staging",
+    [(2, True, True), (4, True, True), (4, True, False), (4, False, True)],
+)
 @pytest.mark.parametrize("method", ["all_gather", "reduce_scatter"])
 @pytest.mark.parametrize(
     "shape, dim",
@@ -218,13 +221,12 @@ def test_peer_copy_collectives_take_tickets(monkeypatch, fake_cuda):
     ],
 )
 def test_a_pipelined_collective_into_a_new_output_matches_the_method(
-    monkeypatch, fake_cuda, world, pairwise, method, shape, dim
+    monkeypatch, fake_cuda, world, pairwise, device_staging, method, shape, dim
 ):
     # _INTO_NEW: in a pipelined job, all_gather and reduce_scatter write into
     # an output allocated first, with the method's shape and values and plain
     # contiguous strides. What runs on the comm stream gets contiguous rows
-    # and, for a pairwise reduce-scatter past world 2, its scratch: nothing
-    # is allocated there. Rank r holds the input + r.
+    # and any required scratch. Rank r holds the input + r.
     from vllm.distributed.device_communicators.peer_copy import PeerCopyCommunicator
 
     def gather_rows(input_, out):
@@ -246,6 +248,7 @@ def test_a_pipelined_collective_into_a_new_output_matches_the_method(
         world_size=world,
         rank=0,
         pairwise_min_bytes=0 if pairwise else -1,
+        _device_staging=device_staging,
         _gather_rows=gather_rows,
         _reduce_scatter_rows=reduce_scatter_rows,
         _writes_in_place=PeerCopyCommunicator._writes_in_place,
@@ -286,9 +289,11 @@ def test_a_pipelined_collective_into_a_new_output_matches_the_method(
     finally:
         lp.set_baton(None)
     if method == "reduce_scatter":
-        # The pairwise exchange's partial sums, which world 2 does not keep.
+        # Only the four-rank host case here needs separate partial sums.
         assert len(works) == 1
-        assert (works[0] is not None) == (world > 2 and pairwise)
+        assert (works[0] is not None) == (
+            world == 4 and pairwise and not device_staging
+        )
         if works[0] is not None:
             # (The rows get a view of it.)
             ptr = works[0].data_ptr()
@@ -435,7 +440,7 @@ def _seat_job(
     ``per_layer``, forward n takes ``per_layer[n][layer]`` collectives at
     each layer instead."""
     from vllm.distributed.device_communicators.peer_copy import PeerCopyCommunicator
-    from vllm.v1.lane.prefill import PrefillLane
+    from vllm.v1.lane.prefill import PrefillLane, _PipelineStop
 
     comm = NS()
     baton = _baton(comm)
@@ -448,13 +453,10 @@ def _seat_job(
         rounds.append(value)
         return value
 
-    lane = NS(
-        main_load=tier,
-        _chunk_in_flight=None,
-        _twin_in_flight=None,
-        _agree_max=agree_max,
-        _tier=lambda load: min(load, 1),
-    )
+    lane = object.__new__(PrefillLane)
+    lane.main_load = tier
+    lane.tiers = [NS(), NS()]
+    lane._agree_max = agree_max
     sizes = sizes or [2] * spans
     bounds = [0]
     for size in sizes:
@@ -480,7 +482,7 @@ def _seat_job(
         log.append(("end", n))
 
     job = NS(job_id=0, new_req=NS(num_computed_tokens=0))
-    stop = [spans]
+    stop = _PipelineStop(spans)
     errors = {}
 
     def seat(s):
@@ -505,7 +507,7 @@ def _seat_job(
     assert baton._next_ticket == baton._serving
     # Every load round first waited for the collectives before it.
     assert baton.comm_stream.syncs == len(rounds)
-    return sorted(ran), stop[0], len(rounds)
+    return sorted(ran), stop.index, len(rounds)
 
 
 def test_the_pipeline_stops_when_the_main_path_gets_load(fake_cuda):
@@ -542,7 +544,7 @@ def _ranks_job(
     value of the k-th calls. Returns each rank's forwards run, stop and
     agreed values."""
     from vllm.distributed.device_communicators.peer_copy import PeerCopyCommunicator
-    from vllm.v1.lane.prefill import PrefillLane
+    from vllm.v1.lane.prefill import PrefillLane, _PipelineStop
 
     ranks = len(load_at)
     cond = threading.Condition()
@@ -570,13 +572,10 @@ def _ranks_job(
                 agreed.append(max(values[k].values()))
                 return agreed[-1]
 
-        lane = NS(
-            main_load=tier,
-            _chunk_in_flight=None,
-            _twin_in_flight=None,
-            _agree_max=agree_max,
-            _tier=lambda load: min(load, 1),
-        )
+        lane = object.__new__(PrefillLane)
+        lane.main_load = tier
+        lane.tiers = [NS(), NS()]
+        lane._agree_max = agree_max
         spans_ = [(2 * n, 2 * n + 2) for n in range(spans)]
 
         def run_chunk(new_req, lo, hi, fresh=False):
@@ -589,7 +588,7 @@ def _ranks_job(
                     time.sleep(random.random() * 1e-3)
 
         job = NS(job_id=0, new_req=NS(num_computed_tokens=0))
-        stop = [spans]
+        stop = _PipelineStop(spans)
 
         def seat(s):
             ls._local.scope = ls.RunnerScope(name=f"rank {rank} seat {s}")
@@ -617,7 +616,7 @@ def _ranks_job(
         t.join(timeout=60)
         assert not t.is_alive(), "pipelined job hung"
     assert errors == {}, errors
-    return [(sorted(ran), stop[0], agreed) for ran, stop, agreed in out]
+    return [(sorted(ran), stop.index, agreed) for ran, stop, agreed in out]
 
 
 @pytest.mark.parametrize(

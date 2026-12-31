@@ -110,7 +110,7 @@ def test_fused_shard_metadata_empty_and_noncontiguous_fallback(monkeypatch):
 
 @pytest.mark.parametrize("n", [1, 16, 129, 257])
 def test_commit_slots_runtime_count_matches_reference(n):
-    from vllm.models.qwen4_exp.nvidia.host_kv.history_kernels import commit_slots
+    from vllm.v1.kv_offload.host.device.history_kernels import commit_slots
 
     span, block = 16, 128
     slots = torch.arange(n + 8, dtype=torch.int64) + span
@@ -179,7 +179,7 @@ def _four_same_group_engine(monkeypatch, spy, fast):
 
 
 def test_fused_write_of_four_same_group_tokens_publishes_like_baseline(monkeypatch):
-    from vllm.models.qwen4_exp.nvidia.host_kv import history_kernels as hk
+    from vllm.v1.kv_offload.host.device import history_kernels as hk
 
     spy = _CommitKernelSpy(hk.commit_slots)
     monkeypatch.setattr(hk, "commit_slots", spy)

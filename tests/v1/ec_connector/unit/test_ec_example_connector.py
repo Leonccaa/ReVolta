@@ -4,6 +4,7 @@
 Unit tests for ECExampleConnector.
 """
 
+import hashlib
 import os
 from unittest.mock import Mock, patch
 
@@ -139,6 +140,41 @@ def test_compatible_cache_loads_on_cpu(
     loaded: dict[str, torch.Tensor] = {}
     consumer.start_load_caches(loaded)
     assert torch.equal(loaded["image"], expected)
+
+
+def test_uri_keys_remain_distinct_on_disk(
+    mock_vllm_config_producer, mock_vllm_config_consumer
+):
+    producer = ECExampleConnector(mock_vllm_config_producer, ECConnectorRole.WORKER)
+    consumer = ECExampleConnector(mock_vllm_config_consumer, ECConnectorRole.WORKER)
+    expected = {
+        "https://example.com/a/1.png": torch.ones(2, 8),
+        "https://example.com/a//1.png": torch.zeros(2, 8),
+    }
+    metadata = ECExampleConnectorMetadata()
+    for key in expected:
+        producer.save_caches(expected, key)
+        metadata.add_mm_data(MMMeta.make_meta(key, 2))
+    loaded: dict[str, torch.Tensor] = {}
+    consumer.load_for_lane(loaded, metadata)
+    for key, tensor in expected.items():
+        assert torch.equal(loaded[key], tensor)
+
+
+def test_directory_cache_ignores_legacy_aliases(
+    mock_vllm_config_consumer, temp_storage
+):
+    consumer = ECExampleConnector(mock_vllm_config_consumer, ECConnectorRole.WORKER)
+    # The original layout mapped both "album/" and "album" to this file.
+    old = os.path.join(temp_storage, consumer._compat_hash, "album/")
+    os.makedirs(old)
+    safetensors.torch.save_file(
+        {"ec_cache": torch.ones(2, 8)},
+        os.path.join(old, "encoder_cache.safetensors"),
+        metadata={"compatibility_hash": consumer._compat_hash},
+    )
+    assert not consumer.has_cache_item("album")
+    assert not consumer.has_cache_item("album/")
 
 
 def _placed_request(items: list[tuple[str, int, int]]) -> MockRequest:
@@ -698,7 +734,12 @@ class TestFilenameGeneration:
         mm_hash = "test_folder_hash"
         folder = connector._generate_foldername_debug(mm_hash)
 
-        assert folder == os.path.join(temp_storage, connector._compat_hash, mm_hash)
+        assert folder == os.path.join(
+            temp_storage,
+            "v2",
+            connector._compat_hash,
+            hashlib.sha256(mm_hash.encode()).hexdigest(),
+        )
         assert os.path.isdir(folder)  # Should be created
 
     def test_generate_filename(self, mock_vllm_config_producer, temp_storage):
@@ -712,7 +753,11 @@ class TestFilenameGeneration:
         filename = connector._generate_filename_debug(mm_hash)
 
         expected = os.path.join(
-            temp_storage, connector._compat_hash, mm_hash, "encoder_cache.safetensors"
+            temp_storage,
+            "v2",
+            connector._compat_hash,
+            hashlib.sha256(mm_hash.encode()).hexdigest(),
+            "encoder_cache.safetensors",
         )
         assert filename == expected
         assert os.path.isdir(os.path.dirname(filename))  # Folder created

@@ -12,7 +12,6 @@ from torch import nn
 from vllm.models.qwen4_exp.common.qsa_cache import (
     QSACompressedKeyCache,
     QSAKeyStateCache,
-    is_mtp_draft_prefix,
     qsa_dcp_block_geometry,
     qsa_draft_dcp_sharded,
     qsa_index_dcp_sharded,
@@ -23,7 +22,7 @@ from vllm.models.qwen4_exp.nvidia.qsa import (
     Qwen4ExpQSAMetadataBuilder,
 )
 from vllm.v1.attention.backends.flash_attn import FlashAttentionMetadataBuilder
-from vllm.v1.kv_cache_interface import CircularBufferSpec
+from vllm.v1.kv_cache_interface import CircularBufferSpec, is_mtp_draft_prefix
 
 pytestmark = pytest.mark.skip_global_cleanup
 

@@ -44,7 +44,9 @@ class Sm70PLENgramCapability:
         return None
 
 
-@triton.jit
+# REQUESTS only bounds a load mask and a minimum, so it stays a runtime value:
+# every request count in one BLOCK_R bucket shares a compiled variant.
+@triton.jit(do_not_specialize=["REQUESTS"])
 def _ngram_ids(
     IDS,
     STARTS,
@@ -53,7 +55,7 @@ def _ngram_ids(
     SIZES,
     OFFSETS,
     OUT,
-    REQUESTS: tl.constexpr,
+    REQUESTS,
     BLOCK_R: tl.constexpr,
     EOS: tl.constexpr,
 ):

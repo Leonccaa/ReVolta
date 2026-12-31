@@ -27,10 +27,6 @@ from tests.v1.kv_connector.unit.offloading_connector.test_unified_lifecycle impo
 from vllm.config import KVTransferConfig
 from vllm.config.kernel import LongContextKVConfig
 from vllm.model_executor.layers import linear, utils
-from vllm.models.qwen4_exp.nvidia.host_kv.history import (
-    HostHistoryShape,
-    HostHistoryStore,
-)
 from vllm.v1.attention.kv_cache_view import pack_page_payload, scatter_page_payload
 from vllm.v1.core.kv_cache_utils import (
     generate_scheduler_kv_cache_config,
@@ -40,6 +36,10 @@ from vllm.v1.core.kv_cache_utils import (
 from vllm.v1.core.sched.async_scheduler import AsyncScheduler
 from vllm.v1.core.sched.scheduler import Scheduler
 from vllm.v1.kv_cache_interface import SlidingWindowMLASpec
+from vllm.v1.kv_offload.host.device.history import (
+    HostHistoryShape,
+    HostHistoryStore,
+)
 from vllm.v1.kv_offload.host.receive import ReceiveSource
 from vllm.v1.kv_offload.host.region import host_region_layout
 from vllm.v1.kv_offload.unified.units import UnitId

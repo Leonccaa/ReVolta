@@ -9,10 +9,15 @@ release runs in docs/hy4-flash.md and the commits that introduced each value
 """
 
 import os
+from argparse import Namespace
 from typing import TYPE_CHECKING, Any
 
 from vllm.logger import init_logger
-from vllm.revolta_profiles.base import RevoltaModelProfile, RevoltaProfileContext
+from vllm.revolta_profiles.base import (
+    RevoltaModelProfile,
+    RevoltaProfileContext,
+    is_awq_g32,
+)
 
 if TYPE_CHECKING:
     from vllm.config.cache import CacheDType
@@ -20,6 +25,15 @@ if TYPE_CHECKING:
     from vllm.engine.arg_utils import EngineArgs
 
 logger = init_logger(__name__)
+
+
+# Out-of-the-box limits matching Qwen3.8 Flash-Next: a 1024 x 1024 image budget,
+# and the 16 frames the video loader samples by default. The checkpoint limits
+# (4 MP images, 2048 frames and 61.44 MP per video) would size the startup
+# profile for about 124k tokens per video.
+DEFAULT_IMAGE_MAX_PIXELS = 1024 * 1024
+DEFAULT_VIDEO_MAX_FRAMES = 16
+DEFAULT_VIDEO_MAX_PIXELS = 12_582_912
 
 
 class Hy4FlashProfile(RevoltaModelProfile):
@@ -47,6 +61,34 @@ class Hy4FlashProfile(RevoltaModelProfile):
     # Images default to 1 MP each (see the ProcessingInfo); the GPU memory of
     # eight requests at these limits is in docs/hy4-flash.md (033d24cbb8).
     MM_LIMITS = {"image": 16, "video": 1}
+    # Match HYV4Renderer for the built-in chat template.
+    RUST_STRING_CHAT_FORMAT = True
+    RUST_HF_SANITIZE = True
+    RUST_IMAGE_MAX_PIXELS = DEFAULT_IMAGE_MAX_PIXELS
+    RUST_VIDEO_MAX_PIXELS = DEFAULT_VIDEO_MAX_PIXELS
+    RUST_VIDEO_MAX_FRAMES = DEFAULT_VIDEO_MAX_FRAMES
+
+    @classmethod
+    def check_rust_auto(cls, model_config: Any, args: Namespace, *, epd: bool) -> None:
+        if (
+            "HYV4FlashVLForConditionalGeneration" not in model_config.architectures
+            or not is_awq_g32(model_config)
+        ):
+            raise ValueError("Hy4 auto requires Hy4-flash VL AWQ-g32 serving")
+        if epd and args.mm_encoder_only:
+            return
+        if (
+            args.decode_context_parallel_size != 4
+            or args.reasoning_parser != "hy_v4"
+            or args.tool_call_parser != "hy_v4"
+        ):
+            raise ValueError("Hy4 auto requires DCP4 and hy_v4 parsers")
+        if args.chat_template_content_format == "auto" and (
+            args.chat_template or args.trust_request_chat_template
+        ):
+            raise ValueError(
+                "Hy4 auto requires the built-in template or an explicit format"
+            )
 
     @classmethod
     def has_qsa_capability(cls, model_config: Any) -> bool:

@@ -1078,12 +1078,9 @@ class DFlashQwen3ForCausalLM(Qwen3ForCausalLM):
                 "do not exist in the target model (incompatible draft/target pair)."
             )
         # AWQ target paths can surface fp32 auxiliary states even when the
-        # draft projection is initialized in fp16. Match the FC weight dtype
-        # before dispatching the linear kernel.
-        fc_weight = getattr(self.model.fc, "weight", None)
-        if fc_weight is not None and hidden_states.dtype != fc_weight.dtype:
-            hidden_states = hidden_states.to(dtype=fc_weight.dtype)
-        result = self.model.fc(hidden_states)
+        # draft projection computes in fp16. A quantized FC stores its weight
+        # as integers, so use the compute dtype.
+        result = self.model.fc(hidden_states.to(self.model.fc.params_dtype))
         if needs_squeeze:
             result = result.squeeze(0)
         return result

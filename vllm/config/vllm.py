@@ -1489,8 +1489,10 @@ class VllmConfig:
         if prefill_lane_chunk_tokens(self) > 0:
             # The prefill lane changes compiled graphs (MTP hidden-state op,
             # PLE offload io inputs). Added only when on, so the key with the
-            # lane off stays what it was.
-            vllm_factors.append("prefill_lane")
+            # lane off stays what it was. The lane's communicator too: with
+            # peer-copy groups the HC gate mix gathers in place, a graph the
+            # NCCL backend could not run.
+            vllm_factors.append(f"prefill_lane:{self.prefill_lane_config.comm_backend}")
         if self.kv_transfer_config:
             vllm_factors.append(self.kv_transfer_config.compute_hash())
         else:
@@ -1634,6 +1636,16 @@ class VllmConfig:
             architecture.startswith(("Qwen4ExpFor", "Qwen4MoeFor"))
             for architecture in architectures
         )
+        # Nano GDP needs the previous accepted count even on steps with
+        # no drafts. Only V2 supplies it for every request on those steps.
+        if self.speculative_config is not None and {
+            "Mistral5NanoForCausalLM",
+            "Mistral5NanoForConditionalGeneration",
+        }.intersection(architectures):
+            if use_v2_model_runner is False:
+                raise ValueError("Mistral 5 Nano MTP requires Model Runner V2.")
+            return True
+
         is_mrv2_dflash = (
             self.speculative_config is not None and self.speculative_config.use_dflash()
         )
@@ -2571,6 +2583,14 @@ class VllmConfig:
                 )
                 in ("auto", "float16")
             )
+
+        # Non-MoE replicas reset their local DP size to one at startup.
+        # Resolve the idle window while the original group size is available.
+        if (
+            self.scheduler_config.async_scheduling
+            or self.parallel_config.data_parallel_size > 1
+        ):
+            self.scheduler_config.idle_batch_wait_ms = 0.0
 
         logger.info_once(
             "Asynchronous scheduling is %s.",
@@ -3891,6 +3911,7 @@ class VllmConfig:
         # A speculative draft's config shares the target's scheduler config.
         if not self.is_speculative_draft:
             self._drop_unsupported_default_lane()
+            self._resolve_lane_mm_cache()
             self.scheduler_config.main_step_buffer_tokens = self.main_step_max_tokens()
 
     def update_sizes_for_sequence_parallelism(self, possible_sizes: list) -> list:
@@ -3953,6 +3974,33 @@ class VllmConfig:
                 step = min(num_tokens, max(step, largest))
             num_tokens = step
         return num_tokens
+
+    def _resolve_lane_mm_cache(self) -> None:
+        # Python SHM handles are resolved in WorkerWrapperBase.execute_model,
+        # which lane jobs bypass. Resolve once before the processes split:
+        # even a later lane shutdown must leave both cache peers in sync.
+        if self.model_config is None:
+            return
+        mm = self.model_config.multimodal_config
+        if (
+            mm is None
+            or mm.mm_processor_cache_type != "shm"
+            or mm.mm_processor_cache_gb == 0
+            or not self.prefill_lane_config.enabled
+            or envs.VLLM_USE_RUST_FRONTEND
+        ):
+            return
+
+        from vllm.v1.lane import lane_takes_multimodal
+
+        if lane_takes_multimodal(self):
+            logger.warning(
+                "The multimodal prefill lane bypasses Python SHM readers. "
+                "Using the LRU processor cache so EngineCore resolves inputs."
+            )
+            mm.mm_processor_cache_type = "lru"
+            default_size = type(mm).mm_shm_cache_max_object_size_mb
+            mm.mm_shm_cache_max_object_size_mb = default_size
 
     def _drop_unsupported_default_lane(self) -> None:
         """A prefill lane on by the model profile's default that this

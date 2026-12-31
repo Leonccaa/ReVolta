@@ -12,10 +12,6 @@ import pytest
 import torch
 
 from vllm.config.kernel import KernelConfig, LongContextKVConfig
-from vllm.models.qwen4_exp.nvidia.host_kv.history import (
-    HostHistoryShape,
-    HostHistoryStore,
-)
 from vllm.v1.core.kv_cache_manager import KVCacheManager
 from vllm.v1.core.kv_cache_utils import (
     generate_scheduler_kv_cache_config,
@@ -36,6 +32,10 @@ from vllm.v1.core.long_context_kv import (
 )
 from vllm.v1.kv_cache_interface import FullAttentionSpec, KVQuantMode, MLAAttentionSpec
 from vllm.v1.kv_offload.cpu.gpu_worker import compute_sub_block_ptrs
+from vllm.v1.kv_offload.host.device.history import (
+    HostHistoryShape,
+    HostHistoryStore,
+)
 from vllm.v1.kv_offload.host.page_table import PageKind
 from vllm.v1.kv_offload.host.region import HostRegionOwner, host_region_layout
 from vllm.v1.kv_offload.unified.ledger import HostReservationLedger
@@ -114,11 +114,11 @@ def test_nvfp4_host_capacity_and_binding(
 ):
     from vllm.config import KVTransferConfig, set_current_vllm_config
     from vllm.models.qwen4_exp.common.qsa_cache import QSAStateBackend
-    from vllm.models.qwen4_exp.nvidia.host_kv.engine import build_host_history_store
     from vllm.models.qwen4_exp.nvidia.qsa import Qwen4ExpQSAFlashAttentionBackend
     from vllm.v1.attention.backends.gdn_attn import GDNAttentionBackend
     from vllm.v1.attention.backends.utils import get_kv_cache_layout
     from vllm.v1.kv_cache_interface import MambaSpec, UniformTypeKVCacheSpecs
+    from vllm.v1.kv_offload.host.device.engine import build_host_history_store
     from vllm.v1.worker.gpu.attn_utils import (
         _allocate_kv_cache,
         _packed_attention_members,
@@ -716,7 +716,7 @@ def test_hot_slots_use_worker_local_dcp_geometry():
 
 
 def test_hot_memory_uses_the_engine_store_workspace():
-    from vllm.models.qwen4_exp.nvidia.host_kv.history import HostHistoryShape
+    from vllm.v1.kv_offload.host.device.history import HostHistoryShape
 
     geo = geometry(max_model_len=128)
     shape = HostHistoryShape(

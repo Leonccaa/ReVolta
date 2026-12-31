@@ -218,6 +218,7 @@ if TYPE_CHECKING:
     VLLM_ALLOW_LONG_MAX_MODEL_LEN: bool = False
     VLLM_RPC_TIMEOUT: int = 10000  # ms
     VLLM_HTTP_TIMEOUT_KEEP_ALIVE: int = 5  # seconds
+    VLLM_HTTP_MAX_REQUEST_BODY_SIZE: int = 32 * 1024 * 1024
     VLLM_MAX_N_SEQUENCES: int = 16384
     VLLM_PLUGINS: list[str] | None = None
     VLLM_LORA_RESOLVER_CACHE_DIR: str | None = None
@@ -867,7 +868,7 @@ if TYPE_CHECKING:
     Q_SCALE_CONSTANT: int = 200
     K_SCALE_CONSTANT: int = 200
     V_SCALE_CONSTANT: int = 100
-    VLLM_USE_RUST_FRONTEND: bool = False
+    VLLM_USE_RUST_FRONTEND: bool | None = False
     VLLM_RUST_FRONTEND_PATH: str | None = "auto"
     VLLM_SERVER_DEV_MODE: bool = False
     VLLM_V1_OUTPUT_PROC_CHUNK_SIZE: int = 128
@@ -972,6 +973,7 @@ if TYPE_CHECKING:
     VLLM_CUSTOM_SCOPES_FOR_PROFILING: bool = False
     VLLM_NVTX_SCOPES_FOR_PROFILING: bool = False
     VLLM_KV_EVENTS_USE_INT_BLOCK_HASHES: bool = True
+    REVOLTA_RESEARCH_PREFIX_HASH_RUST: bool = False
     VLLM_OBJECT_STORAGE_SHM_BUFFER_NAME: str = "VLLM_OBJECT_STORAGE_SHM_BUFFER"
     VLLM_DEEPEP_BUFFER_SIZE_MB: int = 1024
     VLLM_DEEPEP_HIGH_THROUGHPUT_FORCE_INTRA_NODE: bool = False
@@ -1366,36 +1368,28 @@ def get_env_or_set_default(
 logger = logging.getLogger(__name__)
 
 
-def _resolve_rust_frontend_path() -> str | None:
-    """Resolve the Rust frontend binary path.
-
-    Returns None if VLLM_USE_RUST_FRONTEND is not enabled.
-    When enabled, resolves VLLM_RUST_FRONTEND_PATH ("auto" by default)
-    to the actual binary path.
-    """
-    use_rust = bool(int(os.environ.get("VLLM_USE_RUST_FRONTEND", "0")))
-    raw = os.environ.get("VLLM_RUST_FRONTEND_PATH", "auto")
-
-    if not use_rust:
-        if os.environ.get("VLLM_RUST_FRONTEND_PATH") is not None:
-            logger.warning(
-                "VLLM_RUST_FRONTEND_PATH is set but VLLM_USE_RUST_FRONTEND "
-                "is not enabled. The Rust frontend will not be used. "
-                "Set VLLM_USE_RUST_FRONTEND=1 to enable it."
-            )
+def _use_rust_frontend() -> bool | None:
+    """As in upstream vLLM, None requests automatic selection at serve startup."""
+    value = os.getenv("VLLM_USE_RUST_FRONTEND", "0").strip().lower()
+    if value == "auto":
         return None
+    if value not in ("0", "1"):
+        raise ValueError("VLLM_USE_RUST_FRONTEND must be 0, 1 or auto")
+    return value == "1"
 
+
+def _resolve_rust_frontend_path() -> str | None:
+    """Discover the binary without requiring it during env cache setup."""
+    if _use_rust_frontend() is False:
+        return None
+    raw = os.environ.get("VLLM_RUST_FRONTEND_PATH", "auto")
     if raw.lower() in ("auto", "1", "true"):
         pkg_dir = os.path.dirname(os.path.abspath(__file__))
         candidate = os.path.join(pkg_dir, "vllm-rs")
         if os.path.isfile(candidate) and os.access(candidate, os.X_OK):
             return candidate
 
-        raise FileNotFoundError(
-            "VLLM_RUST_FRONTEND_PATH=auto but the vllm-rs binary was "
-            f"not found at {candidate}. "
-            "Build with setuptools-rust or set the path explicitly."
-        )
+        return None
     return raw
 
 
@@ -3204,6 +3198,18 @@ environment_variables: dict[str, Callable[[], Any]] = {
         category="configuration",
         declared_default="5",
         effective_default="5",
+        automatic_conditions=(),
+        acceleration_paths=(),
+        user_visible=True,
+    ),
+    "VLLM_HTTP_MAX_REQUEST_BODY_SIZE": env_var(
+        lambda: int(
+            os.environ.get("VLLM_HTTP_MAX_REQUEST_BODY_SIZE", str(32 * 1024 * 1024))
+        ),
+        description="Rust frontend HTTP request body limit in bytes. Zero disables it.",
+        category="configuration",
+        declared_default="33554432",
+        effective_default="33554432",
         automatic_conditions=(),
         acceleration_paths=(),
         user_visible=True,
@@ -5415,13 +5421,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
         declared_default="False",
         effective_default=(
             "False at the env getter; per-engine auto=True only for the "
-            "qualified DFlash workload."
+            "qualified DFlash workload and for Muse Glimmer."
         ),
         automatic_conditions=(
             (
-                "DFlash draft method=dflash, 7 speculative tokens, selector "
-                "top-k=16, PP=1, DBO disabled and ubatch<=1; see "
-                "sm70_dflash2_nvfp4_qualified in "
+                "Muse Glimmer, or DFlash draft method=dflash, 7 speculative "
+                "tokens, selector top-k=16, PP=1, DBO disabled and ubatch<=1; "
+                "see sm70_dflash2_nvfp4_qualified in "
                 "vllm/model_executor/models/config.py."
             ),
         ),
@@ -5456,14 +5462,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
         declared_default="True",
         effective_default=(
             "True is permission; batch GEMM layouts take precedence, and "
-            "compact scales require native ABI>=1 and the qualified DFlash "
-            "workload."
+            "compact scales require native ABI>=1 and a qualified workload."
         ),
         automatic_conditions=(
             (
-                "DFlash draft method=dflash, 7 speculative tokens, selector "
-                "top-k=16, PP=1, DBO disabled and ubatch<=1; see "
-                "sm70_dflash2_nvfp4_qualified in "
+                "Muse Glimmer, or DFlash draft method=dflash, 7 speculative "
+                "tokens, selector top-k=16, PP=1, DBO disabled and ubatch<=1; "
+                "see sm70_dflash2_nvfp4_qualified in "
                 "vllm/model_executor/models/config.py."
             ),
         ),
@@ -5502,13 +5507,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
         declared_default="False",
         effective_default=(
             "False at the env getter; per-engine auto=True only for the "
-            "qualified DFlash workload."
+            "qualified DFlash workload and for Muse Glimmer."
         ),
         automatic_conditions=(
             (
-                "DFlash draft method=dflash, 7 speculative tokens, selector "
-                "top-k=16, PP=1, DBO disabled and ubatch<=1; see "
-                "sm70_dflash2_nvfp4_qualified in "
+                "Muse Glimmer, or DFlash draft method=dflash, 7 speculative "
+                "tokens, selector top-k=16, PP=1, DBO disabled and ubatch<=1; "
+                "see sm70_dflash2_nvfp4_qualified in "
                 "vllm/model_executor/models/config.py."
             ),
         ),
@@ -14192,10 +14197,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # If set, use the Rust frontend binary instead of the Python API server
     # process(es).
     "VLLM_USE_RUST_FRONTEND": env_var(
-        lambda: bool(int(os.getenv("VLLM_USE_RUST_FRONTEND", "0"))),
+        _use_rust_frontend,
         description=(
-            "If set, use the Rust frontend binary instead of the Python API "
-            "server process(es)."
+            "Select the serve frontend at startup. 0 uses Python, 1 requires "
+            "Rust, and auto checks the supported configuration and Rust dry run."
         ),
         category="configuration",
         declared_default="False",
@@ -14206,13 +14211,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
     ),
     # Path to the Rust frontend binary. Defaults to "auto" which discovers
     # the binary installed with the vllm package. Only used when
-    # VLLM_USE_RUST_FRONTEND=1.
+    # VLLM_USE_RUST_FRONTEND=1 or auto.
     "VLLM_RUST_FRONTEND_PATH": env_var(
         lambda: _resolve_rust_frontend_path(),
         description=(
             'Path to the Rust frontend binary. Defaults to "auto" which '
             "discovers the binary installed with the vllm package. Only used "
-            "when VLLM_USE_RUST_FRONTEND=1."
+            "when VLLM_USE_RUST_FRONTEND=1 or auto."
         ),
         category="configuration",
         declared_default="'auto'",
@@ -15764,6 +15769,24 @@ environment_variables: dict[str, Callable[[], Any]] = {
         category="configuration",
         declared_default="True",
         effective_default="True",
+        automatic_conditions=(),
+        acceleration_paths=(),
+        user_visible=True,
+    ),
+    # Research A/B switch: compute plain-text sha256 prefix-cache block hashes
+    # in the optional vllm._prefix_hash Rust extension.
+    "REVOLTA_RESEARCH_PREFIX_HASH_RUST": env_var(
+        lambda: bool(int(os.getenv("REVOLTA_RESEARCH_PREFIX_HASH_RUST", "0"))),
+        description=(
+            "Compute prefix-cache block hashes of plain-text requests with the "
+            "sha256 algorithm in the optional vllm._prefix_hash Rust extension. "
+            "Hashes are byte-identical; requests with multimodal inputs, LoRA, "
+            "cache salt or prompt embeds, other algorithms, and a missing or "
+            "failing extension keep the Python hasher."
+        ),
+        category="experimental",
+        declared_default="False",
+        effective_default="False",
         automatic_conditions=(),
         acceleration_paths=(),
         user_visible=True,
@@ -19562,6 +19585,8 @@ def compile_factors(speculative_config: Any = None) -> dict[str, object]:
         "VLLM_SM70_HMX8_CE_MIN_BYTES",
         # Scheduler/KV planning only; never changes compiled code.
         "VLLM_SM70_HOST_KV_STATIC_HOT_POOL",
+        # Engine-core prefix hashing backend; identical hashes, no graph change.
+        "REVOLTA_RESEARCH_PREFIX_HASH_RUST",
         # Runtime branches inside opaque QSA ops; no traced graph change.
         "VLLM_SM70_DCP2_P2P",
         "VLLM_SM70_HOST_DECODE_FAST",
@@ -19629,6 +19654,7 @@ def compile_factors(speculative_config: Any = None) -> dict[str, object]:
         "VLLM_SM70_QSA_REQUEST_SEGMENTS",
         "VLLM_ENGINE_ITERATION_TIMEOUT_S",
         "VLLM_HTTP_TIMEOUT_KEEP_ALIVE",
+        "VLLM_HTTP_MAX_REQUEST_BODY_SIZE",
         "VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS",
         "VLLM_KEEP_ALIVE_ON_ENGINE_DEATH",
         "VLLM_MAX_MEDIA_DOWNLOAD_SIZE_MB",

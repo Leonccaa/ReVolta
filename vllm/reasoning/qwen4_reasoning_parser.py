@@ -66,9 +66,6 @@ class Qwen4ReasoningParser(Qwen3ReasoningParser):
             text = text.removeprefix(prefix)
         return text, token_ids
 
-    def is_reasoning_end(self, input_ids: Sequence[int]) -> bool:
-        return not self.thinking_enabled or super().is_reasoning_end(input_ids)
-
     def prepare_streaming(
         self, request: ChatCompletionRequest | ResponsesRequest
     ) -> None:

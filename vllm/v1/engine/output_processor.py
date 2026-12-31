@@ -37,6 +37,7 @@ from vllm.v1.metrics.stats import (
     RequestStateStats,
     SchedulerStats,
 )
+from vllm.v1.outputs import LogprobsLists
 
 # shared empty CPU tensor used as a placeholder pooling output
 EMPTY_CPU_TENSOR = torch.empty(0, device="cpu")
@@ -106,6 +107,53 @@ class RequestOutputCollector:
             self._input_stream_task = None
 
 
+def _is_chunk_boundary(
+    output: RequestOutput | PoolingRequestOutput | Exception | None,
+) -> bool:
+    """Whether the output marks the end of a streaming-input chunk: a
+    finish_reason on a request that has not finished."""
+    return (
+        isinstance(output, RequestOutput)
+        and not output.finished
+        and any(completion.finished() for completion in output.outputs)
+    )
+
+
+class StreamingInputOutputCollector(RequestOutputCollector):
+    """Collector for streaming-input requests. Doesn't merge across input
+    chunk boundaries (a finish_reason on a non-finished output)."""
+
+    def __init__(self, output_kind: RequestOutputKind, request_id: str):
+        super().__init__(output_kind, request_id)
+        self._backlog: deque[RequestOutput] = deque()
+
+    def put(self, output: RequestOutput | PoolingRequestOutput | Exception) -> None:
+        if isinstance(output, Exception):
+            self._backlog.clear()
+        elif self._backlog or _is_chunk_boundary(self.output):
+            assert isinstance(output, RequestOutput)
+            if self._backlog and not _is_chunk_boundary(self._backlog[-1]):
+                self._backlog[-1].add(output, aggregate=self.aggregate)
+            else:
+                self._backlog.append(output)
+            return
+        super().put(output)
+
+    async def get(self) -> RequestOutput | PoolingRequestOutput:
+        output = await super().get()
+        if self._backlog:
+            self.output = self._backlog.popleft()
+            self.ready.set()
+        return output
+
+    def get_nowait(self) -> RequestOutput | PoolingRequestOutput | None:
+        output = super().get_nowait()
+        if self._backlog:
+            self.output = self._backlog.popleft()
+            self.ready.set()
+        return output
+
+
 @dataclass
 class OutputProcessorOutput:
     request_outputs: list[RequestOutput | PoolingRequestOutput]
@@ -123,6 +171,7 @@ class StreamingUpdate:
     prompt: str | None
     prompt_token_ids: list[int] | None
     arrival_time: float
+    logprobs_processor: LogprobsProcessor
     final: bool = False
 
 
@@ -191,17 +240,28 @@ class RequestState:
     def apply_streaming_update(self, update: StreamingUpdate) -> None:
         # Apply the update to the request state.
         self.streaming_input = not update.final
+        self.logprobs_processor = update.logprobs_processor
+        # Previous turns may still be queued. Detach mutable histories
+        # once per cumulative turn, not on every decoded token.
+        if self.output_kind == RequestOutputKind.CUMULATIVE:
+            assert self.detokenizer is not None
+            self.detokenizer.token_ids = self.detokenizer.token_ids.copy()
+            probs = self.logprobs_processor
+            if probs.logprobs is not None:
+                probs.logprobs = (
+                    probs.logprobs[:] if probs.logprobs else type(probs.logprobs)()
+                )
+            if probs.prompt_logprobs:
+                probs.prompt_logprobs = probs.prompt_logprobs[:]
         # TODO also include relevant output tokens in new prompt here
         #     (match scheduler behavior).
         if update.prompt:
             self.prompt = (
                 (self.prompt + update.prompt) if self.prompt else update.prompt
             )
-        if self.prompt_token_ids:
-            self.prompt_token_ids.extend(update.prompt_token_ids or ())
-        else:
-            self.prompt_token_ids = update.prompt_token_ids or []
-        assert self.prompt_token_ids is not None
+        self.prompt_token_ids = (self.prompt_token_ids or []) + (
+            update.prompt_token_ids or []
+        )
         self.prompt_len = len(self.prompt_token_ids)
         if self.stats is not None:
             self.stats.arrival_time = update.arrival_time
@@ -401,7 +461,8 @@ class RequestState:
         # Prepare logprobs, based on delta mode
         logprobs = self.logprobs_processor.logprobs
         if delta and logprobs:
-            logprobs = logprobs[-len(token_ids) :]
+            # An empty abort delta must not replay the accumulated rows ([-0:]).
+            logprobs = logprobs[-len(token_ids) :] if token_ids else type(logprobs)()
 
         # Concatenate routed experts on finish
         routed_experts = None
@@ -572,7 +633,23 @@ class OutputProcessor:
                 req_state.streaming_input = False
             return
 
+        current = req_state.logprobs_processor
+        assert current is not None
+        params = request.sampling_params
+        assert params is not None
+        if req_state.output_kind == RequestOutputKind.DELTA:
+            # Apply only after delivering the previous turn's final rows.
+            current = LogprobsProcessor.from_new_request(
+                self.tokenizer if params.detokenize else None, request
+            )
+        elif (current.num_logprobs, current.num_prompt_logprobs) != (
+            params.num_logprobs,
+            params.prompt_logprobs,
+        ):
+            raise ValueError("Changing streaming logprobs requires DELTA output")
+
         update = StreamingUpdate(
+            logprobs_processor=current,
             prompt=prompt,
             prompt_token_ids=request.prompt_token_ids,
             arrival_time=request.arrival_time,
@@ -591,6 +668,9 @@ class OutputProcessor:
         engine_core_outputs: list[EngineCoreOutput],
         engine_core_timestamp: float | None = None,
         iteration_stats: IterationStats | None = None,
+        *,
+        packed_logprobs: LogprobsLists | None = None,
+        output_offset: int = 0,
     ) -> OutputProcessorOutput:
         """
         Process the EngineCoreOutputs:
@@ -616,7 +696,9 @@ class OutputProcessor:
 
         request_outputs: list[RequestOutput | PoolingRequestOutput] = []
         reqs_to_abort: list[str] = []
-        for engine_core_output in engine_core_outputs:
+        for output_index, engine_core_output in enumerate(
+            engine_core_outputs, output_offset
+        ):
             req_id = engine_core_output.request_id
             req_state = self.request_states.get(req_id)
             if req_state is None:
@@ -663,7 +745,14 @@ class OutputProcessor:
 
                 # 3) Compute sample and prompt logprobs for request,
                 # if required.
-                req_state.logprobs_processor.update_from_output(engine_core_output)
+                req_state.logprobs_processor.update_from_output(
+                    engine_core_output, packed_logprobs, output_index
+                )
+
+            # Abort and error terminate the session, not just this input.
+            streaming_chunk_boundary = req_state.streaming_input and (
+                finish_reason not in (FinishReason.ABORT, FinishReason.ERROR)
+            )
 
             # 4) Create and handle RequestOutput objects.
             if request_output := req_state.make_request_output(
@@ -674,7 +763,7 @@ class OutputProcessor:
                 kv_transfer_params,
                 ec_transfer_params,
             ):
-                if req_state.streaming_input:
+                if streaming_chunk_boundary:
                     request_output.finished = False
 
                 if req_state.queue is not None:
@@ -686,7 +775,7 @@ class OutputProcessor:
 
             # Free completed requests.
             if finish_reason is not None:
-                if req_state.streaming_input:
+                if streaming_chunk_boundary:
                     if req_state.input_chunk_queue:
                         update = req_state.input_chunk_queue.popleft()
                         req_state.apply_streaming_update(update)
@@ -694,9 +783,9 @@ class OutputProcessor:
                         req_state.input_chunk_queue = None
                 else:
                     self._finish_request(req_state)
-                    if not engine_core_output.finished:
-                        # If req not finished in EngineCore, but Detokenizer
-                        # detected stop string, abort needed in EngineCore.
+                    if req_state.streaming_input or not engine_core_output.finished:
+                        # In-flight input may recreate an aborted session.
+                        # A stop string may also end generation locally.
                         reqs_to_abort.append(req_id)
 
                     # Track per-request stats
@@ -721,8 +810,6 @@ class OutputProcessor:
         if num_kept >= len(output.new_token_ids):
             return
         del output.new_token_ids[num_kept:]
-        if output.new_logprobs is not None:
-            output.new_logprobs = output.new_logprobs.slice_request(0, num_kept)
         if output.routed_experts is not None:
             req_state.routed_experts_chunks[-1] = output.routed_experts[:num_kept]
 

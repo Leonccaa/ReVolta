@@ -134,6 +134,7 @@ from .qwen2_vl import (
     Qwen2VLMultiModalDataParser,
     Qwen2VLProcessingInfo,
     _create_qwen2vl_field_factory,
+    _seqlens_padding,
 )
 from .qwen3 import Qwen3ForCausalLM, Qwen3Model
 from .utils import (
@@ -1887,6 +1888,7 @@ class Qwen3VLForConditionalGeneration(
             ],
             out_hidden_size=self.visual.out_hidden_size,
             max_frames_per_video=max_frames,
+            padding_logics=_seqlens_padding(self.visual.attn_backend),
         )
 
     def get_input_modality(

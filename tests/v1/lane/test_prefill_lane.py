@@ -28,6 +28,7 @@ from vllm.v1.lane.pipeline import PipelineAborted
 from vllm.v1.lane.prefill import (
     PrefillLane,
     PrefillLaneRunner,
+    _PipelineStop,
     lane_peak_with_encoder,
 )
 from vllm.v1.lane.runtime import LaneRuntime
@@ -232,6 +233,7 @@ def test_a_finished_job_is_not_kept_while_the_lane_waits():
 
 
 def test_jobs_stopped_by_shutdown_are_not_errors(caplog_vllm):
+    caplog_vllm.set_level(logging.INFO, logger="vllm")
     rt = _runtime()
     started, stopped = threading.Event(), threading.Event()
 
@@ -463,7 +465,7 @@ def _tier_lane(
         state_block_size=None,
         graph_sizes=frozenset(),
         run_chunk=run_chunk,
-        enter_job=lambda job_id, hot_ids: None,
+        enter_job=lambda job_id, hot_ids, job=None: None,
         end_job=lambda job_id: None,
         _remove_request=lambda req_id: removed("main"),
         hold_encoder_outputs=lambda job: frees.append("hold"),
@@ -481,7 +483,7 @@ def _tier_lane(
             k = sum(1 for e in twin_log if e[0] == "pipelined")
             twin_log.append(("pipelined", ends, tier))
             lane.main_load = twin_loads[k]
-            return twin_runs[k]
+            return _PipelineStop(twin_runs[k])
 
         lane._pipelined = pipelined
 
@@ -582,7 +584,8 @@ def test_twin_pipeline_segments_follow_the_tier_of_the_main_paths_load(monkeypat
     ]
     assert forwards == [(16384, 20000, 80)]
     assert lines[-1].endswith(
-        ", 5 forwards pipelined with the twin runner (1 stopped by a change of tier)."
+        ", 5 forwards pipelined with the twin runner "
+        "(1 stopped by a tier change or cancellation)."
     )
 
 
@@ -1060,6 +1063,7 @@ def test_restricted_tiers_run_before_the_kv_cache_with_a_given_reserve(
             prefill_lane_config=SimpleNamespace(
                 hang_timeout_s=0,
                 comm_timing=False,
+                compact_buffers=False,
                 twin_pipeline=False,
                 post_kv_reserve_mib=reserve,
                 cuda_graphs=False,
@@ -1168,6 +1172,7 @@ def test_twin_reserve_default_covers_every_tiers_text_only_peak(
             prefill_lane_config=SimpleNamespace(
                 hang_timeout_s=0,
                 comm_timing=False,
+                compact_buffers=False,
                 twin_pipeline=True,
                 twin_reserve_mib=given,
                 post_kv_reserve_mib=64,
@@ -1241,6 +1246,7 @@ def test_lane_instance_encoder_peak_holds_no_handover(monkeypatch, jobs):
             prefill_lane_config=SimpleNamespace(
                 hang_timeout_s=0,
                 comm_timing=False,
+                compact_buffers=False,
                 twin_pipeline=False,
                 post_kv_reserve_mib=64,
                 cuda_graphs=False,
@@ -2002,7 +2008,7 @@ def test_lane_watchdog_times_each_pipelined_forward_from_its_start(monkeypatch):
     runner = SimpleNamespace(model_state=SimpleNamespace(), run_chunk=run_chunk)
     job = SimpleNamespace(job_id=3, new_req=SimpleNamespace(num_computed_tokens=0))
     spans = [(0, 4896), (4896, 9792), (9792, 14688)]
-    lane._pipeline_seat(runner, 0, baton, job, spans, None, [3], 0)
+    lane._pipeline_seat(runner, 0, baton, job, spans, None, _PipelineStop(3), 0)
     assert exits == []
     assert lane._chunk_in_flight is None
 
@@ -2625,6 +2631,18 @@ def test_comm_timer_splits_inside_and_between(monkeypatch):
     assert (timer.calls, timer.inside, timer.between) == (0, 0.0, 0.0)
 
 
+def test_comm_timer_times_the_in_place_gather(monkeypatch):
+    from vllm.v1.lane import prefill
+
+    clock = iter([0.0, 2.0])
+    monkeypatch.setattr(prefill.time, "perf_counter", lambda: next(clock))
+    comm = SimpleNamespace(all_gather_filled=lambda out: None)
+    timer = prefill._CommTimer([SimpleNamespace(device_communicator=comm)])
+    timer.start_chunk()
+    comm.all_gather_filled(None)
+    assert timer.take() == "; collectives 1 calls, 2.00 s inside, 0.00 s between"
+
+
 def test_comm_timer_reads_backend_counters():
     from vllm.v1.lane import prefill
 
@@ -2935,20 +2953,28 @@ def test_lane_runner_takes_its_own_sp_view(monkeypatch, main_sp, has_hook, expec
 
 @pytest.mark.parametrize("profile", [True, False])
 @pytest.mark.parametrize(
-    "sp, graphs, tokens, chunks",
+    "sp, graphs, sp_min, tokens, chunks",
     [
-        (True, False, 8192, [(8192, True), (4095, False)]),
-        (True, False, 4096, [(4096, True), (4095, False)]),
-        (True, False, 3264, [(3264, False)]),
-        (True, True, 8192, [(8192, True)]),
-        (False, False, 8192, [(8192, False)]),
+        (True, False, 4096, 8192, [(8192, True), (4095, False)]),
+        (True, False, 4096, 4096, [(4096, True), (4095, False)]),
+        (True, False, 4096, 3264, [(3264, False)]),
+        (True, False, 1632, 8192, [(8192, True), (1631, False)]),
+        (True, False, 1632, 3264, [(3264, True), (1631, False)]),
+        (True, False, 1632, 1632, [(1632, True), (1631, False)]),
+        (True, True, 1632, 8192, [(8192, True)]),
+        (False, False, 4096, 8192, [(8192, False)]),
     ],
 )
-def test_lane_warmup_covers_both_forward_paths(profile, sp, graphs, tokens, chunks):
+def test_lane_warmup_covers_both_forward_paths(
+    profile, sp, graphs, sp_min, tokens, chunks
+):
     from vllm.config.compilation import CUDAGraphMode
 
     runner = object.__new__(PrefillLaneRunner)
     runner._hc_sp_enabled = sp
+    runner.vllm_config = SimpleNamespace(
+        prefill_lane_config=SimpleNamespace(hc_sp_min_tokens=sp_min)
+    )
     runner.compilation_config = SimpleNamespace(static_forward_context={})
     runner.full_tier_mode = CUDAGraphMode.NONE if graphs else None
     seen = []
@@ -3007,6 +3033,47 @@ def test_lane_warmup_chunks_select_sp_before_and_after_the_kv_cache(
     )
 
 
+@pytest.mark.parametrize(
+    "sp_min, tokens, sharded",
+    [
+        (1632, 1631, False),
+        (1632, 1632, True),
+        (1632, 3264, True),
+        (4096, 3264, False),
+        (4096, 4095, False),
+        (4096, 4096, True),
+    ],
+)
+def test_lane_chunk_takes_the_sp_view_from_the_lane_threshold(sp_min, tokens, sharded):
+    # A real lane chunk: pure prefill, no draft tokens, no graph dispatch.
+    import numpy as np
+
+    from vllm.config.compilation import CUDAGraphMode
+    from vllm.v1.worker.gpu import model_runner
+
+    runner = object.__new__(PrefillLaneRunner)
+    runner._hc_sp_enabled = True
+    runner.full_tier_mode = None
+    runner.vllm_config = SimpleNamespace(
+        prefill_lane_config=SimpleNamespace(hc_sp_min_tokens=sp_min)
+    )
+    batch = SimpleNamespace(
+        num_tokens=tokens, num_draft_tokens=0, is_prefilling_np=np.ones(1, bool)
+    )
+    assert (
+        bool(
+            model_runner._should_use_hc_sp(
+                batch,
+                CUDAGraphMode.NONE,
+                runner.hc_sp_min_tokens,
+                skip_compiled=False,
+                profile_hc_sp=False,
+            )
+        )
+        is sharded
+    )
+
+
 def test_mtp_projection_counts_toward_activations_but_not_graph_pool(monkeypatch):
     from vllm.v1.lane import prefill
 
@@ -3039,14 +3106,18 @@ def test_mtp_projection_counts_toward_activations_but_not_graph_pool(monkeypatch
 
 
 @pytest.mark.parametrize("capture", [512, 8192])
-def test_lane_sp_threshold_ignores_the_main_paths_graphs(capture):
-    # The lane captures no CUDA graphs: one threshold before and after its
-    # KV cache, whatever the main path's capture sizes.
+@pytest.mark.parametrize("sp_min", [1632, 4096])
+def test_lane_sp_threshold_ignores_the_main_paths_graphs(capture, sp_min):
+    # The lane captures no CUDA graphs: its own threshold before and after
+    # its KV cache, whatever the main path's capture sizes.
     runner = object.__new__(PrefillLaneRunner)
     runner.compilation_config = SimpleNamespace(max_cudagraph_capture_size=capture)
     runner.cudagraph_manager = None
+    runner.vllm_config = SimpleNamespace(
+        prefill_lane_config=SimpleNamespace(hc_sp_min_tokens=sp_min)
+    )
     runner._hc_sp_enabled = True
-    assert runner.hc_sp_min_tokens == 4096
+    assert runner.hc_sp_min_tokens == sp_min
     runner._hc_sp_enabled = False
     assert runner.hc_sp_min_tokens is None
 
@@ -3217,6 +3288,7 @@ def test_shutdown_fails_the_running_and_queued_jobs_on_every_rank():
 
 
 def test_a_rank_that_stops_before_receiving_the_voted_job_exits(caplog_vllm):
+    caplog_vllm.set_level(logging.INFO, logger="vllm")
     # Rank 0 has received job 2 and the ranks agreed on it, but rank 1's worker
     # shuts down before job 2 is submitted there: rank 1 must not wait for it.
     aborted, voted = threading.Event(), threading.Event()
@@ -3290,12 +3362,13 @@ def test_lane_runner_switches_host_history_between_jobs():
 
 def test_host_history_job_state_round_trips_in_place():
     # The layers hold views of these tensors: restore writes into them.
-    from vllm.models.qwen4_exp.nvidia.host_kv.history import HostHistoryRunnerView
+    from vllm.v1.kv_offload.host.device.history import HostHistoryRunnerView
 
     names = HostHistoryRunnerView._JOB_STATE
     view = SimpleNamespace(
         _JOB_STATE=names,
         shared=False,
+        active=None,
         available_slots=12,
         **{n: torch.arange(6) for n in names},
     )

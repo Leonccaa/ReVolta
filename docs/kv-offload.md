@@ -112,7 +112,7 @@ mkdir -p /data/revolta/manifests
 docker run --rm --entrypoint python3 \
   -v /data/revolta:/data/revolta \
   -v "$PWD/tools/kv_offload:/tools:ro" \
-  ghcr.io/leonccaa/revolta:0.3.1 \
+  ghcr.io/leonccaa/revolta:0.4.0 \
   /tools/make_content_manifest.py \
     --role target=/data/revolta/views/target-512k \
     --role draft=/data/revolta/views/draft-512k \
@@ -252,6 +252,8 @@ Start from the reference launch and replace `--kernel-config` and `--kv-transfer
 - `qsa_dcp_index_shard` (in `--kernel-config`) splits the compressed index over all tensor-parallel ranks at DCP2 and lets the MTP draft's main K/V move to the host store; see [MTP draft placement](#mtp-draft-placement). If unset, the ReVolta hybrid serving profile turns it on for DFlash2 and for MTP with `long_context_kv.enabled`, when the model selects 512 index groups, as Flash-Next does. An explicit value takes precedence. DCP1 does not use it. MTP with GPU KV keeps the replicated index and does not support sharding.
 - The index layout is part of the SSD page identity. If a Host KV MTP deployment switches from a replicated index to a sharded one on upgrade, existing Host KV SSD pages miss and the prefixes are computed again.
 - `main_kv_placement` and `draft_main_placement` default to `"host"`; there is no need to set them.
+
+For a large store such as 115 GiB, start with `--shutdown-timeout 45` in place of the reference launch's 30 seconds. Leave `--shutdown-reap-timeout` unset so it follows that value. Increasing the reap timeout alone cannot exceed the shutdown timeout. This also gives in-flight Host KV requests up to 40 seconds to drain. Allow at least 120 seconds for the container to stop and check that the workers and EngineCore exit cleanly on your host. See [shutdown budgets](configuration.md#shutdown-and-diagnostics).
 
 ### Add an SSD to Host KV
 

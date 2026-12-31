@@ -6,6 +6,7 @@ import pytest
 import torch
 
 import vllm._custom_ops  # noqa: F401
+import vllm.model_executor.layers.layernorm  # noqa: F401
 from vllm.model_executor.layers.fla.ops.fused_sigmoid_gating import (
     fused_sigmoid_gating_delta_rule_update_mixed_qkv,
 )
@@ -30,9 +31,14 @@ def _inputs(requests, seed):
     return qkv, a, b
 
 
-def _verify(state, qkv, a, b, A_log, dt_bias, cu, idx, nacc, **replay):
+def _verify(state, qkv, a, b, A_log, dt_bias, cu, idx, nacc, norm=(), **replay):
     out = torch.empty(qkv.shape[0], HV, K, device="cuda", dtype=torch.half)
-    torch.ops._C.sm70_gdn_verify_out(
+    op = (
+        torch.ops._C.sm70_gdn_verify_gated_norm_out
+        if norm
+        else torch.ops._C.sm70_gdn_verify_out
+    )
+    op(
         qkv,
         a,
         b,
@@ -54,6 +60,7 @@ def _verify(state, qkv, a, b, A_log, dt_bias, cu, idx, nacc, **replay):
         replay.get("rmap"),
         replay.get("ckt"),
         replay.get("cks"),
+        *norm,
     )
     return out
 
@@ -100,7 +107,8 @@ def test_multi_request_verify_matches_triton(requests):
 @pytest.mark.parametrize("requests", [1, 3, 8])
 def test_replay_matches_materialized_states(requests):
     """Deferred commit + replay reproduces per-position state materialization,
-    including an in-round checkpoint and a commit-only final call."""
+    including an in-round checkpoint and a commit-only final call. The fused
+    gated norm gives the same states and the separately normed output."""
     torch.manual_seed(100 + requests)
     A_log = torch.randn(HV, device="cuda") * 0.5
     dt_bias = torch.randn(HV, device="cuda") * 0.5
@@ -132,6 +140,9 @@ def test_replay_matches_materialized_states(requests):
     side = torch.zeros(requests, dtype=torch.int32)
     rbuf = torch.zeros(2 * requests * SEQ, device="cuda")
     rn = torch.zeros(requests, device="cuda", dtype=torch.int32)
+    # The fused-norm launch keeps its own states and payloads for all rounds.
+    rep_n, rbuf_n = rep.clone(), rbuf.clone()
+    weight = torch.randn(K, device="cuda", dtype=torch.half)
 
     for step in range(rounds):
         qkv, a, b = _inputs(requests, 1000 * requests + step)
@@ -143,22 +154,17 @@ def test_replay_matches_materialized_states(requests):
         if step == 3:
             ckt[-1] = 2  # last request, after its current token 2
             cks[-1] = ckpt
-        out_r = _verify(
-            rep,
-            qkv,
-            a,
-            b,
-            A_log,
-            dt_bias,
-            cu,
-            idx_r,
-            None,
-            rbuf=rbuf,
-            rn=rn,
-            rmap=rmap,
-            ckt=ckt,
-            cks=cks,
+        args = (qkv, a, b, A_log, dt_bias, cu, idx_r, None)
+        replay = {"rn": rn, "rmap": rmap, "ckt": ckt, "cks": cks}
+        out_r = _verify(rep, *args, rbuf=rbuf, **replay)
+        # The gate rows sit inside the wider projection; eps < 0 is sigmoid.
+        z = torch.randn(len(qkv), HV + 5, K, device="cuda").half()[:, 5:]
+        out_n = _verify(rep_n, *args, norm=(z, weight, -1e-6), rbuf=rbuf_n, **replay)
+        want = torch.ops.vllm.sm70_rmsnorm_gated_exact(
+            out_r.view(-1, K), z.reshape(-1, K), weight, 1e-6, False
         )
+        torch.testing.assert_close(out_n.view(-1, K), want, atol=2e-3, rtol=2e-3)
+        torch.testing.assert_close(rep_n, rep, atol=1e-5, rtol=1e-4)
         torch.testing.assert_close(out_r, out_m, atol=0, rtol=0)
         if step == 3:
             want = mat[(requests - 1) * T + 2]
@@ -168,20 +174,10 @@ def test_replay_matches_materialized_states(requests):
     # Commit-only call (no current tokens, no side flip) settles the round.
     empty = torch.zeros(requests + 1, device="cuda", dtype=torch.int32)
     rmap = (2 * slot_of + (side ^ 1)).cuda()
-    _verify(
-        rep,
-        qkv[:0],
-        a[:0],
-        b[:0],
-        A_log,
-        dt_bias,
-        empty,
-        idx_r,
-        None,
-        rbuf=rbuf,
-        rn=rn,
-        rmap=rmap,
-    )
+    args = (qkv[:0], a[:0], b[:0], A_log, dt_bias, empty, idx_r, None)
+    for state, payload in ((rep, rbuf), (rep_n, rbuf_n)):
+        _verify(state, *args, rbuf=payload, rn=rn, rmap=rmap)
+    torch.testing.assert_close(rep_n, rep, atol=1e-5, rtol=1e-4)
     for r in range(requests):
         want = mat[r * T + accepted[-1, r].item() - 1]
         torch.testing.assert_close(rep[committed[r]], want, atol=0, rtol=0)

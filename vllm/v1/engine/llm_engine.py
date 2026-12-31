@@ -305,6 +305,7 @@ class LLMEngine:
             processed_outputs = self.output_processor.process_outputs(
                 outputs.outputs,
                 engine_core_timestamp=outputs.timestamp,
+                packed_logprobs=outputs.packed_logprobs,
                 iteration_stats=iteration_stats,
             )
             self.output_processor.update_scheduler_stats(outputs.scheduler_stats)

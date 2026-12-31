@@ -334,13 +334,15 @@ def test_ddtree_topk_adapter_uses_official_logits_processor() -> None:
     assert actual[1] is expected_logprobs
 
 
-def test_dflash_aux_projection_matches_fc_weight_dtype() -> None:
+@pytest.mark.parametrize("weight_dtype", [torch.float16, torch.uint8])
+def test_dflash_aux_projection_uses_fc_compute_dtype(weight_dtype) -> None:
     class FC:
         input_size = 4
-        weight = torch.empty((4, 4), dtype=torch.float16)
+        params_dtype = torch.float16
+        weight = torch.empty((4, 4), dtype=weight_dtype)
 
         def __call__(self, hidden_states: torch.Tensor) -> torch.Tensor:
-            assert hidden_states.dtype == self.weight.dtype
+            assert hidden_states.dtype == self.params_dtype
             return hidden_states
 
     model = SimpleNamespace(

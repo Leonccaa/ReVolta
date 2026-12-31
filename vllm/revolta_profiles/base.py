@@ -5,6 +5,7 @@
 Imported by vllm.revolta_profile before torch; keep module imports light.
 """
 
+from argparse import Namespace
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
@@ -70,6 +71,17 @@ def revolta_profile_context(
     )
 
 
+def is_awq_g32(model_config: Any) -> bool:
+    """Match the selected AWQ loader's field precedence."""
+    quant = model_config.model_arch_config.quantization_config or {}
+    bits, group = quant.get("bits"), quant.get("group_size")
+    if model_config.quantization == "awq":
+        # Native AWQ prefers the legacy names. Marlin uses only standard fields.
+        bits = quant.get("w_bit", bits)
+        group = quant.get("q_group_size", group)
+    return quant.get("quant_method") == "awq" and bits == 4 and group == 32
+
+
 class RevoltaModelProfile:
     """Out-of-the-box defaults of one model, registered by architecture name.
 
@@ -83,9 +95,22 @@ class RevoltaModelProfile:
     # Video frames to sample unless --media-io-kwargs sets num_frames; None
     # keeps the video loader's default.
     MM_VIDEO_NUM_FRAMES: int | None = None
+    # Models with a dedicated Python renderer can override HF format detection.
+    RUST_STRING_CHAT_FORMAT = False
+    # Enable only for models that use the HF renderer in automatic mode.
+    RUST_HF_SANITIZE = False
+    # Opt in only for processors that can resize and encode images independently.
+    RUST_IMAGE_MAX_PIXELS: int | None = None
+    RUST_VIDEO_MAX_PIXELS: int | None = None
+    RUST_VIDEO_MAX_FRAMES: int | None = None
     # Keep encoder outputs in an ECCPUConnector host region (ec_both, no
     # NIXL) unless --ec-transfer-config is given; see _apply_default_ec_cache.
     EC_CPU_CACHE_DEFAULT = False
+
+    @classmethod
+    def check_rust_auto(cls, model_config: Any, args: Namespace, *, epd: bool) -> None:
+        """Narrow automatic selection to tested launches. Forced Rust bypasses this."""
+        raise ValueError("Auto is not enabled for this model")
 
     @classmethod
     def admits_parallel(

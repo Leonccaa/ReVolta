@@ -514,13 +514,14 @@ def _hc_linear(monkeypatch, in_features, out_features, role):
 
 
 def _final_mixer(monkeypatch):
-    return SimpleNamespace(
-        use_combine=False,
-        hc_count=4,
-        input_mix_weight_down=_hc_linear(monkeypatch, 10240, 320, "down"),
-        input_mix_weight_up=_hc_linear(monkeypatch, 320, 10240, "up"),
-        _sm70_qwen38_fp16_fused_hc_no_combine=True,
-    )
+    module = hc.GatedResidual.__new__(hc.GatedResidual)
+    torch.nn.Module.__init__(module)
+    module.use_combine = False
+    module.hc_count = 4
+    module.input_mix_weight_down = _hc_linear(monkeypatch, 10240, 320, "down")
+    module.input_mix_weight_up = _hc_linear(monkeypatch, 320, 10240, "up")
+    module._sm70_qwen38_fp16_fused_hc_no_combine = True
+    return module
 
 
 def _mock_ll(monkeypatch, rows):

@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+import hashlib
 import os
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -372,7 +373,10 @@ class ECExampleConnector(ECConnectorBase):
         # Instances with different compatibility fingerprints (version, model,
         # dtype) never share a file: a newer producer cannot replace an entry
         # between the scheduler's fingerprint check and the worker's read.
-        foldername = os.path.join(self._storage_path, self._compat_hash, mm_hash)
+        # Legacy files used the raw key as a path and could alias distinct
+        # URLs. Never reuse them, even for a key without slashes.
+        digest = hashlib.sha256(mm_hash.encode()).hexdigest()
+        foldername = os.path.join(self._storage_path, "v2", self._compat_hash, digest)
         if create_folder:
             os.makedirs(foldername, exist_ok=True)
         return foldername

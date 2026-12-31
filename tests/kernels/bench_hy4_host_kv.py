@@ -22,7 +22,7 @@ from vllm.models.hy_v4_flash.sm70.splitk import (
     decode_workspace_specs,
     paged_attention_splitk,
 )
-from vllm.models.qwen4_exp.nvidia.host_kv import history
+from vllm.v1.kv_offload.host.device import history
 
 KBS, WIDTH, HEADS, LATENT = 64, 2048, 16, 512
 CONTEXT = 131072

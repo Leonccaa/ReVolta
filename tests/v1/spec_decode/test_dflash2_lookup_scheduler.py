@@ -734,6 +734,25 @@ def test_device_admission_uses_current_sample_and_space(chain_factory, reason):
 
 
 @pytest.mark.parametrize("sparse", [False, True])
+def test_async_discarded_tail_does_not_count_as_a_verification_round(
+    chain_factory, sparse
+):
+    chain = chain_factory(async_scheduling=True, sparse=sparse)
+    chain.add("a", max_tokens=5)
+    chain.step()
+    chain.step()
+    final = chain.execute(*chain.schedule(), accepted=2, feedback=False)
+    stale = chain.execute(*chain.schedule(), feedback=False)
+    assert len(stale.output.scheduled_spec_decode_tokens["a"]) == 7
+    batch = chain.feedback(final.output, final.model_output)[0]
+    assert batch.outputs[0].finished
+    assert batch.scheduler_stats.spec_decoding_stats.num_verified_tokens == 7
+    batch = chain.feedback(stale.output, stale.model_output)[0]
+    assert not batch.outputs
+    assert batch.scheduler_stats.spec_decoding_stats is None
+
+
+@pytest.mark.parametrize("sparse", [False, True])
 def test_async_delayed_feedback_and_cancel(chain_factory, sparse):
     chain = chain_factory(async_scheduling=True, sparse=sparse)
     assert isinstance(chain.scheduler, AsyncScheduler)

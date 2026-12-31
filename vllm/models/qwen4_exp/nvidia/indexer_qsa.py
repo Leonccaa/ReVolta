@@ -23,6 +23,7 @@ from vllm.model_executor.layers.rotary_embedding.mrope import triton_mrope
 from vllm.transformers_utils.configs.qwen4_exp import (
     Qwen4ExpTextConfig,
 )
+from vllm.v1.kv_cache_interface import is_mtp_draft_prefix
 from vllm.v1.lane.scope import scoped_get, scoped_set
 
 from ..common.qsa_cache import (
@@ -30,7 +31,6 @@ from ..common.qsa_cache import (
     QSAForwardMetadata,
     QSAKeyStateCache,
     canonical_qsa_rope_positions,
-    is_mtp_draft_prefix,
     qsa_index_dcp_sharded,
 )
 from ..common.qsa_index_codec import QSA_INDEX_KEY_DIM

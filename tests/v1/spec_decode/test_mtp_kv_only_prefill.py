@@ -2,11 +2,8 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """CPU checks for MTP prefill routing, cache writes, and sampled rows."""
 
-import importlib
 import math
 import os
-import sys
-import types
 from contextlib import nullcontext
 from types import SimpleNamespace
 from typing import Any
@@ -22,10 +19,7 @@ from vllm.model_executor.layers.layernorm import GemmaRMSNorm
 from vllm.model_executor.layers.rotary_embedding import RotaryEmbedding
 from vllm.models.qwen4_exp.common import qsa_cache
 from vllm.models.qwen4_exp.nvidia import indexer_qsa, qsa
-from vllm.models.qwen4_exp.nvidia.host_kv.history import (
-    HostHistoryShape,
-    HostHistoryStore,
-)
+from vllm.models.qwen4_exp.nvidia import mtp as mtp_module
 from vllm.models.qwen4_exp.nvidia.ops import qsa as qsa_ops
 from vllm.triton_utils import tl
 from vllm.utils import torch_utils
@@ -33,6 +27,10 @@ from vllm.v1.attention.backend import CommonAttentionMetadata
 from vllm.v1.attention.backends.flash_attn import (
     FlashAttentionMetadata,
     FlashAttentionMetadataBuilder,
+)
+from vllm.v1.kv_offload.host.device.history import (
+    HostHistoryShape,
+    HostHistoryStore,
 )
 from vllm.v1.worker.gpu.spec_decode.eagle import speculator as eagle
 
@@ -186,48 +184,6 @@ def test_propose_selects_prefill_path(
     assert spec._mtp_prefill_end.called == (path in ("full", "graph"))
 
 
-@pytest.fixture
-def mtp_module(monkeypatch):
-    # Stub the unused vision imports when running the text decoder without
-    # torchvision. The predictor and decoder layer below are the real classes.
-    stubs = {
-        "qwen3_5": {
-            "Qwen3_5ForConditionalGeneration": type(
-                "Qwen3_5ForConditionalGeneration",
-                (nn.Module,),
-                {"packed_modules_mapping": {}},
-            ),
-        },
-        "qwen3_vl": {
-            "Qwen3_VisionTransformer": nn.Module,
-            "Qwen3VLDummyInputsBuilder": object,
-            "Qwen3VLMultiModalProcessor": object,
-            "Qwen3VLProcessingInfo": object,
-        },
-    }
-    for name, attrs in stubs.items():
-        module_name = f"vllm.model_executor.models.{name}"
-        stub = types.ModuleType(module_name)
-        vars(stub).update(attrs)
-        monkeypatch.setitem(sys.modules, module_name, stub)
-
-    package_name = "vllm.models.qwen4_exp.nvidia"
-    package = importlib.import_module(package_name)
-    imported = []
-    try:
-        for name in ("model", "mtp"):
-            module_name = f"{package_name}.{name}"
-            if module_name not in sys.modules:
-                imported.append(name)
-            module = importlib.import_module(module_name)
-        yield module
-    finally:
-        for name in reversed(imported):
-            sys.modules.pop(f"{package_name}.{name}", None)
-            if hasattr(package, name):
-                delattr(package, name)
-
-
 class Projection(nn.Module):
     def __init__(self, weight):
         super().__init__()
@@ -286,9 +242,7 @@ def sparse_cpu(query, key, value, selection, table, requests, out, output_gate, 
 )
 @pytest.mark.parametrize("host_draft", [False, True], ids=["gpu", "host"])
 @torch.inference_mode()
-def test_last_rows_match_full_draft(
-    monkeypatch, mtp_module, default_vllm_config, host_draft
-):
+def test_last_rows_match_full_draft(monkeypatch, default_vllm_config, host_draft):
     from triton.runtime.interpreter import InterpreterBuilder, TensorHandle
 
     torch.manual_seed(16)
@@ -300,13 +254,11 @@ def test_last_rows_match_full_draft(
     def bool_mask(mask):
         return TensorHandle(mask.data.astype(np.bool_, copy=False), tl.int1)
 
-    def load(self, ptrs, mask, other, cache_policy, is_volatile):
-        return masked_load(
-            self, ptrs, bool_mask(mask), other, cache_policy, is_volatile
-        )
+    def load(self, ptrs, mask, other, *policies):
+        return masked_load(self, ptrs, bool_mask(mask), other, *policies)
 
-    def store(self, ptrs, value, mask, cache_policy):
-        return masked_store(self, ptrs, value, bool_mask(mask), cache_policy)
+    def store(self, ptrs, value, mask, *policies):
+        return masked_store(self, ptrs, value, bool_mask(mask), *policies)
 
     monkeypatch.setattr(InterpreterBuilder, "create_masked_load", load)
     monkeypatch.setattr(InterpreterBuilder, "create_masked_store", store)
@@ -330,6 +282,7 @@ def test_last_rows_match_full_draft(
         parallel_config=SimpleNamespace(decode_context_parallel_size=2),
         scheduler_config=SimpleNamespace(max_num_seqs=2, max_num_batched_tokens=6),
         main_step_max_tokens=lambda: 6,
+        main_step_buffer_rows=lambda: 6,
     )
     monkeypatch.setattr(qsa, "build_qsa_metadata", qsa_cache._build_qsa_metadata_torch)
     monkeypatch.setattr(
@@ -411,6 +364,12 @@ def test_last_rows_match_full_draft(
             2, 2, 8, 10000, True, dtype
         ).forward_native
         attention.host_history = None
+        attention.use_fused_qsa_prepare = False
+        attention.sm70_qsa_device_history = False
+        attention.sm70_qsa_host_history = False
+        attention.sm70_qsa_paged_int8_h6 = False
+        attention.sm70_qsa_paged_h12 = False
+        attention.sm70_qsa_prefill_page4 = False
         attention._qsa_kv_scales_finalized = True
         attention.qsa_dcp_sharded = False
         attention.qsa_draft_native_scales = None
@@ -471,6 +430,9 @@ def test_last_rows_match_full_draft(
         predictor = object.__new__(mtp_module.Qwen4ExpMultiTokenPredictor)
         nn.Module.__init__(predictor)
         predictor.do_not_compile = True
+        predictor._sm70_mtp_pre_fc_norms = False
+        predictor._sm70_prefill_norms = False
+        predictor._sm70_nvlink_mtp_fc_peer = False
         predictor.num_mtp_layers = 1
         predictor.hc_count = 2
         predictor.hidden_size = 4

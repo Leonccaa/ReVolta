@@ -516,8 +516,16 @@ class ShmObjectStoreSenderCache(BaseMultiModalProcessorCache):
             ring_buffer=ring_buffer,
             serde_class=MsgpackSerde,
         )
-        # cache prompt_updates for P0 only
-        self._p0_cache: dict[str, Sequence[ResolvedPromptUpdate]] = {}
+        from vllm.distributed.ec_transfer.ec_connector.utils import (
+            PlaceholderMetadataResolver,
+        )
+
+        self._metadata = (
+            PlaceholderMetadataResolver(vllm_config.model_config)
+            if vllm_config.is_ec_producer_only
+            else None
+        )
+        self._p0_cache: dict[str, MultiModalProcessorCacheOutItem] = {}
 
         self._hits = 0
         self._total = 0
@@ -547,9 +555,9 @@ class ShmObjectStoreSenderCache(BaseMultiModalProcessorCache):
             self._hits += 1
             self._total += 1
 
-            address, monotonic_id = self._shm_cache.get_cached(mm_hash)
-            prompt_updates = self._p0_cache[mm_hash]
-            return self.address_as_item(address, monotonic_id), prompt_updates
+            # Register another reader of the same live slot.
+            self._shm_cache.get_cached(mm_hash)
+            return self._p0_cache[mm_hash]
 
         assert mm_item is not None, f"Expected a cached item for {mm_hash=}"
         item, prompt_updates = mm_item
@@ -562,8 +570,14 @@ class ShmObjectStoreSenderCache(BaseMultiModalProcessorCache):
             if len(self._p0_cache) >= 2 * len(self._shm_cache.key_index):
                 self.remove_dangling_items()
 
-            self._p0_cache[mm_hash] = prompt_updates
-            return self.address_as_item(address, monotonic_id), prompt_updates
+            handle = self.address_as_item(address, monotonic_id)
+            # The encoder scheduler publishes the placeholder metadata to
+            # the proxy. Only the worker dereferences the pixel buffer.
+            if self._metadata is not None and prompt_updates:
+                fields = self._metadata.fields_for(prompt_updates[0].modality)
+                handle.update({k: item[k] for k in fields if k in item})
+            self._p0_cache[mm_hash] = handle, prompt_updates
+            return handle, prompt_updates
         except ValueError as e:
             # `put` raises ValueError either for an oversize item or for a
             # duplicate key (concurrent insert); the latter is benign so we

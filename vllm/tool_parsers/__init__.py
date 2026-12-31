@@ -195,6 +195,10 @@ _TOOL_PARSERS_TO_REGISTER = {
         "gemma4_tool_parser",
         "Gemma4ToolParser",
     ),
+    "muse_glimmer": (
+        "muse_glimmer_tool_parser",
+        "MuseGlimmerToolParser",
+    ),
     "apertus": (
         "apertus_tool_parser",
         "ApertusToolParser",

@@ -68,6 +68,18 @@ Flash-V100 and FlashQLA are bundled into the ReVolta wheel. DeepEP is skipped on
 
 GGUF is unsupported. The CMake option `VLLM_BUILD_GGUF` is `OFF` by default, so `_C_gguf` is not built and release wheels cannot run GGUF dense or MoE models or dequantize through `_C_gguf`. For development only, set `VLLM_BUILD_GGUF=ON` or pass `CMAKE_ARGS=-DVLLM_BUILD_GGUF=ON`. GGUF modules load that extension lazily; normal imports, AWQ and NVFP4 do not need it.
 
+## Testing the optional Rust frontend
+
+The SM70 Docker build embeds the package version in `vllm-rs` and strips the executable before packaging it. Check the installed wheel in a clean environment with `"$(python -c 'import pathlib, vllm; print(pathlib.Path(vllm.__file__).with_name("vllm-rs"))')" --version`. With an explicit build version, this should match `vllm --version`.
+
+Set `VLLM_USE_RUST_FRONTEND` before starting `vllm serve`.
+
+- `0` (default) runs Python, including when the Rust executable is absent.
+- `1` requires Rust. A missing binary or an unsupported launch configuration stops startup.
+- `auto` checks the [model and launch settings](docs/configuration.md#api-server) and runs the Rust startup probe. Local serving covers specific Flash-Next, Qwen4-35B-A3B and Hy4-flash configurations. For [same-host encoder disaggregation](docs/encoder-disaggregation.md#same-host-one-command), use the same inference settings with a CPU encoder and the official vLLM Router. Check the frontend selection log for any fallback reason.
+
+Use the Rust executable built with this checkout for [Flash-Next images and video](docs/configuration.md#api-server) or [inference with a separate encoder](docs/encoder-disaggregation.md#same-host-one-command). Use Python for stored Responses and Responses output log probabilities. Automatic selection only examines startup options. The server never retries an in-flight request on another frontend. To switch back, restart the same build with `VLLM_USE_RUST_FRONTEND=0`. If the engine itself needs rollback, restore the previous wheel or image and its matching configuration.
+
 ## Debug symbols
 
 <a id="debug-symbols-and-verification"></a>
@@ -87,6 +99,7 @@ The check shows that the runtime sections are byte-identical. It does not replac
 
 ## See also
 
+- [Mistral 5 Nano](docs/mistral5-nano.md) covers the optional SM70 extension and its pinned CUDA sources.
 - [Getting started](docs/getting-started.md): install the release wheel or image.
 - [Contributing](CONTRIBUTING.md): pull requests and required checks.
 - [Support and known limits](docs/known-limits.md): what the SM70 build covers.

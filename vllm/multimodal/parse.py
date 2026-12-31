@@ -713,9 +713,14 @@ class MultiModalDataParser:
         else:
             data_items = data  # type: ignore[assignment]
 
-        new_videos = list[tuple[np.ndarray, dict[str, Any] | None]]()
+        new_videos = list[np.ndarray | tuple[np.ndarray, dict[str, Any]] | None]()
         metadata_lst: list[dict[str, Any] | None] = []
         for data_item in data_items:
+            # An empty URL with a UUID refers to a cached video.
+            if data_item is None:
+                new_videos.append(None)
+                metadata_lst.append(None)
+                continue
             video, metadata = self._get_video_with_metadata(data_item)
             if self.video_needs_metadata:
                 if metadata is None:

@@ -1076,7 +1076,7 @@ def get_engine_zmq_addresses(
     and writes it back into ``addresses`` before the engine handshake.
 
     Set ``defer_api_server_ports=False`` only when the consumer cannot
-    report a bound port back (e.g. the Rust front-end). IPC paths are
+    report a bound port back (e.g. Ray DP). IPC paths are
     unaffected."""
     parallel_config = vllm_config.parallel_config
     local_engine_count = parallel_config.data_parallel_size_local
